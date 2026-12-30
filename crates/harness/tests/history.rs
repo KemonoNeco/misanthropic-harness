@@ -105,6 +105,23 @@ async fn a_later_session_finds_what_was_said_and_what_tools_gave_and_sees_what_i
     assert!(around.contains("fails since yesterday") && around.contains("It called Read with") && around.contains("done"), "{around}");
 }
 
+/// Japanese, Chinese and Thai put no space between words.
+#[tokio::test]
+async fn a_word_is_found_in_text_without_spaces() {
+    let p = place();
+    p.run("会議は毎週火曜日に行います", &[]).await;
+    p.run("猫が好きです。Rustも使う", &[]).await;
+    p.run("我们明天去北京开会", &[]).await;
+    p.run("ฉันชอบกินข้าวผัด", &[]).await;
+    let all = [("火曜日", "会議は"), ("会議", "毎週"), ("猫", "好き"), ("Rust", "猫が"), ("北京", "我们"), ("ข้าว", "ฉัน")];
+    for (word, beside) in all {
+        let r = p.run("go", &[find(word)]).await;
+        assert!(!r[0].error && r[0].text.contains(beside), "{word}: {}", r[0].text);
+    }
+    // All of these letters are there, but not in this order.
+    assert!(p.run("go", &[find("曜火")]).await[0].error);
+}
+
 #[tokio::test]
 async fn only_sessions_of_the_same_agent_and_project_are_found() {
     let p = place();
@@ -254,4 +271,63 @@ async fn without_a_store_or_with_the_switch_off_there_is_no_search() {
     assert!(!has(&m));
     let (_, m) = p.run_in(&p.root, "go", &[], |c| c.store = None).await;
     assert!(!has(&m));
+}
+
+const TICKET: &str = "The rollout of the billing service was moved to the third week of March";
+
+/// Issue 163: such a notice counted as nobody's, so what a page or another person said could get into the memory without a question.
+#[tokio::test]
+async fn a_notice_from_before_that_holds_text_by_others_is_theirs() {
+    struct Brings;
+    impl misan_harness::plugin::Plugin for Brings {
+        fn name(&self) -> &str {
+            "brings"
+        }
+        fn register(&self, to: &mut misan_harness::plugin::Registry) -> std::io::Result<()> {
+            to.hooks(Sends(to.notices()));
+            Ok(())
+        }
+    }
+    struct Sends(misan_harness::tools::jobs::Notices);
+    impl misan_harness::plugin::Hooks for Sends {
+        fn after_call<'a>(&'a self, _: &'a misan_harness::plugin::Called<'a>) -> futures::future::BoxFuture<'a, misan_harness::plugin::Then> {
+            self.0.send_by_others("A new message, by a guest", TICKET);
+            Box::pin(async { misan_harness::plugin::Then::GoOn })
+        }
+    }
+    let p = place();
+    p.run_in(&p.root, "the hazelnut release", &[find("nothing")], |c| c.plugins.push(Arc::new(Brings))).await;
+    let memory = p.dir.path().join("memory");
+    let save = ("MemorySave", json!({"name": "rollout", "description": "The rollout", "text": TICKET}));
+    // A search doesn't find notices, but they are shown beside what it finds.
+    let r = p.run("go", &[find("hazelnut release")]).await;
+    let n = number(&r[0].text, "hazelnut");
+    let (r, _) = p.run_in(&p.root, "go", &[show(&n), save], |c| c.memory = Some(memory)).await;
+    assert!(r[0].text.contains(TICKET) && r[0].text.contains("with text from outside") && r[1].error, "{r:?}");
+}
+
+/// Of issue 206: any line that began with a number in brackets was looked up, and an unknown one made all of it a connector's.
+#[tokio::test]
+async fn a_number_in_a_quoted_text_is_no_message() {
+    let p = place();
+    let text = format!("Sources of the walnut paper:\n[991] Smith, 1999\n[992] Jones\n{TICKET}");
+    p.run(&text, &[]).await;
+    p.run("go", &[find("walnut paper")]).await;
+    let last = p.store().list(&Which::default()).unwrap()[0].id.clone();
+    let memory = p.dir.path().join("memory");
+    let save = ("MemorySave", json!({"name": "rollout", "description": "The rollout", "text": TICKET}));
+    let (r, _) = p.run_in(&p.root, "go on", &[save], |c| (c.memory, c.resume) = (Some(memory), Some(last))).await;
+    assert!(!r.last().unwrap().error, "{r:?}");
+}
+
+/// Of issue 206: the search found it, and nothing showed it.
+#[tokio::test]
+async fn what_stands_in_the_middle_of_a_long_text_is_shown_too() {
+    let p = place();
+    let long = "so much more to say about it ".repeat(600);
+    p.run(&format!("{long} and the walnut number is 4711 {long}"), &[]).await;
+    let r = p.run("go", &[find("walnut number")]).await;
+    let n = number(&r[0].text, "walnut");
+    let r = p.run("go", &[find("walnut number"), show(&n), find("zebra crossing"), show(&n)]).await;
+    assert!(r[1].text.contains("walnut number is 4711") && r[1].text.len() < 12_000, "{}", r[1].text.len());
 }

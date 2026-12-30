@@ -379,7 +379,7 @@ async fn a_service_sees_no_folder_that_was_not_cleared_and_not_what_was_learned_
     let c = Choices { cleared: vec![], ..far };
     std::fs::write(home.path().join("choices.json"), serde_json::to_vec(&c).unwrap()).unwrap();
     let mut again = Choices::read(home.path()).unwrap();
-    again.join(&base(home.path())).unwrap();
+    again.share(&base(home.path())).unwrap();
     assert!(again.cleared.contains(&private));
     let other = Choices { url: Some("https://other.example/v1".into()), ..c };
     assert!(other.cleared_before(&base(home.path())).unwrap().is_empty());

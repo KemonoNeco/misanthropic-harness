@@ -18,6 +18,9 @@ use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
 pub const SETTINGS: &str = "server.json";
+/// The programs and libraries that the server starts besides itself, for the guard. Neither the settings nor a file of the server says
+/// that for each server.
+pub const STARTED: &str = "started.json";
 const APPLIED: &str = "applied.json";
 const UNDO: &str = "undo";
 pub const RESULTS: &str = "results";
@@ -216,6 +219,13 @@ impl Home {
             }
         }
         Ok(Settings { own, bytes })
+    }
+
+    /// Notes what the server starts besides itself, if that changed.
+    pub fn note_started(&self, files: &[PathBuf]) -> Result<(), String> {
+        let path = self.file(STARTED);
+        let (new, old) = (json(&serde_json::json!({ "files": files }))?, std::fs::read(&path).ok());
+        if old.as_ref() == Some(&new) || (old.is_none() && files.is_empty()) { Ok(()) } else { write(&path, &new) }
     }
 
     /// Keeps other commands from changing anything here until it is dropped. The system also lets go of it if this program

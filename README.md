@@ -7,8 +7,8 @@ Before a tool runs, the call has to pass a rule check that is proven to follow [
 
 - **A base to build on.** Add [tools, instructions, hooks and stricter rules](docs/plugins.md) without changing the base.
   Nothing that is added can loosen its rules.
-- **Any model.** Claude through its own API, or any service with an OpenAI-style one, such as Ollama, llama.cpp, vLLM
-  or LM Studio.
+- **Any model.** Claude through its own API, Ollama through its own, or any service with an OpenAI-style one, such as
+  llama.cpp, vLLM or LM Studio.
 - **It asks instead of refusing.** The rules are there for accidents and prompt injection. What is risky goes to the
   user, with the exact call.
 - **Tools that models know.** Names and arguments follow Claude Code's.
@@ -31,14 +31,15 @@ still changing.
 | [crates/gate](crates/gate) | The rule check, proven with [Verus](https://github.com/verus-lang/verus) |
 | [crates/harness](crates/harness) | The base harness: core loop, guard, tools, model connections, record |
 | [crates/database](crates/database) | PostgreSQL for the harness, with a private server that needs [nothing installed](docs/architecture.md#the-database) |
-| [crates/import](crates/import) | Takes over sessions that were saved with SQLite. No program uses it yet |
+| [crates/import](crates/import) | How programs open their saved sessions, and the takeover of those that earlier versions saved with SQLite |
 | [crates/testkit](crates/testkit) | Runs what you build in a real session with a scripted model and user, for tests |
-| [crates/tui](crates/tui) | Optional: the window in the terminal, and the program `misan` |
+| [crates/tui](crates/tui) | Optional: the window in the terminal |
 | [plugins](plugins) | Features built on the base, one crate each. [plugins/example](plugins/example) is there to copy, [plugins/keyed-requests](plugins/keyed-requests) lets an agent use web services without getting their keys, and [plugins/phrase-check](plugins/phrase-check) holds back text such as "ignore previous instructions" until you agree |
+| [programs/misan](programs/misan) | Optional: `misan`, a session in the terminal, with [goals](#goals) |
 | [programs/assistant](programs/assistant) | Optional: a personal assistant in the terminal that [learns](#an-assistant-that-learns), put together from the plugins `growth`, `upkeep`, `outcomes` and `handover`. Its [host](programs/assistant/src/host) runs it for people who talk with it from elsewhere |
 | [programs/discord](programs/discord) | Optional: a [Discord bot](programs/discord/README.md) as a way to talk with the assistant. Anyone in a channel can, and it trusts its owner alone |
 | [spec](spec) | The [rules](spec/tool_rules.rs), [what they cover](spec/COVERAGE.md), and [what is to be built next](spec/NEXT_PHASE.md) |
-| [docs](docs) | [How it fits together](docs/architecture.md), and [how to build on the base](docs/plugins.md) |
+| [docs](docs) | [How it fits together](docs/architecture.md), [goals](docs/goals.md), and [how to build on the base](docs/plugins.md) |
 
 ## Using it
 
@@ -87,13 +88,16 @@ A few things that a program can set in its `Config`:
 
 | Field | What for |
 |---|---|
-| `store`, `resume` | `Store::open(folder)` saves sessions there, and lists, searches, branches and deletes them. `resume` goes on with one. With a store, the agent can also [search](#history) them. `Store::in_database` does the same with [PostgreSQL](docs/architecture.md#the-database), which will replace SQLite |
+| `store`, `resume` | `Store::in_database(folder, place)` saves sessions in a [PostgreSQL database](docs/architecture.md#the-database), and lists, searches, branches and deletes them. Long output lies in the folder. `resume` goes on with one. With a store, the agent can also [search](#history) them. `misan_import::open` also starts the server and takes over old sessions |
 | `memory` | The folder for what agents [remember](#memory) across sessions |
 | `off` | [Parts](crates/harness/src/features.rs) that the session does without, such as `vec![Feature::Memory, Feature::Web]` |
 | `agents`, `agent` | The folder with the user's agents, and which one this session is with |
 | `models` | Models that the settings of an agent can name |
 | `summaries`, `review`, `page_reader`, `judge` | Other models for side tasks, such as a local one |
 | `loops` | When to step in if the agent repeats itself |
+| `options.max_time`, `options.wrap_up` | How long a turn may take, and how many replies it gets at a limit to [save what it has](docs/architecture.md#at-a-limit). Without them, there is no limit of time, and a turn just ends at its limit of steps |
+| `search` | A service behind the tool WebSearch, such as those of [plugins/search](plugins/search) |
+| `reach`, `requests` | Whether only models on this computer may be used, and where requests to models are kept |
 | `shapes_self` | Lets the agent change what it wrote about itself without asking, through a plugin such as `growth`. Off by default |
 | `utc_offset` | The user's time zone in minutes, so that "today" and "tomorrow" are right |
 | `options.events` | Hears when a reply starts over, a conversation was summed up, or saving failed |
@@ -133,8 +137,8 @@ if window {
 The program `misan` does this too. It opens the window, or does a single task without one if it gets `-p`:
 
 ```bash
-cargo run -p misan-tui -- --model your-model
-cargo run -p misan-tui -- --model your-model -p "What does this project do?"
+cargo run -p misan -- --model your-model
+cargo run -p misan -- --model your-model -p "What does this project do?"
 ```
 
 In the window, `/` shows the commands and Tab completes them:
@@ -149,7 +153,12 @@ In the window, `/` shows the commands and Tab completes them:
 | `/status`, `/copy` | the state of the session, and the last answer to the clipboard |
 | `/continue`, `/undo`, `/help`, `/quit` | go on after an error, take a message back, all commands and keys, the end |
 
-Sessions are only saved with `--sessions DIR`. An app gets `/clear`, `/resume`, `/branch`, `/model` and `/effort` if it calls
+Sessions are only saved with `--sessions DIR`. The first start with it fetches PostgreSQL once (about 30 MB) and sets it up in
+`DIR-database`. After that it needs no network. `--database DIR` puts it elsewhere, for example if the program runs as root or if
+PostgreSQL can't take the name of the folder, and that is remembered. Sessions of earlier versions are taken over at the first start.
+The old `sessions.db` stays until you delete it. Without `--sessions`, no database is needed.
+
+An app gets `/clear`, `/resume`, `/branch`, `/model` and `/effort` if it calls
 `misan_tui::run_with` with its own `misan_tui::Program`, which says how it makes sessions and models.
 
 `--record DIR` keeps a record of what was said and done, in a folder outside the project. Known keys are left out, but it holds
@@ -157,15 +166,60 @@ prompts and files, so treat it like the project itself. `--stats DIR` shows from
 came from its cache, and what side tasks such as reviews and summaries used:
 
 ```bash
-cargo run -p misan-tui -- --model your-model --record ../misan-record
-cargo run -p misan-tui -- --stats ../misan-record
+cargo run -p misan -- --model your-model --record ../misan-record
+cargo run -p misan -- --stats ../misan-record
 ```
 
 The speeds are those that the server measured, which llama.cpp sends along. What a service doesn't say is shown as not known, never
 as 0. The assistant always keeps a record, and `misan-assistant stats` shows its figures.
 
+### Goals
+
+Say what is to be reached, and agents work on it until it is, in the window of `misan` (with `--sessions DIR`) or of the assistant:
+
+```
+/goal bring this plan to completion and test it
+/goal set Make the parser twice as fast
+check: ./bench.sh
+freeze: tests
+/goal show 1
+```
+
+A planner splits the work into items, and workers do them. You are asked about their calls as always. The goal is only reached when each command that
+you set passes and another agent, which looks for itself, finds the work complete. It ends at 30 rounds, 2 million tokens or 2 hours unless you say
+otherwise. A model that costs money needs a price and a limit for the goal. The same works without a window: `misan goal set "..." --check ./bench.sh`.
+[docs/goals.md](docs/goals.md) says the rest.
+
 `--help` lists the options, such as the address of the service. Without a window nobody is
 asked, so calls that need a yes don't run unless `--allow` covers them. For Claude, build with `--features claude` and pass `--claude`.
+
+### Settings that all programs share
+
+`misan` and the assistant have all of these, and the [Discord bot](programs/discord/README.md) all but the last two. `--help` of each says the rest.
+
+- **Ollama by its own interface:** `--api ollama`. Only then does `--window` set how much the model holds, and what you wait for goes before what
+  the program does by itself. This tests the connection, and shows the real context, whether calling a tool works, the speed, and how much of the
+  model is on the graphics card:
+  ```bash
+  cargo run -p misan -- --model your-model --api ollama --check
+  cargo run -p misan-assistant -- check --model your-model --api ollama
+  cargo run -p misan-discord -- --check --model your-model --api ollama
+  ```
+- **Searching the web:** put a `search.json` into `~/.misan` for `misan`, into the home of the assistant (`~/.misan-assistant`), or into the data folder of the
+  bot. `{"service": "searxng", "url": "http://127.0.0.1:8888"}` is a [SearXNG](https://docs.searxng.org) server of your own, and
+  `{"service": "brave", "key_env": "BRAVE_KEY"}` is Brave Search, with the variable that holds your key. You are asked before each search. Without
+  the file there is no such tool, and without the key nothing is sent.
+- **Local models only:** with `--local-only on`, no model, search service or MCP server elsewhere is asked, and nothing is handed to Claude Code.
+  `--local-only box:8080` is the same with that computer allowed too. It is saved with the conversation, until you say `off`. Web pages still
+  load, and programs that run here, such as commands, are not held to it.
+- **Your own PostgreSQL server** in place of the one that comes along:
+  `--database postgresql://me@localhost:5432/misan --database-password-env NAME`. It has to be on this computer. The password stays in the variable,
+  which no command gets. The address and the name of the variable are remembered. Each home needs a database of its own.
+- **Keeping requests to models** as they went out, to look at: `misan --requests DAYS`, or `misan-assistant requests on DAYS`. Off by default.
+  Keys are left out, but all else is in there. The agent can't reach them, and they go when their time is over.
+- **What was used:** `misan --stats DIR` and `misan-assistant stats` show the tokens of each role, and how often each tool ran and failed.
+- **For the bot with `--work`**, both of these go through the assistant, whose home it is: `misan-assistant stats --home DATA/assistant-YOUR_ID`, where
+  `DATA` is `~/.misan-discord` unless you named another one.
 
 ### Make a local model faster
 
@@ -245,6 +299,18 @@ cargo run -p misan-assistant -- --url http://127.0.0.1:8080/v1 --model your-mode
 
 It remembers these options. `--help` shows the others.
 
+The first start fetches PostgreSQL once (about 30 MB) and sets it up in `sessions-database` in its home. After that it needs no
+network. If the server can't run there, for example as root in a private folder, `--database DIR` puts it elsewhere, and that is
+remembered. Conversations, counts and cleared folders of earlier versions are taken over at the first start, and the old files
+stay as they are. Don't go on using an earlier version with the same home. On Windows, start the assistant once by hand before you
+turn on `hourly`.
+
+The database belongs to its home. It knows from which folders the assistant learned, which ones you cleared, and what was spent
+this month. With another one, or an old copy, nothing starts, and the assistant says so. If the right one is gone for good, start
+once with `--accept-database`, which makes a new one if there is none: then no folder is cleared for a service any more, also not
+what the assistant knows, and the costs of the month are counted on from what is in that database. If you want to put a backup in
+its place, close the assistant first.
+
 | What it learns | From what | Where it lies, in the agent's folder |
 |---|---|---|
 | Who it is and how it talks | What you ask for, at once. What it only notices, after three conversations | `SELF.md` |
@@ -258,7 +324,8 @@ It remembers these options. `--help` shows the others.
 - **After a conversation** it goes over it once, half an hour after the last message, and tidies up now and then. That costs at most
   400,000 tokens a day, and without a limit a day for a model on this computer. It happens while the window is open. `misan-assistant upkeep --hourly on` lets Windows do it once an hour
   while it is closed.
-- **It works on long tasks by itself**, one step about once an hour, but not from 23 to 8 o'clock (`--quiet FROM-TO`). You agree to the goal, to the
+- **It works on long tasks by itself**, one step about once an hour, but not from 23 to 8 o'clock (`--quiet FROM-TO`). Only you can change a task, not others in a
+  conversation. You agree to the goal, to the
   one folder where it may change files, and to web pages. Nobody is asked while you are away, so whatever else needs your yes is refused. A task
   with web pages gets no memory and can't read what the assistant keeps, so that no page can have it sent away. With a model on this computer, it also looks for something useful to do when
   no task is due, and now and then between tasks: it reads, changes files only in the project, and tells you of at most three such things a day.
@@ -309,6 +376,8 @@ The parts are crates of their own, for use in other programs:
 | [plugins/habits](plugins/habits) | Offers once to make a rule of what you allowed several times |
 | [plugins/clearance](plugins/clearance) | Keeps what is in a folder from services that you have not cleared for it |
 | [plugins/engine](plugins/engine) | [`misan-engine`](#make-a-local-model-faster) for the settings of the model server, and a guard that keeps agents away from them |
+| [plugins/search](plugins/search) | Searches the web with Brave Search or a SearXNG server |
+| [plugins/containers](plugins/containers) | Runs the tool calls of a worker in a container of Docker or Podman. No program uses it yet |
 | [plugins/budget](plugins/budget) | Keeps a limit on what a model costs in a month |
 | [plugins/gpu-pause](plugins/gpu-pause) | Has a local model give way while a game or the like needs the graphics card |
 | [plugins/discord-server](plugins/discord-server) | Tools for moderating and looking after Discord servers, which the Discord bot has for its owner |

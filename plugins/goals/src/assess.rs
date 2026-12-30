@@ -43,6 +43,8 @@ const COMMAND: usize = 300;
 const FACTS: usize = 40;
 /// Runs of tests that are told.
 const TESTS: usize = 5;
+/// Leads that are named.
+const LEADS: usize = 20;
 
 const TASK: &str = "You check the work of another agent for a user. The user set goals, and the agent says that it is done or can't go on. Find out \
     whether each goal is really reached now.\n\
@@ -56,6 +58,7 @@ const TASK: &str = "You check the work of another agent for a user. The user set
     - If the user or that plan wants something tested, say yes only if the tests ran after the last change and passed, as the harness saw it. That is told below. \
     What an agent says of a test is no proof.\n\
     - The items show how the agents split the work. If one was dropped or came to no end, look whether the goal is really met without it.\n\
+    - Things that were found and that nobody looked at can be work that is missing. Look whether the goal needs them.\n\
     - Ask for nothing that the user did not want: no more polish, no other style, no wishes of your own. If all that they asked for is there, it is met.\n\
     - For what is not met, say in one to three sentences what is missing and where, so that the agent can go on with it.";
 
@@ -264,7 +267,10 @@ fn text(case: &Case, tools: &Tools, seen: &Seen, most: usize, form: &str, others
             let whole = n.text.trim();
             let words = if whole.len() > each { format!("{}... [cut, GoalLook {} shows all]", cut(whole, each), n.id) } else { whole.into() };
             let how = match (is_asked(&n.id), case.tests.iter().find(|(id, _)| *id == n.id)) {
-                (_, Some((_, why))) => format!("Tested by the harness, and not as it should be: {}", without_middle(&hide(why), of_test)),
+                (_, Some((_, why))) if may_see_test(view, n, tools, others)? => {
+                    format!("Tested by the harness, and not as it should be: {}", without_middle(&hide(why), of_test))
+                }
+                (_, Some(_)) => "Tested by the harness, and not as it should be. What it printed rests on folders that you may not see.".into(),
                 (asked, None) => {
                     let test = match shown(view, n, tools, others)? {
                         Some(said) => format!("The harness tested it: {}", without_middle(&hide(&said), of_test)),
@@ -292,6 +298,10 @@ fn text(case: &Case, tools: &Tools, seen: &Seen, most: usize, form: &str, others
     let items = items(tools, &graph, most / 8, others);
     if !items.is_empty() {
         out += &part(&mark, "The items of the work, and why some were dropped or came to no end, in the words of the agents", &hide(&items));
+    }
+    let leads = leads(tools, &graph, others);
+    if !leads.is_empty() {
+        out += &part(&mark, "Found by the agents, and nobody looked at it or made an item of it", cut(&hide(&leads), most / 8));
     }
     let ran = tests_that_ran(view, tools, most / 6, others)?;
     out += &part(&mark, "The last runs of tests by the agents, as the harness saw them", &hide(&ran));
@@ -370,6 +380,18 @@ fn item(h: &HandedIn, tools: &Tools, seen: &Seen, most: usize, form: &str, other
                 text, in this form and with this code:\n{form}"))
 }
 
+/// Whether the judge may see what the last test of this goal brought. If nobody knows where that is from, only one that may see all.
+fn may_see_test(view: &View, n: &Node, tools: &Tools, others: &AtomicBool) -> Result<bool, Error> {
+    let sql = "SELECT r.from_others OR coalesce(c.from_others, FALSE), r.folders || coalesce(c.folders, '{}') FROM goal_results r
+               JOIN goal_proofs p ON p.task = r.task AND p.id = r.proof LEFT JOIN goal_calls c ON c.task = r.task AND c.id = r.call
+               WHERE r.task = $1 AND p.node = $2 AND r.who = 'harness' ORDER BY r.id DESC LIMIT 1";
+    let found = view.db().look(|w| w.rows(sql, &[&view.id().0, &n.id.0]))?;
+    let (by_others, folders) = found.first().map_or((true, vec![crate::graph::ANYWHERE.into()]), |r| (r.get(0), crate::graph::paths(r, 1)));
+    let may = tools.may_see(&folders);
+    others.fetch_or(may && by_others, Ordering::SeqCst);
+    Ok(may)
+}
+
 /// What the last test of this goal said, and the end of its output.
 fn shown(view: &View, n: &Node, tools: &Tools, others: &AtomicBool) -> Result<Option<String>, Error> {
     let sql = "SELECT r.said, c.output, r.from_others OR coalesce(c.from_others, FALSE), r.folders || coalesce(c.folders, '{}') FROM goal_results r JOIN goal_proofs p ON p.task = r.task AND p.id = r.proof
@@ -409,6 +431,19 @@ fn items(tools: &Tools, graph: &crate::Graph, most: usize, others: &AtomicBool) 
     out
 }
 
+/// How many things of the map nobody followed, and the first ones by name. Those that stand only where the judge may not look are only counted.
+fn leads(tools: &Tools, graph: &crate::Graph, others: &AtomicBool) -> String {
+    let all = graph.leads();
+    let sees = |id: &NodeId| graph.nodes.iter().any(|n| n.id == *id && tools.may_see(&n.folders));
+    let names: Vec<_> = all.iter().filter(|t| t.by.iter().any(|(id, _)| sees(id))).take(LEADS).map(|t| in_one_line(&format!("{} {}", t.what, cut(&t.name, COMMAND)))).collect();
+    // Names are from where they were found.
+    others.fetch_or(!names.is_empty(), Ordering::SeqCst);
+    match all.len() {
+        0 => String::new(),
+        n => format!("{n} in all, such as:\n{}", names.join("\n")),
+    }
+}
+
 /// The last run of each command that looks like tests, how it ended, and what came after it.
 fn tests_that_ran(view: &View, tools: &Tools, most: usize, others: &AtomicBool) -> Result<String, Error> {
     let mut out = vec![];
@@ -420,9 +455,14 @@ fn tests_that_ran(view: &View, tools: &Tools, most: usize, others: &AtomicBool) 
         others.fetch_or(run.from_others, Ordering::SeqCst);
         let after = run.after(|c| if tools.may_see(&c.folders) { in_one_line(cut(&c.command, COMMAND)) } else { "[one from folders that you may not see]".into() });
         others.fetch_or(run.later.iter().any(|c| c.from_others && tools.may_see(&c.folders)), Ordering::SeqCst);
-        let how = if run.failed { "It FAILED." } else { "It ended without an error." };
-        let output = without_middle(run.output.trim(), most / TESTS);
-        out.push(format!("Call {}: {}\n{how} {after} The end of its output:\n{output}", run.call, in_one_line(cut(&run.command, COMMAND))));
+        let how = match run.ended {
+            Some(true) => "It ended without an error.",
+            Some(false) => "It FAILED.",
+            None => "It went on in the background, so nobody saw here how it ended.",
+        };
+        // With a mark before each line, so that none of them looks like a word of the harness.
+        let output: String = without_middle(run.output.trim(), most / TESTS).lines().map(|l| format!("\n  | {l}")).collect();
+        out.push(format!("Call {}: {}\n{how} {after} The end of its output:{output}", run.call, in_one_line(cut(&run.command, COMMAND))));
     }
     Ok(if out.is_empty() { "None. No agent ran anything that looks like tests.".into() } else { out.join("\n") })
 }
@@ -473,7 +513,7 @@ fn facts(view: &View, tools: &Tools, graph: &crate::Graph, most: usize, others: 
         // Looked at anew, so that nobody believes what is different by now.
         let brought = graph.brought.iter().filter(|(id, _)| *id == n.id).map(|(_, b)| format!("\n    {}", view.stands(b)));
         let rests: String = calls.iter().map(line).chain(brought).collect();
-        let one = format!("Fact {}: {}{rests}\n", n.id, cut(n.text.trim(), 600));
+        let one = format!("Fact {}: {}{rests}\n", n.id, in_one_line(cut(n.text.trim(), 600)));
         if out.len() + one.len() > most || !tools.may_see(&n.folders) {
             left += 1;
         } else {

@@ -370,7 +370,8 @@ impl Order {
         // Only these words alone: what follows go can be anything that the user wants to say.
         let of_one = said.strip_prefix("worker").filter(|n| n.starts_with(char::is_whitespace)).and_then(|n| n.trim().trim_start_matches('#').parse::<usize>().ok());
         let limit = |holds| rest.trim_start_matches('#').parse().map(|id| Order::Limit(id, holds)).map_err(|_| format!("After {word} comes the number of a limit."));
-        Ok(match word {
+        // A phone writes the first letter large.
+        Ok(match word.to_lowercase().as_str() {
             "" => Order::List,
             // A number with a # behind the goal, or alone, is of a part of it.
             "show" if rest.starts_with('#') && said.is_empty() => Order::Open(None, id.map(|n| NodeId(n.0))),
@@ -1145,7 +1146,7 @@ impl Desk {
         };
         let waiting = all.iter().filter(|t| matches!(t.state, TaskState::Paused | TaskState::Waiting));
         // Of many, nobody would read it all.
-        let lines: Vec<_> = waiting.enumerate().map(|(i, t)| line(t) + &Some(t).filter(|_| i < SHOWN).and_then(shows).unwrap_or_default()).collect();
+        let lines: Vec<_> = waiting.enumerate().map(|(i, t)| line(t) + &(i < SHOWN).then(|| shows(t)).flatten().unwrap_or_default()).collect();
         Ok((!lines.is_empty()).then(|| lines.join("\n")))
     }
 
@@ -1408,7 +1409,7 @@ fn state(s: TaskState) -> &'static str {
 }
 
 /// In one line, and with the signs written out that nobody would see.
-fn plain(text: &str) -> String {
+pub(crate) fn plain(text: &str) -> String {
     let one = |c: char| if misan_harness::guard::hides(c) { c.escape_unicode().to_string() } else { c.to_string() };
     in_one_line(&text.chars().map(one).collect::<String>())
 }

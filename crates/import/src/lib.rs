@@ -4,15 +4,19 @@
 //! The old file is only read, and stays for the user to delete, with those that SQLite puts beside it. They still hold what is
 //! deleted in the new store later.
 
-use misan_database::{real, Place, Server};
+mod wanted;
+
+use misan_database::{real, Database, Place};
 use misan_harness::store::{Arrived, Part, Session, Store, Whole};
 use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension, Params, Row};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::TryLockError;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::time::{Duration, UNIX_EPOCH};
+
+pub use wanted::{option_name, At, Named, Wanted};
+use wanted::{lies_in, note, remember_variable};
 
 /// The name of the old file in the folder of the store.
 pub const FILE: &str = "sessions.db";
@@ -22,7 +26,8 @@ const VERSION: i64 = 1;
 const TAKEN: &str = "taken over";
 
 /// This file in the folder of the sessions says where their database is, seen from the folder around it: only the name if it lies
-/// beside, so that both can be moved together.
+/// beside, so that both can be moved together. For a server of the user, it has the address, and in the next line the variable with its
+/// password.
 const WHERE: &str = "database";
 
 /// The saved sessions of a program, and their database for whatever else it keeps there. The server runs as long as one of the two
@@ -38,61 +43,80 @@ pub struct Opened {
 /// this says: the first time it takes a while. That not one old session could be read is only told too, but an earlier version
 /// that is still open is an error of the kind [`io::ErrorKind::WouldBlock`].
 pub fn open(sessions: &Path, database: Option<&Path>, tell: &dyn Fn(&str)) -> io::Result<Opened> {
-    let (sessions, folder) = folders(sessions, database)?;
-    let before = lies_in(&sessions)?.filter(|b| *b != folder && has_data(b));
-    let place = Place::own(Arc::new(Server::start(&folder, tell)?));
-    let store = Store::in_database(&sessions, place.clone())?;
-    remember(&sessions, &folder, tell)?;
+    open_wanted(sessions, &database.into(), tell, |_| Ok(()))
+}
+
+/// The same where the user wants it, which can also be a server of their own. The program can first look whether this is the right
+/// database. If it says no, the place isn't remembered, so that the next start finds the one before again.
+pub fn open_wanted(
+    sessions: &Path, wanted: &Wanted, tell: &dyn Fn(&str), is_right: impl FnOnce(&Opened) -> io::Result<()>,
+) -> io::Result<Opened> {
+    let (sessions, at) = locate(sessions, wanted)?;
+    let before = lies_in(&sessions)?.filter(|b| *b != at && b.folder().is_none_or(has_data));
+    let place = at.place(tell)?;
+    let opened = Opened { store: Store::in_database(&sessions, place.clone()).map_err(|e| at.of(e))?, place };
+    is_right(&opened)?;
+    remember_variable(&sessions, &at)?;
+    remember(&sessions, &at, tell)?;
     if let Some(before) = before {
-        tell(&format!(
-            "The database of these sessions was in {} so far. It stays as it is, and what is only there isn't shown.",
-            before.display()
-        ));
+        tell(&format!("The database of these sessions was in {before} so far. It stays as it is, and what is only there isn't shown."));
     }
-    match take_over(&sessions, &store, tell) {
+    match take_over(&sessions, &opened.store, tell) {
         Err(e) if e.kind() == io::ErrorKind::InvalidData => tell(&e.to_string()),
         done => drop(done?),
     }
-    Ok(Opened { store, place })
+    Ok(opened)
 }
 
-/// The real folders that [`open`] uses for the sessions and for their database, which need not be there yet. Makes nothing.
-pub fn folders(sessions: &Path, database: Option<&Path>) -> io::Result<(PathBuf, PathBuf)> {
+/// Under this name, a home of the assistant keeps in its database that the two belong together.
+pub const HOME: &str = "database-id";
+
+/// Whether a home of the assistant has this database. Makes nothing.
+pub fn has_home(place: &Place) -> io::Result<bool> {
+    let db = Database::open(place.clone())?;
+    let sql = "SELECT to_regclass('misan.shared') IS NOT NULL";
+    let is_there = db.look(|w| w.rows(sql, &[]))?.first().is_some_and(|r| r.get(0));
+    Ok(is_there && !db.look(|w| w.rows("SELECT 1 FROM shared WHERE name = $1", &[&HOME]))?.is_empty())
+}
+
+/// Whether a database was set up in this folder.
+pub fn has_data(database: &Path) -> bool {
+    database.join("data").is_dir()
+}
+
+/// The real folder that [`open_wanted`] uses for the sessions, which need not be there yet, and where their database is. Makes nothing.
+pub fn locate(sessions: &Path, wanted: &Wanted) -> io::Result<(PathBuf, At)> {
     let sessions = real(sessions)?;
-    let folder = match (database, lies_in(&sessions)?) {
-        (Some(named), _) => real(named)?,
-        (None, None) => beside(&sessions)?,
-        (None, Some(there)) if has_data(&there) => there,
-        // A new one would look as if all sessions were lost.
-        (None, Some(gone)) => {
-            let why = format!(
-                "The database of the sessions in {} was in {}, and isn't there any more. Bring it back, or name the folder where it \
-                 is now. If it is gone for good, delete {} to begin with an empty one.",
-                sessions.display(),
-                gone.display(),
-                sessions.join(WHERE).display()
-            );
-            return Err(io::Error::new(io::ErrorKind::NotFound, why));
+    let at = match (wanted, lies_in(&sessions)?) {
+        (Wanted::Folder(named), _) => At::Folder(real(named)?),
+        (Wanted::Last, None) => At::Folder(beside(&sessions)?),
+        (wanted, last) => {
+            let at = if let Wanted::Named(n) = wanted { At::Server(n.clone()) } else { last.ok_or(io::ErrorKind::NotFound)? };
+            if at.is_gone() {
+                // A new one would look as if all sessions were lost.
+                let why = format!(
+                    "The database of the sessions in {} was in {at}, and isn't there any more. Bring it back, or name the place where it \
+                     is now with --database. Only if it is gone for good, name a place for a new and empty one, which can be the same.",
+                    sessions.display()
+                );
+                return Err(io::Error::new(io::ErrorKind::NotFound, why));
+            }
+            at
         }
     };
     // The folder of the sessions is private, so the server of a program that runs as root can't get into it. The other way
     // round, the agent could not even read its long output.
-    if folder.starts_with(&sessions) || sessions.starts_with(&folder) {
+    if let Some(folder) = at.folder().filter(|f| f.starts_with(&sessions) || sessions.starts_with(f)) {
         let why = format!("The database can't be in {}, since it has to lie apart from the sessions in {}.", folder.display(), sessions.display());
         return Err(io::Error::new(io::ErrorKind::InvalidInput, why));
     }
-    Ok((sessions, folder))
+    Ok((sessions, at))
 }
 
-/// Where the database of these sessions was last, if there was one.
-fn lies_in(sessions: &Path) -> io::Result<Option<PathBuf>> {
-    let around = sessions.parent().unwrap_or(sessions);
-    match std::fs::read_to_string(sessions.join(WHERE)) {
-        Ok(text) => real(&around.join(text)).map(Some),
-        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
-        // Also one that broke off before it was noted.
-        Err(_) => Ok(beside(sessions).ok().filter(|b| has_data(b))),
-    }
+/// Where the database of these sessions was last if nobody names another place, also if it isn't there any more. A server comes
+/// without its password, so it can only be named.
+pub fn last(sessions: &Path) -> io::Result<Option<At>> {
+    lies_in(&real(sessions)?)
 }
 
 fn beside(sessions: &Path) -> io::Result<PathBuf> {
@@ -102,16 +126,10 @@ fn beside(sessions: &Path) -> io::Result<PathBuf> {
     Ok(sessions.with_file_name(name))
 }
 
-fn has_data(database: &Path) -> bool {
-    database.join("data").is_dir()
-}
-
-fn remember(sessions: &Path, database: &Path, tell: &dyn Fn(&str)) -> io::Result<()> {
-    let around = sessions.parent().unwrap_or(sessions);
-    let short = if database.parent() == Some(around) { database.strip_prefix(around).unwrap_or(database) } else { database };
+fn remember(sessions: &Path, at: &At, tell: &dyn Fn(&str)) -> io::Result<()> {
     let file = sessions.join(WHERE);
-    let Some(text) = short.to_str() else {
-        tell(&format!("The name of the folder {} isn't plain text, so it can't be remembered. Name it each time.", database.display()));
+    let Some(text) = note(at, sessions.parent().unwrap_or(sessions)) else {
+        tell(&format!("The name of the folder {at} isn't plain text, so it can't be remembered. Name it each time."));
         return Ok(());
     };
     if std::fs::read_to_string(&file).is_ok_and(|t| t == text) {
@@ -178,15 +196,17 @@ pub fn take_over(folder: &Path, store: &Store, tell: &dyn Fn(&str)) -> io::Resul
     db.busy_timeout(Duration::from_secs(5)).map_err(failed)?;
     // All of it as it is at one moment.
     db.execute_batch("BEGIN").map_err(failed)?;
+    // Else the file can have been taken over at another place, before the folder was moved or copied.
+    let began = store.has_room_for(&name)?;
     let (mut taken, mut less) = (Taken::default(), Less::default());
     match db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).map_err(failed)? {
         // Nothing was ever saved.
         0 => {}
-        VERSION => (taken, less) = sessions(&db, (store, &name, again), tell)?,
+        VERSION => (taken, less) = sessions(&db, (store, &name, again, began), tell)?,
         v => return Err(io::Error::other(format!("The old sessions in {name} are of another version, {v}."))),
     }
     // Also with some missing, else they would be tried again at each start.
-    let Less { missing, unfound, apart, moved } = less;
+    let Less { missing, unfound, apart, moved, here } = less;
     let note = format!("{now}{taken:?}, missing: {missing:?}, without some search text: {unfound:?}, went on in both: {apart:?}");
     store.keep(TAKEN, BTreeMap::from([(name.clone(), note)]))?;
     drop(db);
@@ -197,7 +217,7 @@ pub fn take_over(folder: &Path, store: &Store, tell: &dyn Fn(&str)) -> io::Resul
             apart.join(", ")
         ));
     }
-    if again && taken.sessions + missing.len() == 0 {
+    if (again || here > 0) && taken.sessions + missing.len() == 0 {
         return Ok(None);
     }
     if taken.sessions + missing.len() > 0 {
@@ -255,10 +275,12 @@ struct Less {
     apart: Vec<String>,
     /// The events of some that arrived got other numbers.
     moved: bool,
+    /// How many were here already.
+    here: usize,
 }
 
-/// `again` if the file was taken over before.
-fn sessions(db: &Connection, (store, name, again): (&Store, &str, bool), tell: &dyn Fn(&str)) -> io::Result<(Taken, Less)> {
+/// `again` if the file was taken over before, and `began` if that broke off.
+fn sessions(db: &Connection, (store, name, again, began): (&Store, &str, bool, bool), tell: &dyn Fn(&str)) -> io::Result<(Taken, Less)> {
     let numbers = Numbers::read(db);
     let id = |r: &Row| r.get::<_, String>(0);
     let (all, wrong) = rows(db, "SELECT id FROM sessions ORDER BY id", [], id);
@@ -268,9 +290,8 @@ fn sessions(db: &Connection, (store, name, again): (&Store, &str, bool), tell: &
         all.extend(rows(db, "SELECT id FROM sessions ORDER BY id DESC", [], id).0);
         all.extend(numbers.of.keys().cloned());
     }
-    if !all.is_empty() && !again {
-        tell(&format!("Taking over {} sessions of an earlier version", all.len()));
-    }
+    // Only once something arrives, which can take a while.
+    let mut begins = (!again).then(|| format!("Taking over {} sessions of an earlier version", all.len()));
     let room = store.room_for(name, &numbers.of, numbers.highest)?;
     let (mut taken, mut less) = (Taken::default(), Less::default());
     for id in all {
@@ -278,6 +299,9 @@ fn sessions(db: &Connection, (store, name, again): (&Store, &str, bool), tell: &
             Err(e) if e.kind() == io::ErrorKind::InvalidData => Err(e.to_string()),
             done => Ok(done.map(|how| (whole, unfound, how))),
         });
+        if !matches!(done, Ok(Ok((_, _, Arrived::Before)))) {
+            begins.take().iter().for_each(|text| tell(text));
+        }
         match done {
             Ok(done) => {
                 // The database itself failed, which says nothing about this session.
@@ -287,7 +311,10 @@ fn sessions(db: &Connection, (store, name, again): (&Store, &str, bool), tell: &
                         less.apart.push(id);
                         continue;
                     }
-                    Arrived::Before if again => continue,
+                    Arrived::Before if again || !began => {
+                        less.here += 1;
+                        continue;
+                    }
                     _ => {}
                 }
                 less.moved |= room.moves(&whole);
@@ -304,7 +331,7 @@ fn sessions(db: &Connection, (store, name, again): (&Store, &str, bool), tell: &
             }
         }
     }
-    if !again && taken.sessions == 0 && less.apart.is_empty() && (wrong.is_some() || !less.missing.is_empty()) {
+    if !again && taken.sessions + less.here == 0 && less.apart.is_empty() && (wrong.is_some() || !less.missing.is_empty()) {
         let why = wrong.map(|e| format!(" ({e})")).unwrap_or_default();
         return Err(none(&why));
     }

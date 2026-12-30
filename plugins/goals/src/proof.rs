@@ -214,7 +214,12 @@ enum Lacks {
     Look,
     /// Another agent has to judge it.
     Judge,
+    /// Items came to no end, and nobody decided about them.
+    Items,
 }
+
+/// A command of an agent with less time than this, in milliseconds, goes on in the background, unless it is to be stopped then.
+const SHORT: u64 = 120_000;
 
 /// Why this call doesn't show that a goal is reached, or nothing if it is its check, passed, and is the newest word.
 fn against(w: &mut Work, task: &Task, goal: NodeId, id: i64) -> Result<Option<String>, Error> {
@@ -328,6 +333,13 @@ fn close(w: &mut Work, task: &Task, goal: NodeId) -> Result<Option<(Lacks, Strin
     if (is_goal || kind == "judged") && !has_looked && !is_judged {
         return no(Lacks::Judge, "Another agent has not judged it to be reached since files last may have changed.".into());
     }
+    if is_goal && !has_looked && state != State::Proven {
+        let sql = "SELECT id FROM goal_nodes WHERE task = $1 AND kind = 'item' AND state IN ('blocked', 'out_of_steps', 'stopped') ORDER BY id";
+        let stuck: Vec<_> = w.rows(sql, &[&task.id().0])?.iter().map(|r| format!("#{}", r.get::<_, i64>(0))).collect();
+        if !stuck.is_empty() {
+            return no(Lacks::Items, format!("These items came to no end, and nobody dropped them with a reason: {}.", stuck.join(", ")));
+        }
+    }
     if state != State::Proven {
         let has_test = matches!(kind, "check" | "measure") || parts.iter().any(|r| matches!(r.get(2), "check" | "measure"));
         let why = match (has_looked, has_test) {
@@ -391,8 +403,9 @@ impl Proofs {
         let judge = Judge::new(&self.goals, self.task.id(), self.shows.clone(), to).map_err(io::Error::other)?;
         let (goals, view, folder) = (self.goals.clone(), self.task.view().clone(), project.clone());
         to.agreed(move |tool, input| {
-            // In the background it would change files unseen while others work, so that is no check.
-            let is_aside = input["run_in_background"].as_bool().unwrap_or_default();
+            // In the background it would change files unseen while others work, so that is no check. A short time brings it there too.
+            let is_short = input["timeout"].as_u64().is_some_and(|ms| ms < SHORT) && !input["stop_at_timeout"].as_bool().unwrap_or_default();
+            let is_aside = is_short || input["run_in_background"].as_bool().unwrap_or_default();
             let command = input["command"].as_str().filter(|_| !is_aside).map(String::from);
             let (goals, view, folder, tool) = (goals.clone(), view.clone(), folder.clone(), tool.to_string());
             Box::pin(async move {
@@ -668,6 +681,7 @@ impl Prover {
                 all.push((ask.goal, match lacks {
                     // A criterion can be up to the user too.
                     Lacks::Look | Lacks::Criteria => Came::NeedsLook,
+                    Lacks::Items => self.failed(ask.goal, why, Looks::Judge)?,
                     Lacks::Proof | Lacks::Judge => self.failed(ask.goal, format!("Something changed while another agent looked at it. {why}"), Looks::Judge)?,
                 }));
             }

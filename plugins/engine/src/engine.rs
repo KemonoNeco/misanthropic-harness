@@ -6,7 +6,7 @@ use crate::gguf::{self, Model};
 use crate::home::{self, Change, Home, Settings, Step};
 use crate::plan::{plan, shown, tries, Line, Now, Plan, State, Tries, Try};
 use crate::servers::{need_mb, tokens, Aim, Answers, Facts, Options, Server, LITTLE};
-use crate::tune::{recheck, tune, Broke, Effort, Lab, Look, Measured, Need, Outcome, Recheck, Report};
+use crate::tune::{same_room, recheck, tune, Broke, Effort, Lab, Look, Measured, Need, Outcome, Recheck, Report};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
@@ -52,6 +52,7 @@ impl Bench {
         let server = servers.into_iter().find(|s| s.name() == own.server);
         let server = server.ok_or_else(|| format!("There is no server {}, only: {names}.", own.server))?;
         let program = server.ask(&own.program, &own.model).await?;
+        home.note_started(&program.starts)?;
         let weights = server.weights(&own.model)?;
         let model = match gguf::read(&weights) {
             Ok(m) => m,
@@ -270,7 +271,9 @@ impl Bench {
         let now = self.once(lab, &p.options).await.map_err(|e| format!("The server did not work with the new settings, so nothing was changed. {e}"))?;
         let identity = self.identity(&p.options, now.context).await?;
         if let Some((then, _)) = &p.measured {
-            self.refuse(then, &identity)?;
+            // A server that makes as much room as is free makes a little more or less each time.
+            let context = if same_room(then.context, identity.context) { identity.context } else { then.context };
+            self.refuse(&Identity { context, ..then.clone() }, &identity)?;
         }
         // For later, a tune knows better how fast it is than a single start does.
         let measured = p.measured.map_or(now.clone(), |(_, after)| after);

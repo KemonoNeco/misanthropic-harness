@@ -31,6 +31,7 @@ const DAY: i64 = 24 * HOUR;
 const WAITS: [i64; 2] = [HOUR / 2, 4 * HOUR];
 /// A failure this old does not count any more.
 const FORGOTTEN: i64 = 30 * DAY;
+const CRASHED: &str = "the program ended in the middle of it";
 /// How long to wait for an earlier version that uses its files.
 const PATIENCE: Duration = Duration::from_secs(2);
 
@@ -42,8 +43,10 @@ pub(crate) struct State {
     day: i64,
     since: i64,
     jobs: BTreeMap<String, OfJob>,
-    /// Still there when a program begins to work: the last one crashed.
+    /// Still there when a program begins to work: the last one crashed, or it lost the right to work.
     running: Option<Running>,
+    /// Those of the last day that counted as crashed. Their program can still say that it was alive.
+    crashed: Vec<Crashed>,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -81,6 +84,16 @@ pub(crate) struct Running {
     tokens: u64,
 }
 
+#[derive(Debug, Serialize, Deserialize)]
+struct Crashed {
+    running: Running,
+    at: i64,
+    /// The day that it counts for.
+    day: i64,
+    /// What was known of its item before.
+    before: Option<Trouble>,
+}
+
 #[derive(Clone, Debug)]
 pub(crate) enum End {
     /// Whether that is true is only known after [`State::check`].
@@ -90,7 +103,8 @@ pub(crate) enum End {
     Failed(String),
 }
 
-/// How a run ended, if that could not be saved since the database was away. Else it would count as a crash later.
+/// How a run ended, if that could not be saved in time, since the database was away or another program works now. Else it would
+/// count as a crash later.
 #[derive(Clone, Debug)]
 pub(crate) struct Unsaved {
     pub running: Running,
@@ -132,6 +146,7 @@ impl State {
                 (job.runs, job.tokens) = (0, 0);
                 job.trouble.retain(|_, t| t.failures >= FAILURES || at - t.at < FORGOTTEN);
             }
+            self.crashed.retain(|c| at - c.at < DAY);
         }
     }
 
@@ -192,18 +207,40 @@ impl State {
     /// If the last program crashed during a job, that counts as a failure, since the job may be the reason. True if so.
     pub fn after_a_crash(&mut self, now: Now) -> bool {
         let Some(running) = self.running.take() else { return false };
-        let spent = running.tokens;
-        self.end(&running, spent, End::Failed("the program ended in the middle of it".into()), now);
+        let before = self.jobs.get(&running.job).and_then(|of| of.trouble.get(&running.key)).cloned();
+        self.end(&running, running.tokens, End::Failed(CRASHED.into()), now);
+        self.crashed.push(Crashed { running, at: seconds(now.at), day: self.day, before });
         true
     }
 
-    /// Counts how a run ended that seems to go on here. False if it is another one.
-    pub fn mend(&mut self, late: &Unsaved) -> bool {
-        let is_it = self.running.as_ref().is_some_and(|r| r.id == late.running.id);
-        if is_it {
-            self.end(&late.running, late.spent, late.end.clone(), late.now);
+    /// Counts how a run ended that seems to go on here, or that counted as a crash since its program lost the right to work.
+    pub fn mend(&mut self, late: &Unsaved) {
+        if self.running.as_ref().is_some_and(|r| r.id == late.running.id) {
+            return self.end(&late.running, late.spent, late.end.clone(), late.now);
         }
-        is_it
+        let Some(i) = self.crashed.iter().position(|c| c.running.id == late.running.id) else { return };
+        let Crashed { running, at, day, before } = self.crashed.remove(i);
+        let of = self.jobs.entry(running.job.clone()).or_default();
+        // On another day, the count is a new one that this run is not part of.
+        if self.day == day {
+            of.tokens = of.tokens.saturating_sub(running.tokens).saturating_add(late.spent);
+            of.runs -= u32::from(matches!(late.end, End::Stopped) && of.runs > 0);
+        }
+        // If it was tried again or forgiven since, that is newer.
+        let failures = before.as_ref().map_or(0, |t| t.failures) + 1;
+        if !of.trouble.get(&running.key).is_some_and(|t| t.at == at && t.failures == failures && t.why == CRASHED) {
+            return;
+        }
+        of.trouble.remove(&running.key);
+        if let Some(before) = before {
+            of.trouble.insert(running.key.clone(), before);
+        }
+        match &late.end {
+            // The other program may have asked what is due before this was done. So it still waits, but not for a failure.
+            End::Done => drop(of.trouble.insert(running.key, Trouble { at, since: running.since, ..Trouble::default() })),
+            End::Stopped => {}
+            End::Failed(why) => of.fail(&running.key, running.since, why.clone(), late.now),
+        }
     }
 
     fn all_aside(&mut self) -> impl Iterator<Item = (SetAside, &mut bool)> {
@@ -252,10 +289,13 @@ impl Kept {
         // Kept until all is saved, so that an earlier version changes nothing meanwhile.
         let (mut locks, mut is_open) = (vec![], false);
         let state = db.shared(NAME, || {
-            locks = vec![earlier(&folder.join("state.lock"))?];
-            let work = earlier(&folder.join("work.lock"));
-            is_open = work.is_err();
-            locks.push(work?);
+            // If the line broke off, this runs again, and those of the first time would be in its way.
+            locks.clear();
+            for name in ["state.lock", "work.lock"] {
+                let lock = earlier(&folder.join(name));
+                is_open = lock.is_err();
+                locks.push(lock?);
+            }
             take_over(&folder)
         });
         let state = state.map_err(|e| if is_open { io::Error::new(io::ErrorKind::WouldBlock, e) } else { e.into() })?;
@@ -495,12 +535,48 @@ mod tests {
         let lock = File::create(dir.path().join("work.lock")).unwrap();
         lock.lock().unwrap();
         assert_eq!(open(dir.path()).err().unwrap().kind(), io::ErrorKind::WouldBlock);
+        drop(lock);
+        let lock = File::create(dir.path().join("state.lock")).unwrap();
+        lock.lock().unwrap();
+        assert_eq!(open(dir.path()).err().unwrap().kind(), io::ErrorKind::WouldBlock);
         let text = old(2);
         drop(lock);
         let kept = open(dir.path()).unwrap();
         assert_eq!(kept.change(None, |s| (std::mem::replace(&mut s.day, 5), s.jobs["j"].runs)).unwrap(), (2, 3));
         assert_eq!(std::fs::read_to_string(dir.path().join(OLD)).unwrap(), text);
         assert_eq!(open(dir.path()).unwrap().change(None, |s| s.day).unwrap(), 5);
+    }
+
+    #[test]
+    fn a_line_that_breaks_while_the_old_state_is_taken_over_blocks_nobody() {
+        let dir = tempfile::tempdir().unwrap();
+        for lock in ["state.lock", "work.lock"] {
+            File::create(dir.path().join(lock)).unwrap();
+        }
+        std::fs::write(dir.path().join(OLD), "{\"day\": 7}").unwrap();
+        let place = misan_database::testing::place(dir.path());
+        let db = Database::open(place.clone()).unwrap();
+        // Makes the table, which the next lines need.
+        db.shared("other", || Ok(String::new())).unwrap();
+        let slow = std::thread::spawn({
+            let place = place.clone();
+            // The new state can't be saved meanwhile, and the line that waits for that ends.
+            let sql = "DO $$ BEGIN LOCK TABLE misan.shared IN SHARE MODE;
+                       LOOP
+                           PERFORM pg_terminate_backend(pid) FROM pg_locks WHERE relation = 'misan.shared'::regclass AND NOT granted;
+                           EXIT WHEN FOUND;
+                           PERFORM pg_sleep(0.01);
+                       END LOOP; END $$";
+            move || misan_database::testing::beside(&place, sql)
+        });
+        // Once it has the table.
+        let locked = "SELECT 'yes' FROM pg_locks WHERE relation = 'misan.shared'::regclass AND mode = 'ShareLock' AND granted";
+        while misan_database::testing::ask(&place, locked).is_empty() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let kept = Kept::open(&db, dir.path());
+        slow.join().unwrap();
+        assert_eq!(kept.unwrap().change(None, |s| s.day).unwrap(), 7);
     }
 
     #[test]
@@ -512,10 +588,64 @@ mod tests {
             Unsaved { running, spent: 4, end, now: at(0, 0) }
         };
         let first = late(&mut s, End::Stopped);
-        assert!(s.mend(&first) && !s.mend(&first) && !s.after_a_crash(at(0, 0)));
-        assert_eq!((s.jobs["j"].runs, s.jobs["j"].tokens, s.jobs["j"].trouble.len()), (0, 4, 0));
+        let counts = |s: &State| (s.jobs["j"].runs, s.jobs["j"].tokens, s.jobs["j"].trouble.len());
+        s.mend(&first);
+        assert_eq!(counts(&s), (0, 4, 0));
+        s.mend(&first);
+        assert!(!s.after_a_crash(at(0, 0)));
+        assert_eq!(counts(&s), (0, 4, 0));
         // Another program began one since.
         let _other = late(&mut s, End::Done);
-        assert!(!s.mend(&first) && s.after_a_crash(at(0, 0)));
+        s.mend(&first);
+        assert!(s.after_a_crash(at(0, 0)));
+        assert_eq!(counts(&s), (1, 14, 1));
+    }
+
+    #[test]
+    fn a_run_that_counted_as_a_crash_counts_as_its_program_says_if_that_was_alive() {
+        let limits = Limits { runs: 9, tokens: 100, for_a_run: 10 };
+        // One failure before, and then a run that another program takes for crashed.
+        let crashed = || {
+            let mut s = State::default();
+            s.new_day(at(0, 0));
+            let running = s.begin("j", &due("k", 1), limits).0;
+            s.end(&running, 1, End::Failed("no".into()), at(0, 0));
+            let running = s.begin("j", &due("k", 1), limits).0;
+            assert!(s.after_a_crash(at(HOUR, 0)));
+            (s, move |end| Unsaved { running: running.clone(), spent: 4, end, now: at(2 * HOUR, 0) })
+        };
+        let of = |s: &State| {
+            let of = &s.jobs["j"];
+            (of.runs, of.tokens, of.trouble.get("k").map(|t| (t.failures, t.at - 20_600 * DAY, t.why.clone())))
+        };
+        let (s, _) = crashed();
+        assert_eq!(of(&s), (2, 11, Some((2, HOUR, CRASHED.into()))));
+        let (mut s, late) = crashed();
+        s.mend(&late(End::Stopped));
+        assert_eq!(of(&s), (1, 5, Some((1, 0, "no".into()))));
+        // Once is enough.
+        s.mend(&late(End::Stopped));
+        assert_eq!(of(&s), (1, 5, Some((1, 0, "no".into()))));
+        let (mut s, late) = crashed();
+        s.mend(&late(End::Failed("really".into())));
+        assert_eq!(of(&s), (2, 5, Some((2, 2 * HOUR, "really".into()))));
+        // Whoever asked what is due before it was done does not do it again right away.
+        let (mut s, late) = crashed();
+        s.mend(&late(End::Done));
+        assert_eq!(of(&s), (2, 5, Some((0, HOUR, String::new()))));
+        assert_eq!(s.may("j", &due("k", 1), limits, at(HOUR + 60, 0)), Err(Waits::Failed));
+        assert!(s.aside().is_empty());
+        // What came since stays: that the user forgave it, and the count of a new day.
+        let (mut s, late) = crashed();
+        s.forgive(&Item { job: "j".into(), key: "k".into() });
+        s.new_day(at(DAY, 0));
+        let _other = s.begin("j", &due("k", 1), limits);
+        s.mend(&late(End::Failed("really".into())));
+        assert_eq!(of(&s), (1, 10, None));
+        assert!(s.running.is_some());
+        // After a day, nobody comes back any more.
+        let (mut s, _) = crashed();
+        s.new_day(at(3 * DAY, 0));
+        assert!(s.crashed.is_empty());
     }
 }

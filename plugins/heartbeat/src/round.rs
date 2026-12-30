@@ -9,7 +9,7 @@ use misan_harness::agent::{wrap_up_time, Ended, WRAP_UP};
 use misan_harness::features::Feature;
 use misan_harness::guard::{Answer, Approver, Job, Question};
 use misan_harness::model::{ErrorKind, Heard, Model, ModelError, Reply, Request};
-use misan_harness::plugin::{Plugin, Registry};
+use misan_harness::plugin::{Hooks, Look, Plugin, Registry};
 use misan_harness::session::{self, Config};
 use misan_harness::tools::{args, Access, Output, Plan, Spec, Tool};
 use serde::Deserialize;
@@ -90,8 +90,43 @@ impl Approver for Nobody {
     }
 }
 
-/// Counts tokens, and asks no more once they are used up.
+/// Whether the user ended the task of a round since that began.
+#[derive(Clone)]
+struct Watch {
+    of: Heartbeat,
+    /// Nothing for a round without a task.
+    task: Option<String>,
+    is_over: Arc<AtomicBool>,
+}
+
+impl Watch {
+    /// If the file can't be read just now, the round goes on.
+    async fn is_over(&self) -> bool {
+        let Some(name) = self.task.clone() else { return false };
+        let of = self.of.clone();
+        let status = aside(move || of.task(&name).map(|t| t.status)).await.and_then(|s| s);
+        if status.is_ok_and(|s| s != Status::Open) {
+            self.is_over.store(true, Ordering::SeqCst);
+        }
+        self.is_over.load(Ordering::SeqCst)
+    }
+}
+
+impl Hooks for Watch {
+    fn before_run<'a>(&'a self, call: &'a Look<'a>) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(async move {
+            // What it did up to then still goes into the log.
+            if call.tool != END && self.is_over().await { Err("The user ended this task, so the round is over.".into()) } else { Ok(()) }
+        })
+    }
+    fn required(&self) -> bool {
+        true
+    }
+}
+
+/// Counts tokens, and asks no more once they are used up or the user ended the task.
 struct Counted {
+    watch: Watch,
     model: Arc<dyn Model>,
     most: u64,
     used: AtomicU64,
@@ -121,6 +156,9 @@ impl Model for Counted {
             if used >= self.most {
                 self.refused.store(true, Ordering::SeqCst);
                 return Err(ModelError::new(ErrorKind::Auth, format!("{used} of {} tokens are used up", self.most)));
+            }
+            if self.watch.is_over().await {
+                return Err(ModelError::new(ErrorKind::Auth, "The user ended this task."));
             }
             let reply = self.model.reply(r, heard).await?;
             for of in [&self.used, &*self.all] {
@@ -169,6 +207,7 @@ impl Tool for EndRound {
 
 struct Ending {
     ends: Ends,
+    watch: Watch,
     of_task: bool,
 }
 
@@ -187,6 +226,7 @@ impl Plugin for Ending {
         }
         let must = if self.of_task { json!(["did", "next"]) } else { json!(["did"]) };
         let schema = json!({"type": "object", "properties": of, "required": must, "additionalProperties": false});
+        to.hooks(self.watch.clone());
         to.saves(END);
         to.main_tool(EndRound(Spec::new(END, "Ends the round and saves what the next one has to know.", schema), self.ends.clone()));
         Ok(())
@@ -243,15 +283,18 @@ impl Heartbeat {
         if key == OWN {
             return self.over(Over { did, tell, ..over });
         }
-        let is_done = self.files.change_task(key, |t| {
+        let (is_done, tell) = self.files.change_task(key, |t| {
             t.note(now, &did);
+            // Whoever stopped it wants to hear no more of it, but can look here.
+            let (tell, untold) = if t.status == Status::Stopped { (None, tell) } else { (tell, None) };
+            untold.iter().for_each(|u| t.note(now, &format!("Not told, since the user stopped it: {u}")));
             (t.running, t.failures, t.next_at) = (false, 0, now + i64::from(t.every_hours.max(1)) * crate::HOUR);
             end.next.iter().filter(|n| !n.trim().is_empty()).for_each(|n| t.next = cut(n.trim(), NOTE));
             // The user may have ended it meanwhile, in another program.
             if t.status == Status::Open {
                 t.status = end.status.unwrap_or_default();
             }
-            Ok(t.status == Status::Done)
+            Ok((t.status == Status::Done, tell))
         })?;
         // The user hears of the end in any case.
         self.over(Over { tell: tell.or(is_done.then(|| format!("It is done. {did}"))), ..over })
@@ -352,10 +395,14 @@ async fn work(mut c: Config, of: &Heartbeat, key: &str, how: How, ends: &Ends) -
         (text, true, false)
     } else {
         let t = of.task(key).map_err(fatal)?;
+        if t.status != Status::Open {
+            return Err(passing("The user ended this task meanwhile.".into()));
+        }
         of.files.change_task(key, |t| { t.running = true; Ok(()) }).map_err(fatal)?;
         (of.task_text(&t, now, utc_offset), t.folder.is_some(), t.web)
     };
-    let model = Arc::new(Counted { model: c.model, most: how.tokens, used: AtomicU64::new(0), all: how.used, refused: false.into() });
+    let watch = Watch { of: of.clone(), task: (!is_own).then(|| key.into()), is_over: Arc::default() };
+    let model = Arc::new(Counted { watch: watch.clone(), model: c.model, most: how.tokens, used: AtomicU64::new(0), all: how.used, refused: false.into() });
     c.model = model.clone();
     c.approver = Arc::new(Nobody);
     (c.reviewer, c.review, c.page_reader, c.summaries, c.judge) = (None, None, None, None, None);
@@ -400,7 +447,7 @@ async fn work(mut c: Config, of: &Heartbeat, key: &str, how: How, ends: &Ends) -
     c.options.system = format!("{ROUND}{}", if is_own { FREE } else { TASK });
     // What they add as tools is only there if it is among those above.
     c.plugins = how.plugins;
-    c.plugins.push(Arc::new(Ending { ends: ends.clone(), of_task: !is_own }));
+    c.plugins.push(Arc::new(Ending { ends: ends.clone(), watch: watch.clone(), of_task: !is_own }));
 
     let mut agent = session::start(c).await.map_err(|e| fatal(format!("The round could not start: {e}.")))?.hears_first(text);
     let (begun, max_time) = (tokio::time::Instant::now(), agent.options.max_time);
@@ -410,6 +457,11 @@ async fn work(mut c: Config, of: &Heartbeat, key: &str, how: How, ends: &Ends) -
     Ok(match (said, ended) {
         // What it did counts, however the rest went.
         (Some(end), _) => end,
+        // Whatever the agent said about that.
+        _ if watch.is_over.load(Ordering::SeqCst) => {
+            let said = Some(agent.last_words()).filter(|s| !s.is_empty()).map(|s| format!(" It said last: {s:?}")).unwrap_or_default();
+            unsaid(format!("The user ended the task during this round, so its work may be half done.{said}"))
+        }
         (None, Ok(Ended::Answer(t))) if !t.trim().is_empty() => unsaid(t),
         (None, Ok(Ended::StepLimit)) => {
             let said = agent.last_words();

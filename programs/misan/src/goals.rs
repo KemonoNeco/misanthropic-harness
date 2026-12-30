@@ -35,7 +35,8 @@ fn rooms(args: &Arc<Args>, db: Database, local: Option<LocalOnly>, user: Arc<dyn
         let model = args.model(name, args.effort.as_deref()).map_err(|e| e.to_string())?;
         // Claude's own API charges a quarter more for what goes into its cache, and a reply doesn't tell that apart here.
         let price = args.price.map(|p| if args.claude { Price { input: p.input.saturating_add(p.input.div_ceil(4)), ..p } } else { p });
-        let service = (!model.is_local()).then(|| model.address().unwrap_or_else(|| "its service".into()));
+        let address = model.address().filter(|_| !args.claude);
+        let service = (!model.is_local()).then(|| misan_plugin_crew::service(address.as_deref(), name).unwrap_or_else(|| "its service".into()));
         Ok(Own { name: name.into(), model, service, url: args.url.clone(), price, sizes: None })
     };
     // With models of several services, each has to be cleared for the project.

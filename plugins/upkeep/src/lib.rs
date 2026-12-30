@@ -434,7 +434,12 @@ impl Upkeep {
     /// Finds a run that didn't end. Either this program could not save its end, or the last one crashed. True if that.
     fn after_the_last(&self, work: &Held, now: Now) -> Result<bool, Error> {
         let mut unsaved = self.0.unsaved.lock().unwrap_or_else(PoisonError::into_inner);
-        let crashed = self.0.kept.change(Some(work), |s| !unsaved.as_ref().is_some_and(|u| s.mend(u)) && s.after_a_crash(now))?;
+        let crashed = self.0.kept.change(Some(work), |s| {
+            if let Some(late) = unsaved.as_ref() {
+                s.mend(late);
+            }
+            s.after_a_crash(now)
+        })?;
         *unsaved = None;
         Ok(crashed)
     }
@@ -524,9 +529,15 @@ impl Upkeep {
 
     /// Saves how a run ended. If the database is away, the next look does it, if this program is still there.
     fn save(&self, work: &Held, late: Unsaved) -> Result<(), Error> {
-        // If it isn't the one that runs there, its beginning was never saved.
-        let done = self.0.kept.change(Some(work), |s| s.mend(&late)).map(|_| ());
-        if done.as_ref().is_err_and(|e| !matches!(e, Error::Taken(_))) {
+        // If nothing there is this run, its beginning was never saved.
+        let done = self.0.kept.change(Some(work), |s| s.mend(&late));
+        let mut saved = done.is_ok();
+        if matches!(done, Err(Error::Taken(_))) {
+            // Another program may work now and took this run for a crash. That it wasn't one, only this program can say, and it
+            // needs no right to work, since this changes nothing but its own run.
+            saved = self.0.kept.change(None, |s| s.mend(&late)).is_ok();
+        }
+        if !saved {
             *self.0.unsaved.lock().unwrap_or_else(PoisonError::into_inner) = Some(late);
         }
         done

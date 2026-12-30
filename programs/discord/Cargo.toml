@@ -14,6 +14,7 @@ anthropic = { version = "0.4", optional = true }
 futures = "0.3.34"
 misan-assistant = { path = "../assistant" }
 misan-harness = { path = "../../crates/harness" }
+misan-import = { path = "../../crates/import" }
 misan-plugin-discord-server = { path = "../../plugins/discord-server" }
 misan-plugin-gpu-pause = { path = "../../plugins/gpu-pause" }
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "stream"] }

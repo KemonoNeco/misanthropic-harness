@@ -30,7 +30,7 @@ impl misan_harness::guard::Approver for Nobody {
 
 fn own(url: &str, price: Option<Price>) -> Own {
     let model: Arc<dyn Model> = Arc::new(Http::new(Api::ChatCompletions, url, "mine"));
-    Own { name: "mine".into(), model, service: misan_plugin_crew::service(Some(url)), url: Some(url.into()), price, sizes: None }
+    Own { name: "mine".into(), model, service: misan_plugin_crew::service(Some(url), "mine"), url: Some(url.into()), price, sizes: None }
 }
 
 const HERE: &str = "http://127.0.0.1:1/v1";
@@ -253,4 +253,56 @@ async fn without_containers_the_user_is_told_and_commands_ask_as_ever() {
     }
     let told = t.told.lock().unwrap().clone();
     assert!(told.len() == 1 && told[0].contains("have no containers"), "{told:?}");
+}
+
+/// A server here that passes a model on is no computer of the user. Its name can say so, and then its service has to be cleared and paid.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_model_that_ollama_passes_on_is_not_free() {
+    let t = T::new();
+    let text = r#"{"models": {"big": {"model": "big:cloud", "url": "http://127.0.0.1:2/v1", "window": 32000}}, "workers": ["big"]}"#;
+    let c = t.crew(t.parts(text), None).await.unwrap();
+    let hand = &c.workers[0];
+    assert!(!hand.local && hand.paid && hand.service.as_deref() == Some("ollama.com"));
+    let parts = Parts { clearance: Some(Clearance::open(&t.db, "clearance", None, &[]).unwrap()), ..t.parts(text) };
+    let why = t.crew(parts, None).await.err().unwrap();
+    assert!(why.contains("ollama.com may not see"), "{why}");
+}
+
+/// The same under a name that says nothing. It counts as here, so it is held to that, and what it is asked never leaves.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_model_that_is_passed_on_in_secret_gets_nothing() {
+    use misan_harness::model::{Message, Request};
+    for passes_on in [false, true] {
+        let (t, server) = (T::new(), misan_testkit::stand_in::Ollama::new());
+        if passes_on {
+            server.passes_on();
+        }
+        let url = format!("{}/v1", server.url);
+        let text = format!(r#"{{"models": {{"tiny": {{"model": "m", "url": "{url}", "window": 32000}}}}, "workers": ["tiny"]}}"#);
+        let c = t.crew(Parts { own: Ok(own(&url, None)), ..t.parts(&text) }, None).await.unwrap();
+        for model in [&c.planner.model, &c.workers[0].model] {
+            let messages = [Message::User("ZEBRA".into())];
+            let said = model.reply(Request { system: "", tools: &[], messages: &messages, max_output: None }, &mut |_: &str| {}).await;
+            assert_eq!(said.is_err_and(|e| e.message.contains("Nothing was sent") && e.message.contains(":cloud")), passes_on);
+        }
+    }
+}
+
+/// What a suggestion costs is held under a name of its own, and counts for the goal that comes of it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_suggestion_has_a_limit_before_there_is_a_goal() {
+    let t = T::new();
+    let parts = t.parts(&format!(r#"{{{TWO}, "manager": "strong", "workers": ["small"]}}"#));
+    let project = t.project();
+    tokio::task::spawn_blocking(move || {
+        let rooms = Rooms::new(parts);
+        let (one, two) = (rooms.holds_money(&project, Limited::To(2_000_000)).unwrap(), rooms.holds_money(&project, Limited::To(1_000_000)).unwrap());
+        assert!(one.0 != two.0 && one.1.say().contains("of $2.00") && two.1.say().contains("of $1.00"), "{} {}", one.1.say(), two.1.say());
+        assert!(rooms.moves_money(&one.0, TaskId(1)).is_err(), "there is no such goal");
+        rooms.allows_money(TaskId(1), Limited::To(2_000_000)).unwrap();
+        rooms.moves_money(&one.0, TaskId(1)).unwrap();
+        assert!(one.1.say().contains("of $0.00") && rooms.out_of_month(TaskId(1)).is_none());
+    })
+    .await
+    .unwrap();
 }

@@ -744,6 +744,16 @@ async fn a_cut_reply_says_whether_the_window_was_full() {
     assert_eq!((cut.stop, cut.full, full.stop, full.full), (Stop::MaxTokens, false, Stop::MaxTokens, true));
 }
 
+/// Issue 164, for the interface that is Ollama's own.
+#[tokio::test]
+async fn a_reply_that_ended_for_an_unknown_reason_counts_as_cut_off() {
+    for (reason, want) in [("stop", Stop::Done), ("something_new", Stop::MaxTokens)] {
+        let s = Server::new(None, move |_| (200, lines(&[part(json!({"content": "half"})), end(reason, 9)]))).await;
+        let r = ask(&Ollama::new(&s.url, "m"), &user("a"), Some(100)).await.0.unwrap();
+        assert_eq!((r.stop, r.full), (want, false), "{reason}");
+    }
+}
+
 /// What a real Ollama would say to these questions, for a model of which it put a part on the card.
 fn about(g: &Got, tools: bool) -> (u16, String) {
     let line = g.line.as_str();

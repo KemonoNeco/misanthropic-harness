@@ -7,6 +7,7 @@
 mod base;
 pub mod bounds;
 pub mod cloud;
+pub mod connect;
 mod goals;
 pub mod host;
 mod jobs;
@@ -15,13 +16,16 @@ pub mod search;
 pub mod trial;
 
 pub use base::Base;
+use connect::{Connection, Kind};
+#[doc(hidden)]
+pub use misan_tui::told_to_end;
 use futures::future::BoxFuture;
 use misan_database::Database;
 use misan_harness::agent::Ended;
 use misan_harness::features::Feature;
 use misan_harness::guard::{Answer, Approver, Question};
-use misan_harness::local::{on_this_computer as is_local, LocalOnly, Reach};
-use misan_harness::model::http::{Api, Http, Sizes};
+use misan_harness::local::{is_cloud_name, on_this_computer as is_local, LocalOnly, Reach};
+use misan_harness::model::http::Sizes;
 use misan_harness::model::Model;
 use misan_harness::record::Recorder;
 use misan_harness::requests::Requests;
@@ -45,14 +49,17 @@ use misan_tui::Beside;
 use serde::{Deserialize, Serialize};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::fs::File;
+use std::future::Future;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 /// The agent's folder in `agents/`.
 pub const AGENT: &str = "assistant";
 const CHOICES: &str = "choices.json";
+/// How long the end of a program waits for whoever still uses the database.
+const LETS_GO: Duration = Duration::from_secs(5);
 
 /// What the user chose with the options. The program keeps it, so that the next start needs none, nor the one that Windows
 /// does. Never a key, only the name of its variable.
@@ -62,6 +69,9 @@ pub struct Choices {
     pub model: Option<String>,
     /// An OpenAI-style service, or nothing for Claude through its own API.
     pub url: Option<String>,
+    /// Which interface of that service is used. Without it, `chat`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub api: Option<Kind>,
     pub key_env: Option<String>,
     pub window: Option<u64>,
     /// What the model costs, which goals need if it is one that costs money.
@@ -71,7 +81,7 @@ pub struct Choices {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dollars_a_month: Option<u64>,
     /// Folders that a model on another computer may see, with the conversations in them. The user can clear more for its service in a
-    /// conversation, which are in the database: see [`Choices::join`].
+    /// conversation, which are in the database: see [`Choices::share`].
     pub cleared: Vec<PathBuf>,
     /// Folders that it may always work in, besides the project.
     pub working: Vec<PathBuf>,
@@ -90,9 +100,9 @@ pub struct Choices {
     /// What the service says that its models can hold. It is asked again at each start.
     #[serde(skip)]
     pub sizes: Sizes,
-    /// The database has the lists of what is cleared, so `cleared` is a copy, and only what the lists have counts. Without this, a
-    /// folder that was taken back would be cleared again by a copy that nobody could change any more.
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    /// `cleared` is what the lists in the database had, so nothing of it has to be cleared there. Not in the file: an earlier version
+    /// writes that anew, and the database itself knows whether it took over the list there.
+    #[serde(skip)]
     pub shared: bool,
 }
 
@@ -161,38 +171,32 @@ impl Choices {
         Ok(file)
     }
 
-    /// Puts in the folders that were cleared for its service in whatever way.
-    pub fn join(&mut self, base: &Base) -> io::Result<()> {
-        if self.shared {
-            self.cleared.clear();
-        }
-        self.cleared.extend(self.cleared_before(base)?);
-        self.cleared.sort();
-        self.cleared.dedup();
+    /// Puts in the folders that are cleared for its service in the database. The first time, those of the file go there. After that, the
+    /// file only has a copy, so a folder that was taken back is not cleared again by it.
+    pub fn share(&mut self, base: &Base) -> io::Result<()> {
+        Choices::lists(base)?.begin(self.service().as_deref(), &self.cleared)?;
+        (self.cleared, self.shared) = (self.cleared_before(base)?, true);
         Ok(())
     }
 
-    /// Lets the service of the model see just these folders, for all programs of the home.
-    pub fn share(&mut self, base: &Base) -> io::Result<()> {
-        if let Some(service) = self.service() {
-            let all = Choices::lists(base)?;
-            let before = all.cleared()?.remove(&service).unwrap_or_default();
-            // One after the other, so that nothing goes that another program clears just now.
-            for f in before.iter().filter(|f| !self.cleared.contains(f)) {
-                all.take_back(&service, f)?;
-            }
-            for f in self.cleared.iter().filter(|f| !before.contains(*f)) {
-                allow(&all, &service, f)?;
-            }
+    /// Clears for the service of the model what was put in since it had these folders, and takes back what was taken out. What other
+    /// programs change at the same time stays.
+    pub fn change(&self, base: &Base, had: &[PathBuf]) -> io::Result<()> {
+        let Some(service) = self.service() else { return Ok(()) };
+        let all = Choices::lists(base)?;
+        for f in had.iter().filter(|f| !self.cleared.contains(f)) {
+            all.take_back(&service, f)?;
         }
-        self.shared = true;
-        Ok(())
+        self.cleared.iter().filter(|f| !had.contains(f)).try_for_each(|f| allow(&all, &service, f))
     }
 
     /// Which service may see which folder.
     pub fn lists(base: &Base) -> io::Result<Clearance> {
-        let home = &base.home;
-        Clearance::open(&base.shared, "clearance", Some(&home.join("clearance")), std::slice::from_ref(home))
+        Choices::lists_in(&base.home, &base.shared)
+    }
+
+    pub(crate) fn lists_in(home: &Path, db: &Database) -> io::Result<Clearance> {
+        Clearance::open(db, "clearance", Some(&home.join("clearance")), &[home.into()])
     }
 
     /// The service that the model belongs to, or nothing for one on this computer.
@@ -201,6 +205,10 @@ impl Choices {
             return None;
         }
         let Some(url) = &self.url else { return Some("Anthropic".into()) };
+        if is_local(url) {
+            // Ollama here passes the model on to there.
+            return Some("ollama.com".into());
+        }
         let rest = url.split_once("://").map_or(url.as_str(), |(_, r)| r);
         Some(rest.split(['/', '?', '#']).next().unwrap_or_default().rsplit('@').next().unwrap_or_default().to_lowercase())
     }
@@ -223,7 +231,7 @@ impl Choices {
         Ok(Choices::lists(base)?.cleared()?.remove(&service).into_iter().flatten().collect())
     }
 
-    /// Writes the file. What is cleared counts for all programs only after [`Choices::share`].
+    /// Writes the file. What is cleared counts for all programs only after [`Choices::change`].
     pub fn save(&self, home: &Path) -> io::Result<()> {
         std::fs::create_dir_all(home)?;
         cloud::write(&home.join(CHOICES), &serde_json::to_string_pretty(self)?)
@@ -241,14 +249,19 @@ impl Choices {
         }
     }
 
-    /// The model as it is asked under that switch, also where no session holds it, such as in a proof.
-    fn held(&self, model: Arc<dyn Model>) -> Arc<dyn Model> {
-        self.local_only().map_or(model.clone(), |l| l.model(model))
+    /// The model as it is asked under that switch, also where no session holds it, such as in a proof. One that counts as being on this
+    /// computer is always held to that: Ollama can pass on one whose name doesn't say so, and nobody was asked about its service.
+    pub fn held(&self, model: Arc<dyn Model>) -> Arc<dyn Model> {
+        match self.local_only() {
+            Some(l) => l.model(model),
+            None if self.is_local() => LocalOnly::default().model(model),
+            None => model,
+        }
     }
 
     /// Whether the model runs on this computer, so that nothing leaves it.
     pub fn is_local(&self) -> bool {
-        self.url.as_deref().is_some_and(is_local)
+        self.url.as_deref().is_some_and(is_local) && !self.model.as_deref().is_some_and(is_cloud_name)
     }
 
     /// The project folders that the model may see. Nothing if that is all of them.
@@ -259,27 +272,33 @@ impl Choices {
     /// The model with this name, or the chosen one.
     pub fn model(&self, name: Option<&str>, key: Option<&str>) -> Result<Arc<dyn Model>, String> {
         let name = name.or(self.model.as_deref()).ok_or("Say with --model which model to use. The assistant remembers it.")?;
-        let Some(url) = &self.url else { return claude(name, self.window, key).map(|m| self.held(m)) };
-        let mut model = Http::new(Api::ChatCompletions, url, name).sizes(&self.sizes);
-        if let Some(key) = key {
-            model = model.key(key);
+        if self.is_local() && is_cloud_name(name) {
+            return Err(format!("{name} does not run on this computer, so its service has to be cleared first. Start with --model {name} for that."));
         }
-        if let Some(tokens) = self.window {
-            model = model.window(tokens);
-        }
-        Ok(self.held(Arc::new(model)))
+        let Some(service) = self.connection(name, key) else { return claude(name, self.window, key).map(|m| self.held(m)) };
+        Ok(self.held(service.model()))
+    }
+
+    /// The connection to the service for this model. Nothing for Claude through its own API.
+    pub fn connection<'a>(&'a self, model: &'a str, key: Option<&'a str>) -> Option<Connection<'a>> {
+        let (kind, url) = (self.api.unwrap_or(Kind::Chat), self.url.as_deref()?);
+        Some(Connection { kind, url, model, key, window: self.window, effort: None, sizes: &self.sizes })
     }
 
     /// Asks the service how much the model can hold, unless the user said so. The models made from these choices then know it, also
     /// those that were made before.
     pub async fn find_size(&self, key: Option<&str>) {
-        if let (Some(url), Some(name), None) = (&self.url, &self.model, self.window) {
-            let service = Http::new(Api::ChatCompletions, url, name);
-            let service = if let Some(key) = key { service.key(key) } else { service };
-            match self.local_only() {
-                Some(l) => l.hold(self.sizes.find(&service)).await,
-                None => self.sizes.find(&service).await,
-            };
+        if let Some(service) = self.model.as_deref().and_then(|m| self.connection(m, key)) {
+            self.under(service.find_size()).await;
+        }
+    }
+
+    /// Does what asks the service outside of a conversation, held as [`Choices::held`] does it.
+    pub async fn under<T>(&self, work: impl Future<Output = T>) -> T {
+        match self.local_only() {
+            Some(l) => l.hold(work).await,
+            None if self.is_local() => LocalOnly::default().hold(work).await,
+            None => work.await,
         }
     }
 }
@@ -317,6 +336,10 @@ struct Parts {
     home: PathBuf,
     /// The database, for what programs share.
     shared: Database,
+    /// As long as this is there, the home gets no other database.
+    _used: Option<Arc<base::Used>>,
+    /// The variable with the password of the database, and the password, if the user runs its server.
+    secret: Option<(String, String)>,
     choices: Choices,
     key: Option<String>,
     model: Arc<dyn Model>,
@@ -339,6 +362,8 @@ struct Parts {
     search: OnceLock<misan_plugin_search::Service>,
     /// Who works on goals, if the user set that up.
     crew: OnceLock<Setup>,
+    /// The folder of the program around it, which keeps more there, such as the homes of others.
+    around: OnceLock<PathBuf>,
 }
 
 /// What keeps the state of files, and the fence for scripts.
@@ -395,7 +420,7 @@ impl Beside for Along {
 /// Refuses what can't be the name of a variable, on which the standard library would panic when it is removed. Does not repeat it, since
 /// somebody may have put the key itself there, such as with NAME=KEY.
 fn can_be_variable(name: &str, file: &str) -> Result<(), String> {
-    if name.is_empty() || name.contains(['=', '\0']) {
+    if !misan_harness::env::is_variable(name) {
         return Err(format!("key_env in {file} has to be only the name of the variable that holds the key."));
     }
     Ok(())
@@ -404,6 +429,12 @@ fn can_be_variable(name: &str, file: &str) -> Result<(), String> {
 /// The time here. The clock of the computer can move to another zone while the program is open.
 fn now() -> Now {
     Now { at: SystemTime::now(), utc_offset: jiff::ZonedDateTime::now().offset().seconds() / 60 }
+}
+
+/// For the end of a program, once it has let go of all else: waits a few seconds until its database is let go of too, which can still be in
+/// use on a thread. Only then its server is stopped, if no other program uses it.
+pub fn let_go() {
+    misan_database::all_let_go(LETS_GO);
 }
 
 /// The task that lets Windows start this program once an hour, for the assistant with this home.
@@ -442,12 +473,19 @@ impl Assistant {
         };
         let requests = requests::open(home).map_err(io::Error::other)?;
         let has_jobs = choices.has(Part::Reviews) || heartbeat.is_some();
-        let parts = Arc::new(Parts { home: home.clone(), shared: db.clone(), choices, key, model, store: base.store.clone(), growth, reviews, clearance, folders, requests, heartbeat, project: project.clone(), scripts: OnceLock::new(), cloud: OnceLock::new(), search: OnceLock::new(), crew: OnceLock::new() });
+        let parts = Arc::new(Parts { home: home.clone(), shared: db.clone(), _used: base.used.clone(), secret: base.secret.clone(), choices, key, model, store: base.store.clone(), growth, reviews, clearance, folders, requests, heartbeat, project: project.clone(), scripts: OnceLock::new(), cloud: OnceLock::new(), search: OnceLock::new(), around: OnceLock::new(), crew: OnceLock::new() });
         let upkeep = match has_jobs {
             true => Some(Upkeep::open(db, &home.join("upkeep"), jobs::all(&parts), now, Arc::new(ThisComputer))?),
             false => None,
         };
         Ok(Assistant { parts, upkeep, project, log: Arc::default(), session: Arc::default(), apart: false, reviewers: None, habits: Arc::default() })
+    }
+
+    /// Says that the home lies in this folder, where a program keeps all that it knows. Work by itself that can load web pages reads
+    /// nothing in there.
+    pub fn within(&self, data: &Path) -> io::Result<()> {
+        let _ = self.parts.around.set(data.canonicalize()?);
+        Ok(())
     }
 
     /// The long tasks. Nothing if they are off.
@@ -566,7 +604,7 @@ impl Assistant {
         if let Some(first) = own.iter().chain(&learned).next() {
             let service = self.service().unwrap_or_default();
             let first = misan_harness::settings::display(first);
-            return Err(format!("{service} may not see what is in {first}, which this conversation needs. Close the assistant, and allow it with: misan-assistant clear {service} \"{first}\""));
+            return Err(format!("{service} may not see what is in {first}, which this conversation needs. Close the assistant, and allow it with: misan-assistant clear {service} \"{first}\" --home \"{}\"", misan_harness::settings::display(&p.home)));
         }
         let project = self.project(resume)?;
         let mut c = p.config(&project)?;
@@ -620,6 +658,7 @@ impl Assistant {
                 (Some(name), Some(key)) => options.hide_key(name, key),
                 _ => options,
             };
+            let options = p.secret.iter().fold(options, |o, (name, password)| o.hide_key(name, password));
             let options = match p.cloud.get().and_then(|c| c.key.as_ref()) {
                 Some((name, key)) => options.hide_key(name, key),
                 None => options,
@@ -736,6 +775,7 @@ impl Parts {
         if let Some((name, key)) = self.cloud.get().and_then(|c| c.key.as_ref()) {
             settings.hide_key(name, key);
         }
+        self.secret.iter().for_each(|(name, password)| settings.hide_key(name, password));
         if let Some((name, key)) = self.search.get().and_then(|s| s.key()) {
             settings.hide_key(name, key);
         }
@@ -749,6 +789,7 @@ impl Parts {
         settings.guard(&self.home.join(misan_plugin_crew::FILE));
         // It says who gets what is searched for, and a key.
         settings.guard(&self.home.join(search::FILE));
+        settings.guard(&self.home.join(base::ID));
         // Whatever can be switched off, no agent of any kind sets up the model server, also none that works in the background.
         if let Some(folder) = misan_plugin_engine::home::usual() {
             settings = misan_plugin_engine::Engine::new(folder).keeps_from(settings)?;
@@ -790,14 +831,24 @@ impl Parts {
         c.missing(&service, folder, true).is_ok_and(|m| m.is_empty()) && c.withheld(&service).is_ok_and(|w| w.is_empty())
     }
 
-    /// All that the assistant keeps, such as memories and conversations, but for where this folder lies.
+    /// All that the assistant and the program around it keep, such as memories and conversations, but for where this folder lies.
     fn own_files(&self, but: &Path) -> std::io::Result<Vec<PathBuf>> {
         let home = self.home.canonicalize()?;
-        if !but.starts_with(&home) {
-            return Ok(vec![home]);
+        let mut at = self.around.get().filter(|a| home.starts_with(a)).unwrap_or(&home).clone();
+        if !but.starts_with(&at) {
+            return Ok(vec![at]);
         }
-        let all = std::fs::read_dir(&home)?.map(|e| Ok(e?.path())).collect::<std::io::Result<Vec<_>>>()?;
-        Ok(all.into_iter().filter(|p| !but.starts_with(p)).collect())
+        let mut closed = vec![];
+        loop {
+            let all = std::fs::read_dir(&at)?.map(|e| Ok(e?.path())).collect::<std::io::Result<Vec<_>>>()?;
+            let (around, others): (Vec<_>, Vec<_>) = all.into_iter().partition(|p| but.starts_with(p));
+            closed.extend(others);
+            // Down to the home, if the folder lies in that.
+            match around.into_iter().find(|p| home.starts_with(p)) {
+                Some(next) => at = next,
+                None => return Ok(closed),
+            }
+        }
     }
 
     fn kept(&self) -> Result<Kept, String> {
@@ -844,6 +895,41 @@ impl Parts {
 
 #[cfg(test)]
 mod tests {
+    /// Issue 166. Without this, all that was read went there unasked, and nothing limited how much.
+    #[test]
+    fn a_model_that_ollama_passes_on_belongs_to_a_service() {
+        let new = |url: &str, name: &str| super::Choices { model: Some(name.into()), url: Some(url.into()), ..Default::default() };
+        let here = "http://127.0.0.1:11434/v1";
+        for name in ["kimi-k2:cloud", "gpt-oss:120b-cloud", "some/one:Cloud"] {
+            let c = new(here, name);
+            assert!(!c.is_local() && c.service().as_deref() == Some("ollama.com") && c.folders().is_some(), "{name}");
+            assert!(!c.model(None, None).unwrap().is_local());
+            // Nor does one take the place of a model here in a conversation where nothing was asked.
+            assert!(new(here, "qwen3:8b").model(Some(name), None).is_err());
+        }
+        for name in ["qwen3:8b", "cloud", "cloudy:1b", "my-cloud"] {
+            let c = new(here, name);
+            assert!(c.is_local() && c.service().is_none() && c.model(None, None).unwrap().is_local(), "{name}");
+        }
+        assert_eq!(new("https://api.example.com/v1", "a:cloud").service().as_deref(), Some("api.example.com"));
+    }
+
+    /// Issue 184. A write that was cut off made each later start fail.
+    #[test]
+    fn the_choices_stay_whole_if_they_can_not_be_written() {
+        let home = tempfile::tempdir().unwrap();
+        let named = |name: &str| super::Choices { model: Some(name.into()), ..Default::default() };
+        named("one").save(home.path()).unwrap();
+        // In the way of the new file, which takes the place of the old one only once it is whole.
+        let way = home.path().join(format!("choices.{}.new", std::process::id()));
+        std::fs::create_dir(&way).unwrap();
+        named("two").save(home.path()).unwrap_err();
+        assert!(super::Choices::read(home.path()).unwrap() == named("one"));
+        std::fs::remove_dir(&way).unwrap();
+        named("two").save(home.path()).unwrap();
+        assert!(super::Choices::read(home.path()).unwrap() == named("two") && std::fs::read_dir(home.path()).unwrap().count() == 1);
+    }
+
     #[test]
     fn only_this_computer_is_local() {
         for url in ["http://127.0.0.1:8080/v1", "http://localhost:1234", "http://[::1]:80/v1"] {

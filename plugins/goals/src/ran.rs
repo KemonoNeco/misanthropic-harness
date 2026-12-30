@@ -2,6 +2,7 @@
 //! user sees which they were.
 
 use crate::{Error, View};
+use misan_harness::effects::changed_files;
 use serde_json::Value;
 use std::collections::BTreeSet;
 use std::path::PathBuf;
@@ -24,11 +25,12 @@ pub(crate) struct Ran {
 pub(crate) struct TestRun {
     pub call: i64,
     pub command: String,
-    pub failed: bool,
+    /// Whether it ended without an error, or nothing if it went on in the background.
+    pub ended: Option<bool>,
     pub output: String,
     pub from_others: bool,
     pub folders: Vec<PathBuf>,
-    /// Whether a tool changed a file after it.
+    /// Whether a file was changed after it, by a tool or as far as the text of a command shows.
     changed: bool,
     /// What else ran after it, the newest first. Nobody knows of a command whether it changed something.
     pub later: Vec<Ran>,
@@ -37,7 +39,7 @@ pub(crate) struct TestRun {
 impl TestRun {
     /// What came after it, in one or two sentences.
     pub fn after(&self, name: impl Fn(&Ran) -> String) -> String {
-        let changed = if self.changed { "Files were changed with a tool AFTER it, so it says nothing about these." } else { "" };
+        let changed = if self.changed { "Files were changed AFTER it, so it says nothing about these." } else { "" };
         let mut ran = match self.later.len() {
             0 if self.changed => String::new(),
             0 => "No agent changed or ran anything after it.".into(),
@@ -67,18 +69,22 @@ impl View {
         let (rows, changed) = self.db().look(|w| {
             Ok::<_, Error>((w.rows(sql, &[&self.id().0, &CALLS])?, w.rows(changes, &[&self.id().0])?[0].get::<_, i64>(0)))
         })?;
-        let (mut out, mut later, mut seen) = (vec![], Vec::<Ran>::new(), BTreeSet::new());
+        let (mut out, mut later, mut seen, mut by_command) = (vec![], Vec::<Ran>::new(), BTreeSet::new(), false);
         for r in &rows {
             let input: Value = serde_json::from_str(r.get(1)).unwrap_or_default();
             let command = input["command"].as_str().unwrap_or(r.get(1)).to_string();
+            let output: String = r.get(2);
+            // A timeout ends nothing either.
+            let is_aside = input["run_in_background"].as_bool().unwrap_or_default() || output.contains("so it goes on in the background as task");
             let (call, from_others, folders) = (r.get(0), r.get(4), crate::graph::paths(r, 5));
             if is_test(&command) && seen.insert(command.clone()) {
-                let run = TestRun { call, command: command.clone(), failed: r.get(3), output: r.get(2), from_others, folders: folders.clone(), changed: changed > call, later: later.clone() };
+                let run = TestRun { call, command: command.clone(), ended: (!is_aside).then(|| !r.get::<_, bool>(3)), output, from_others, folders: folders.clone(), changed: changed > call || by_command, later: later.clone() };
                 out.push(run);
                 if out.len() == most {
                     break;
                 }
             }
+            by_command |= !changed_files(&command).0.is_empty();
             later.push(Ran { command, from_others, folders });
         }
         Ok(out)

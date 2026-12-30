@@ -22,7 +22,7 @@
 //!   has to be cleared for the project, and gets nothing from another folder that isn't.
 //! - **It allows nothing**: calls ask as ever.
 
-use misan_harness::local::{on_this_computer, LocalOnly};
+use misan_harness::local::{is_cloud_name, on_this_computer, LocalOnly};
 use misan_harness::model::http::{Api, Http};
 use misan_harness::model::Model;
 use misan_harness::plugin::Plugin;
@@ -107,11 +107,12 @@ struct Boxes {
     network: bool,
 }
 
-/// The service that a model with this address belongs to, by the name under which it is cleared. Nothing if it is on this computer.
-pub fn service(url: Option<&str>) -> Option<String> {
+/// The service that this model at this address belongs to, by the name under which it is cleared. Nothing if it is on this computer.
+pub fn service(url: Option<&str>, model: &str) -> Option<String> {
     let Some(url) = url else { return Some("Anthropic".into()) };
     if on_this_computer(url) {
-        return None;
+        // Ollama here passes such a one on to there.
+        return is_cloud_name(model).then(|| "ollama.com".into());
     }
     let rest = url.split_once("://").map_or(url, |(_, r)| r);
     Some(rest.split(['/', '?', '#']).next().unwrap_or_default().rsplit('@').next().unwrap_or_default().to_lowercase())
@@ -417,7 +418,7 @@ impl Rooms {
         };
         let around = p.around.as_ref().filter(|_| model.is_local());
         let model = around.map_or(model.clone(), |a| a(model.clone()));
-        Ok(Own { name: name.into(), model, service: service(c.url.as_deref()), url: c.url.clone(), price: c.price(name)?, sizes: Some((c.window, c.max_output())) })
+        Ok(Own { name: name.into(), model, service: service(c.url.as_deref(), &c.model), url: c.url.clone(), price: c.price(name)?, sizes: Some((c.window, c.max_output())) })
     }
 
     fn hand(&self, names: &Names, role: &str, goal: Option<TaskId>) -> Result<Hand, String> {

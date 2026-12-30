@@ -2,7 +2,7 @@
 //! taken before it goes out and put right after it. If the program dies in between, the highest price stays.
 //!
 //! Earlier versions kept the count in the file `budget.json`. It is taken over once and stays as it is. If one of them counts
-//! there later, neither count is whole any more, so nothing goes out until the user has seen to it.
+//! there later, neither count is whole any more, so nothing goes out until the user has moved that file away. What it had then is added.
 
 use crate::price::{Money, Price};
 use crate::purpose::{is_stuck, of_month, spent, text_name, News, Purpose, Purse};
@@ -120,8 +120,22 @@ struct State {
     /// Requests that went out, or are about to.
     open: BTreeMap<u64, Open>,
     next: u64,
-    /// The SHA-256 of the old file when it was taken over, if there was one.
+    /// The SHA-256 of the old file as far as it is in this count, if there was one.
     old: Option<String>,
+    /// What it had then. Nothing if it was gone since, as another one that comes in its place begins anew.
+    known: Seen,
+    /// What an earlier version made of it later, when that was last looked at. It is not in this count yet.
+    later: Option<(String, Seen)>,
+}
+
+/// What an old file had.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
+#[serde(default)]
+struct Seen {
+    /// Grows with each request.
+    next: u64,
+    /// With the requests that were open.
+    months: BTreeMap<String, BTreeMap<String, Used>>,
 }
 
 #[derive(Debug, Default, Deserialize, Serialize)]
@@ -158,7 +172,61 @@ pub(crate) fn keep(used: &mut Used, price: Money) {
     used.at_most = used.at_most.plus(price);
 }
 
+impl Used {
+    /// What came on top of this. Something that was open and cost less in the end counts for more here, which is the safe side.
+    fn since(&self, before: &Used) -> Used {
+        let less = u64::saturating_sub;
+        let (is, was) = (self.usage, before.usage);
+        let cached = is.cached.map(|c| less(c, was.cached.unwrap_or(0)));
+        Used {
+            at: self.at.clone(),
+            requests: less(self.requests, before.requests),
+            usage: Usage { input: less(is.input, was.input), cached, output: less(is.output, was.output) },
+            cache_told: self.cache_told,
+            cost: self.cost.minus(before.cost),
+            unknown: less(self.unknown, before.unknown),
+            at_most: self.at_most.minus(before.at_most),
+        }
+    }
+}
+
+impl Seen {
+    /// What came on top of what was known.
+    fn since(&self, before: &Seen) -> Vec<(&String, &String, Used)> {
+        let (mut all, none) = (vec![], Used::default());
+        for (month, models) in &self.months {
+            let was = before.months.get(month);
+            all.extend(models.iter().map(|(model, used)| (month, model, used.since(was.and_then(|m| m.get(model)).unwrap_or(&none)))));
+        }
+        all
+    }
+}
+
 impl State {
+    /// All that it has, for later.
+    fn seen(&self) -> Seen {
+        let names = self.months.keys().chain(self.open.values().map(|o| &o.month));
+        Seen { next: self.next, months: names.map(|m| (m.clone(), self.month(m, Money::default()).models)).collect() }
+    }
+
+    /// Adds what an earlier version counted later.
+    fn add_later(&mut self) {
+        let Some((sum, later)) = self.later.take() else { return };
+        for (month, model, more) in later.since(&std::mem::take(&mut self.known)) {
+            let used = used(&mut self.months.entry(month.clone()).or_default().models, model, &more.at);
+            used.requests = used.requests.saturating_add(more.requests);
+            used.usage.input = used.usage.input.saturating_add(more.usage.input);
+            used.usage.output = used.usage.output.saturating_add(more.usage.output);
+            if let Some(cached) = more.usage.cached {
+                used.usage.cached = Some(used.usage.cached.unwrap_or(0).saturating_add(cached));
+            }
+            used.cache_told |= more.cache_told;
+            used.unknown = used.unknown.saturating_add(more.unknown);
+            (used.cost, used.at_most) = (used.cost.plus(more.cost), used.at_most.plus(more.at_most));
+        }
+        (self.old, self.known) = (Some(sum), later);
+    }
+
     fn used(&mut self, o: &Open) -> &mut Used {
         used(&mut self.months.entry(o.month.clone()).or_default().models, &o.model, &o.at)
     }
@@ -251,8 +319,10 @@ impl Budget {
 
     /// The same for another month, such as 2026-11.
     pub fn month(&self, month: &str) -> Result<Month, String> {
+        // First, since what is missing can be in the count after it.
+        let missing = self.0.change(None, |s, _| self.0.look(s, month))?;
         let state = state(&self.0.count().and_then(Shared::read).map_err(cant)?).map_err(cant)?;
-        Ok(Month { missing: self.0.changed_since(&state), ..state.month(month, self.0.limit) })
+        Ok(Month { missing, ..state.month(month, self.0.limit) })
     }
 
     /// The month in which the user is.
@@ -326,7 +396,7 @@ impl Budget {
     ) -> (Option<String>, Result<Reserved, No>) {
         let (month, now, limit) = (self.now(), seconds((self.0.clock)()), self.0.limit);
         let taken = self.0.change(purpose, |s, mut purse| {
-            if let Some(why) = self.0.changed_since(s) {
+            if let Some(why) = self.0.look(s, &month) {
                 return (None, Err(No::Failed(why)));
             }
             // No request takes a day. The program that sent these is gone, or the turn was stopped.
@@ -512,7 +582,7 @@ impl Inner {
                     Error::Other(format!("Can't read what the models cost this month: {e}. The file is {}. \
                                           If it is moved away, the count begins at $0.00.", display(&self.old.join(OLD))))
                 })?;
-                State { old: Some(sum(&text)), ..old }
+                State { old: Some(sum(&text)), known: old.seen(), ..old }
             }
         };
         json(&first)
@@ -528,18 +598,50 @@ impl Inner {
     }
 
     /// Whether an earlier version counted in the old file after that was taken over. Neither of the two knows then what the other
-    /// one spends, so together they could pass the limit.
-    fn changed_since(&self, state: &State) -> Option<String> {
-        match self.old_file() {
-            Ok(None) => None,
-            Ok(Some(text)) if Some(sum(&text)) == state.old => None,
-            Ok(Some(_)) => Some(format!(
-                "An earlier version of this program spent money too, and that is missing in this count. Close it and don't use it \
-                 any more. What it counted is in {}. Until that file is moved away, no request goes out that costs money.",
-                display(&self.old.join(OLD))
-            )),
-            Err(why) => Some(why),
+    /// one spends, so together they could pass the limit. What it counted is noted, since the user is told to move the file away, and is
+    /// added once that is done.
+    fn look(&self, state: &mut State, month: &str) -> Option<String> {
+        let text = match self.old_file() {
+            Ok(None) => {
+                state.add_later();
+                state.known = Seen::default();
+                return None;
+            }
+            Ok(Some(text)) => text,
+            Err(why) => return Some(why),
+        };
+        let (now, read) = (sum(&text), serde_json::from_slice::<State>(&text));
+        if state.old.as_ref() == Some(&now) {
+            state.add_later();
+            if let (Ok(back), true) = (read, state.known == Seen::default()) {
+                state.known = back.seen();
+            }
+            return None;
         }
+        let file = display(&self.old.join(OLD));
+        let end = "Close it and don't use it any more. Until that file is moved away, no request goes out that costs money.";
+        let seen = match read {
+            Ok(old) => old.seen(),
+            Err(e) => {
+                return Some(format!(
+                    "An earlier version of this program spent money too, but {file} can't be read: {e}. {end} What it counted since \
+                     somebody last looked there stays missing in this count."
+                ));
+            }
+        };
+        // It began a new file, and the one before is gone.
+        if state.later.as_ref().is_some_and(|(_, l)| seen.next < l.next) {
+            state.add_later();
+        }
+        if seen.next < state.known.next {
+            state.known = Seen::default();
+        }
+        let more: Money = seen.since(&state.known).iter().filter(|(m, _, _)| *m == month).map(|(_, _, u)| u.cost.plus(u.at_most)).sum();
+        state.later = Some((now, seen));
+        Some(format!(
+            "An earlier version of this program spent money too, {more} in {month}, and that is missing in this count. What it counted is \
+             in {file}. {end} Then what it had is added here."
+        ))
     }
 
     /// Reads the state, changes it and saves it if it is another one then. No other program can do so in between. If the line to
@@ -871,6 +973,51 @@ mod tests {
             // The user has seen to it.
             std::fs::rename(dir.path().join(OLD), dir.path().join("seen.json")).unwrap();
             assert!(take(&b, 1).is_ok() && b.this_month().unwrap().missing.is_none(), "{before}");
+        }
+    }
+
+    /// The user hears to move the file away. What it counted must not go with it.
+    #[test]
+    fn what_an_earlier_version_counted_afterwards_is_added_once_its_file_is_gone() {
+        for before in [0, 1] {
+            let dir = tempfile::tempdir().unwrap();
+            let file = dir.path().join(OLD);
+            if before > 0 {
+                old(dir.path(), before);
+            }
+            let b = at(dir.path(), EVE, 0);
+            let mut own = take(&b, 1).ok().unwrap();
+            own.sent();
+            own.settle(&TOKEN, used(1_000_000)).unwrap();
+            // It counts, and once more after somebody looked.
+            for spent in [3, 5] {
+                old(dir.path(), before + spent);
+                let month = b.this_month().unwrap();
+                assert_eq!(month.spent(), Money::dollars(before + 1));
+                let missing = month.missing.unwrap();
+                assert!(missing.contains(&format!("${spent}.00")) && missing.contains("added"), "{missing}");
+            }
+            assert!(take(&b, 1).is_err());
+            let text = std::fs::read(&file).unwrap();
+            std::fs::remove_file(&file).unwrap();
+            // Another program sees the same, and it is added once.
+            for c in [&b, &at(dir.path(), EVE, 0)] {
+                let month = c.this_month().unwrap();
+                assert_eq!((month.spent(), month.missing), (Money::dollars(before + 6), None));
+                assert!(matches!(take(c, 5 - before), Err(No::Limit { left, .. }) if left == Money::dollars(4 - before)));
+                assert!(take(c, 4 - before).is_ok());
+            }
+            // The user puts it back. That is known already, but what is counted there later is not.
+            std::fs::write(&file, text).unwrap();
+            assert_eq!(b.this_month().unwrap().spent(), Money::dollars(before + 6));
+            assert!(take(&b, 1).is_ok());
+            old(dir.path(), before + 6);
+            assert!(take(&b, 1).is_err());
+            // One that can't be read any more says nothing about what it had last, so that stays.
+            std::fs::write(&file, "{").unwrap();
+            assert!(matches!(take(&b, 1), Err(No::Failed(why)) if why.contains("can't be read")));
+            std::fs::remove_file(&file).unwrap();
+            assert_eq!(b.this_month().unwrap().spent(), Money::dollars(before + 7));
         }
     }
 

@@ -368,7 +368,7 @@ pub struct ToCheck {
 /// The rate over a half and half sample is not that of all messages: it weighs both kinds of mistake the same.
 pub fn to_check(log: &Log, store: &Store, most: usize) -> io::Result<Vec<ToCheck>> {
     let (mut yes, mut no) = (vec![], vec![]);
-    for s in log.sessions(store)?.iter().rev() {
+    for s in crate::log::here(log.sessions(store)?, store)?.iter().rev() {
         for u in s.understood.values().filter(|u| !s.checked.contains_key(&u.message)) {
             if is_correction(u.said) { &mut yes } else { &mut no }.push((s.id.clone(), u.message));
         }

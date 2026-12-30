@@ -451,6 +451,29 @@ async fn the_window_closes_while_the_agent_works_and_the_session_can_go_on() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn no_other_call_begins_when_the_window_closes_with_a_question() {
+    let call = |id: &str, tool: &str, input| ToolCall { id: id.into(), name: tool.into(), input };
+    let (dir, _, c) = config(vec![Does::Gives(Reply {
+        calls: vec![call("1", "Bash", json!({"command": "touch first.txt"})), call("2", "Write", json!({"file_path": "late.txt", "content": "x"}))],
+        stop: Stop::Tools,
+        ..Reply::default()
+    })]);
+    let ready = begin(c, None).await.unwrap();
+    let to = ready.side.to.clone();
+    let (mut app, mut running) = Running::new(ready);
+    running.steer.say(misan_harness::steer::When::Later, "go");
+    while app.open.is_none() {
+        app.hear(running.news.recv().await.unwrap());
+    }
+    // It takes a while to let go of so much, and the question goes first.
+    for _ in 0..300_000 {
+        to.send(News::Heard("x".repeat(50))).unwrap();
+    }
+    running.end(app).await;
+    assert!(!dir.path().join("project/late.txt").exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn every_row_of_a_call_is_shown_before_a_yes_however_fast_the_keys_come() {
     let command = (0..40).map(|i| format!("echo row{i}.")).collect::<Vec<_>>().join("\n");
     let mut d = Desk::new(vec![calls("", "Bash", json!({"command": command}))]).await;
@@ -971,7 +994,7 @@ impl Program for Works {
 
 fn question(command: &str, by: &str) -> Question {
     let why = misan_harness::guard::Why::NoReviewer;
-    Question { tool: "Bash".into(), input: json!({"command": command}), effects: vec![], why, paths: vec![], says: None, heard_others: false, by: Some(by.into()) }
+    Question { tool: "Bash".into(), input: json!({"command": command}), effects: vec![], why, paths: vec![], says: None, heard_others: false, by: Some(by.into()), ..Question::new("Bash", json!({}), why) }
 }
 
 /// What a goal says and asks reaches the user in the window, whatever session that shows.

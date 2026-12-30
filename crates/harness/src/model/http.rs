@@ -168,7 +168,7 @@ impl Http {
     }
 
     pub fn key(mut self, key: &str) -> Http {
-        self.service.key = Some(key.into());
+        self.service.key(key);
         self
     }
 
@@ -325,6 +325,11 @@ impl Service {
         Service { clients, url, address, password, key: None, session: is_it.then(|| (header, outside())) }
     }
 
+    /// The key goes along with each request. From a file or a variable, it often has a line break at its end.
+    pub fn key(&mut self, key: &str) {
+        self.key = Some(key.trim().into());
+    }
+
     /// The client for the next request, or why there may be none now. All addresses of a service are on the same host.
     pub fn client(&self) -> Result<reqwest::Client, ModelError> {
         self.clients.to(&self.url).map_err(|why| local::error(self.hide_key(why)))
@@ -427,6 +432,9 @@ impl Service {
         // The client that it was made with, since that one keeps to the switch for local models only.
         let (client, q) = match self.with_headers(q).build_split() {
             (client, Ok(q)) => (client, q),
+            (_, Err(_)) if self.key.as_ref().is_some_and(|k| k.chars().any(char::is_control)) => {
+                return self.fail(ErrorKind::Auth, "The key can't be sent, since there is a line break or the like in it. Nothing was sent.");
+            }
             (_, Err(e)) => return self.fail(ErrorKind::Connection, e.to_string()),
         };
         if let Some(note) = note {
@@ -586,7 +594,7 @@ impl Model for Http {
     }
 
     fn is_local(&self) -> bool {
-        on_this_computer(&self.service.url)
+        on_this_computer(&self.service.url) && !local::is_cloud_name(&self.model)
     }
 
     fn address(&self) -> Option<String> {
@@ -700,6 +708,13 @@ pub(super) fn stop_for(calls: &[ToolCall]) -> Stop {
     if calls.is_empty() { Stop::Done } else { Stop::Tools }
 }
 
+/// Whether a reply that ended for this reason is whole. A service can have reasons of its own for half a reply, such as an error or that
+/// it was too busy, so what isn't known counts as cut off.
+pub(super) fn is_whole(reason: &str) -> bool {
+    let normal = ["stop", "tool_calls", "tool_call", "tool_use", "function_call", "end_turn", "stop_sequence", "eos", "eos_token", "complete", "completed"];
+    normal.iter().any(|n| n.eq_ignore_ascii_case(reason))
+}
+
 /// Whether a model of OpenAI is one that reasons, such as `o3` or `gpt-5`.
 fn reasons(model: &str) -> bool {
     let o = model.strip_prefix('o').is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_digit()));
@@ -774,6 +789,8 @@ mod responses {
     #[derive(Default)]
     pub struct State {
         items: Vec<Value>,
+        /// It came with the event for one that is not whole.
+        cut: bool,
         end: Option<Value>,
     }
 
@@ -791,7 +808,10 @@ mod responses {
             match v["type"].as_str() {
                 Some("response.output_text.delta") => heard(v["delta"].as_str().unwrap_or("")),
                 Some("response.output_item.done") => self.items.push(v["item"].take()),
-                Some("response.completed" | "response.incomplete") => self.end = Some(v["response"].take()),
+                Some(t @ ("response.completed" | "response.incomplete")) => {
+                    self.cut = t == "response.incomplete";
+                    self.end = Some(v["response"].take());
+                }
                 _ => {}
             }
         }
@@ -823,6 +843,8 @@ mod responses {
                 (Some(why), _) => Stop::Refused(why),
                 (None, Some("content_filter")) => Stop::Refused("content filter".into()),
                 (None, Some(_)) => Stop::MaxTokens,
+                // Also without saying why.
+                (None, None) if self.cut || ["incomplete", "failed", "cancelled"].iter().any(|s| end["status"] == *s) => Stop::MaxTokens,
                 (None, None) => stop_for(&r.calls),
             };
             let u = &end["usage"];
@@ -978,7 +1000,10 @@ mod chat {
                 }
             }
             if let Some(e) = choice["finish_reason"].as_str() {
-                self.end = Some(e.into());
+                // Some send an empty one with each part.
+                if self.end.is_none() || !e.is_empty() {
+                    self.end = Some(e.into());
+                }
             }
         }
     }
@@ -992,10 +1017,11 @@ mod chat {
                 .map(|(_, i, name, a)| ToolCall { id: or_made_up(i), name, input: parse_input(&a) })
                 .collect();
             let stop = match end.as_str() {
-                "length" => Stop::MaxTokens,
                 "content_filter" => Stop::Refused("content filter".into()),
+                "length" => Stop::MaxTokens,
                 _ if !self.refusal.is_empty() => Stop::Refused(self.refusal),
-                _ => stop_for(&calls),
+                reason if is_whole(reason) => stop_for(&calls),
+                _ => Stop::MaxTokens,
             };
             let native = (!self.reasoning.is_empty()).then(|| Native {
                 format: FORMAT.into(),

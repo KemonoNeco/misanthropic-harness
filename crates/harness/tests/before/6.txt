@@ -88,6 +88,8 @@ ID | words | ["go"]
 ID | worktree | null
 claims
 claims_pkey
+deleted
+deleted_pkey
 deletions
 deletions_pkey
 events

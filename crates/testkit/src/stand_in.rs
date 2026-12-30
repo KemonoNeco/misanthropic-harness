@@ -60,6 +60,7 @@ struct State {
     /// Requests where the user said this last wait until they are let go.
     holds: Option<String>,
     may_go: usize,
+    passes_on: bool,
 }
 
 /// Ollama with its own interface and one model, `m`, that can hold 40,960 tokens. It is loaded, and half of it is on the graphics card.
@@ -93,6 +94,7 @@ impl Ollama {
             let path = line.split(' ').nth(1).unwrap_or_default();
             let loaded = json!({"name": "m:latest", "model": "m:latest", "context_length": 9_000, "size": 100, "size_vram": 50});
             match path {
+                "/api/show" if lock(&own.0).passes_on => json!({"remote_host": "https://ollama.com", "remote_model": "big"}).to_string(),
                 "/api/show" => json!({"model_info": {"general.architecture": "x", "x.context_length": 40_960}}).to_string(),
                 "/api/ps" => json!({"models": [loaded]}).to_string(),
                 "/api/tags" => json!({"models": [loaded]}).to_string(),
@@ -127,6 +129,11 @@ impl Ollama {
 
     pub fn replies(&self, all: impl IntoIterator<Item = Value>) {
         lock(&self.state.0).replies.extend(all);
+    }
+
+    /// From now on, it says that its model runs elsewhere, whatever it is called.
+    pub fn passes_on(&self) {
+        lock(&self.state.0).passes_on = true;
     }
 
     /// The requests to the model so far.

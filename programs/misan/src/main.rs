@@ -15,14 +15,19 @@ use misan_harness::record::{Recorder, Summary};
 use misan_harness::requests::Requests;
 use misan_harness::settings::{display, Settings};
 use misan_harness::store::{Store, Which};
-use misan_import::Opened;
 use misan_plugin_clearance::Clearance;
 use misan_plugin_crew::Setup;
+use misan_import::{has_home, option_name, Opened, Wanted};
+use misan_plugin_search::{settings, Service};
 use std::future::Future;
 use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::{Arc, OnceLock};
+use std::time::Duration;
+
+/// How long the end of the program waits for whoever still uses the database.
+const LETS_GO: Duration = Duration::from_secs(5);
 
 const HELP: &str = "\
 misan --model NAME [options]              a session in a window
@@ -55,7 +60,10 @@ misan clear SERVICE DIR --sessions DIR    the models of --crew at this service m
                     of this program, in the folder beside it with \"-database\" at the end of its name. The first start
                     fetches it once, which are about 30 MB
   --database DIR    put this database into another folder, such as when it can't be started there. Also outside the project,
-                    and remembered with the sessions
+                    and remembered with the sessions. Or the address of a server that you run on this computer, such as
+                    postgresql://me@localhost:5432/misan
+  --database-password-env NAME
+                    the environment variable that holds the password for that server. The address must not have it
   --continue        go on with the newest session of this project
   --resume ID       go on with this session
   --record DIR      keep a record in this folder, which must lie outside the project: what was said and done, and how
@@ -75,7 +83,10 @@ misan clear SERVICE DIR --sessions DIR    the models of --crew at this service m
 Goals need --sessions, which also holds them. With another computer in --url, name it in --local-only too if asking it costs
 nothing. Else it counts as one that costs money: then give --price, and each goal a limit, such as --money 5.
 For goal set and goal suggest, each of these can be an option, or a line below the goal, such as check: cargo test
-";
+
+To let the agent search the web, set a service in .misan/search.json in your own folder: {\"service\": \"searxng\", \"url\":
+\"http://127.0.0.1:8888\"} for a server of your own, or {\"service\": \"brave\", \"key_env\": \"NAME OF THE VARIABLE WITH THE KEY\"}.
+You are asked before each search.";
 
 /// How many minutes the user's clock is ahead of UTC. A month of costs begins with theirs.
 fn utc_offset() -> i32 {
@@ -101,7 +112,13 @@ struct Args {
     project: Option<PathBuf>,
     allow: Vec<String>,
     sessions: Option<PathBuf>,
-    database: Option<PathBuf>,
+    database: Option<String>,
+    /// The variable with the password for a database at an address.
+    password_env: Option<String>,
+    /// What these two say, once the variable is out of the environment.
+    wanted: Wanted,
+    /// Searches the web, if the user set that up.
+    search: Option<Service>,
     record: Option<PathBuf>,
     stats: Option<PathBuf>,
     /// For how many days requests are kept.
@@ -159,7 +176,8 @@ impl Args {
                 "--project" => a.project = Some(value()?.into()),
                 "--allow" => a.allow.push(value()?),
                 "--sessions" => a.sessions = Some(value()?.into()),
-                "--database" => a.database = Some(value()?.into()),
+                "--database" => a.database = Some(value()?),
+                "--database-password-env" => a.password_env = Some(value()?),
                 "--record" => a.record = Some(value()?.into()),
                 "--stats" => a.stats = Some(value()?.into()),
                 "--requests" => a.requests = Some(misan_tui::requests::days(&value()?)?),
@@ -168,13 +186,13 @@ impl Args {
                 "--local-only" => a.reach = Some(value()?.parse()?),
                 "-p" | "--print" => a.print = Some(value()?),
                 "-h" | "--help" => a.help = true,
-                _ => return Err(format!("There is no option {name}. --help shows them all.")),
+                _ => return Err(format!("There is no option {}. --help shows them all.", option_name(&name))),
             }
         }
         if a.sessions.is_none() && (a.newest || a.resume.is_some()) {
             return Err("To go on with a session, say with --sessions where they are.".into());
         }
-        if a.sessions.is_none() && a.database.is_some() {
+        if a.sessions.is_none() && (a.database.is_some() || a.password_env.is_some()) {
             return Err("--database is for saved sessions, so say with --sessions where they are.".into());
         }
         let helps = a.help || a.goal.as_ref().is_some_and(|(text, _)| text == "help");
@@ -205,8 +223,13 @@ impl Args {
     }
 
     /// Takes the keys out of the variables of this program, since the commands of the agent get those. Only the names of the
-    /// variables that the user gave say that they are keys.
+    /// variables that the user gave say that they are keys. The same with the password of the database.
     fn take_key(&mut self) -> Result<(), String> {
+        let found = own_folder().map(|f| settings::read(&f, |name| std::env::var(name).ok())).transpose()?.flatten();
+        if let Some(folder) = &self.sessions {
+            let taken = Wanted::take(folder, self.database.as_deref(), self.password_env.as_deref());
+            self.wanted = taken.map_err(|e| e.to_string())?;
+        }
         let value = |var: &str| std::env::var(var).map_err(|_| format!("The variable {var} is not set."));
         if let Some(file) = &self.crew {
             // Without the name, since somebody may have put the key itself there.
@@ -217,6 +240,11 @@ impl Args {
         let of_claude = |var: &str| self.claude && ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"].iter().any(|v| var.eq_ignore_ascii_case(v));
         for var in self.key_env.iter().chain(self.setup.keys().keys()).filter(|v| !of_claude(v)) {
             std::env::remove_var(var);
+        }
+        // Only now, since it can be the same one.
+        if let Some((service, key)) = found {
+            key.iter().for_each(|var| std::env::remove_var(var));
+            self.search = Some(service);
         }
         Ok(())
     }
@@ -229,8 +257,10 @@ impl Args {
 
     /// What the user types to clear this folder for this service.
     fn clears(&self, service: &str, clear: &Path) -> String {
-        let at = |option: &str, folder: &Option<PathBuf>| folder.as_ref().map(|f| format!(" {option} \"{}\"", display(f))).unwrap_or_default();
-        format!("misan clear {service} \"{}\"{}{}", display(clear), at("--sessions", &self.sessions), at("--database", &self.database))
+        let at = |option: &str, value: Option<String>| value.map(|v| format!(" {option} \"{v}\"")).unwrap_or_default();
+        let sessions = at("--sessions", self.sessions.as_deref().map(display));
+        let database = at("--database", self.database.clone()) + &at("--database-password-env", self.password_env.clone());
+        format!("misan clear {service} \"{}\"{sessions}{database}", display(clear))
     }
 
     fn is_ollama(&self) -> bool {
@@ -309,14 +339,21 @@ impl Args {
         if let Some(all) = self.opened.get() {
             return Ok(all.store.clone());
         }
-        let (sessions, database) = misan_import::folders(folder, self.database.as_deref())?;
+        let (sessions, database) = misan_import::locate(folder, &self.wanted)?;
         let project = misan_database::real(project)?;
         // A session refuses that too, but only once a whole server is set up there.
-        if let Some(f) = [&sessions, &database].into_iter().find(|f| f.starts_with(&project)) {
+        if let Some(f) = [Some(&*sessions), database.folder()].into_iter().flatten().find(|f| f.starts_with(&project)) {
             return Err(format!("Saved sessions and their database must not lie in the project, but {} does.", display(f)).into());
         }
         let tell = |t: &str| eprintln!("{}", shown(t.into(), std::io::stderr()));
-        let all = misan_import::open(folder, self.database.as_deref(), &tell).map_err(|e| {
+        let all = misan_import::open_wanted(folder, &self.wanted, &tell, |all| {
+            // A server is easily named for two programs. The assistant would go over what was said here.
+            if database.folder().is_none() && has_home(&all.place)? {
+                let why = format!("The database at {database} belongs to the assistant. Make one of its own for these sessions.");
+                return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, why));
+            }
+            Ok(())
+        }).map_err(|e| {
             // What is in the way there, such as rights or a name that PostgreSQL can't take, may not be so elsewhere.
             let more = if e.kind() == std::io::ErrorKind::Other { " (--database puts the database into another folder)" } else { "" };
             format!("{e}{more}")
@@ -377,8 +414,13 @@ impl Args {
             // It says who gets the project, and at what price.
             settings.guard(file);
         }
-        if let Some(home) = std::env::home_dir().filter(|h| h.is_absolute()) {
-            settings = closed(settings, &home.join(".misan").join("engine"))?;
+        if let Some((var, password)) = self.wanted.secret() {
+            settings.hide_key(var, password);
+        }
+        if let Some(own) = own_folder() {
+            settings = closed(settings, &own.join("engine"))?;
+            // It says who gets what is searched for, and a key.
+            settings.guard(&own.join(settings::FILE));
         }
         if let Some(folder) = kept_in() {
             settings = misan_tui::requests::keeps_from(settings, &folder)?;
@@ -388,6 +430,9 @@ impl Args {
         config.record = recorder.unwrap_or_else(Recorder::off);
         config.reach = self.reach.clone();
         config.requests = self.kept.clone();
+        if let Some(s) = &self.search {
+            s.offer(&mut config);
+        }
         if let Some(folder) = &self.sessions {
             config.store = Some(self.store(folder, config.settings.project())?);
         }
@@ -397,12 +442,18 @@ impl Args {
 
 /// Where requests to models are kept, if the user wants that.
 fn kept_in() -> Option<PathBuf> {
-    std::env::home_dir().filter(|h| h.is_absolute()).map(|h| h.join(".misan").join("requests"))
+    own_folder().map(|f| f.join("requests"))
+}
+
+/// Where the user has what they set for this program.
+fn own_folder() -> Option<PathBuf> {
+    std::env::home_dir().filter(|h| h.is_absolute()).map(|h| h.join(".misan"))
 }
 
 /// Keeps the agent away from the model server, whose settings `misan-engine` has in this folder. It holds whatever the user allows.
 fn closed(mut settings: Settings, folder: &Path) -> Result<Settings, Failed> {
-    settings.close(&folder.join("server.json"));
+    // The second names what the server starts besides itself.
+    ["server.json", "started.json"].iter().for_each(|file| settings.close(&folder.join(file)));
     // This also holds with the folder where it lies. By itself it only shows its help.
     for command in ["misan-engine *", "misan-engine.exe *"] {
         for tool in ["Bash", "PowerShell"] {
@@ -565,10 +616,11 @@ async fn work(args: Args) -> Result<ExitCode, Failed> {
         window.ends().await;
         let closed = closed?;
         if let Some(id) = closed.session {
-            println!("To go on with this session: --resume {id}");
+            // Not with a macro that breaks the program if the terminal is gone.
+            let _ = writeln!(std::io::stdout(), "To go on with this session: --resume {id}");
         }
         for folder in closed.worktrees {
-            println!("The agent was still in the worktree {}.", folder.display());
+            let _ = writeln!(std::io::stdout(), "The agent was still in the worktree {}.", folder.display());
         }
         return Ok(ExitCode::SUCCESS);
     };
@@ -578,6 +630,7 @@ async fn work(args: Args) -> Result<ExitCode, Failed> {
     let ended = tokio::select! {
         ended = agent.say(&task, &mut hears) => Some(ended),
         _ = tokio::signal::ctrl_c() => None,
+        () = misan_tui::told_to_end() => None,
     };
     let Some(ended) = ended else {
         drop(agent);
@@ -613,7 +666,10 @@ fn start() -> Result<ExitCode, Failed> {
 }
 
 fn main() -> ExitCode {
-    start().unwrap_or_else(|e| {
+    let done = start();
+    // A thread can still use the database, whose server would else go on. Before anything is printed, which fails without a terminal.
+    misan_database::all_let_go(LETS_GO);
+    done.unwrap_or_else(|e| {
         eprintln!("{}", shown(e.to_string(), std::io::stderr()));
         ExitCode::FAILURE
     })
@@ -705,10 +761,7 @@ mod tests {
     /// Before there is a session, the switch already holds, also the one that a saved session has.
     #[tokio::test]
     async fn local_models_only_holds_for_what_is_asked_before_the_session() {
-        let me = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
-        // Sends nothing, and only tells the address of this computer in its network, which counts as elsewhere.
-        me.connect("192.0.2.1:9").expect("this test needs a computer with a network");
-        let l = std::net::TcpListener::bind((me.local_addr().unwrap().ip(), 0)).unwrap();
+        let l = std::net::TcpListener::bind((misan_testkit::elsewhere(), 0)).unwrap();
         l.set_nonblocking(true).unwrap();
         let url = format!("http://{}", l.local_addr().unwrap());
         let dir = misan_testkit::home();

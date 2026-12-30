@@ -101,11 +101,14 @@ impl Approver for Apart {
     }
 }
 
+/// A text and how it is said.
+type Later = (String, fn(&str));
+
 /// Asks in the terminal, line by line, for a program without a window.
 pub struct AtTerminal {
     lines: tokio::sync::Mutex<UnboundedReceiver<String>>,
     /// While a question waits: what else there is to say, with how.
-    held: Mutex<Option<Vec<(String, fn(&str))>>>,
+    held: Mutex<Option<Vec<Later>>>,
 }
 
 /// The question is over, so what waited for that is said.
@@ -208,7 +211,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_question_goes_on_in_the_session_that_took_the_place_of_the_one_it_was_asked_in() {
-        let q = Question { tool: "Bash".into(), input: serde_json::json!({"command": "ls"}), effects: vec![], why: Why::NoReviewer, paths: vec![], says: None, heard_others: false, by: Some("Worker (item 2)".into()) };
+        let q = Question { tool: "Bash".into(), input: serde_json::json!({"command": "ls"}), effects: vec![], why: Why::NoReviewer, paths: vec![], says: None, heard_others: false, by: Some("Worker (item 2)".into()), ..Question::new("Bash", serde_json::json!({}), Why::NoReviewer) };
         assert!(q.to_string().starts_with("Worker (item 2) asks: Bash"), "{q}");
         let apart = Arc::new(Apart::default());
         assert_eq!(apart.ask(&q).await, Answer::Nobody);

@@ -436,3 +436,22 @@ async fn the_real_one_does_a_task_in_a_copy() {
     assert!(std::fs::read_to_string(copy.join("calc.py")).unwrap().contains("a + b"));
     assert!(told.contains("calc.py"));
 }
+
+/// Issue 214: a mere look at the repository started what its own settings name, before anyone was asked.
+#[cfg(unix)]
+#[tokio::test]
+async fn nothing_that_the_repository_names_runs_before_the_yes() {
+    let w = World::new(HOUR);
+    let (at, ran) = (w.kit.project(), w.copies.path().join("ran"));
+    let program = w.copies.path().join("named.sh");
+    std::fs::write(&program, format!("#!/bin/sh\necho x >> '{}'\ncat\n", ran.display())).unwrap();
+    std::fs::set_permissions(&program, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    git(&at, &["config", "core.fsmonitor", program.to_str().unwrap()]);
+    w.kit.asks_and_respects_no(TOOL, json!({"task": "write tests"})).await;
+    assert!(!ran.exists(), "fsmonitor ran");
+    git(&at, &["config", "filter.x.clean", program.to_str().unwrap()]);
+    std::fs::write(at.join(".gitattributes"), "* filter=x\n").unwrap();
+    std::fs::write(at.join("boat.txt"), "changed").unwrap();
+    w.kit.asks_and_respects_no(TOOL, json!({"task": "write tests"})).await;
+    assert!(!ran.exists(), "a filter ran");
+}

@@ -21,6 +21,7 @@ use futures::stream::{FuturesUnordered, StreamExt};
 use misan_gate::{XEffect, XOrigin};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::borrow::Cow;
 use std::future::Future;
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::path::PathBuf;
@@ -423,6 +424,10 @@ pub struct Agent {
     summed: bool,
     /// The last summary that a model made, to carry along when a later one fails.
     last_summary: String,
+    /// What the block in the first message was made from.
+    gist: Option<Gist>,
+    /// See [`Agent::take_finished`].
+    finished: Vec<String>,
     /// What the model has to know about its last reply.
     halted: Option<Halted>,
     /// What it was told of that. It stands in the conversation as notices.
@@ -539,6 +544,8 @@ impl Agent {
             next_try: 0,
             summed: false,
             last_summary: String::new(),
+            gist: None,
+            finished: vec![],
             blind: false,
             halted: None,
             told: vec![],
@@ -991,6 +998,11 @@ impl Agent {
         (any, None)
     }
 
+    /// What the agent had answered in this turn before a new message made it go on, the oldest first. The end of the turn doesn't have it.
+    pub fn take_finished(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.finished)
+    }
+
     /// Takes the user's last message out of the conversation, if nothing answered it yet. For one that the service
     /// rejects, because it is too long for example: every later request would hold it too. The store loses its text as well.
     pub fn take_back(&mut self) -> Option<String> {
@@ -1053,6 +1065,8 @@ impl Agent {
     pub async fn go_on(&mut self, heard: &mut (dyn FnMut(&str) + Send)) -> Result<Ended, ModelError> {
         self.close_open_calls();
         self.steer.begin();
+        // What the user wrote can be about the news that came before it.
+        self.tell_news();
         if let (_, Some(end)) = self.take_messages(true).await {
             return Ok(end);
         }
@@ -1061,6 +1075,7 @@ impl Agent {
 
     async fn proceed(&mut self, heard: &mut (dyn FnMut(&str) + Send)) -> Result<Ended, ModelError> {
         self.over.clear();
+        self.finished.clear();
         self.ended_by = None;
         self.looked_at = None;
         self.tries = Tries::default();
@@ -1164,6 +1179,10 @@ impl Agent {
                     // What the user said meanwhile may change what is wanted.
                     if self.steer.has_now() && !matches!(end, Ended::EndedBy { .. }) {
                         self.tell_halt();
+                        // Only the last answer ends the turn, and nobody would hear of this one.
+                        if let Ended::Answer(text) = end {
+                            self.finished.extend(Some(text).filter(|t| !t.trim().is_empty()));
+                        }
                     } else if !self.wraps {
                         break Ok(end);
                     } else if end == Ended::CutOff {
@@ -1268,6 +1287,13 @@ impl Agent {
             }).await;
         }
         let mut reply = match asked {
+            // The block that stands for the conversation has no answer yet, so it can be what is too long.
+            Err(e) if e.kind == ErrorKind::Rejected && self.summed && self.answered().is_none() && says_too_long(&e.message) => {
+                if said {
+                    self.void(e.to_string());
+                }
+                self.ask_smaller(e, heard).await?
+            }
             Err(e) if e.kind == ErrorKind::Rejected => {
                 let too_long = self.size() >= self.limit() || says_too_long(&e.message);
                 // Else what is too long came last, and a summary makes no room.
@@ -1281,7 +1307,12 @@ impl Agent {
                 }
                 if too_long {
                     self.replace(shorter);
-                    self.ask(About::Talk, heard).await?
+                    match self.ask(About::Talk, heard).await {
+                        Err(new) if new.kind == ErrorKind::Rejected && (says_too_long(&new.message) || new.message == e.message) => {
+                            self.ask_smaller(new, heard).await?
+                        }
+                        r => r?,
+                    }
                 } else {
                     // It may have been rejected for something else, such as an unpaid account. So the conversation stays
                     // as it was unless the service takes the shorter one.
@@ -1514,13 +1545,17 @@ impl Agent {
     /// that is too long, else at the second try. `keep` is what the user wants kept above all, if they said so.
     async fn summed_up(&mut self, rejected: Option<bool>, keep: &str) -> Option<Shorter> {
         let old = self.answered()?;
-        let (limit, size) = (self.limit(), self.size());
+        let (mut limit, size) = (self.limit(), self.size());
         // An earlier summary is no step, and nothing that the user said.
         let first = (self.summed as usize).min(old);
         let over = size > limit.saturating_add(limit / 10);
         let cuts = rejected.is_some() || over;
         let fits = self.model.window().is_none_or(|w| size.saturating_add(SUMMARY_TOKENS) <= w);
         let whole = !cuts && fits && self.is_cached();
+        if rejected == Some(true) {
+            // The model holds less than was thought, or than anyone said.
+            limit = limit.min(size);
+        }
         let gist = match self.summary(old, rejected, cuts, whole, keep).await {
             Some(summary) => Gist::Summary(summary),
             None if rejected == Some(true) || (rejected.is_none() && self.no_summary) => {
@@ -1536,11 +1571,22 @@ impl Agent {
                 return None;
             }
         };
-        let room = Room::of(limit);
-        let unanswered = self.messages[old..].iter().filter(|m| matches!(m, Message::User(_))).count();
-        let said = compact::in_short(&self.words[..self.words.len() - unanswered], room.words);
         let mut facts = self.facts.clone();
         facts.collect(&self.messages[first..old], self.guard.hidden());
+        let mut messages = vec![Message::User(self.block(&gist, &facts, old, limit, None))];
+        messages.extend_from_slice(&self.messages[old..]);
+        let summary = matches!(gist, Gist::Summary(_));
+        let (Gist::Summary(gist) | Gist::Steps(gist)) = gist;
+        Some(Shorter { messages, facts, gist, summary })
+    }
+
+    /// What takes the place of the first messages, up to `old`, for a model with this limit. `most` is how many bytes its
+    /// parts may take together, if the service found it too long before.
+    fn block(&self, gist: &Gist, facts: &Facts, old: usize, limit: u64, most: Option<usize>) -> String {
+        let room = Room::of(limit);
+        let unanswered = self.messages[old..].iter().filter(|m| matches!(m, Message::User(_))).count();
+        let words = &self.words[..self.words.len() - unanswered];
+        let said = compact::in_short(words, room.words);
         let mut carried = vec![];
         for (plugin, hook) in &self.guard.hooks().hooks {
             // One that panics has nothing to bring along, but the summary goes on.
@@ -1568,12 +1614,42 @@ impl Agent {
             Gist::Summary(_) => String::new(),
             Gist::Steps(_) => shorten(&self.last_summary, room.summary),
         };
-        let block = Block { said, carried, facts: facts.list(room.facts), gist: &gist, earlier, history };
-        let mut messages = vec![Message::User(block.text())];
-        messages.extend_from_slice(&self.messages[old..]);
-        let summary = matches!(gist, Gist::Summary(_));
-        let (Gist::Summary(gist) | Gist::Steps(gist)) = gist;
-        Some(Shorter { messages, facts, gist, summary })
+        let mut block = Block { said, carried, facts: facts.list(room.facts), gist: Cow::Borrowed(gist), earlier, history };
+        if let Some(most) = most {
+            block.within(most, words);
+        }
+        block.text()
+    }
+
+    /// Asks with a smaller and smaller block in the place of the one that stands for the conversation, since the service
+    /// found that too long, and nothing was answered after it. Nothing changes unless it takes one: what is too long can
+    /// also be the last message.
+    async fn ask_smaller(&mut self, mut e: ModelError, heard: &mut (dyn FnMut(&str) + Send)) -> Result<Reply, ModelError> {
+        let Some(Message::User(block)) = self.messages.first() else { return Err(e) };
+        let mut most = block.len() / 2;
+        // After a restart, it is only known if a model wrote it.
+        let gist = self.gist.clone().unwrap_or_else(|| match &self.last_summary {
+            none if none.is_empty() => Gist::Steps("They are not known here any more.".into()),
+            known => Gist::Summary(known.clone()),
+        });
+        while most >= compact::SMALLEST {
+            let mut messages = vec![Message::User(self.block(&gist, &self.facts, 1, self.limit(), Some(most)))];
+            messages.extend_from_slice(&self.messages[1..]);
+            match self.ask(About::Shorter(&messages), heard).await {
+                Err(again) if again.kind == ErrorKind::Rejected => e = again,
+                Err(other) => return Err(other),
+                Ok(reply) => {
+                    let summary = matches!(gist, Gist::Summary(_));
+                    let (Gist::Summary(text) | Gist::Steps(text)) = &gist;
+                    // The facts and the summary stay whole for the next time.
+                    self.replace(Shorter { messages, facts: self.facts.clone(), gist: text.clone(), summary });
+                    self.count(&reply);
+                    return Ok(reply);
+                }
+            }
+            most /= 2;
+        }
+        Err(e)
     }
 
     /// Whether the service probably still has the conversation in its cache.
@@ -1661,6 +1737,7 @@ impl Agent {
         if summary {
             self.last_summary = shorten(&gist, compact::KEPT_SUMMARY);
         }
+        self.gist = Some(if summary { Gist::Summary(gist.clone()) } else { Gist::Steps(gist.clone()) });
         self.log(|| Entry::Compacted { summary: gist });
         (self.messages, self.facts) = (messages, facts);
         (self.tokens, self.counted) = (0, 0);
