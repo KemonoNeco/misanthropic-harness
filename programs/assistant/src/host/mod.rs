@@ -500,6 +500,15 @@ impl<F: Front> Host<F> {
         }
     }
 
+    /// Shows the goals of the owner, or pauses or stops one. More is for the window on their computer.
+    pub async fn goal(&self, rest: &str) -> String {
+        let Some(a) = &self.assistant else { return "I have no goals here.".into() };
+        match a.goals_shown("").await {
+            Ok(desk) => desk.command(rest).await.unwrap_or_else(|e| e),
+            Err(e) => e,
+        }
+    }
+
     /// Has the agent tell the owner what came of its work alone, in their direct messages.
     pub async fn report(&self) {
         let Some(h) = self.heartbeat().cloned() else { return };

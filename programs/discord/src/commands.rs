@@ -31,6 +31,7 @@ pub const ALL: &[Command] = &[
     command("undo-learned", "number", "take back something that I learned", false),
     command("tasks", "[stop name]", "the long tasks that I work on by myself, or end one", false),
     command("traffic", "[id]", "the newest web requests, or one of them. Only in private", false),
+    command("goal", "[show, pause or stop, and its number]", "your goals that agents work on, or pause or end one", false),
     command("channels", "[all or this]", "where I talk: in the whole server, or only in this channel", false),
     command("off", "", "unload the model, to free the memory of the computer", false),
     command("on", "", "load the model again", false),
@@ -60,6 +61,7 @@ mod tests {
         assert_eq!(known(" !Off "), Some(("off", "")));
         assert_eq!(known("/model swift"), Some(("model", "swift")));
         assert_eq!(known("!compact the plan\nand names"), Some(("compact", "the plan\nand names")));
+        assert_eq!(known("!goal pause 2"), Some(("goal", "pause 2")));
         assert_eq!(known("!new"), Some(("clear", "")));
         for message in ["", "!", "!wow", "off", "what does !off do?", "!off the record, I like it", "/usr/bin is full"] {
             assert_eq!(known(message), None, "{message}");

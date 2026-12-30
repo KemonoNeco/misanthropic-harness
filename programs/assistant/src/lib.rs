@@ -7,6 +7,7 @@
 mod base;
 pub mod bounds;
 pub mod cloud;
+mod goals;
 pub mod host;
 mod jobs;
 pub mod requests;
