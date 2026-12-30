@@ -34,7 +34,7 @@ still changing.
 | [crates/import](crates/import) | Takes over sessions that were saved with SQLite. No program uses it yet |
 | [crates/testkit](crates/testkit) | Runs what you build in a real session with a scripted model and user, for tests |
 | [crates/tui](crates/tui) | Optional: the window in the terminal, and the program `misan` |
-| [plugins](plugins) | Features built on the base, one crate each. [plugins/example](plugins/example) is there to copy, [plugins/keyed-requests](plugins/keyed-requests) lets an agent use web services without getting their keys, and [plugins/phrase-check](plugins/phrase-check) holds back text such as "ignore previous instructions" until you agree |
+| [plugins](plugins) | Features built on the base, one crate each. [plugins/example](plugins/example) is there to copy, [plugins/keyed-requests](plugins/keyed-requests) lets an agent use web services without getting their keys, and [plugins/phrase-check](plugins/phrase-check) holds back text such as "ignore previous instructions" until you agree. [plugins/traffic](plugins/traffic) [records web requests](#what-was-sent-to-the-web) |
 | [programs/assistant](programs/assistant) | Optional: a personal assistant in the terminal that [learns](#an-assistant-that-learns), put together from the plugins `growth`, `upkeep`, `outcomes` and `handover`. Its [host](programs/assistant/src/host) runs it for people who talk with it from elsewhere |
 | [programs/discord](programs/discord) | Optional: a [Discord bot](programs/discord/README.md) as a way to talk with the assistant. Anyone in a channel can, and it trusts its owner alone |
 | [spec](spec) | The [rules](spec/tool_rules.rs), [what they cover](spec/COVERAGE.md), and [what is to be built next](spec/NEXT_PHASE.md) |
@@ -96,6 +96,7 @@ A few things that a program can set in its `Config`:
 | `loops` | When to step in if the agent repeats itself |
 | `shapes_self` | Lets the agent change what it wrote about itself without asking, through a plugin such as `growth`. Off by default |
 | `utc_offset` | The user's time zone in minutes, so that "today" and "tomorrow" are right |
+| `wire` | Hears of each web request that the session makes itself, raw, with its keys. The plugin `traffic` uses it and takes those out |
 | `options.events` | Hears when a reply starts over, a conversation was summed up, or saving failed |
 
 For a service with an OpenAI-style API, say with `Http::window` how much the model can hold. llama.cpp says it itself: `Sizes`
@@ -166,6 +167,27 @@ as 0. The assistant always keeps a record, and `misan-assistant stats` shows its
 
 `--help` lists the options, such as the address of the service. Without a window nobody is
 asked, so calls that need a yes don't run unless `--allow` covers them. For Claude, build with `--features claude` and pass `--claude`.
+
+### What was sent to the web
+
+The plugin [traffic](plugins/traffic) records web requests, so that you can see later what was sent and what came back: those of the harness,
+and those of the agent's commands. It is off until you turn it on, for as many days as you want to keep them:
+
+```sh
+misan --model NAME --sessions DIR --traffic 7
+misan-assistant traffic on 7     # and later: misan-assistant traffic off
+```
+
+`/traffic` lists the newest, and `/traffic ID` shows one. The Discord bot shows them to its owner alone, in direct messages. After the set time
+all of it is deleted, except what a goal rests on. The agent can neither read what is recorded nor turn it on or off.
+
+- **It is no protection.** Commands get a proxy on this computer through their environment. A program that ignores that is not recorded, and
+  nothing says so. Nor is what runs in a terminal of the agent, in its browser, in containers, in MCP servers or in language servers.
+- **Keys, cookies and passwords** are taken out before anything is saved, but only where a name beside them says what they are. A secret
+  that stands alone in a text can be saved.
+- **Of requests to models,** only the address, the sizes and the times are kept.
+
+[What it can't do](docs/plugins.md#recorded-web-requests) says more.
 
 ### Make a local model faster
 
