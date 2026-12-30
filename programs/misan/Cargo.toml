@@ -15,6 +15,7 @@ futures = "0.3.34"
 misan-database = { path = "../../crates/database" }
 misan-harness = { path = "../../crates/harness" }
 misan-import = { path = "../../crates/import" }
+misan-plugin-budget = { path = "../../plugins/budget" }
 misan-plugin-goals = { path = "../../plugins/goals" }
 misan-plugin-keep = { path = "../../plugins/keep" }
 misan-plugin-scripts = { path = "../../plugins/scripts" }

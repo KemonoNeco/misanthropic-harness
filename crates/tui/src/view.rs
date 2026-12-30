@@ -248,10 +248,10 @@ fn choice(on: bool, text: &str, more: &str, wide: usize, width: usize) -> Line<'
     Line::from(vec![Span::styled(if on { "› " } else { "  " }, style), Span::styled(text, style), Span::raw(gap), Span::styled(more, dim())])
 }
 
-fn draw_hints(f: &mut Frame, area: Rect, hints: &[&Command], on: usize) {
+fn draw_hints(f: &mut Frame, area: Rect, hints: &[Command], on: usize) {
     let (room, width) = (area.height as usize, area.width as usize);
     let rows = hints.iter().enumerate().skip(part(on, room)).take(room);
-    let row = |(i, c): (usize, &&Command)| choice(i == on, format!("/{} {}", c.name, c.takes).trim_end(), c.about, 24, width);
+    let row = |(i, c): (usize, &Command)| choice(i == on, format!("/{} {}", c.name, c.takes).trim_end(), c.about, 24, width);
     f.render_widget(Paragraph::new(rows.map(row).collect::<Vec<_>>()), area);
 }
 

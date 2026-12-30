@@ -130,8 +130,8 @@ pub trait Program: Send + Sync {
     }
 
     /// Commands of its own, besides those of the window.
-    fn commands(&self) -> &'static [Command] {
-        &[]
+    fn commands(&self) -> Vec<Command> {
+        vec![]
     }
 
     /// Does one of them, with what the user typed after its name. The user gets to read the text, and the agent doesn't. Runs beside the

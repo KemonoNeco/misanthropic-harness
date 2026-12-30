@@ -56,7 +56,7 @@ const ALSO: &[(&str, &str)] = &[("new", "clear"), ("exit", "quit"), ("sessions",
 
 /// Something that begins like a command.
 pub enum Typed<'a> {
-    Known(&'static Command, &'a str),
+    Known(Command, &'a str),
     /// Nothing but one word after the `/`, and there is no such command.
     Unknown(&'a str),
     /// A message, such as one that begins with a path.
@@ -64,12 +64,12 @@ pub enum Typed<'a> {
 }
 
 /// `more` are those of the program.
-pub fn read<'a>(text: &'a str, more: &'static [Command]) -> Typed<'a> {
+pub fn read<'a>(text: &'a str, more: &[Command]) -> Typed<'a> {
     let Some(text) = text.trim().strip_prefix('/') else { return Typed::Message };
     let (word, rest) = text.split_once(char::is_whitespace).unwrap_or((text, ""));
     let name = ALSO.iter().find(|(also, _)| *also == word).map_or(word, |(_, name)| name);
     match ALL.iter().chain(more).find(|c| c.name == name) {
-        Some(c) => Typed::Known(c, rest.trim()),
+        Some(c) => Typed::Known(*c, rest.trim()),
         None if rest.is_empty() && !word.is_empty() && word.chars().all(|c| c.is_ascii_lowercase() || c == '-') => Typed::Unknown(word),
         None => Typed::Message,
     }

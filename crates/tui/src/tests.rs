@@ -624,8 +624,8 @@ impl Program for Maker {
     fn efforts(&self) -> &[&str] {
         &["low", "high"]
     }
-    fn commands(&self) -> &'static [Command] {
-        const { &[Command::new("feed-cat", "[what]", "give it something"), Command::new("clear", "", "not this one")] }
+    fn commands(&self) -> Vec<Command> {
+        vec![Command::new("feed-cat", "[what]", "give it something"), Command::new("clear", "", "not this one")]
     }
     fn command(&self, name: &str, rest: &str) -> BoxFuture<'_, Result<String, String>> {
         let said = if rest.is_empty() { Err("Feed it what?".to_string()) } else { Ok(format!("{name}: it ate {rest}")) };
@@ -1016,4 +1016,91 @@ async fn a_password_is_typed_unseen_and_only_once_the_question_was_read() {
     d.types("x");
     d.key(KeyCode::Esc, KeyModifiers::NONE);
     assert!(typed.try_recv().unwrap().is_none());
+}
+
+/// A program with work beside the session in the window.
+struct Works(Arc<Maker>, Arc<Apart>);
+
+impl Program for Works {
+    fn config(&self, resume: Option<&str>) -> Result<Config, String> {
+        self.0.config(resume)
+    }
+    fn model(&self, name: &str, effort: Option<&str>) -> Result<Arc<dyn Model>, String> {
+        self.0.model(name, effort)
+    }
+    fn models(&self) -> BoxFuture<'_, Result<Vec<String>, String>> {
+        self.0.models()
+    }
+    fn news(&self) -> BoxFuture<'_, String> {
+        Box::pin(self.1.next())
+    }
+    fn beside(&self) -> Arc<dyn Beside> {
+        struct Shows(Arc<Apart>);
+        impl Beside for Shows {
+            fn user(&self, user: Arc<dyn Approver>) -> Arc<dyn Approver> {
+                self.0.shows(user.clone());
+                user
+            }
+        }
+        Arc::new(Shows(self.1.clone()))
+    }
+}
+
+fn question(command: &str, by: &str) -> Question {
+    Question { by: Some(by.into()), ..Question::new("Bash", json!({"command": command}), misan_harness::guard::Why::NoReviewer) }
+}
+
+/// What a goal says and asks reaches the user in the window, whatever session that shows.
+#[tokio::test(flavor = "multi_thread")]
+async fn work_beside_the_session_speaks_and_asks_in_the_window() {
+    let (_dir, maker) = maker(vec![]);
+    let apart = Arc::<Apart>::default();
+    let program: Arc<dyn Program> = Arc::new(Works(maker.clone(), apart.clone()));
+    let ready = begin(maker.config(None).unwrap(), Some(program)).await.unwrap();
+    let (press, keys) = unbounded_channel();
+    let mut screen = Terminal::new(TestBackend::new(100, 40)).unwrap();
+    let work = async {
+        apart.say("Goal 1 is half done.");
+        apart.say("Goal 1 is done.");
+        let q = question("touch it", "The worker (item 2)");
+        let asked = apart.ask(&q);
+        let answers = async {
+            tokio::time::sleep(Duration::from_millis(1_200)).await;
+            press.send(key(KeyCode::Char('y'), KeyModifiers::NONE)).unwrap();
+        };
+        let (answer, ()) = futures::join!(asked, answers);
+        // The question takes the keys until the next picture.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        press.send(key(KeyCode::Char('d'), KeyModifiers::CONTROL)).unwrap();
+        answer
+    };
+    let both = async { futures::join!(drive(&mut screen, keys, ready), work) };
+    let ended = tokio::time::timeout(Duration::from_secs(20), both).await;
+    let Ok((closed, answer)) = ended else { panic!("the window stays: {:?}", screen.backend().buffer()) };
+    closed.unwrap();
+    let seen = format!("{:?}", screen.backend().buffer());
+    assert!(answer == Answer::Yes && seen.contains("Goal 1 is half done.") && seen.contains("Goal 1 is done."), "{answer:?} {seen}");
+}
+
+/// Two sessions can ask at the same time. The second question waits until the first is answered, and takes nothing from it.
+#[tokio::test(flavor = "multi_thread")]
+async fn two_questions_at_once_are_shown_one_after_the_other() {
+    let (_dir, _, mut c) = config(vec![]);
+    let (_side, mut news) = link::connect(&mut c, None);
+    let user = c.approver.clone();
+    let (first, second) = (question("one", "a"), question("two", "b"));
+    let mut answers = vec![];
+    let both = async { futures::join!(user.ask(&first), user.ask(&second)) };
+    let shown = async {
+        for answer in [Answer::Yes, Answer::No] {
+            let Some(News::Ask(q, to)) = news.recv().await else { panic!("no question") };
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert!(news.try_recv().is_err(), "the next one took its place");
+            answers.push(q.to_string());
+            let _ = to.send(link::Answered { answer, stops: None });
+        }
+    };
+    let (got, ()) = futures::join!(both, shown);
+    assert_eq!(got, (Answer::Yes, Answer::No));
+    assert!(answers[0].starts_with("a asks: Bash: one") && answers[1].starts_with("b asks: Bash: two"), "{answers:?}");
 }
