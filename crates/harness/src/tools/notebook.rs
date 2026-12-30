@@ -32,11 +32,14 @@ impl<'de: 'a, 'a> Deserialize<'de> for Fields<'a> {
             }
             fn visit_map<A: MapAccess<'de>>(self, mut m: A) -> Result<Fields<'de>, A::Error> {
                 let mut all: Vec<(String, &RawValue)> = vec![];
-                while let Some((k, v)) = m.next_entry()? {
-                    // Of two with the same name the last one counts, as everywhere.
-                    all.retain(|(old, _)| *old != k);
-                    all.push((k, v));
+                while let Some(one) = m.next_entry()? {
+                    all.push(one);
                 }
+                // Of two with the same name the last one counts, as everywhere.
+                let mut seen = std::collections::HashSet::new();
+                let last: Vec<bool> = all.iter().rev().map(|(k, _)| seen.insert(k.as_str())).collect();
+                let mut last = last.into_iter().rev();
+                all.retain(|_| last.next().unwrap_or(true));
                 Ok(Fields(all))
             }
         }

@@ -375,6 +375,12 @@ impl Tool for Write {
             if let Some(no) = changed(&job, path) {
                 return no;
             }
+            // Models write plain line ends. A file whose own are all others keeps them, as with Edit.
+            let is_other = |old: &str| old.contains('\n') && old.matches('\n').count() == old.matches("\r\n").count();
+            if a.content.contains('\n') && !a.content.contains("\r\n") && path.is_file() && load(path).is_ok_and(|old| is_other(&old)) {
+                let said = format!("Wrote {}. Its lines still end in CRLF, as before.", display(path));
+                return saved(path, &a.content.replace('\n', "\r\n"), said);
+            }
             saved(path, &a.content, format!("Wrote {}.", display(path)))
         })
     }

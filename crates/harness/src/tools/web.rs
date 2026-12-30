@@ -75,6 +75,11 @@ fn check(mut url: Url) -> Result<Url, String> {
     if let Some(query) = url.query().filter(|q| q.contains('`')).map(|q| q.replace('`', "%60")) {
         url.set_query(Some(&query));
     }
+    // So would an apostrophe in a path. In a query it is written like this already.
+    if url.path().contains('\'') {
+        let path = url.path().replace('\'', "%27");
+        url.set_path(&path);
+    }
     Ok(url)
 }
 

@@ -703,6 +703,36 @@ async fn null_stands_for_an_argument_that_is_not_given() {
 }
 
 #[tokio::test]
+async fn write_keeps_the_line_ends_of_a_file() {
+    let mut r = Rig::new();
+    for (old, new, then, says) in [
+        ("a\r\nb\r\n", "c\nd\n", "c\r\nd\r\n", true),
+        ("a\nb\n", "c\nd\n", "c\nd\n", false),
+        // Which one a mixed file wants is not known, and one that says it itself is right.
+        ("a\r\nb\n", "c\nd\n", "c\nd\n", false),
+        ("a\r\nb\r\n", "c\r\nd\n", "c\r\nd\n", false),
+        ("a", "c\nd\n", "c\nd\n", false),
+    ] {
+        let p = r.put("a.txt", old);
+        r.call("Read", json!({"file_path": p})).await.unwrap();
+        let out = r.call("Write", json!({"file_path": p, "content": new})).await.unwrap();
+        assert_eq!((r.text("a.txt").as_str(), out.text.contains("CRLF")), (then, says), "{old:?} {new:?}: {}", out.text);
+    }
+}
+
+#[tokio::test]
+async fn a_notebook_with_many_keys_is_read_soon() {
+    let mut r = Rig::new();
+    let keys: String = (0..200_000).map(|i| format!("\"k{i}\": 1, ")).collect();
+    let cell = r##"{"cell_type": "markdown", "metadata": {}, "source": ["old"], "id": "a", "source": ["# New"]}"##;
+    r.put("a.ipynb", &format!("{{{keys}\"cells\": [{cell}], \"metadata\": {{}}, \"nbformat\": 4, \"nbformat_minor\": 5}}"));
+    let since = std::time::Instant::now();
+    let out = r.call("Read", json!({"file_path": "a.ipynb"})).await.unwrap().text;
+    assert!(out.contains("# New") && !out.contains("old"), "{out}");
+    assert!(since.elapsed().as_secs() < 20, "{:?}", since.elapsed());
+}
+
+#[tokio::test]
 async fn grep_can_show_only_the_matches() {
     let mut r = Rig::new();
     r.put("a.rs", "x id=1 id=22\nnone\nid=3\n");
