@@ -2,9 +2,10 @@
 
 use crate::clean::{Body, Side};
 use crate::proxy::Outcome;
+use crate::store::sum;
 use crate::{Kept, Limits, Store, Traffic};
 use misan_database::Database;
-use misan_harness::evidence::{Evidence, Piece};
+use misan_harness::evidence::{Evidence, Shown};
 use misan_harness::layers::clock;
 use misan_harness::session::Config;
 use misan_harness::settings::display;
@@ -171,28 +172,26 @@ impl Evidence for Store {
         "request"
     }
 
-    fn newest(&self, session: &str, most: usize) -> Result<Vec<Piece>, String> {
+    fn newest(&self, session: &str, most: usize) -> Result<Vec<(String, String)>, String> {
         let all = Store::newest(self, Some(session), u32::try_from(most).unwrap_or(u32::MAX));
-        Ok(all.map_err(|e| e.to_string())?.iter().map(piece).collect())
+        Ok(all.map_err(|e| e.to_string())?.iter().map(|k| (k.id.clone(), line(k, 0))).collect())
     }
 
-    fn keep(&self, id: &str, goal: &str) -> Result<(Piece, String), String> {
-        let found = self.find(id).map_err(|e| e.to_string())?;
-        let sum = Store::keep(self, &found.id, goal).map_err(|e| e.to_string())?;
-        Ok((piece(&found), sum))
+    fn keep(&self, id: &str, goal: &str) -> Result<String, String> {
+        let whole = self.find(id).map_err(|e| e.to_string())?.id;
+        Store::keep(self, &whole, goal).map_err(|e| e.to_string())
     }
 
-    fn check(&self, id: &str, goal: &str) -> Result<Piece, String> {
-        self.evidence(id, goal).map(|k| piece(&k)).map_err(|e| e.to_string())
+    fn check(&self, id: &str, goal: &str) -> Result<Shown, String> {
+        let whole = self.find(id).map_err(|e| e.to_string())?.id;
+        let k = self.evidence(&whole, goal).map_err(|e| e.to_string())?;
+        // Which folders its session had read before is not known here.
+        Ok(Shown { line: line(&k, 0), sha256: sum(&k), from_others: true, folders: vec![], id: k.id })
     }
 
     fn release(&self, goal: &str) -> Result<(), String> {
         Store::release(self, goal).map(drop).map_err(|e| e.to_string())
     }
-}
-
-fn piece(k: &Kept) -> Piece {
-    Piece { id: k.id.clone(), line: line(k, 0) }
 }
 
 fn whole(k: &Kept, utc_offset: i32) -> String {

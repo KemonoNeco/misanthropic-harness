@@ -332,7 +332,7 @@ fn changed(id: &str) -> Error {
 }
 
 /// The hash of all that is known of a request. How it is put together never changes, or older evidence would count as changed.
-fn sum(k: &Kept) -> String {
+pub(crate) fn sum(k: &Kept) -> String {
     let (outcome, why) = outcome(&k.what.outcome);
     let side = |s: &Side| match &s.body {
         Body::Text(t) => json!([s.headers, s.size, t, null]),

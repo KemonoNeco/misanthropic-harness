@@ -284,17 +284,21 @@ fn a_request_is_evidence_by_the_trait_of_the_base() {
     let (id, _) = (page(&store, &h.clock, "one", "short"), page(&store, &h.clock, "two", "short"));
     let e: Arc<dyn misan_harness::evidence::Evidence> = Arc::new(store.clone());
     let newest = e.newest("s", 9).unwrap();
-    assert!(newest.len() == 2 && newest.iter().any(|p| p.id == id && p.line.contains("https://a.example/one -> 200")) && e.newest("other", 9).unwrap().is_empty());
-    let (kept, sum) = e.keep(&id[..12], "task 1").unwrap();
-    assert_eq!((kept.id.as_str(), sum.as_str()), (id.as_str(), store.of_goal("task 1").unwrap()[0].1.as_str()));
-    assert_eq!(e.check(&id, "task 1").unwrap(), kept);
+    assert!(newest.len() == 2 && newest.iter().any(|(i, line)| *i == id && line.contains("https://a.example/one -> 200")), "{newest:?}");
+    assert!(e.newest("other", 9).unwrap().is_empty());
+    // The start of an id is enough.
+    let sum = e.keep(&id[..12], "task 1").unwrap();
+    assert_eq!(store.of_goal("task 1").unwrap(), [(id.clone(), sum.clone())]);
+    let shown = e.check(&id[..12], "task 1").unwrap();
+    // A page is what others wrote, and nobody knows what its session had read when it asked for it.
+    assert!(shown.id == id && shown.sha256 == sum && shown.from_others && shown.folders.is_empty() && shown.line.contains("a.example/one"), "{shown:?}");
     assert!(e.check(&id, "task 2").is_err() && e.keep("zz", "task 1").is_err() && e.keep("", "task 1").is_err());
     h.clock.goes_on(KEEP + HOUR);
     store.tidy().unwrap();
-    assert_eq!(e.newest("s", 9).unwrap(), [kept]);
+    assert_eq!(e.newest("s", 9).unwrap().iter().map(|(i, _)| i).collect::<Vec<_>>(), [&id]);
     e.release("task 1").unwrap();
     store.tidy().unwrap();
-    assert!(e.newest("s", 9).unwrap().is_empty());
+    assert!(e.newest("s", 9).unwrap().is_empty() && e.check(&id, "task 1").is_err());
 }
 
 /// Another program with a shorter time, or another database for the same folder, takes nothing away.
