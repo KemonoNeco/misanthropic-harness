@@ -224,6 +224,11 @@ pub(crate) fn halves(text: String, half: &dyn Fn(&str, &str, Side) -> usize) -> 
 
 /// The same for each text and number of a JSON value and each name of a field, so that it stays valid JSON.
 pub(crate) fn hide_in(v: &mut Value, hide: &dyn Fn(String) -> String) {
+    hide_each(v, hide, true);
+}
+
+/// The same. Without `pictures`, a text counts as any other, though it seems to be a picture: what a model sends can only look so.
+pub(crate) fn hide_each(v: &mut Value, hide: &dyn Fn(String) -> String, pictures: bool) {
     match v {
         Value::String(s) => *s = hide(std::mem::take(s)),
         Value::Number(n) => {
@@ -233,16 +238,17 @@ pub(crate) fn hide_in(v: &mut Value, hide: &dyn Fn(String) -> String) {
                 *v = clean.into();
             }
         }
-        Value::Array(all) => all.iter_mut().for_each(|v| hide_in(v, hide)),
+        Value::Array(all) => all.iter_mut().for_each(|v| hide_each(v, hide, pictures)),
         Value::Object(all) => {
             // A picture can hold the letters of a key by chance, and one that was changed is refused by every service.
             let in_base64 = |d: &str| d.bytes().all(|b| b.is_ascii_alphanumeric() || b"+/=".contains(&b)) && !is_key(d);
-            let picture = all.len() == 2
+            let picture = pictures
+                && all.len() == 2
                 && all.get("media").and_then(Value::as_str).is_some_and(|m| m.starts_with("image/"))
                 && all.get("data").and_then(Value::as_str).is_some_and(in_base64);
             let one = |(name, mut v): (String, Value)| {
                 if !(picture && name == "data") {
-                    hide_in(&mut v, hide);
+                    hide_each(&mut v, hide, pictures);
                 }
                 (hide(name), v)
             };

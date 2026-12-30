@@ -151,7 +151,8 @@ pub struct Wanted {
 pub enum Format {
     /// One JSON object in each line.
     JsonLines,
-    /// With the names of the columns first. A cell that a program for tables would take for a formula gets a `'` in front.
+    /// With the names of the columns first. What a program for tables would take for a formula gets a `'` in front, and what is too long for a
+    /// cell of one is cut, which is said there. [`Format::JsonLines`] has all as it is.
     Csv,
 }
 
@@ -197,16 +198,55 @@ fn holds(d: &Decision, wanted: &[String]) -> bool {
     }
     let mut all = [&*d.tool, &d.agent, &d.call, &d.who, d.why.as_deref().unwrap_or(""), ""].join("\n");
     words(&d.input, &mut all);
-    // For numbers.
-    all += &d.input.to_string();
-    let all = all.to_lowercase();
+    numbers(&d.input, &mut all);
+    let all = small(&all);
     wanted.iter().all(|w| all.contains(w))
 }
 
-/// Text that a program for tables runs as a formula would act for whoever wrote the call. So it is marked as text.
+fn numbers(v: &Value, to: &mut String) {
+    match v {
+        Value::Array(a) => a.iter().for_each(|v| numbers(v, to)),
+        Value::Object(o) => o.values().for_each(|v| numbers(v, to)),
+        Value::String(_) => {}
+        v => *to += &format!("\n{v}"),
+    }
+}
+
+/// In small letters. The sigma of Greek has another form at the end of a word, but a search can stop in the middle of one.
+fn small(text: &str) -> String {
+    text.to_lowercase().replace('\u{3c2}', "\u{3c3}")
+}
+
+/// What a program for tables takes in one cell, in UTF-16. The rest would go into the next row.
+const CELL: usize = 32_767;
+const MORE: &str = " [The rest is left out here. The export as JSON lines has it.]";
+
+/// Text that a program for tables runs as a formula would act for whoever wrote the call. So it is marked as text. Some of them split at
+/// other signs than the comma, so that also goes for what comes after such a sign inside the text.
 fn cell(text: &str) -> String {
-    let mark = if text.starts_with(['=', '+', '-', '@', '\t', '\r']) { "'" } else { "" };
-    format!("\"{mark}{}\"", text.replace('"', "\"\""))
+    let mut marked = String::new();
+    let mut begins = true;
+    if text.starts_with(['\t', '\r']) {
+        marked.push('\'');
+    }
+    for c in text.chars() {
+        if begins && "=+-@\u{ff1d}\u{ff0b}\u{ff0d}\u{ff20}".contains(c) {
+            marked.push('\'');
+        }
+        let is_blank = c.is_whitespace() || c.is_control() || "\"\u{feff}\u{200b}\u{2060}".contains(c);
+        begins = "\n\r\t;".contains(c) || begins && is_blank;
+        marked.push(c);
+    }
+    if marked.encode_utf16().count() > CELL {
+        let (most, mut n) = (CELL - MORE.len(), 0);
+        let end = marked.char_indices().find(|(_, c)| {
+            n += c.len_utf16();
+            n > most
+        });
+        marked.truncate(end.map_or(marked.len(), |(i, _)| i));
+        marked += MORE;
+    }
+    format!("\"{}\"", marked.replace('"', "\"\""))
 }
 
 fn csv(cells: &[&str]) -> String {
@@ -252,7 +292,7 @@ impl Store {
     fn each_decision(
         &self, wanted: &Wanted, mut from: i64, up: bool, each: &mut dyn FnMut(Decision) -> io::Result<bool>,
     ) -> io::Result<()> {
-        let words: Vec<_> = wanted.words.split_whitespace().map(str::to_lowercase).collect();
+        let words: Vec<_> = wanted.words.split_whitespace().map(small).collect();
         let (way, order) = if up { (">", "ASC") } else { ("<", "DESC") };
         let mut sql = format!("SELECT {COLUMNS} FROM decisions WHERE id {way} $1");
         // Only what is asked for, so that the database finds the right index.

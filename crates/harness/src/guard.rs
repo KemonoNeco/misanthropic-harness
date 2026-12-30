@@ -17,8 +17,8 @@ use crate::secrets::{has_secret, unescaped, without_keys, LEFT_OUT};
 use crate::model::{Asker, Message, ToolCall};
 use crate::origin::{self, Foreign};
 use crate::plugin::{hooks, Caller, Incoming, Look as Seen, Say, Who};
-use crate::record::{hide_in, ms, By, Counts, Decided, Entry, Recorder};
-use crate::requests::Requests;
+use crate::record::{hide_each, ms, By, Counts, Decided, Entry, Recorder};
+use crate::requests::{clean, Requests};
 use crate::settings::{display, fold, more_in, Decision, Paths, Settings, Subject, Taken};
 use crate::tools::output::{is_of_connector, is_outside, names_connector, names_outside, Folder, Keeper};
 use crate::steer::Sender;
@@ -547,6 +547,8 @@ struct How {
     saw: String,
     /// Who decided in the place of the one who was asked.
     by: Option<(Decider, String)>,
+    /// A model that took too long. That only counts if nobody else answered after it.
+    late: Option<String>,
 }
 
 tokio::task_local! {
@@ -558,6 +560,11 @@ tokio::task_local! {
 /// the place of the user has to, or it counts as the word of a person.
 pub fn decided_by(decider: Decider, who: &str) {
     let _ = HOW.try_with(|how| how.lock().unwrap_or_else(PoisonError::into_inner).by = Some((decider, who.into())));
+}
+
+/// Says that this model took too long to judge.
+pub(crate) fn model_was_late(model: &str) {
+    let _ = HOW.try_with(|how| how.lock().unwrap_or_else(PoisonError::into_inner).late = Some(model.into()));
 }
 
 /// A model is about to be asked about a call, and sees this. It goes into the record with the decision, without keys. Call this in the
@@ -572,19 +579,17 @@ pub fn judge_saw(text: &str) {
     });
 }
 
-/// Does this, and also gives what models saw meanwhile, and who decided if they said so.
-async fn with_how<T>(decides: impl Future<Output = T>) -> (T, Option<String>, Option<(Decider, String)>) {
+/// Does this, and also gives what models saw meanwhile, who decided if they said so, and which model was too late.
+async fn with_how<T>(decides: impl Future<Output = T>) -> (T, Option<String>, Option<(Decider, String)>, Option<String>) {
     let how = Arc::new(Mutex::new(How::default()));
     let done = HOW.scope(how.clone(), decides).await;
-    let How { saw, by } = std::mem::take(&mut *how.lock().unwrap_or_else(PoisonError::into_inner));
-    (done, Some(saw).filter(|s| !s.is_empty()), by)
+    let How { saw, by, late } = std::mem::take(&mut *how.lock().unwrap_or_else(PoisonError::into_inner));
+    (done, Some(saw).filter(|s| !s.is_empty()), by, late)
 }
 
 /// Who decided with this answer, and how, for the history.
 fn answered(answer: &Answer, by: Option<(Decider, String)>) -> (Outcome, (Decider, String), Option<String>) {
     let user = |decider| (decider, "user".to_string());
-    // A model that was asked first can have been too late, and then somebody else answered.
-    let by = by.filter(|(decider, _)| *decider != Decider::TimeLimit);
     match answer {
         Answer::Yes => (Outcome::Allowed, by.unwrap_or_else(|| user(Decider::Person)), None),
         Answer::No => (Outcome::Refused, by.unwrap_or_else(|| user(Decider::Person)), None),
@@ -745,7 +750,7 @@ pub(crate) async fn hold_back(
     let input = text.input.cloned().unwrap_or_else(|| serde_json::json!({}));
     let q = Question { tool: text.tool.into(), input, effects: vec![], why: Why::TextByOthers, paths, says: Some(says), heard_others: true };
     let since = Instant::now();
-    let (answer, _, by) = with_how(user.ask(&q)).await;
+    let (answer, _, by, _) = with_how(user.ask(&q)).await;
     decided(answered(&answer, by), since.elapsed());
     let no = match answer {
         Answer::Yes => return None,
@@ -825,7 +830,7 @@ impl Cleared {
             let text = Incoming { tool: name, input: Some(&input), text: &output.text };
             let note = |(outcome, by, why), took| {
                 let asked = Some(format!("{:?}", Why::TextByOthers));
-                decided = Some(made(&|t| without_keys(hidden.hide(t)), (name, &input, self.call), outcome, by, (why, asked), took));
+                decided = Some(made(&|t| clean(t, std::slice::from_ref(&hidden)), (name, &input, self.call), outcome, by, (why, asked), took));
             };
             if let Some(no) = hold_back(&plugins, user.as_ref(), text, paths, &hidden, note).await {
                 output.text = format!(
@@ -944,7 +949,8 @@ fn hex(number: u64) -> String {
 /// Bytes that the history keeps of a call's arguments at most, of a reason, and of a tool's name, which a model can make up.
 const NOTED_BYTES: (usize, usize, usize) = (100_000, 10_000, 200);
 
-/// A line for the history, without keys. They go first, since a cut could leave a half of one.
+/// A line for the history, without keys. They go first, since a cut could leave a half of one. `hide` also takes the halves that an earlier
+/// cut left, such as that in the reason of a model.
 fn made(
     hide: &dyn Fn(String) -> String,
     (tool, input, call): (&str, &Value, String),
@@ -961,7 +967,7 @@ fn made(
         }
     }
     let mut input = input.clone();
-    hide_in(&mut input, hide);
+    hide_each(&mut input, hide, false);
     let mut input = shortened(&input);
     let text = input.to_string();
     // Few of many short texts are kept too, and what is too deep for JSON to be read again is a text.
@@ -1339,7 +1345,7 @@ impl Guard {
         &mut self, call: &ToolCall, number: String, outcome: Outcome, by: (Decider, String), why: (Option<String>, Option<String>), took: Duration,
     ) {
         if self.decided.is_some() {
-            let made = made(&|t| self.hide_all(t), (&call.name, &call.input, number), outcome, by, why, took);
+            let made = made(&|t| clean(t, std::slice::from_ref(&self.settings.env.hidden)), (&call.name, &call.input, number), outcome, by, why, took);
             self.decided.iter_mut().for_each(|d| d.push(made.clone()));
         }
     }
@@ -1559,6 +1565,7 @@ impl Guard {
             // The answer was about the files as they were. They may have changed while it was awaited.
             if !p.still_lead_there() {
                 self.spend(number, &effects);
+                self.rule = None;
                 return refused("moved", "The path came to lead somewhere else before this was allowed, so it did not run. Look where it leads now.");
             }
             self.notice_changes(p.real());
@@ -1567,6 +1574,9 @@ impl Guard {
             }
         }
         let permit = self.monitor.admit(x, class).map_err(|r| explain(name, r.rule, &r.call));
+        if permit.is_err() {
+            self.rule = None;
+        }
         // A yes covers one try, also if this one failed.
         self.spend(number, &effects);
         let seen = plan.access.paths().first().and_then(|p| self.files.get(p)?.1);
@@ -1734,7 +1744,7 @@ impl Guard {
             says: plan.says.clone(),
         };
         let since = Instant::now();
-        let (verdict, saw, by) = with_how(reviewer.review(&case)).await;
+        let (verdict, saw, by, late) = with_how(reviewer.review(&case)).await;
         let decision = match &verdict {
             Some(Verdict::Allow) => (Decided::Allowed, None),
             Some(Verdict::Block(why)) => (Decided::Blocked, Some(why.clone())),
@@ -1748,7 +1758,8 @@ impl Guard {
             Decided::Asked => Outcome::PassedOn,
             _ => Outcome::NoVerdict,
         };
-        let by = by.filter(|(decider, _)| *decider != Decider::TimeLimit || outcome == Outcome::NoVerdict);
+        let late = late.filter(|_| outcome == Outcome::NoVerdict).map(|model| (Decider::TimeLimit, model));
+        let by = late.or(by);
         let by = by.unwrap_or_else(|| (Decider::Model, Some(reviewer.model()).filter(|m| !m.is_empty()).unwrap_or_else(|| "reviewer".into())));
         self.note(call, hex(number), outcome, by, (decision.1.clone(), None), since.elapsed());
         self.log(Judge::Reviewer(reviewer.model()), (decision.0, decision.1, saw), call, number, since);
@@ -1861,7 +1872,8 @@ impl Guard {
         }
         let since = Instant::now();
         let approver = self.approver.clone();
-        let (answer, saw, by) = with_how(approver.ask(&q)).await;
+        // A model that stands before the user can have been too late, and then somebody else answered.
+        let (answer, saw, by, _) = with_how(approver.ask(&q)).await;
         let (outcome, by, said) = answered(&answer, by);
         self.note(call, hex(number), outcome, by, (said, Some(format!("{why:?}"))), since.elapsed());
         let decision = match &answer {

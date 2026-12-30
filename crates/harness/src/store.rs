@@ -163,7 +163,7 @@ pub(crate) fn failed(e: impl Into<Wrong>) -> io::Error {
 }
 
 pub(crate) fn millis(t: SystemTime) -> i64 {
-    t.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64)
+    t.duration_since(UNIX_EPOCH).map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
 }
 
 pub(crate) fn time(ms: i64) -> SystemTime {
@@ -606,6 +606,10 @@ impl Line {
         Line { kind: DECIDED, data: json(made), words: None, by_user: false }
     }
 
+    pub fn is_decision(&self) -> bool {
+        self.kind == DECIDED
+    }
+
     /// These messages take the place of all before.
     pub fn fresh(all: &[Message]) -> Line {
         Line { kind: "fresh", data: json(&all), words: None, by_user: false }
@@ -972,7 +976,12 @@ impl Saver {
 
     /// The same for a sub-agent. Its conversation is kept, but no one goes on with it.
     pub fn sub_agent(&self, name: &str) -> Saver {
-        Saver { agent: agent_name(name), _held: None, tried: Arc::default(), aside: Arc::default(), ..self.clone() }
+        let mut clean = hide(name.into(), &self.hidden);
+        if clean != name {
+            // Two names must not become one, and a sum of the name would tell something about the key in it.
+            clean = format!("{clean} {}", new_id());
+        }
+        Saver { agent: agent_name(&clean), _held: None, tried: Arc::default(), aside: Arc::default(), ..self.clone() }
     }
 
     pub fn is_main(&self) -> bool {
@@ -1911,9 +1920,14 @@ mod tests {
         let store = Store::in_database(&dir.path().join("store"), own.place()).unwrap();
         let saver = store.begin(dir.path(), None, Hidden::default()).unwrap();
         let step = |i: usize| {
-            // An answer with a call, its result, and what the agent keeps beside the conversation.
+            // An answer with a call, who decided about it, its result, and what the agent keeps beside the conversation.
             let words = |n: usize| (0..n).map(|w| format!("word{} ", (w * 31 + i) % 5_000)).collect::<String>();
-            let lines = [line(&words(60)), line(&words(400))];
+            let decided = Line::decided(&Made {
+                at: i as i64, call: format!("{i:016x}"), tool: "Bash".into(), input: serde_json::json!({"command": words(400)}),
+                decided: decisions::Outcome::Allowed, decider: decisions::Decider::Person, who: "user".into(), why: Some(words(20)),
+                asked: Some("NoReviewer".into()), took_ms: 1,
+            });
+            let lines = [line(&words(60)), decided, line(&words(400))];
             let state = |k: &str, n| (k.to_string(), json(&format!("{i} {}", words(n))));
             let states = vec![state("agent", 20), state("words", 100), state("facts", 200)];
             // As an agent does it, which waits for a moment.

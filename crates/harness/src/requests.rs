@@ -322,7 +322,7 @@ fn end(file: &Path, mut line: Value, keys: &[Hidden]) -> io::Result<()> {
 
 /// A text without keys, nor halves of them where an earlier cut went through one. The harness makes such cuts itself, and what
 /// stands beside one is what the model got, so it only goes if it can be a part of a key.
-fn clean(text: String, keys: &[Hidden]) -> String {
+pub(crate) fn clean(text: String, keys: &[Hidden]) -> String {
     // Fewer letters of a key tell nothing about it.
     const TELLS: usize = 4;
     let half = |text: &str, word: &str, side: Side| {

@@ -3,8 +3,7 @@
 
 use crate::agent::shorten;
 use crate::compact::in_short;
-use crate::decisions::Decider;
-use crate::guard::{decided_by, judge_saw, Case, Reviewer, Verdict};
+use crate::guard::{judge_saw, model_was_late, Case, Reviewer, Verdict};
 use crate::local;
 use crate::model::{end_mark, Message, Model, Request, Stop};
 use crate::record::Counts;
@@ -213,7 +212,7 @@ impl Reviewer for ModelReviewer {
                 Ok(Ok(r)) => r,
                 Ok(Err(e)) => return Some(Verdict::Failed(e.to_string())),
                 Err(_) => {
-                    decided_by(Decider::TimeLimit, &self.model());
+                    model_was_late(&self.model());
                     return Some(Verdict::Failed(format!("it took longer than {} seconds", limit.as_secs_f32())));
                 }
             };
