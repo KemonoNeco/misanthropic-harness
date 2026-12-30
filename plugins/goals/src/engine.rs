@@ -222,8 +222,7 @@ impl Approver for Named {
     fn ask<'a>(&'a self, q: &'a Question) -> BoxFuture<'a, Answer> {
         Box::pin(async move {
             let _turn = self.turn.lock().await;
-            let says = format!("{} asks.{}", self.who, q.says.as_ref().map(|s| format!("\n{s}")).unwrap_or_default());
-            self.user.ask(&Question { says: Some(says), ..q.clone() }).await
+            self.user.ask(&Question { by: Some(self.who.clone()), ..q.clone() }).await
         })
     }
 
@@ -360,13 +359,7 @@ pub struct Engine(Arc<Hall>);
 impl Goals {
     /// Lets this crew work on a task that this program runs. `tells` is the way to the user for what no session says.
     pub fn engine(&self, run: Running, crew: Crew, tells: Tells) -> Result<Engine, Error> {
-        if crew.workers.is_empty() || crew.at_once == 0 || crew.local_at_once == 0 {
-            return crate::wrong("A task needs at least one worker, and room for it.");
-        }
-        let paid = [&crew.planner].into_iter().chain(&crew.workers).chain(&crew.judge).find(|h| h.paid);
-        if let (Some(h), None) = (paid, &crew.money) {
-            return crate::wrong(format!("{} costs money, and this goal has no limit for that. Set one, or use other models.", h.name));
-        }
+        crew.is_allowed()?;
         let (project, run) = (PathBuf::from(run.task().view().info()?.project), Arc::new(run));
         let project = project.canonicalize().unwrap_or(project);
         let has = run.clone();

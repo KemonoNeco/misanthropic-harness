@@ -341,6 +341,18 @@ impl Crew {
         let waits = [60, 300, 900].map(Duration::from_secs).into();
         Crew { make, planner, workers, judge: None, at_once: 1, local_at_once: 1, quiet: Duration::from_secs(600), waits, money: None }
     }
+
+    /// Whether it can work at all. Without a limit in money, none that costs any may.
+    pub(crate) fn is_allowed(&self) -> Result<(), crate::Error> {
+        if self.workers.is_empty() || self.at_once == 0 || self.local_at_once == 0 {
+            return crate::wrong("A task needs at least one worker, and room for it.");
+        }
+        let paid = [&self.planner].into_iter().chain(&self.workers).chain(&self.judge).find(|h| h.paid);
+        if let (Some(h), None) = (paid, &self.money) {
+            return crate::wrong(format!("{} costs money, and this goal has no limit for that. Set one, or use other models.", h.name));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Debug)]

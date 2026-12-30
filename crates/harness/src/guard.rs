@@ -51,6 +51,8 @@ pub struct Question {
     /// The session had text from the web, a connector or another place outside before, also only what the tools of a connector say
     /// about themselves. The call can be what that wanted.
     pub heard_others: bool,
+    /// Who asks, if more than one session can ask this user, such as a worker on their goal.
+    pub by: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -707,7 +709,7 @@ pub(crate) async fn hold_back(
 ) -> Option<String> {
     let says = hidden.hide(plugins.against(&text)?);
     let input = text.input.cloned().unwrap_or_else(|| serde_json::json!({}));
-    let q = Question { tool: text.tool.into(), input, effects: vec![], why: Why::TextByOthers, paths, says: Some(says), heard_others: true };
+    let q = Question { tool: text.tool.into(), input, effects: vec![], why: Why::TextByOthers, paths, says: Some(says), heard_others: true, by: None };
     let no = match user.ask(&q).await {
         Answer::Yes => return None,
         Answer::No => "The user said no to showing it.".into(),
@@ -1704,6 +1706,7 @@ impl Guard {
             paths: plan.access.paths().to_vec(),
             says,
             heard_others: { let b = self.shared.book(); b.heard_others || b.has_connectors },
+            by: None,
         };
         // The question shows the exact call and its effects before the user answers.
         for e in effects {
@@ -2066,6 +2069,9 @@ impl std::fmt::Display for Question {
                 format!(": {paths}{}", self.input)
             }
         };
+        if let Some(by) = &self.by {
+            write!(f, "{by} asks: ")?;
+        }
         write!(f, "{}", self.tool)?;
         if !self.effects.is_empty() {
             write!(f, " {:?}", self.effects)?;
