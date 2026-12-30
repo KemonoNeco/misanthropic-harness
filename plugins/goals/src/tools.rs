@@ -292,8 +292,8 @@ pub(crate) fn named(command: &str, project: &Path) -> Vec<PathBuf> {
     let mut found = vec![];
     for word in command.split(|c: char| c.is_whitespace() || "\"'`;|&<>(){},=@".contains(c)).filter(|w| !w.is_empty()) {
         let word = word.replace('\\', "/");
-        // An option can have a path right behind it, and an address of a file one after its name.
-        let starts = [Some(0), word.find('/'), word.find('~'), word.find(".."), word.find(':').map(|i| i + 1)];
+        // An option can have a path right behind it, and an address of a file one after its name. The slash in `src/bin` begins none.
+        let starts = [Some(0), word.find('/').filter(|_| word.starts_with('-')), word.find('~'), word.find(".."), word.find(':').map(|i| i + 1)];
         for part in starts.into_iter().flatten().map(|i| &word[i..]) {
             let is_drive = part.as_bytes().first().is_some_and(u8::is_ascii_alphabetic) && part.get(1..3) == Some(":/");
             let path = if let Some(rest) = part.strip_prefix('~') {
@@ -301,7 +301,7 @@ pub(crate) fn named(command: &str, project: &Path) -> Vec<PathBuf> {
             } else if part.contains('/') && part.starts_with(['$', '%']) {
                 // Most variables with paths lead there.
                 home.clone()
-            } else if part.starts_with('/') || part.contains("..") || is_drive {
+            } else if part.starts_with('/') || part.contains('/') && part.split('/').any(|p| p == "..") || is_drive {
                 project.join(part)
             } else {
                 // A link in the project can lead out of it.
