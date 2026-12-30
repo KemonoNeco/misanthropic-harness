@@ -205,7 +205,7 @@ impl Plugin for Test {
         }
         self.gate.tells(to.events());
         let way = match &self.room {
-            Some(room) => Ok(run::Way::new(room, to)?),
+            Some(room) => Ok(run::Way::new(room, self.targets.folder(), &self.id, to)?),
             None => Err("Tell the user that Docker or Podman is needed for this.".to_string()),
         };
         let own = own(&self.import);

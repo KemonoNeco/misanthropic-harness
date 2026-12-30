@@ -276,6 +276,8 @@ ID | words | ["go","go on"]
 ID | worktree | null
 claims
 claims_pkey
+deleted
+deleted_pkey
 deletions
 deletions_pkey
 events

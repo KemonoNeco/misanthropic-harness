@@ -1054,10 +1054,7 @@ async fn an_error_is_told_from_an_answer() {
 async fn a_model_elsewhere_gets_nothing_when_only_local_ones_may_be_used() {
     use misan_harness::local::{LocalOnly, Reach};
     use misan_harness::model::http::{Api, Http};
-    let me = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
-    // Sends nothing, and only tells the address of this computer in its network, which counts as elsewhere.
-    me.connect("192.0.2.1:9").expect("this test needs a computer with a network");
-    let l = std::net::TcpListener::bind((me.local_addr().unwrap().ip(), 0)).unwrap();
+    let l = std::net::TcpListener::bind((misan_testkit::elsewhere(), 0)).unwrap();
     l.set_nonblocking(true).unwrap();
     let url = format!("http://{}/v1", l.local_addr().unwrap());
     for works in [false, true] {
@@ -1177,4 +1174,47 @@ async fn what_is_due_happens_by_itself_and_waits_while_the_model_is_off() {
     run_until(&t, false, || lock(&t.front.posted).len() == 2).await;
     assert_eq!(*lock(&t.front.posted), ["Tidied.", "Notes sorted."]);
     assert!(t.host.reminders.due(later()).is_empty() && t.host.heartbeat().unwrap().reports().unwrap().is_empty());
+}
+
+/// For someone who talks with it elsewhere, whose program has no other way to ask.
+#[test]
+fn another_database_begins_only_once_the_owner_said_so() {
+    let home = misan_testkit::home();
+    let (dir, work) = (home.path(), tempfile::tempdir().unwrap());
+    let setup = |database: Option<&str>| Setup {
+        owner: OWNER,
+        model: Arc::new(Scripted::default()),
+        data: dir.join("data"),
+        database: database.map(|d| dir.join(d)),
+        project: None,
+        work: Some(work.path().into()),
+        mcp: vec![],
+        allow: vec![],
+        choices: Choices::default(),
+        web: false,
+        keys: vec![],
+        thinks: None,
+        efforts: vec![],
+        pause: Pause::default(),
+    };
+    for folder in ["first", "other"] {
+        misan_database::testing::bring_programs(&dir.join(folder).join("assistant-1")).unwrap();
+    }
+    let lists = |base: &Base| Choices::lists(base).unwrap().cleared().unwrap();
+    let base = setup(Some("first")).start(&|_| ()).unwrap();
+    Choices::lists(&base).unwrap().allow("far.example", work.path()).unwrap();
+    drop(base);
+    let why = setup(Some("other")).start(&|_| ()).err().unwrap().to_string();
+    assert!(why.contains("--accept-database") && !dir.join("other/assistant-1/data").exists(), "{why}");
+    // The one before is still the right one, also without its name.
+    assert_eq!(lists(&setup(None).start(&|_| ()).unwrap())["far.example"].len(), 1);
+
+    let told = Mutex::new(String::new());
+    drop(setup(Some("other")).accept(&|t| lock(&told).push_str(t)).unwrap());
+    let told = told.into_inner().unwrap();
+    assert!(told.contains("No folder is cleared") && told.contains(&setup(None).home().display().to_string()), "{told}");
+    let base = setup(None).start(&|_| ()).unwrap();
+    assert!(lists(&base).values().all(|all| all.is_empty()));
+    drop(base);
+    assert!(setup(Some("first")).start(&|_| ()).is_err());
 }

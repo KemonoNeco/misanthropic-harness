@@ -439,10 +439,7 @@ async fn a_search_asks_the_user_and_sends_nothing_after_a_no() {
 #[tokio::test(flavor = "multi_thread")]
 async fn nothing_leaves_when_only_local_models_may_be_used() {
     use misan_harness::local::LocalOnly;
-    let me = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
-    // Sends nothing.
-    me.connect("192.0.2.1:9").expect("this test needs a computer with a network");
-    let l = std::net::TcpListener::bind((me.local_addr().unwrap().ip(), 0)).unwrap();
+    let l = std::net::TcpListener::bind((misan_testkit::elsewhere(), 0)).unwrap();
     l.set_nonblocking(true).unwrap();
     let place = l.local_addr().unwrap().to_string();
     let url = format!("http://{place}");

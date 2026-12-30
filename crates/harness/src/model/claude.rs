@@ -3,10 +3,13 @@
 use super::http::{LISTS, STALL};
 use super::*;
 use crate::requests::Note;
+use crate::wire::Open;
 use anthropic::middleware::from_fn;
+use anthropic::transport::Body;
 use anthropic::types::messages::{ContentBlock, MessageCreateParams, MessageParam, StopDetails, StopReason};
 use anthropic::types::models::ModelListParams;
 use anthropic::{ApiErrorKind, CallError, StreamError};
+use futures::StreamExt;
 use serde_json::json;
 use std::collections::HashSet;
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -327,6 +330,19 @@ impl Model for Claude {
                     let body = q.body().as_bytes().map(|b| &b[..]).unwrap_or_default();
                     note.sent(q.method().as_str(), &q.uri().to_string(), q.headers(), body, std::iter::empty());
                     next.run(q).await
+                }));
+            }
+            if let Some(asker) = Asker::now().filter(|a| a.wire.is_some()) {
+                call = call.middleware(from_fn(move |q, next| {
+                    let size = q.body().as_bytes().map_or(0, |b| b.len());
+                    let mut open = Open::to_model(asker.clone(), q.method().as_str(), &q.uri().to_string(), size);
+                    async move {
+                        let answer = next.run(q).await?;
+                        open.iter_mut().for_each(|o| o.answered(answer.status().as_u16()));
+                        let mut hears = move |b: &[u8]| open.iter_mut().for_each(|o| o.hears(b));
+                        let body = |b: Body| b.into_stream().inspect(move |piece| piece.iter().for_each(|b| hears(b)));
+                        Ok(answer.map(|b| Body::from_stream(body(b))))
+                    }
                 }));
             }
             let mut stream = call.accumulate().await.map_err(call_failed)?;

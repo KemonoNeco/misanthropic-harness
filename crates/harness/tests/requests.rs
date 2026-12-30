@@ -497,3 +497,52 @@ async fn what_the_switch_for_local_models_refuses_is_kept_and_counted_as_refused
     assert_eq!(what, [("here", false, true), ("judge", true, false), ("here", false, true)]);
     assert_eq!(Summary::read(&log).unwrap().model_errors, 3);
 }
+
+/// Under the switch, the service is first asked whether it passes the model on. If that fails or is stopped, the request itself
+/// never goes out. It counts as failed, so the user finds it here too, and it is told apart from a refused one.
+#[tokio::test]
+async fn what_fails_before_it_went_out_is_kept_as_not_sent() {
+    let p = place();
+    let key = "the-key-of-this-service";
+    let log = p.dir.path().join("log");
+    let busy = || (503, Some(format!("{{\"error\": \"loading, not with {key}\"}}")));
+    let s = service(vec![busy(), busy(), (200, None), (200, None)]).await;
+    let models = |url: &str| -> [(&str, Arc<dyn Model>); 2] {
+        let http = Http::new(Api::ChatCompletions, url, "one").key(key);
+        [("one", Arc::new(http)), ("two", Arc::new(Ollama::new(url.trim_end_matches("/v1"), "two")))]
+    };
+    let start = async |model: &Arc<dyn Model>| {
+        let mut c = p.config(Fake::default(), p.on(DAY));
+        (c.model, c.reach, c.record) = (model.clone(), Some(Reach::LocalOnly(LocalOnly::default())), Recorder::to(&log).unwrap());
+        session::start(c).await.unwrap()
+    };
+    let mut n = 0;
+    let mut check = |name: &str, how: &str| {
+        n += 1;
+        assert_eq!((count(&p.folder()), Summary::read(&log).unwrap().model_errors), (n, n), "{name} {how}");
+        let last = kept(&p.folder()).pop().unwrap();
+        assert!(last.len() == 2 && last[0]["model"] == name && last[0]["sent"] == false && last[0]["body"].is_null(), "{last:?}");
+        assert!(last[0].get("refused").is_none() && last[1].to_string().contains(how), "{how}: {last:?}");
+        // Only the first one knows that this is a key.
+        assert!(name == "two" || !format!("{last:?}").contains(key), "{last:?}");
+    };
+    for (url, how) in [("http://127.0.0.1:9/v1", "Can't reach"), (&s.url, "503")] {
+        for (name, model) in models(url) {
+            let mut a = start(&model).await;
+            a.say("a private text", &mut |_| {}).await.unwrap_err();
+            drop(a);
+            check(name, how);
+        }
+    }
+    // The user stops while the service says nothing.
+    for (at, (name, model)) in models(&s.url).into_iter().enumerate() {
+        let (mut a, mut hear) = (start(&model).await, |_: &str| {});
+        tokio::select! {
+            _ = a.say("a private text", &mut hear) => panic!("it never ends"),
+            _ = async { while s.got.lock().unwrap().len() < 3 + at { tokio::time::sleep(Duration::from_millis(5)).await } } => {}
+        }
+        drop(a);
+        check(name, "stopped");
+    }
+    assert!(!format!("{:?}", s.got.lock().unwrap()).contains("a private text"));
+}

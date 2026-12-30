@@ -576,10 +576,7 @@ mod tests {
     /// Before there is a session, the switch already holds, also the one that a saved session has.
     #[tokio::test]
     async fn local_models_only_holds_for_what_is_asked_before_the_session() {
-        let me = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
-        // Sends nothing, and only tells the address of this computer in its network, which counts as elsewhere.
-        me.connect("192.0.2.1:9").expect("this test needs a computer with a network");
-        let l = std::net::TcpListener::bind((me.local_addr().unwrap().ip(), 0)).unwrap();
+        let l = std::net::TcpListener::bind((misan_testkit::elsewhere(), 0)).unwrap();
         l.set_nonblocking(true).unwrap();
         let url = format!("http://{}", l.local_addr().unwrap());
         let dir = misan_testkit::home();

@@ -22,7 +22,7 @@ use rmcp::service::{ClientInitializeError, RunningService};
 use rmcp::transport::streamable_http_client::{StreamableHttpClientTransportConfig, StreamableHttpError};
 use rmcp::transport::StreamableHttpClientTransport;
 use rmcp::{serve_client_with_lifecycle, ClientLifecycleMode, RoleClient, ServiceError};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::{BTreeMap, HashSet};
 use std::error::Error;
@@ -492,8 +492,11 @@ impl Connection {
     }
 
     /// Waits for an answer, but not for ever. Giving up tells the server so.
-    async fn wait<T>(&self, work: impl Future<Output = Result<T, ServiceError>>) -> Result<T, String> {
-        match timeout(self.call_time, work).await {
+    /// `what` and `asked` are for whoever hears of web requests.
+    async fn wait<T: Serialize>(
+        &self, what: &str, asked: &impl Serialize, work: impl Future<Output = Result<T, ServiceError>>,
+    ) -> Result<T, String> {
+        match timeout(self.call_time, crate::wire::call(&self.name, what, asked, work)).await {
             Ok(Ok(t)) => Ok(t),
             Ok(Err(e)) => Err(self.why(e).await),
             Err(_) => Err(format!(
@@ -827,7 +830,8 @@ impl Tool for McpTool {
             if let Some((changed, name)) = accepted {
                 let _ = aside(move || changed.accept(&name)).await;
             }
-            let r = match c.wait(c.service.call_tool(call)).await {
+            let (name, args) = (call.name.clone(), call.arguments.clone());
+            let r = match c.wait(&name, &args, c.service.call_tool(call)).await {
                 Ok(r) => r,
                 Err(e) => return Output::error(e),
             };
@@ -1008,7 +1012,7 @@ impl Tool for ListResources {
                 Ok(s) => s,
                 Err(e) => return Output::error(e),
             };
-            let lists = join_all(servers.iter().map(|c| c.wait(c.service.list_all_resources()))).await;
+            let lists = join_all(servers.iter().map(|c| c.wait("resources/list", &(), c.service.list_all_resources()))).await;
             let error = lists.iter().all(|l| l.is_err());
             let mut answer = Answer::default();
             for (c, list) in servers.iter().zip(lists) {
@@ -1067,7 +1071,7 @@ impl Tool for ReadResource {
                 Ok(w) => w,
                 Err(e) => return Output::error(e),
             };
-            let r = match c.wait(c.service.read_resource(ReadResourceRequestParams::new(uri))).await {
+            let r = match c.wait("resources/read", &uri.clone(), c.service.read_resource(ReadResourceRequestParams::new(uri))).await {
                 Ok(r) => r,
                 Err(e) => return Output::error(e),
             };
@@ -1123,7 +1127,7 @@ impl Tool for ReadFolder {
             for _ in 0..PAGES {
                 let mut ask = ReadResourceDirectoryRequestParams::new(uri.clone());
                 ask.cursor = next;
-                match c.wait(c.service.read_resource_directory(ask)).await {
+                match c.wait("resources/directory/read", &uri, c.service.read_resource_directory(ask)).await {
                     Ok(page) => {
                         page.resources.iter().for_each(|r| answer.listed(&c.name, r));
                         next = page.next_cursor;

@@ -83,6 +83,8 @@ const STEPS: &[&str] = &["
     ALTER TABLE words ALTER text SET STATISTICS 0, ALTER found SET STATISTICS 0;
 ", "
     CREATE TABLE outputs(session TEXT, folder TEXT, PRIMARY KEY(session, folder));
+", "
+    CREATE TABLE deleted(session TEXT PRIMARY KEY);
 "];
 /// The tables that hold the text of a session.
 fn texts(w: &mut Work, session: &str) -> Result<Vec<String>, misan_database::Error> {
@@ -316,6 +318,7 @@ impl Store {
                 t.run(&format!("DELETE FROM {table} WHERE session = $1"), values![id])?;
             }
             t.run("DELETE FROM sessions WHERE id = $1", values![id])?;
+            t.run("INSERT INTO deleted VALUES($1) ON CONFLICT DO NOTHING", values![id])?;
             deleted(t, id)
         };
         // Programs with folders of their own can share a database, and each keeps long output in its own.
@@ -328,6 +331,13 @@ impl Store {
         let all = own.chain(theirs.iter().map(PathBuf::from).filter(|f| *f != self.0.folder && f.is_dir()));
         let all: Vec<_> = all.map(|folder| self.delete_outputs(&folder, id)).collect();
         all.into_iter().collect()
+    }
+
+    /// Whether this session was here and was deleted. One that is only not here can be in another database, so whoever keeps
+    /// something about sessions asks this before it goes with them.
+    pub fn was_deleted(&self, id: &str) -> io::Result<bool> {
+        let sql = "SELECT 1 FROM deleted WHERE session = $1 AND NOT EXISTS (SELECT 1 FROM sessions WHERE id = $1)";
+        Ok(self.db().look(|t| t.row(sql, values![id], |_| Ok(()))).map_err(failed)?.is_some())
     }
 
     /// The folder as the database has it.

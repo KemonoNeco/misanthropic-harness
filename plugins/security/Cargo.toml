@@ -11,6 +11,7 @@ html5gum = { version = "0.9.2", default-features = false }
 misan-database = { path = "../../crates/database" }
 misan-harness = { path = "../../crates/harness" }
 misan-plugin-containers = { path = "../containers" }
+misan-plugin-traffic = { path = "../traffic" }
 reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
@@ -19,6 +20,8 @@ tokio = { version = "1.55.0", features = ["io-util", "macros", "net", "process",
 url = "2.5.9"
 
 [dev-dependencies]
+rcgen = { version = "0.14.12", default-features = false, features = ["aws_lc_rs", "pem"] }
+rustls = { version = "0.23.49", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 misan-database = { path = "../../crates/database", features = ["testing"] }
 misan-testkit = { path = "../../crates/testkit" }
 tempfile = "3.27.0"

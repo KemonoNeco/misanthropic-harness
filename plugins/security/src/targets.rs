@@ -198,6 +198,11 @@ impl Targets {
         &self.file
     }
 
+    /// No agent can change what is in here.
+    pub(crate) fn folder(&self) -> &Path {
+        self.file.parent().unwrap_or(&self.file)
+    }
+
     fn read(&self) -> Result<Listed, String> {
         let failed = |e: String| format!("The list of targets in {} can't be read: {e}.", display(&self.file));
         match std::fs::read_to_string(&self.file) {
@@ -209,8 +214,7 @@ impl Targets {
 
     fn write(&self, listed: &Listed) -> Result<(), String> {
         let failed = |e: io::Error| format!("The list of targets in {} can't be written: {e}.", display(&self.file));
-        let folder = self.file.parent().unwrap_or(&self.file);
-        std::fs::create_dir_all(folder).map_err(failed)?;
+        std::fs::create_dir_all(self.folder()).map_err(failed)?;
         // A cut in between leaves the old list.
         let new = self.file.with_extension("new");
         std::fs::write(&new, serde_json::to_vec_pretty(listed).unwrap_or_default()).map_err(failed)?;

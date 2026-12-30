@@ -9,7 +9,7 @@ mod blind;
 pub use blind::NAMELESS;
 
 use crate::log::{
-    hash, is_gone, now, private_folder, remove, write_whole, Clean, Cleared, Judged, Log, Reviewed, Session, Task, Turned,
+    hash, here, now, private_folder, remove, write_whole, Clean, Cleared, Judged, Log, Reviewed, Session, Task, Turned,
 };
 use crate::words::words;
 use blind::Names;
@@ -122,7 +122,8 @@ const WHY: usize = 1_000;
 pub struct Queue {
     /// Only this folder is for the evaluator.
     folder: PathBuf,
-    keys: Option<PathBuf>,
+    /// Our folder, and that of earlier versions, which delete there as [`Log`] says.
+    keys: Option<[PathBuf; 2]>,
 }
 
 /// Which cases are still to do: those without a result, in a fixed order that says nothing about them.
@@ -161,7 +162,7 @@ fn is_id(text: &str) -> bool {
 
 impl Queue {
     pub fn of(log: &Log) -> Queue {
-        Queue { folder: log.folder().join("queue"), keys: Some(log.folder().join("keys")) }
+        Queue { folder: log.folder().join("queue"), keys: Some(["case-keys", "keys"].map(|k| log.folder().join(k))) }
     }
 
     /// As the evaluator sees it: the cases and the results alone.
@@ -181,7 +182,8 @@ impl Queue {
     }
 
     fn key(&self, id: &str) -> Option<PathBuf> {
-        self.keys.as_ref().map(|k| k.join(format!("{id}.json")))
+        let [ours, old] = self.keys.as_ref()?.each_ref().map(|k| k.join(format!("{id}.json")));
+        Some(if old.exists() { old } else { ours })
     }
 
     /// The cases without a result.
@@ -223,12 +225,12 @@ impl Queue {
         Ok(all)
     }
 
-    /// Deletes every case that was made from a session which the store no longer has, with its result.
+    /// Deletes every case that was made from a session which was deleted in the store, with its result.
     pub(crate) fn tidy(&self, store: &Store) -> io::Result<()> {
         let Some(keys) = &self.keys else { return Ok(()) };
-        for id in names_of::<Key>(keys)? {
-            let key = keys.join(format!("{id}.json"));
-            let gone = read::<Key>(&key)?.sessions.iter().map(|s| is_gone(store, s)).collect::<io::Result<Vec<_>>>()?;
+        let all = keys.iter().map(|k| Ok(names_of::<Key>(k)?.into_iter().map(move |id| (k.join(format!("{id}.json")), id))));
+        for (key, id) in all.collect::<io::Result<Vec<_>>>()?.into_iter().flatten() {
+            let gone = read::<Key>(&key)?.sessions.iter().map(|s| store.was_deleted(s)).collect::<io::Result<Vec<_>>>()?;
             if gone.contains(&true) {
                 // The key last, so that a stop in between leaves a way to find the rest.
                 remove(&self.file(CASES, &id)?)?;
@@ -246,7 +248,8 @@ impl Queue {
 
     fn put(&self, case: &Case, key: &Key) -> io::Result<()> {
         let to = self.key(&case.id).ok_or_else(|| wrong("Only the program can add cases.".into()))?;
-        for folder in [Some(self.folder.join(CASES)), Some(self.folder.join(RESULTS)), self.keys.clone()].into_iter().flatten() {
+        let ours = self.keys.as_ref().map(|[ours, _]| ours.clone());
+        for folder in [Some(self.folder.join(CASES)), Some(self.folder.join(RESULTS)), ours].into_iter().flatten() {
             private_folder(&folder)?;
         }
         // The key first. A case without one could not be used or deleted.
@@ -257,7 +260,7 @@ impl Queue {
     /// Puts cases into the queue, only from projects that are cleared, and none twice. Returns how many. The evaluator is
     /// elsewhere, so this is a way for text to leave the computer.
     pub fn export(&self, log: &Log, store: &Store, cleared: &Cleared, how: &Export) -> io::Result<usize> {
-        let sessions = log.sessions(store)?;
+        let sessions = here(log.sessions(store)?, store)?;
         let mut found =
             Found { queue: self, store, cleared, talks: BTreeMap::new(), known: VecDeque::new(), open: VecDeque::new() };
         // The newest first.

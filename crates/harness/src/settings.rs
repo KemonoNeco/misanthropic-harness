@@ -626,6 +626,11 @@ impl Settings {
         without_keys(self.env.hidden.hide(text.into()))
     }
 
+    /// The text without the keys that this session hides, and without what has the form of a key.
+    pub fn without_keys(&self, text: String) -> String {
+        crate::secrets::without_keys(self.env.hidden.hide(text))
+    }
+
     /// Marks a file or folder that says what the agent may do, such as the settings of hooks. The user is always asked
     /// before an agent changes it.
     pub fn guard(&mut self, path: &Path) {

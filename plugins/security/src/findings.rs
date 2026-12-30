@@ -166,13 +166,13 @@ pub fn judge(settings: &Settings, s: &Sending, check: &Check, got: Result<Got, N
         None => (Verdict::There, "all of the check holds".into()),
         Some(why) => (Verdict::Gone, why),
     };
-    let clean = clean(settings, &body);
-    let at = check.text.as_ref().or(check.no_text.as_ref()).and_then(|t| clean.find(t.as_str())).unwrap_or(0);
+    let kept = clean(settings, &body);
+    let at = check.text.as_ref().or(check.no_text.as_ref()).and_then(|t| kept.find(t.as_str())).unwrap_or(0);
     let headers = |all: &[(String, String)]| all.iter().map(|(n, v)| format!("{n}: {}", header(settings, n, v))).collect::<Vec<_>>();
     let evidence = json!({
         "request": {"method": s.method, "url": clean(settings, s.url.as_str()), "headers": headers(&s.headers),
             "body": clean(settings, &String::from_utf8_lossy(&s.body))},
-        "answer": {"status": got.status, "headers": headers(&got.headers), "body": around(&clean, at), "bytes": got.body.len()},
+        "answer": {"status": got.status, "headers": headers(&got.headers), "body": around(&kept, at), "bytes": got.body.len()},
         "check": check,
         "verdict": verdict.word(),
         "why": why,

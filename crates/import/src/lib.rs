@@ -38,10 +38,19 @@ pub struct Opened {
 /// this says: the first time it takes a while. That not one old session could be read is only told too, but an earlier version
 /// that is still open is an error of the kind [`io::ErrorKind::WouldBlock`].
 pub fn open(sessions: &Path, database: Option<&Path>, tell: &dyn Fn(&str)) -> io::Result<Opened> {
+    open_if(sessions, database, tell, |_| Ok(()))
+}
+
+/// The same for a program that first looks whether this is the right database. If it says no, the folder isn't remembered, so that the
+/// next start finds the one before again.
+pub fn open_if(
+    sessions: &Path, database: Option<&Path>, tell: &dyn Fn(&str), is_right: impl FnOnce(&Opened) -> io::Result<()>,
+) -> io::Result<Opened> {
     let (sessions, folder) = folders(sessions, database)?;
     let before = lies_in(&sessions)?.filter(|b| *b != folder && has_data(b));
     let place = Place::own(Arc::new(Server::start(&folder, tell)?));
-    let store = Store::in_database(&sessions, place.clone())?;
+    let opened = Opened { store: Store::in_database(&sessions, place.clone())?, place };
+    is_right(&opened)?;
     remember(&sessions, &folder, tell)?;
     if let Some(before) = before {
         tell(&format!(
@@ -49,11 +58,16 @@ pub fn open(sessions: &Path, database: Option<&Path>, tell: &dyn Fn(&str)) -> io
             before.display()
         ));
     }
-    match take_over(&sessions, &store, tell) {
+    match take_over(&sessions, &opened.store, tell) {
         Err(e) if e.kind() == io::ErrorKind::InvalidData => tell(&e.to_string()),
         done => drop(done?),
     }
-    Ok(Opened { store, place })
+    Ok(opened)
+}
+
+/// Whether a database was set up in this folder.
+pub fn has_data(database: &Path) -> bool {
+    database.join("data").is_dir()
 }
 
 /// The real folders that [`open`] uses for the sessions and for their database, which need not be there yet. Makes nothing.
@@ -67,10 +81,9 @@ pub fn folders(sessions: &Path, database: Option<&Path>) -> io::Result<(PathBuf,
         (None, Some(gone)) => {
             let why = format!(
                 "The database of the sessions in {} was in {}, and isn't there any more. Bring it back, or name the folder where it \
-                 is now. If it is gone for good, delete {} to begin with an empty one.",
+                 is now with --database. Only if it is gone for good, name a folder for a new and empty one, which can be the same.",
                 sessions.display(),
-                gone.display(),
-                sessions.join(WHERE).display()
+                gone.display()
             );
             return Err(io::Error::new(io::ErrorKind::NotFound, why));
         }
@@ -100,10 +113,6 @@ fn beside(sessions: &Path) -> io::Result<PathBuf> {
     let mut name = sessions.file_name().ok_or_else(none)?.to_os_string();
     name.push("-database");
     Ok(sessions.with_file_name(name))
-}
-
-fn has_data(database: &Path) -> bool {
-    database.join("data").is_dir()
 }
 
 fn remember(sessions: &Path, database: &Path, tell: &dyn Fn(&str)) -> io::Result<()> {
