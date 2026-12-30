@@ -276,6 +276,27 @@ fn time_and_sizes_can_be_set() {
     assert_eq!(store.tidy().unwrap(), Some(Tidied { requests: 3, files: 1 }));
 }
 
+/// As goals see it, which know nothing of requests.
+#[test]
+fn a_request_is_evidence_by_the_trait_of_the_base() {
+    let h = Home::new();
+    let store = h.open();
+    let (id, _) = (page(&store, &h.clock, "one", "short"), page(&store, &h.clock, "two", "short"));
+    let e: Arc<dyn misan_harness::evidence::Evidence> = Arc::new(store.clone());
+    let newest = e.newest("s", 9).unwrap();
+    assert!(newest.len() == 2 && newest.iter().any(|p| p.id == id && p.line.contains("https://a.example/one -> 200")) && e.newest("other", 9).unwrap().is_empty());
+    let (kept, sum) = e.keep(&id[..12], "task 1").unwrap();
+    assert_eq!((kept.id.as_str(), sum.as_str()), (id.as_str(), store.of_goal("task 1").unwrap()[0].1.as_str()));
+    assert_eq!(e.check(&id, "task 1").unwrap(), kept);
+    assert!(e.check(&id, "task 2").is_err() && e.keep("zz", "task 1").is_err() && e.keep("", "task 1").is_err());
+    h.clock.goes_on(KEEP + HOUR);
+    store.tidy().unwrap();
+    assert_eq!(e.newest("s", 9).unwrap(), [kept]);
+    e.release("task 1").unwrap();
+    store.tidy().unwrap();
+    assert!(e.newest("s", 9).unwrap().is_empty());
+}
+
 /// Another program with a shorter time, or another database for the same folder, takes nothing away.
 #[test]
 fn each_request_keeps_its_own_time_and_each_database_its_own_files() {

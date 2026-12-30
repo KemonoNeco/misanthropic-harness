@@ -12,8 +12,11 @@ const MOST: usize = 256;
 /// A program shows the password sooner than this, so nobody goes before.
 const YOUNG: Duration = Duration::from_millis(500);
 
+/// Since when each is there, and how to end it.
+type All = VecDeque<(Instant, Arc<Notify>)>;
+
 #[derive(Clone, Default)]
-pub struct Strangers(Arc<Mutex<VecDeque<(Instant, Arc<Notify>)>>>);
+pub struct Strangers(Arc<Mutex<All>>);
 
 /// The place of one connection, for as long as it is a stranger.
 pub struct Place {
@@ -22,7 +25,7 @@ pub struct Place {
 }
 
 impl Strangers {
-    fn all(&self) -> MutexGuard<'_, VecDeque<(Instant, Arc<Notify>)>> {
+    fn all(&self) -> MutexGuard<'_, All> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 

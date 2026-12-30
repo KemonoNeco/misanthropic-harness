@@ -4,6 +4,7 @@ use crate::clean::{Body, Side};
 use crate::proxy::Outcome;
 use crate::{Kept, Limits, Store, Traffic};
 use misan_database::Database;
+use misan_harness::evidence::{Evidence, Piece};
 use misan_harness::layers::clock;
 use misan_harness::session::Config;
 use misan_harness::settings::display;
@@ -163,6 +164,35 @@ pub fn line(k: &Kept, utc_offset: i32) -> String {
     let at = clock(k.at, utc_offset).replace('T', " ") + if utc_offset == 0 { " UTC" } else { "" };
     let address = if k.what.address.len() > 120 { format!("{}...", cut(&k.what.address, 120)) } else { k.what.address.clone() };
     format!("{}  {at}  {}: {} {address} -> {}, {} bytes", cut(&k.id, 8), k.by, k.what.method, became(k), k.what.got.size)
+}
+
+impl Evidence for Store {
+    fn what(&self) -> &str {
+        "request"
+    }
+
+    fn newest(&self, session: &str, most: usize) -> Result<Vec<Piece>, String> {
+        let all = Store::newest(self, Some(session), u32::try_from(most).unwrap_or(u32::MAX));
+        Ok(all.map_err(|e| e.to_string())?.iter().map(piece).collect())
+    }
+
+    fn keep(&self, id: &str, goal: &str) -> Result<(Piece, String), String> {
+        let found = self.find(id).map_err(|e| e.to_string())?;
+        let sum = Store::keep(self, &found.id, goal).map_err(|e| e.to_string())?;
+        Ok((piece(&found), sum))
+    }
+
+    fn check(&self, id: &str, goal: &str) -> Result<Piece, String> {
+        self.evidence(id, goal).map(|k| piece(&k)).map_err(|e| e.to_string())
+    }
+
+    fn release(&self, goal: &str) -> Result<(), String> {
+        Store::release(self, goal).map(drop).map_err(|e| e.to_string())
+    }
+}
+
+fn piece(k: &Kept) -> Piece {
+    Piece { id: k.id.clone(), line: line(k, 0) }
 }
 
 fn whole(k: &Kept, utc_offset: i32) -> String {
