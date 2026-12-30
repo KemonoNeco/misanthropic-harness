@@ -217,3 +217,61 @@ fn a_goal_is_set_on_the_command_line_and_worked_on_until_it_is_reached() {
     let (out, said, _) = run(&["goal", "help"]);
     assert!(out.status.success() && said.contains("misan goal set TEXT") && said.contains("--freeze PATH"), "{said}");
 }
+
+/// What is asked of the web for a goal can be found by its sessions, whether a worker asked or a helper of it. What the goal rests on is there
+/// after the set time, and the rest is gone.
+#[test]
+#[cfg(unix)]
+fn requests_of_a_worker_and_its_helper_are_found_by_their_goal() {
+    use misan_harness::evidence::Evidence;
+    use std::time::{Duration, SystemTime};
+    let home = home();
+    let (web, heard) = service_that(|body| format!("the web knows {body}"));
+    std::fs::create_dir(home.path().join("project")).unwrap();
+    std::fs::write(home.path().join("project/ask.sh"), format!("curl -sS -d from-$1 {web} >> made\necho asked from-$1")).unwrap();
+    let ask = |who: &str| serde_json::json!({"command": format!("sh ask.sh {who}")});
+    let (url, _sent) = service_that(move |body| {
+        let r: serde_json::Value = serde_json::from_str(body).unwrap();
+        let all: String = r["messages"].as_array().unwrap().iter().map(|m| format!("{}\n{}\n", m["content"].as_str().unwrap_or_default(), m["tool_calls"])).collect();
+        let call = |name: &str, input: serde_json::Value| {
+            let f = serde_json::json!({"name": name, "arguments": input.to_string()});
+            serde_json::json!({"tool_calls": [{"index": 0, "id": format!("c{}", all.len()), "type": "function", "function": f}]})
+        };
+        let delta = match all.contains("You are a worker on a task") {
+            true if !all.contains("asked from-worker") => call("Bash", ask("worker")),
+            true if !all.contains("Ask the web as well") => call("Agent", serde_json::json!({"description": "Ask too", "prompt": "Ask the web as well."})),
+            false if all.contains("Ask the web as well") && !all.contains("asked from-helper") => call("Bash", ask("helper")),
+            false if all.contains("Ask the web as well") => serde_json::json!({"content": "I asked."}),
+            _ => answer(&body.replace("touch made", "").replace("sh ask.sh worker", "touch made")),
+        };
+        let end = if delta["tool_calls"].is_null() { "stop" } else { "tool_calls" };
+        format!("data: {}\n\ndata: [DONE]\n\n", serde_json::json!({"choices": [{"delta": delta, "finish_reason": end}]}))
+    });
+    let sessions = home.path().join("sessions");
+    let (out, said, told) = misan(home.path(), &[
+        "goal", "set", "Have a file", "--check", "grep -q from-helper made", "--rounds", "20", "--allow", "Bash(sh ask.sh *)",
+        "--traffic", "1", "--model", "m", "--url", &url, "--api", "chat", "--window", "60000", "--sessions", sessions.to_str().unwrap(),
+    ]);
+    let asked: Vec<_> = heard.try_iter().collect();
+    assert!(out.status.success() && said.contains("Goal 1, Have a file, is done."), "{said}\n{told}\n{asked:?}");
+    assert!(asked.len() == 2 && asked[0].contains("from-worker") && asked[1].contains("from-helper"), "{asked:?}");
+
+    let place = misan_import::open(&sessions, None, &|_| {}).unwrap().place.clone();
+    let db = misan_database::Database::open(place.clone()).unwrap();
+    let store = |later: Duration| {
+        let limits = misan_plugin_traffic::Limits { keep: Duration::from_secs(24 * 60 * 60), ..Default::default() };
+        misan_plugin_traffic::Store::with(&db, &home.path().join("sessions-traffic"), limits, move || SystemTime::now() + later).unwrap()
+    };
+    let now = store(Duration::ZERO);
+    let of_goal = misan_database::testing::ask(&place, "SELECT DISTINCT session FROM misan.goal_calls WHERE task = 1");
+    let found: Vec<_> = of_goal.iter().flat_map(|s| Evidence::newest(&now, s, 100).unwrap()).filter(|(_, line)| line.contains("  command: POST ")).collect();
+    assert_eq!(found.len(), 2, "{found:?} in {of_goal:?}");
+    let id = &found[1].0;
+    Evidence::keep(&now, id, "task 1").unwrap();
+    drop(now);
+
+    let later = store(Duration::from_secs(25 * 60 * 60));
+    later.tidy().unwrap();
+    assert_eq!(later.newest(None, 100).unwrap().into_iter().map(|k| k.id).collect::<Vec<_>>(), [id.clone()]);
+    assert!(Evidence::check(&later, id, "task 1").unwrap().line.contains("command: POST"));
+}
