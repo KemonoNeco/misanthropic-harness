@@ -645,6 +645,10 @@ impl Job {
     pub fn says(&self) -> Option<&str> {
         self.plan.says.as_deref()
     }
+    /// The web address that this opens in another program, exactly as it was checked.
+    pub(crate) fn opens(&self) -> Option<&str> {
+        self.plan.opens.as_deref()
+    }
     /// The text for another agent, exactly as it was checked.
     pub fn hands_over(&self) -> Option<&str> {
         self.plan.hands_over.as_deref()
@@ -1264,6 +1268,14 @@ impl Guard {
         let no_commands = || ["Bash", "PowerShell"].iter().any(|t| self.settings.decide(t, &Subject::Nothing, &[]) == Decision::Deny);
         if matches!(plan.access, Access::Within(_)) && decision == Decision::Unset && no_commands() {
             decision = Decision::Ask;
+        }
+        // A program that opens a page for the agent, such as a browser, is no way around what is closed for WebFetch.
+        if let Some(host) = plan.opens.as_ref().map(|url| hosts(url, true).into_iter().next().unwrap_or_default()) {
+            match self.settings.decide("WebFetch", &Subject::Host(&host), &[]) {
+                Decision::Deny => decision = Decision::Deny,
+                Decision::Ask if decision != Decision::Deny => decision = Decision::Ask,
+                _ => {}
+            }
         }
         // The file that a rule for reading closes, if that is what decides.
         let mut closed = None;

@@ -78,6 +78,9 @@ It remembers these, so you give them once:
                     lets it hand a coding task to Claude Code, with Sonnet or Opus and your own login there. You see
                     the text and are asked each time. PATH is the claude program, if it is not where its installer
                     puts it. Off at first
+  --browser on|off  lets it use a browser in conversations, with a profile of its own in the home. Yours is not touched. This
+                    starts the MCP server of Playwright, which needs Node.js and Chrome, and is fetched once. You are asked
+                    about each step, unless a rule allows it. Off at first
 
   --database DIR    where the database of the conversations lies, if it can't be started in the home. It is a PostgreSQL server of
                     this program, which the first start fetches once (about 30 MB)
@@ -259,6 +262,13 @@ fn read(all: &[String]) -> Result<(Args, PathBuf, Changes), Failure> {
                     path => Some(std::path::absolute(path)?).filter(|p| p.is_file()).map(Some).ok_or(format!("There is no program at {path}."))?,
                 };
                 remembered.push(Box::new(move |c| c.handover = claude.clone()));
+            }
+            "--browser" => {
+                let on = misan_tui::browser(&value()?)?;
+                if let Some(why) = misan_harness::tools::browser::missing().filter(|_| on) {
+                    return Err(why.into());
+                }
+                remembered.push(Box::new(move |c| c.browser = on));
             }
             "--home" => args.home = Some(value()?.into()),
             "--database" => args.database = Some(std::path::absolute(value()?)?),

@@ -2,6 +2,7 @@
 
 pub mod agents;
 pub mod background;
+pub mod browser;
 pub mod computer;
 #[cfg(all(windows, feature = "computer"))]
 pub mod desktop;
@@ -13,6 +14,7 @@ pub(crate) mod history;
 pub(crate) mod memory;
 pub mod mcp;
 pub(crate) mod mcp_add;
+mod mcp_schema;
 pub mod notebook;
 pub mod output;
 mod pdf;
@@ -78,6 +80,9 @@ pub struct Plan {
     pub hands_over: Option<String>,
     /// Text that goes to another computer or program, if that is more than the web address.
     pub sends: Option<String>,
+    /// The web address that another program opens for this call. What the user's rules close or put to a question for WebFetch, they also do
+    /// here. A rule that allows it there does not count.
+    pub opens: Option<String>,
     /// Text that goes into the agent's memory, for later sessions.
     pub remembers: Option<String>,
     /// Text by which the agent changes what it wrote about itself, such as how it talks, notes on its work, and skills that
@@ -143,6 +148,7 @@ impl From<Access> for Plan {
             writes_script: false,
             hands_over: None,
             sends: None,
+            opens: None,
             remembers: None,
             shapes_self: None,
             says: None,

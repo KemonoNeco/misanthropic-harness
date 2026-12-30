@@ -30,6 +30,8 @@ struct Set {
     user: Arc<Script>,
     model: Arc<Does>,
     starts: Arc<Mutex<Vec<Start>>>,
+    /// What the model says from now on, for a test that first has to know where the session is.
+    replies: Arc<Mutex<std::vec::IntoIter<Result<Reply, ModelError>>>>,
     agent: Agent,
 }
 
@@ -42,7 +44,8 @@ async fn again(dir: tempfile::TempDir, change: impl FnOnce(&mut Config, &Path), 
     let root = dir.path().join("p");
     std::fs::create_dir_all(&root).unwrap();
     let (user, starts) = (Arc::new(Script::default()), Arc::<Mutex<Vec<Start>>>::default());
-    let (left, log) = (Mutex::new(replies.into_iter()), starts.clone());
+    let (replies, log) = (Arc::new(Mutex::new(replies.into_iter())), starts.clone());
+    let left = replies.clone();
     let model = Does::new(move |r, _| {
         let tools = r.tools.iter().map(|t| format!("{} {} {}", t.name, t.description, t.schema)).collect();
         log.lock().unwrap().push((r.system.to_string(), tools));
@@ -52,7 +55,7 @@ async fn again(dir: tempfile::TempDir, change: impl FnOnce(&mut Config, &Path), 
     (c.skills, c.mcp_add) = (vec![], true);
     change(&mut c, dir.path());
     let agent = session::start(c).await.unwrap();
-    Set { dir, user, model, starts, agent }
+    Set { dir, user, model, starts, replies, agent }
 }
 
 impl Set {
@@ -386,6 +389,25 @@ async fn the_name_of_an_added_server_is_taken_from_then_on() {
     assert_eq!(all.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["s", "t"]);
     let At::Command { program, args, env } = &all[1].at else { panic!() };
     assert!(*program == example("mcp_server") && args[0] == "small" && env.is_empty());
+}
+
+/// Issue 194, for a server that comes while the session runs: from then on, each request would hold its tool.
+#[tokio::test]
+async fn an_odd_schema_of_an_added_server_is_repaired_too() {
+    let mut s = set(|_, _| {}, vec![]).await;
+    let mut what = program(s.dir.path(), "schemas");
+    let odd = json!({"type": "object", "properties": {"n": {"type": "array", "items": ["text"]}, "m": {"minimum": 1, "exclusiveMinimum": true}}});
+    what["args"].as_array_mut().unwrap().push(odd.to_string().into());
+    *s.replies.lock().unwrap() = vec![load("McpAdd"), calls(&[("McpAdd", what)]), load("mcp__added-s__odd")].into_iter();
+    s.user.will(Answer::Yes);
+    let r = s.go().await;
+    assert!(!r[1].error && r[2].loaded.len() == 1, "{r:?}");
+    let tools = s.starts.lock().unwrap().last().unwrap().1.clone();
+    let odd = tools.iter().find(|t| t.starts_with("mcp__added-s__odd ")).unwrap();
+    let schema: Value = serde_json::from_str(&odd[odd.find('{').unwrap()..]).unwrap();
+    assert_eq!(schema["properties"]["m"], json!({"exclusiveMinimum": 1}));
+    let list = &schema["properties"]["n"];
+    assert!(list["items"] == json!({}) && list["prefixItems"][0]["description"].as_str().unwrap().contains(r#""text""#), "{list}");
 }
 
 #[tokio::test]

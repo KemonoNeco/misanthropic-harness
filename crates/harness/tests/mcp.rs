@@ -315,6 +315,114 @@ async fn arguments_with_names_that_claude_refuses_are_told_in_words_and_sent_as_
     }
 }
 
+/// What a service says that holds each schema to JSON Schema 2020-12, as Claude's API does: one mistake anywhere in it, and it refuses the
+/// whole request. `at` is where in the schema this is.
+fn refusal(schema: &Value, at: &str) -> Option<String> {
+    let Some(all) = schema.as_object() else { return (!schema.is_boolean()).then(|| format!("{at} is no schema: {schema}")) };
+    let kinds = ["array", "boolean", "integer", "null", "number", "object", "string"];
+    let is_kind = |v: &Value| v.as_str().is_some_and(|t| kinds.contains(&t));
+    let texts = |v: &Value| v.as_array().is_some_and(|a| a.iter().all(Value::is_string) && a.iter().collect::<HashSet<_>>().len() == a.len());
+    for (key, v) in all {
+        let here = format!("{at}/{key}");
+        let fits = match key.as_str() {
+            "type" => is_kind(v) || v.as_array().is_some_and(|a| !a.is_empty() && a.iter().all(is_kind)),
+            "enum" => v.is_array(),
+            "required" => texts(v),
+            "minimum" | "maximum" | "exclusiveMinimum" | "exclusiveMaximum" => v.is_number(),
+            "minLength" | "maxLength" | "minItems" | "maxItems" => v.is_u64(),
+            "description" | "title" | "format" | "$schema" => v.is_string(),
+            "pattern" => v.as_str().is_some_and(|p| !p.starts_with('*')),
+            "$ref" => v.is_string(),
+            "uniqueItems" => v.is_boolean(),
+            "items" | "additionalProperties" | "not" | "contains" => {
+                if let Some(no) = refusal(v, &here) {
+                    return Some(no);
+                }
+                true
+            }
+            "properties" | "$defs" | "definitions" => {
+                if let Some(no) = v.as_object().and_then(|all| all.iter().find_map(|(name, v)| refusal(v, &format!("{here}/{name}")))) {
+                    return Some(no);
+                }
+                v.is_object()
+            }
+            "anyOf" | "oneOf" | "allOf" | "prefixItems" => {
+                let list = v.as_array().filter(|a| !a.is_empty());
+                if let Some(no) = list.and_then(|a| a.iter().enumerate().find_map(|(i, v)| refusal(v, &format!("{here}/{i}")))) {
+                    return Some(no);
+                }
+                list.is_some()
+            }
+            _ => true,
+        };
+        if !fits {
+            return Some(format!("{here} does not fit: {v}"));
+        }
+    }
+    None
+}
+
+/// Issue 194. Each of these is wrong somewhere below the top, as servers for older drafts of JSON Schema and hand-written ones have it.
+#[tokio::test]
+async fn a_schema_that_is_odd_further_down_does_not_make_requests_fail() {
+    let odd = json!({"type": "object", "additionalProperties": null, "properties": {
+        "pair": {"type": "array", "items": [{"type": "string"}, {"type": "number", "minimum": 0, "exclusiveMinimum": true}], "additionalItems": false},
+        "above": {"type": "number", "exclusiveMinimum": true, "minimum": 3},
+        "loose": {"type": "number", "exclusiveMaximum": true},
+        "kind": {"type": "any", "description": "What it is."},
+        "text": "a plain text",
+        "must": {"type": "string", "required": true},
+        "deep": {"type": "object", "properties": {"list": {"type": "array", "items": "string"}}, "required": "list"},
+        "one": {"oneOf": []},
+        "file": {"type": "string", "pattern": "*.txt"},
+        "far": {"$ref": "https://schemas.example/far.json"},
+        "gone": {"$ref": "#/$defs/gone"}
+    }, "required": ["pair", "pair", 7]});
+    assert!(refusal(&odd, "").is_some(), "else this shows nothing");
+    let server = stand_in("s", "schemas").with("SCHEMA", &odd.to_string());
+    let dir = tempfile::tempdir().unwrap();
+    let (tools, notes) = misan_harness::tools::mcp::connect(&[server], dir.path()).await;
+    assert!(notes.is_empty(), "{notes:?}");
+    let schema = tools.iter().find(|t| t.spec().name == "mcp__s__odd").unwrap().spec().schema.clone();
+    assert_eq!(refusal(&schema, ""), None, "{schema:#}");
+    let p = &schema["properties"];
+    assert_eq!(p["above"], json!({"type": "number", "exclusiveMinimum": 3}), "what an older draft says is said in the new way");
+    assert_eq!((&p["pair"]["prefixItems"][1]["exclusiveMinimum"], &p["pair"]["maxItems"]), (&json!(0), &json!(2)));
+    let needed: HashSet<_> = schema["required"].as_array().unwrap().iter().map(|r| r.as_str().unwrap()).collect();
+    assert_eq!(needed, HashSet::from(["pair", "must"]));
+    // The rest is told in words, where it stood.
+    for (name, says) in [
+        ("loose", r#"{"exclusiveMaximum":true}"#), ("kind", r#"{"type":"any"}"#), ("text", r#""a plain text""#), ("one", r#"{"oneOf":[]}"#), ("file", "*.txt"),
+        ("deep", r#"{"required":"list"}"#), ("far", "https://schemas.example/far.json"), ("gone", "#/$defs/gone"),
+    ] {
+        let told = p[name]["description"].as_str().unwrap_or_default();
+        assert!(told.contains(says), "{name}: {}", p[name]);
+    }
+    assert!(p["kind"]["description"].as_str().unwrap().starts_with("What it is. "), "{}", p["kind"]);
+    assert!(p["deep"]["properties"]["list"]["items"]["description"].as_str().unwrap().contains(r#""string""#), "{}", p["deep"]);
+    assert!(schema["description"].as_str().unwrap().contains(r#"{"required":[7]}"#), "{schema:#}");
+}
+
+/// Nor does it change what is right, so that the list of tools stays as it was.
+#[tokio::test]
+async fn a_schema_that_is_right_stays_as_it_is() {
+    let fine = json!({"$schema": "http://json-schema.org/draft-07/schema#", "type": "object", "properties": {
+        "a": {"type": ["string", "null"], "enum": ["x", null], "default": null, "pattern": "^x(?!y)[*(](?:a|b)+?\\($|[^]]", "minLength": 0},
+        // Names of arguments, not words of JSON Schema.
+        "type": {"type": "string"}, "required": {"type": "boolean"}, "items": {"type": "array", "items": {"$ref": "#/definitions/node"}},
+        "map": {"type": "object", "additionalProperties": true, "properties": {}},
+        "pair": {"type": "array", "prefixItems": [{"type": "string"}, {}], "items": false},
+        "n": {"anyOf": [{"type": "integer", "exclusiveMinimum": 0, "multipleOf": 0.5}, {"const": {"type": 7}}]},
+        "again": {"$ref": "#/properties/items"}
+    }, "definitions": {"node": {"type": "object", "properties": {"next": {"$ref": "#/definitions/node"}, "all": {"$ref": "#"}}, "x-note": null}},
+        "required": ["a"], "additionalProperties": false});
+    let server = stand_in("s", "schemas").with("SCHEMA", &fine.to_string());
+    let dir = tempfile::tempdir().unwrap();
+    let (tools, _) = misan_harness::tools::mcp::connect(&[server], dir.path()).await;
+    let schema = &tools.iter().find(|t| t.spec().name == "mcp__s__odd").unwrap().spec().schema;
+    assert_eq!(schema.to_string(), fine.to_string());
+}
+
 #[tokio::test]
 async fn the_users_rules_cover_servers_and_single_tools() {
     let echo = || ("mcp__s__echo", json!({"text": "hi"}));

@@ -13,6 +13,7 @@ use misan_harness::record::{Recorder, Summary};
 use misan_harness::requests::Requests;
 use misan_harness::settings::{display, Settings};
 use misan_harness::store::{Store, Which};
+use misan_harness::tools::browser;
 use misan_import::Opened;
 use std::future::Future;
 use std::io::{IsTerminal, Write};
@@ -53,6 +54,9 @@ misan --model NAME [options]
   --local-only WHAT on: only models on this computer are asked, and MCP servers elsewhere are not used. HOST[:PORT],...
                     is the same, with these other computers that you trust as much. It is saved with the session, and
                     only off lifts it, or another list widens it, for the session that the program begins with
+  --browser on|off  let the agent use a browser, with a profile of its own in .misan/browser in your own folder. Yours is not
+                    touched. This starts the MCP server of Playwright, which needs Node.js and Chrome, and is fetched once.
+                    You are asked about each step, unless a rule allows it. Off without this
   -p, --print TASK  no window: do this task, print the answer and end. Nobody is asked, so what
                     needs a yes does not run
   -h, --help        this text";
@@ -82,6 +86,7 @@ struct Args {
     resume: Option<String>,
     print: Option<String>,
     reach: Option<Reach>,
+    browser: bool,
     help: bool,
     /// What the service says that its models can hold.
     sizes: Sizes,
@@ -115,6 +120,7 @@ impl Args {
                 "--continue" => a.newest = true,
                 "--resume" => a.resume = Some(value()?),
                 "--local-only" => a.reach = Some(value()?.parse()?),
+                "--browser" => a.browser = misan_tui::browser(&value()?)?,
                 "-p" | "--print" => a.print = Some(value()?),
                 "-h" | "--help" => a.help = true,
                 _ => return Err(format!("There is no option {name}. --help shows them all.")),
@@ -289,6 +295,18 @@ impl Args {
         config.record = recorder.unwrap_or_else(Recorder::off);
         config.reach = self.reach.clone();
         config.requests = self.kept.clone();
+        match std::env::home_dir().filter(|h| h.is_absolute()).map(|h| h.join(".misan").join("browser")) {
+            Some(folder) if self.browser => {
+                if let Some(why) = browser::missing() {
+                    return Err(why.into());
+                }
+                browser::add(&mut config, &folder)?;
+            }
+            // Another session may have one.
+            Some(folder) => browser::keeps_from(&mut config.settings, &folder)?,
+            None if self.browser => return Err("There can be no browser, since your own folder is not known.".into()),
+            None => {}
+        }
         if let Some(folder) = &self.sessions {
             let store = self.store(folder, config.settings.project())?;
             config.resume = self.which(&store, config.settings.project(), resume, newest)?;
