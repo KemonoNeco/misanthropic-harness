@@ -276,6 +276,9 @@ struct Listed {
     except: BTreeSet<Area>,
     #[serde(default)]
     limits: Limits,
+    /// The scanner whose assets a test may read.
+    #[serde(default)]
+    import: Option<crate::Import>,
     /// What the user said yes to, each as a checksum of the goal with all that they were shown. The newest is the last.
     #[serde(default)]
     agreed: Vec<String>,
@@ -366,6 +369,19 @@ impl Targets {
             l.agreed.push(to);
             let over = l.agreed.len().saturating_sub(AGREED);
             l.agreed.drain(..over);
+            Ok(())
+        })
+    }
+
+    /// The scanner that the user named.
+    pub fn import(&self) -> Result<Option<crate::Import>, String> {
+        Ok(self.read()?.import)
+    }
+
+    /// Names it for the tests that start from now on, or takes it out.
+    pub fn set_import(&self, import: Option<crate::Import>) -> Result<(), String> {
+        self.change(|l| {
+            l.import = import;
             Ok(())
         })
     }

@@ -165,11 +165,15 @@ async fn the_user_changes_the_list_by_what_they_type() {
     }
     // A mistake in one of them takes none of them.
     let before = std::fs::read_to_string(t.file()).unwrap();
-    for wrong in ["add https://d.example *.com", "add d.example ftp://x", "add", "except https://a.example", "most", "most -1", "most 0", "pace x", "nonsense", "offers x", "on now", "image"] {
+    for wrong in ["add https://d.example *.com", "add d.example ftp://x", "add", "except https://a.example", "most", "most -1", "most 0", "pace x", "nonsense", "import", "import https://s.example/mcp", "import ftp://s.example list", "import https://me:x@s.example list", "import https://s.example/?key=x list", "import https://s.example a.b", "offers x", "on now", "image"] {
         assert!(does(wrong).is_err(), "{wrong}");
     }
     assert_eq!(std::fs::read_to_string(t.file()).unwrap(), before);
     assert!(does("remove *.b.example c.example").unwrap().matches("is off the list").count() == 2 && does("allow mail.b.example").unwrap().contains("no exception any more"));
+    assert!(!does("import https://s.example/mcp list_assets").unwrap().contains("No key") && does("").unwrap().contains("from https://s.example/mcp, by list_assets"));
+    assert!(does("import http://s.example/mcp list_assets").unwrap().contains("No key is sent"));
+    does("import none").unwrap();
+    assert!(!does("").unwrap().contains("s.example"));
     does("most none").unwrap();
     let said = does("pace 20").unwrap();
     assert!(said.contains("most no limit, pace 20"), "{said}");

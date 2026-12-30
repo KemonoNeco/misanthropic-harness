@@ -329,6 +329,45 @@ async fn an_import_asks_and_respects_a_no() {
     assert!(!run.results[0].error && run.results[0].text.contains("api.shop.example: not a target"), "{}", run.results[0].text);
 }
 
+/// The scanner that the user names by its address, with the key from its variable. Its other tools stay closed, and each reading asks.
+#[tokio::test]
+async fn a_scanner_that_the_user_named_is_read_with_its_key_after_a_yes() {
+    std::env::set_var("MISAN_SCANNER_KEY", "made-up-scanner-key");
+    let (scan, called) = scanner();
+    let keys: Arc<Mutex<Vec<String>>> = Arc::default();
+    let (heard, to) = (keys.clone(), scan.port());
+    // In front of the scanner stands what notes the key and hands the rest on.
+    let door = Server::new(move |a| {
+        heard.lock().unwrap().push(a.header("authorization").into());
+        let sent = std::net::TcpStream::connect(("127.0.0.1", to)).map(|mut s| {
+            use std::io::{Read, Write};
+            write!(s, "POST /mcp HTTP/1.1\r\nHost: x\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}", a.body.len(), a.body).unwrap();
+            let mut all = String::new();
+            s.read_to_string(&mut all).unwrap();
+            all
+        });
+        let all = sent.unwrap();
+        let (head, body) = all.split_once("\r\n\r\n").unwrap();
+        (head.split(' ').nth(1).unwrap().parse().unwrap(), vec![("Content-Type", "application/json".into())], body.into())
+    });
+    let h = Home::new(&["http://127.0.0.1:9"]);
+    h.targets.command(&format!("import http://127.0.0.1:{}/mcp list_assets", door.port()), None).unwrap();
+    let import = h.targets.import().unwrap().unwrap();
+    let of = import.clone();
+    let connects = move |mut c| {
+        import.joins(&mut c);
+        c
+    };
+    let kit = h.kit(move |s| s.import(of.clone()), connects);
+    let two = [calls(&[("AssetImport", json!({"tool": "list_assets"}))]), calls(&[("mcp__scanner__start_scan", json!({}))])];
+    let run = kit.run(two, [Answer::Yes]).await;
+    assert!(run.asked.len() == 1 && run.asked[0].tool == "mcp__scanner__list_assets", "{:?}", run.results);
+    assert!(run.results[0].text.contains("api.shop.example: not a target") && run.results[1].error, "{:?}", run.results);
+    assert_eq!(*called.lock().unwrap(), ["list_assets"]);
+    let keys = keys.lock().unwrap();
+    assert!(!keys.is_empty() && keys.iter().all(|k| k == "Bearer made-up-scanner-key"), "{keys:?}");
+}
+
 /// The certificate of a target is checked, and what is in it is told.
 #[tokio::test]
 async fn certificates_are_checked_and_told() {

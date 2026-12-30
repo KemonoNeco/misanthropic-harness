@@ -48,10 +48,12 @@ use misan_plugin_goals::{Goals, Prepare, TaskId};
 use misan_harness::guard::Approver;
 use misan_harness::plugin::{Look, Plugin, Registry};
 use misan_harness::settings::{Decision, Settings, Subject};
+use misan_harness::tools::mcp::Server;
 use misan_harness::tools::Access;
+use serde::{Deserialize, Serialize};
 use misan_plugin_containers::{by_rules, Room};
 use std::collections::HashMap;
-use std::io;
+use std::{fmt, io};
 use std::sync::{Arc, Mutex};
 use url::Url;
 
@@ -66,11 +68,20 @@ fn wrong(why: impl Into<String>) -> io::Error {
 }
 
 /// A scanner whose list of assets may be read, as the user named it. All of its other tools are refused in a test.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct Import {
     server: String,
     reads: Vec<String>,
+    /// Where it is, if the sessions of a test connect to it by themselves.
+    #[serde(default)]
+    at: Option<String>,
 }
+
+/// The name of the scanner that the user gave by its address.
+const SCANNER: &str = "scanner";
+/// The variable with the key for it, which goes there as `Authorization: Bearer`.
+pub const SCANNER_KEY: &str = "MISAN_SCANNER_KEY";
 
 impl Import {
     /// `server` is the name of the MCP server in [`Config::mcp`](misan_harness::session::Config::mcp), and `reads` are those of its tools that
@@ -81,9 +92,55 @@ impl Import {
         if reads.is_empty() || !reads.iter().all(plain) || !plain(&server.to_string()) {
             return Err("Name the MCP server and at least one of its reading tools, each by its exact name.".into());
         }
-        Ok(Import { server: server.into(), reads })
+        Ok(Import { server: server.into(), reads, at: None })
     }
 
+    /// The scanner at this address, which the sessions of a test then connect to. No key may stand in the address, since it is shown.
+    pub fn at(url: &str, reads: impl IntoIterator<Item = impl Into<String>>) -> Result<Import, String> {
+        let at = Url::parse(url).ok().filter(|u| matches!(u.scheme(), "http" | "https") && u.has_host());
+        let at = at.ok_or("Say the address of the scanner's MCP server, such as https://scanner.example.com/mcp.")?;
+        if !at.username().is_empty() || at.password().is_some() || at.query().is_some() || at.fragment().is_some() {
+            return Err(format!("The address may hold no key, name or question mark. A key goes into the variable {SCANNER_KEY}."));
+        }
+        Ok(Import { at: Some(at.into()), ..Import::new(SCANNER, reads)? })
+    }
+
+    /// Whether a key can be sent there without others on the way reading it.
+    fn takes_key(&self) -> bool {
+        self.at.as_ref().and_then(|u| Url::parse(u).ok()).is_some_and(|u| {
+            u.scheme() == "https" || match u.host() {
+                Some(url::Host::Ipv4(a)) => a.is_loopback(),
+                Some(url::Host::Ipv6(a)) => a.is_loopback(),
+                Some(url::Host::Domain(d)) => d == "localhost",
+                None => false,
+            }
+        })
+    }
+
+    /// Connects this session to it, if it was named by its address.
+    pub fn joins(&self, config: &mut Config) {
+        let Some(at) = &self.at else { return };
+        let mut server = Server::url(&self.server, at);
+        if let Some(key) = std::env::var(SCANNER_KEY).ok().filter(|k| !k.is_empty() && self.takes_key()) {
+            server = server.with("Authorization", &format!("Bearer {key}"));
+        }
+        config.mcp.retain(|s| !s.name.eq_ignore_ascii_case(&self.server));
+        config.mcp.push(server);
+    }
+}
+
+impl fmt::Display for Import {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        let at = self.at.as_ref().unwrap_or(&self.server);
+        write!(f, "Assets come from {at}, by {}. Each time it asks first.", self.reads.join(", "))?;
+        if self.at.is_some() && !self.takes_key() {
+            write!(f, " No key is sent there, since others could read it on the way.")?;
+        }
+        Ok(())
+    }
+}
+
+impl Import {
     fn tools(&self) -> impl Iterator<Item = String> + '_ {
         self.reads.iter().map(|r| format!("mcp__{}__{r}", self.server))
     }
@@ -215,6 +272,7 @@ impl Test {
     /// Makes this session one of the test: with its rules and tools, and no others.
     pub fn joins(self: &Arc<Self>, config: &mut Config) {
         config.tools = Some(self.tools());
+        self.import.iter().for_each(|i| i.joins(config));
         config.plugins.push(self.clone());
     }
 

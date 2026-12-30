@@ -8,7 +8,7 @@
 use crate::area::Area;
 use crate::targets::{Limits, Ports, Target, Targets};
 use crate::store::Records;
-use crate::{assets, Security, Test};
+use crate::{assets, Import, Security, Test};
 use misan_database::Database;
 use misan_harness::evidence::{Evidence, Shown};
 use misan_harness::guard::Approver;
@@ -31,6 +31,7 @@ pub const HELP: &str = "\
 /targets allow WHAT ...  takes such an exception back
 /targets test TEXT       a goal that tests them, such as: Look for weaknesses in my shop. It stands with the other goals
 /targets offers GOAL     what a test found outside of the list
+/targets import URL TOOL ...  reads the assets of your scanner at its MCP address with these tools, or none. A key goes into MISAN_SCANNER_KEY
 /targets most N | none   requests that a test may send in all
 /targets pace N | none   requests in a second
 /targets scan N | none   connections of commands to ports in a second
@@ -131,6 +132,13 @@ impl Targets {
                 self.limit(|l| l.image = name.clone())?;
                 Ok(format!("Commands of a test run in {name}. It has to be on this computer already."))
             }
+            "import" if rest.trim() == "none" => self.set_import(None).map(|()| "No assets are read from a scanner any more.".into()),
+            "import" => {
+                let all = all().map_err(|_| "Say import with the address of the scanner and its reading tools: import https://scanner.example.com/mcp list_assets")?;
+                let import = Import::at(all[0], all[1..].iter().copied())?;
+                self.set_import(Some(import.clone()))?;
+                Ok(format!("{import} This counts for the tests that begin from now on."))
+            }
             "offers" => {
                 let goal = rest.trim().trim_start_matches('#').parse().map(TaskId).map_err(|_| "Say offers with the number of the goal, such as offers 3.")?;
                 offers(goals.ok_or("There are no goals here.")?, goal)
@@ -150,6 +158,9 @@ impl Targets {
         let except = texts(self.list_except()?);
         if !except.is_empty() {
             out += &list("And never these:", except);
+        }
+        if let Some(import) = self.import()? {
+            out += &format!("{import}\n");
         }
         Ok(format!("{out}{}\n/targets help shows what there is.", self.limits()?))
     }
@@ -241,6 +252,10 @@ impl Tests {
     async fn begin(&self, goal: TaskId) -> Result<Test, String> {
         let limits = self.targets.limits()?;
         let security = Security::new(self.targets.clone(), self.db.clone(), self.room(&limits, goal).await);
+        let security = match self.targets.import()? {
+            Some(import) => security.import(import),
+            None => security,
+        };
         let security = (self.change)(security.most(limits.most).pace(limits.pace).scan(limits.scan));
         security.begin(&*self.user, &self.goals, goal).await
     }

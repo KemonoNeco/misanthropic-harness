@@ -143,6 +143,7 @@ async fn a_program_runs_tests_as_goals() {
     let tests = Tests::new(h.targets.clone(), h.db.clone(), goals.clone(), user.clone(), move |t| hears.lock().unwrap().push(t.into()));
     let tests = Arc::new(tests);
     h.targets.limit(|l| l.image = "no-such-image".into()).unwrap();
+    h.targets.command("import https://scanner.example/mcp list_assets", None).unwrap();
 
     let ready = |id: TaskId| {
         let hand = tests.around(id, Hand::local("x", Made::new(|_, _| says("x"))).prepare);
@@ -151,11 +152,14 @@ async fn a_program_runs_tests_as_goals() {
         tokio::task::spawn_blocking(work)
     };
     let other = ready(add("a", "Write a security test: a file")).await.unwrap().unwrap();
-    assert!(other.tools.is_none() && other.plugins.is_empty() && user.1.lock().unwrap().is_empty());
+    assert!(other.tools.is_none() && other.plugins.is_empty() && other.mcp.is_empty() && user.1.lock().unwrap().is_empty());
     let id = add("b", "Security test: look at my shop");
     let (one, two) = (ready(id), ready(id));
     for c in [one.await.unwrap().unwrap(), two.await.unwrap().unwrap()] {
-        assert!(c.plugins.iter().any(|p| p.name() == "security") && c.tools.unwrap().contains(&"TargetSite".to_string()));
+        assert!(c.plugins.iter().any(|p| p.name() == "security"));
+        let tools = c.tools.unwrap();
+        assert!(["TargetSite", "AssetImport", "mcp__scanner__list_assets"].iter().all(|t| tools.contains(&t.to_string())), "{tools:?}");
+        assert_eq!(c.mcp.iter().map(|s| s.exactly()).collect::<Vec<_>>(), ["https://scanner.example/mcp"]);
     }
     assert_eq!(user.1.lock().unwrap().len(), 1, "two sessions at once asked twice");
     assert!(told.lock().unwrap()[0].contains("goes on without commands"), "{told:?}");

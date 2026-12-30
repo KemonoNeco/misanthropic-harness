@@ -26,6 +26,18 @@ itself, and only asks before something that can change a target. `/targets help`
 - **A finding** counts once the harness itself sent its request and saw it. The evidence is kept with a checksum.
 - **A proxy** in your variables is not used, since nobody could then say which address a request went to. The question says so.
 
+## Assets from a scanner
+
+If you have a scanner with an MCP server, such as ScopeSentry, its list can go into the map of a test:
+
+```
+/targets import https://scanner.example.com/mcp list_assets
+```
+
+Name only tools that read. No other tool of it runs in a test, and each reading asks you. If it needs a key, put that into the variable
+`MISAN_SCANNER_KEY`; it is sent as `Authorization: Bearer`, by https or to this computer only. What the list names is noted, and tested only if
+it is on yours. It was tried with a stand-in, not with ScopeSentry itself.
+
 ## Limits
 
 | | Without a setting | |
