@@ -85,13 +85,17 @@ pub fn other_spelling(path: &Path) -> Option<PathBuf> {
     differs.then(|| if path.to_string_lossy().starts_with(WHOLE) { real } else { there.into() })
 }
 
-/// Keeps a file under another name. Says whether it is a copy, and not only a second name.
-pub fn keep(from: &Path, to: &Path, size: u64, only_copies: bool) -> io::Result<bool> {
+/// Keeps a file under another name. Says whether it is a copy, and not only a second name. A file larger than `most` is not copied,
+/// which gives `None`.
+pub fn keep(from: &Path, to: &Path, size: u64, only_copies: bool, most: u64) -> io::Result<Option<bool>> {
     if size > SMALL && !only_copies && std::fs::hard_link(from, to).is_ok() {
-        return Ok(false);
+        return Ok(Some(false));
+    }
+    if size > most {
+        return Ok(None);
     }
     std::fs::copy(from, to)?;
-    Ok(true)
+    Ok(Some(true))
 }
 
 /// Puts what was kept in a place, whatever file is there. It is there as a whole or not at all.
@@ -153,6 +157,24 @@ pub fn take(from: &Path, to: &Path) -> io::Result<()> {
     }
     // A link to a folder is removed like a folder on Windows.
     remove(from).or_else(|e| if kind.is_symlink() { std::fs::remove_dir(from) } else { Err(e) })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_file_that_is_too_large_is_refused_before_it_is_copied() {
+        let dir = tempfile::tempdir().unwrap();
+        let (from, to) = (dir.path().join("a"), dir.path().join("b"));
+        std::fs::write(&from, "12345").unwrap();
+        assert_eq!(keep(&from, &to, 5, true, 4).unwrap(), None);
+        assert!(!to.exists());
+        assert_eq!(keep(&from, &to, 5, true, 5).unwrap(), Some(true));
+        // A second name takes no room.
+        std::fs::File::create(&from).unwrap().set_len(SMALL + 1).unwrap();
+        assert_eq!(keep(&from, &dir.path().join("c"), SMALL + 1, false, 0).unwrap(), Some(false));
+    }
 }
 
 /// A path as text from which it can be made again, whatever is in its name. No path holds the character that marks those that are

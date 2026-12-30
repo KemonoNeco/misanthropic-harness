@@ -287,7 +287,7 @@ fn lock(p: &Place) -> MutexGuard<'_, Option<Tree>> {
 
 /// The same without waiting, for `plan`, which runs where others wait too. `None` while a call that was left behind
 /// still makes or removes a worktree.
-fn free(p: &Place) -> Option<MutexGuard<'_, Option<Tree>>> {
+pub(crate) fn free(p: &Place) -> Option<MutexGuard<'_, Option<Tree>>> {
     match p.try_lock() {
         Ok(place) => Some(place),
         Err(TryLockError::Poisoned(e)) => Some(e.into_inner()),

@@ -50,6 +50,7 @@ project.
 | `settings()` | The session's settings, to read |
 | `guard(path)` | A file or folder that no agent changes without asking, such as the settings of the plugin |
 | `close(file)` | The settings of a program that the user starts beside the harness, as JSON. No agent changes its folder, the files that it names, or the libraries beside those, also not with a yes |
+| `hide(folder)` | A folder that searches and fenced scripts leave out when they work in one above it. For calls that name it, add a rule |
 | `deny(rule)` | Calls that are refused, written as the user's own rules: `Bash(some-program *)` |
 | `command_env(name, value)` | A variable for each command of an agent, in place of the user's own. MCP and language servers don't get it. A password in it is hidden from the model |
 | `lock_away(folder)` | A folder that no tool of an agent reads, whatever the user allows, and that it changes only after asking, such as for a password |

@@ -613,9 +613,10 @@ pub async fn start(mut c: Config) -> io::Result<Agent> {
         m.knows(std::mem::take(&mut plugins.kinds));
     }
     let say = plugins.take_say();
-    if [plugins.guarded.len(), plugins.closed.len(), plugins.locked_away.len(), plugins.denied.len(), plugins.command_env.len()] != [0; 5] {
+    if [plugins.guarded.len(), plugins.closed.len(), plugins.locked_away.len(), plugins.denied.len(), plugins.command_env.len(), plugins.hidden.len()] != [0; 6] {
         let mut guarded = Settings::clone(&settings);
         plugins.guarded.iter().for_each(|p| guarded.guard(p));
+        plugins.hidden.iter().for_each(|p| guarded.hide(p));
         plugins.closed.iter().for_each(|p| guarded.close(p));
         plugins.locked_away.iter().try_for_each(|p| guarded.lock_away(p)).map_err(wrong)?;
         std::mem::take(&mut plugins.command_env).into_iter().for_each(|(name, value)| guarded.env.give(name, value));

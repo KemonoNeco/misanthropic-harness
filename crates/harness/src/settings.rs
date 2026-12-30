@@ -179,6 +179,8 @@ pub struct Settings {
     standing: Vec<PathBuf>,
     /// Settings of programs that the user starts beside the harness, see `close`.
     closing: Vec<PathBuf>,
+    /// What no search or script looks into, see `hide`.
+    hiding: Vec<PathBuf>,
     folders: Granted,
     /// Rules that the user agreed to while the session runs. Copies share them.
     added: Arc<RwLock<Vec<Rule>>>,
@@ -481,6 +483,7 @@ impl Settings {
             guarding,
             standing,
             closing: vec![],
+            hiding: vec![],
             folders: Granted::default(),
             added: Arc::default(),
             no_keys: None,
@@ -696,6 +699,16 @@ impl Settings {
         self.standing.push(end_of(path));
     }
 
+    /// Keeps a folder out of searches and scripts that work in a folder above it, such as one with files that hold keys under names
+    /// that don't tell.
+    pub fn hide(&mut self, folder: &Path) {
+        self.hiding.push(fold(&display(&end_of(folder))).into());
+    }
+
+    fn hides(&self, path: &Path) -> bool {
+        !self.hiding.is_empty() && self.hiding.iter().any(|h| Path::new(&fold(&display(path))).starts_with(h))
+    }
+
     /// Closes the settings of a program that the user starts beside the harness, such as a server for models, since they say what
     /// is started. No agent of the session can change them, also not with a yes: neither the folder with this JSON file, nor the
     /// files that it names, nor what [`is_library`] beside those. If one of them is a JSON file too, that also
@@ -805,6 +818,7 @@ impl Settings {
     /// [`Access::Within`](crate::tools::Access::Within).
     pub fn stays_as_it_is(&self, path: &Path) -> bool {
         self.is_protected(path)
+            || self.hides(path)
             || self.on_agent(path, false).is_some()
             || self.is_ruled(path, &["Read", "Edit", "Write"])
             || (!self.closing.is_empty() && Closed::now(&self.closing).on(path, &Reach::Own).is_some())
@@ -812,7 +826,7 @@ impl Settings {
 
     /// The same for reading it.
     pub fn stays_closed(&self, path: &Path) -> bool {
-        self.holds_credentials(path) || self.is_ruled(path, &["Read"])
+        self.holds_credentials(path) || self.hides(path) || self.is_ruled(path, &["Read"])
     }
 
     /// Whether the user wants to be asked, or no such call at all.
@@ -1452,7 +1466,7 @@ impl Settings {
         let denied = self.deny.iter().any(|r| covers(r, tool) && matches_any(r, &on));
         let asks = |r: &Rule| covers(r, tool) && matches_any(r, &on) && !matches_any(r, &at_root);
         let guarded = here.both().any(|p| self.holds_credentials(p)) && !root.both().any(|p| self.holds_credentials(p));
-        !denied && !guarded && !self.ask.iter().any(asks)
+        !denied && !guarded && !here.both().any(|p| self.hides(p)) && !self.ask.iter().any(asks)
     }
 }
 

@@ -27,9 +27,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
-/// How long the end of the program waits for work beside it. A conversation takes ten seconds at most to save its last step.
-const ENDS: Duration = Duration::from_secs(15);
-/// How long it waits before that until a goal is paused in order.
+/// How long the end of the program waits until a goal is paused in order.
 const PAUSES: Duration = Duration::from_secs(10);
 
 const HELP: &str = "\
@@ -1037,8 +1035,7 @@ fn with_model(args: Args, base: &Base, choices: Choices, keys: Keys, is_new: boo
         }
         if looked.problems.is_empty() { Ok(()) } else { Err(looked.problems.join(" ").into()) }
     });
-    // What still waits for a database that doesn't answer is not waited for much longer than for the last step of a conversation.
-    runtime.shutdown_timeout(ENDS);
+    misan_tui::finish(runtime);
     tell(kept);
     done
 }

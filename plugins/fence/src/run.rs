@@ -1,6 +1,8 @@
 //! The tool, and one run of a script from the rights that it is given to when they are taken back.
 
-use crate::windows::{names, Container, Letter, Reach, Stop};
+use crate::programs::{self, over_by, Started, SLACK};
+use crate::rights::{on_file, split, Reach};
+use crate::windows::{names, Container, Letter, Stop};
 use futures::future::BoxFuture;
 use misan_harness::guard::Job;
 use misan_harness::settings::{display, native, Paths, Settings};
@@ -62,7 +64,7 @@ impl Script {
              - Without a folder, it works in {}, which is yours for this session.\n\
              - The folder is the root of a drive of its own while the script runs, and the current folder. Use relative paths.\n\
              - Files over 1 MB can be moved, deleted or replaced, but not written into. Files with keys are not there for it. .git, files \
-             that tell agents or programs what to do, and files with a second name elsewhere can only be read.\n\
+             that tell agents or programs what to do, folders in PATH with programs, and files with a second name elsewhere can only be read.\n\
              - Programs that the user installed for themselves alone can't be started, apart from Python.",
             display(&drafts)
         );
@@ -113,6 +115,7 @@ impl Tool for Script {
             is_draft: job.paths()[0].starts_with(&self.drafts),
             store: self.store.clone(),
             settings: job.shared_settings(),
+            started: started(),
             args: a,
             ended: Arc::default(),
         };
@@ -155,6 +158,7 @@ struct Run {
     is_draft: bool,
     store: Store,
     settings: Arc<Settings>,
+    started: Started,
     args: Args,
     ended: Arc<Mutex<Ended>>,
 }
@@ -173,6 +177,9 @@ struct Open {
     /// When the script is over at the latest.
     #[serde(default)]
     until: Option<SystemTime>,
+    /// The programs that it had to leave as they are. With this, the time of the file says when the program was last seen.
+    #[serde(default)]
+    started: Option<Started>,
 }
 
 impl Open {
@@ -182,6 +189,11 @@ impl Open {
 
     fn save(&self, own: &Path) -> io::Result<()> {
         std::fs::write(Self::at(own), serde_json::to_vec(self)?)
+    }
+
+    /// Says that the program is still there.
+    fn beat(own: &Path) {
+        let _ = File::options().write(true).open(Self::at(own)).and_then(|f| f.set_modified(SystemTime::now()));
     }
 
     /// Takes all rights back. Only once nothing of the script runs any more. The list of what is open stays until [`Open::over`].
@@ -229,12 +241,14 @@ fn alone(own: &Path, store: &Store, most: Duration, over: impl Fn() -> bool) -> 
             _ => std::thread::sleep(Duration::from_millis(50)),
         }
     }
+    let seen = std::fs::metadata(Open::at(own)).and_then(|m| m.modified()).ok();
     if let Ok(text) = std::fs::read(Open::at(own)) {
         match serde_json::from_slice::<Open>(&text) {
             Ok(open) => {
                 let closed = open.close();
                 if let Some((id, project)) = &open.step {
-                    let text = finish(store, *id, project, open.until);
+                    let until = open.until.map(|u| over_by(u, seen.filter(|_| open.started.is_some())));
+                    let text = finish(store, *id, project, &open, until);
                     let mut file = File::options().create(true).append(true).open(own.join(TOLD))?;
                     io::Write::write_all(&mut file, text.as_bytes())?;
                 }
@@ -258,7 +272,7 @@ pub fn told(own: &Path) -> Option<String> {
 }
 
 /// Does what comes after a script whose program was cut off.
-fn finish(store: &Store, id: u64, project: &Path, until: Option<SystemTime>) -> String {
+fn finish(store: &Store, id: u64, project: &Path, open: &Open, until: Option<SystemTime>) -> String {
     let watched = match store.cut_off(id) {
         Ok(Some(w)) => w,
         Ok(None) => return String::new(),
@@ -266,7 +280,17 @@ fn finish(store: &Store, id: u64, project: &Path, until: Option<SystemTime>) -> 
     };
     // The rules of that session are gone, but not what is never for scripts.
     let Ok(settings) = Settings::new(project) else { return format!("A script was cut off in {}, which is gone.\n", display(project)) };
-    format!("A script was cut off when the program ended.{}\n", sum_up(watched, |p| settings.stays_as_it_is(p), until))
+    // As it was then. The user can have made and activated a virtual environment since.
+    let started = open.started.clone().unwrap_or_else(started);
+    let done = sum_up(watched, |p| settings.stays_as_it_is(p) || started.holds(&open.folder, p), until);
+    let also = if done.is_empty() { String::new() } else { format!("\n\n{}", may_be_theirs(open.started.is_some())) };
+    format!("A script was cut off when the program ended.{done}{also}\n")
+}
+
+/// What nobody can tell apart from the work of the script. An older version did not note when the program was last seen.
+fn may_be_theirs(is_seen: bool) -> String {
+    let time = if is_seen { format!("{} seconds", SLACK.as_secs()) } else { "minutes".into() };
+    format!("Changes that the user made in the first {time} after that can be among these.")
 }
 
 /// Moves away what a script must not make, and notes the rest. Gives what is to be said about that.
@@ -281,7 +305,7 @@ fn sum_up(watched: Watched, stays: impl Fn(&Path) -> bool, until: Option<SystemT
     for (path, e) in left {
         text += &format!("\n\n{} appeared since it began. Only the user may allow such a file, and it is still there: {e}. Tell the user.", display(&path));
     }
-    match watched.done() {
+    match watched.done_by(until) {
         Ok(Some(step)) => text += &format!("\n\nIt changed {} files. Step {id} for an undo.", step.changed().len()),
         Ok(None) => {}
         Err(e) => text += &format!("\n\nWhat it changed could not be noted, so there is no undo: {e}."),
@@ -348,14 +372,16 @@ struct Inside {
 
 impl Inside {
     /// The rights to the folder itself and what is made in it.
-    fn new(own: &Path, folder: &Path, kept: Option<PathBuf>, step: Option<(u64, PathBuf)>, until: Option<SystemTime>) -> io::Result<Inside> {
-        Self::with(own, folder, kept, step, until, Container::new)
+    fn new(own: &Path, folder: &Path, kept: Option<PathBuf>, step: Option<(u64, PathBuf)>, ends: Option<(SystemTime, Started)>) -> io::Result<Inside> {
+        Self::with(own, folder, kept, step, ends, Container::new)
     }
 
-    fn with(own: &Path, folder: &Path, kept: Option<PathBuf>, step: Option<(u64, PathBuf)>, until: Option<SystemTime>, make: fn(&str) -> io::Result<Container>) -> io::Result<Inside> {
+    fn with(own: &Path, folder: &Path, kept: Option<PathBuf>, step: Option<(u64, PathBuf)>, ends: Option<(SystemTime, Started)>, make: fn(&str) -> io::Result<Container>) -> io::Result<Inside> {
         let letter = Letter::new(folder)?;
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
-        let open = Open { container: format!("misan-{}-{now}", std::process::id()), letter: letter.letter(), folder: folder.into(), kept, step, until };
+        let (until, started) = ends.unzip();
+        let container = format!("misan-{}-{now}", std::process::id());
+        let open = Open { container, letter: letter.letter(), folder: folder.into(), kept, step, until, started };
         open.save(own)?;
         let container = make(&open.container).inspect_err(|_| {
             // Nothing got rights yet.
@@ -409,12 +435,20 @@ impl Run {
 
     /// What the script must not change, but only read, if at all.
     fn stays(&self, path: &Path) -> bool {
-        self.settings.stays_as_it_is(path)
+        self.settings.stays_as_it_is(path) || self.started.holds(&self.folder, path)
+    }
+
+    fn python(&self) -> io::Result<PathBuf> {
+        let mut open = self.settings.folders().all();
+        open.extend([self.settings.project().to_path_buf(), self.folder.clone()]);
+        let plain = |p: &Path| PathBuf::from(display(p).to_lowercase());
+        let open: Vec<_> = open.iter().map(|f| plain(f)).collect();
+        python(&self.own, |p| open.iter().any(|f| plain(p).starts_with(f)))
     }
 
     fn go(self) -> io::Result<Output> {
         let _lock = alone(&self.own, &self.store, WAITS, || self.over())?;
-        let python = if self.args.language == Language::Python { Some(python(&self.own)?) } else { None };
+        let python = if self.args.language == Language::Python { Some(self.python()?) } else { None };
         // What is made in the folder for drafts is of no worth to the user.
         let watched = if self.is_draft {
             None
@@ -453,7 +487,7 @@ impl Run {
         let step = watched.map(|w| (w.id(), self.settings.project().to_path_buf()));
         // It ends with the program, and before that when its time is up. A little more, since that is not looked at all the time.
         let until = SystemTime::now() + Duration::from_secs(self.args.seconds.unwrap_or(SECONDS.0) + 60);
-        let inside = Inside::new(&self.own, &self.folder, watched.map(Watched::place), step, Some(until))?;
+        let inside = Inside::new(&self.own, &self.folder, watched.map(Watched::place), step, Some((until, self.started.clone())))?;
         if self.is_draft {
             self.grant_drafts(&inside.container)?;
         }
@@ -517,31 +551,22 @@ impl Run {
                 Kept::Folder if holds(path) => Reach::Stays,
                 Kept::Folder => Reach::All,
                 Kept::Copied | Kept::Linked => {
-                    let mut others = names(path)?;
-                    // It would get the same rights under the other name.
-                    if others.iter().any(|n| self.settings.stays_closed(n)) {
-                        continue;
+                    let on = on_file(names(path)?, &self.folder, self.store.folder(), |p| self.settings.stays_closed(p), |p| self.stays(p));
+                    let Some((reach, kept)) = on else { continue };
+                    for name in kept {
+                        held.push((name, File::open(path)?));
                     }
-                    let is_ruled = others.iter().any(|n| self.stays(n));
-                    others.retain(|n| !n.starts_with(&self.folder));
-                    if is_ruled || others.iter().any(|n| !n.starts_with(self.store.folder())) {
-                        Reach::Read
-                    } else if others.is_empty() {
-                        Reach::All
-                    } else {
-                        for name in others {
-                            held.push((name, File::open(path)?));
-                        }
-                        Reach::Move
-                    }
+                    reach
                 }
             };
             container.grant(path, reach).map_err(|e| io::Error::other(format!("{}: {e}", display(path))))?;
         }
+        // Its old state can be kept too, from a time when it was no such file.
+        let is_closed = |path: &Path| names(path).map(|all| split(all, self.store.folder()).0.iter().any(|n| self.settings.stays_closed(n)));
         let mut left: Vec<_> = watched.skipped().iter().filter(|p| !self.settings.stays_closed(p)).cloned().collect();
         while let Some(path) = left.pop() {
             let kind = std::fs::symlink_metadata(&path)?;
-            if kind.is_symlink() || self.settings.stays_closed(&path) || (kind.is_file() && names(&path)?.iter().any(|n| self.settings.stays_closed(n))) {
+            if kind.is_symlink() || self.settings.stays_closed(&path) || (kind.is_file() && is_closed(&path)?) {
                 continue;
             }
             container.grant(&path, Reach::Read)?;
@@ -571,6 +596,7 @@ impl Run {
             None => format!("{line} \"{}\"", shown(&file)),
         };
         let said = place.join("said.txt");
+        Open::beat(&self.own);
         let running = inside.start(&line, given, place, &said)?;
         {
             let mut ended = self.ended.lock().unwrap_or_else(PoisonError::into_inner);
@@ -580,7 +606,12 @@ impl Run {
             }
         }
         let end = Instant::now() + Duration::from_secs(self.args.seconds.unwrap_or(SECONDS.0));
+        let mut beat = Instant::now();
         let how = loop {
+            if Instant::now() >= beat {
+                Open::beat(&self.own);
+                beat = Instant::now() + Duration::from_secs(1);
+            }
             match running.wait(Duration::from_millis(200)) {
                 Ok(Some(code)) => break End::With(code),
                 Err(e) => break End::Stopped(format!("Windows did not say how it goes on: {e}")),
@@ -617,14 +648,21 @@ fn heard(file: &Path) -> io::Result<String> {
     Ok(format!("{}\n\n[{} bytes left out]\n\n{}", read(0, half)?, size - 2 * half, read(size - half, half)?))
 }
 
+/// The folders that programs are started from now.
+fn started() -> Started {
+    Started::from(&std::env::var_os("PATH").unwrap_or_default())
+}
+
 /// The Python of the user, as a copy that every container may read. Theirs lies in a folder that is only for them, and stays as it is.
-fn python(own: &Path) -> io::Result<PathBuf> {
+///
+/// `is_open` says where agents may change files. The copy lasts, and what is in it runs in other folders too, so none is made from there.
+fn python(own: &Path, is_open: impl Fn(&Path) -> bool) -> io::Result<PathBuf> {
     let none = || io::Error::other("Python is not installed. PowerShell is there");
-    let path = std::env::var_os("PATH").unwrap_or_default();
-    // The one of the store is only a sign for its page, or can't be started like this.
-    let found = std::env::split_paths(&path).map(|d| d.join("python.exe")).find(|p| p.is_file() && !display(p).contains("/WindowsApps/"));
-    let real = std::process::Command::new(found.ok_or_else(none)?).args(["-I", "-c", "import sys; print(sys.base_prefix)"]).output()?;
-    let home = PathBuf::from(String::from_utf8_lossy(&real.stdout).trim());
+    let found = programs::python(&std::env::var_os("PATH").unwrap_or_default(), "python.exe", &is_open)?;
+    let home = programs::home(&found, own)?;
+    if is_open(&home) || home.canonicalize().is_ok_and(|h| is_open(&h)) {
+        return Err(io::Error::other("Python lies where agents may change files. PowerShell is there"));
+    }
     let exe = home.join("python.exe");
     let time = exe.metadata().map_err(|_| none())?.modified()?.duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
     let stamp = format!("{}\n{time}", display(&home));
@@ -717,7 +755,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (own, store) = (dir.path().join("own"), Store::open(&dir.path().join("undo")).unwrap());
         std::fs::create_dir(&own).unwrap();
-        let open = Open { container: "x".repeat(300), letter: 'G', folder: dir.path().join("gone"), kept: None, step: None, until: None };
+        let open = Open { container: "x".repeat(300), letter: 'G', folder: dir.path().join("gone"), kept: None, step: None, until: None, started: None };
         open.save(&own).unwrap();
         assert!(try_out(dir.path(), &store).is_err());
         try_out(dir.path(), &store).unwrap();

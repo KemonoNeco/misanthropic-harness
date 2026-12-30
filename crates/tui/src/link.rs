@@ -170,9 +170,19 @@ impl Hooks for Watch {
     }
 }
 
-/// Drives the agent until the window is gone. Messages of the user and news from background tasks wake it. Gives the worktree
-/// that the agent is still in.
-pub async fn work(mut agent: Agent, mut wishes: UnboundedReceiver<Wish>, side: Side) -> Option<PathBuf> {
+/// What a session leaves behind.
+#[derive(Debug, Default, PartialEq)]
+pub enum Left {
+    #[default]
+    Nothing,
+    /// The worktree that its agent was still in.
+    In(PathBuf),
+    /// Git still made or removed one, so nobody knows.
+    Unsure,
+}
+
+/// Drives the agent until the window is gone. Messages of the user and news from background tasks wake it.
+pub async fn work(mut agent: Agent, mut wishes: UnboundedReceiver<Wish>, side: Side) -> Left {
     let Side { to, beside, .. } = side;
     loop {
         let wish = tokio::select! {
@@ -181,7 +191,16 @@ pub async fn work(mut agent: Agent, mut wishes: UnboundedReceiver<Wish>, side: S
             () = agent.notice() => Some(Wish::GoOn),
         };
         let news = match wish {
-            None => return agent.worktree(),
+            None => {
+                // Git may be done soon, and then the user can hear where it is.
+                for _ in 0..20 {
+                    if !agent.is_between_worktrees() {
+                        return agent.worktree().map_or(Left::Nothing, Left::In);
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                }
+                return Left::Unsure;
+            }
             Some(Wish::Compact(keep)) => {
                 let _ = to.send(News::Began);
                 let how = agent.compact(&keep).await;

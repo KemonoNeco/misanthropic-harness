@@ -785,7 +785,10 @@ fn start() -> Result<ExitCode, Failed> {
     }
     // Before there are other threads, which could read the variables at the same time.
     args.take_key()?;
-    tokio::runtime::Builder::new_multi_thread().enable_all().build()?.block_on(run(args))
+    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
+    let done = runtime.block_on(run(args));
+    misan_tui::finish(runtime);
+    done
 }
 
 fn main() -> ExitCode {

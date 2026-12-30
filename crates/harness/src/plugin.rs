@@ -183,6 +183,7 @@ pub struct Registry {
     pub(crate) guarded: Vec<PathBuf>,
     pub(crate) closed: Vec<PathBuf>,
     pub(crate) locked_away: Vec<PathBuf>,
+    pub(crate) hidden: Vec<PathBuf>,
     pub(crate) denied: Vec<String>,
     pub(crate) command_env: Vec<(String, String)>,
     pub(crate) sections: Vec<Section>,
@@ -236,6 +237,7 @@ impl Registry {
             guarded: vec![],
             closed: vec![],
             locked_away: vec![],
+            hidden: vec![],
             denied: vec![],
             command_env: vec![],
             sections: vec![],
@@ -299,6 +301,12 @@ impl Registry {
     /// Refuses to read what is in this folder, and asks before a change to it. For what holds a password. See [`Settings::lock_away`].
     pub fn lock_away(&mut self, folder: &Path) {
         self.locked_away.push(folder.into());
+    }
+
+    /// Keeps a folder out of searches and scripts that work in a folder above it. See [`Settings::hide`]. For calls that name the
+    /// folder itself, add a [rule](Registry::rule).
+    pub fn hide(&mut self, folder: &Path) {
+        self.hidden.push(folder.into());
     }
 
     /// Refuses calls by a rule such as the user has them: `Bash(some-program *)`. It holds whatever the user allows.

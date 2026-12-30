@@ -565,3 +565,51 @@ async fn a_small_judge_sees_many_written_files_in_several_looks() {
         }
     }
 }
+
+/// Anyone who can write to the project can put them there, and git keeps links.
+#[cfg(unix)]
+#[test]
+fn a_pipe_or_device_in_place_of_a_file_with_instructions_holds_up_no_session() {
+    let p = place(&[("agents/a/IDENTITY.md", "Ada"), ("p/CLAUDE.md", "Use tabs.")]);
+    let pipe = |name: &str| assert!(std::process::Command::new("mkfifo").arg(p.root.join(name)).status().unwrap().success());
+    pipe("AGENTS.md");
+    pipe(".git");
+    let (send, done) = std::sync::mpsc::channel();
+    let mut c = p.config(Arc::new(Fake { replies: Mutex::new(vec![says("1")]), ..Fake::default() }), Some("a"));
+    c.memory = Some(p.dir.path().join("memory"));
+    // On a thread that can be left behind, since nothing stops one that waits for a pipe.
+    std::thread::spawn(move || {
+        let run = async {
+            let mut a = session::start(c).await.unwrap();
+            a.say("hi", &mut |_| {}).await.unwrap();
+            a.system().to_string()
+        };
+        send.send(tokio::runtime::Runtime::new().unwrap().block_on(run))
+    });
+    let prompt = done.recv_timeout(std::time::Duration::from_secs(30)).expect("the session waits for the pipe");
+    assert!(prompt.contains("Use tabs."), "{prompt}");
+}
+
+#[tokio::test]
+async fn files_in_utf_16_are_read_as_text() {
+    let p = place(&[]);
+    let write = |name: &str, text: &str, big: bool| {
+        let path = p.dir.path().join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let unit = if big { u16::to_be_bytes } else { u16::to_le_bytes };
+        std::fs::write(path, std::iter::once(0xfeff).chain(text.encode_utf16()).flat_map(unit).collect::<Vec<u8>>()).unwrap();
+    };
+    write("agents/a/IDENTITY.md", "Ada", true);
+    write("p/AGENTS.md", "Benutze Tabs für alles.", false);
+    write("skills/lathe/SKILL.md", "---\nname: lathe\ndescription: Dreht Hölzer\n---\nÜbe.", false);
+    let model = Arc::new(Fake { replies: Mutex::new(vec![calls(&[("Skill", json!({"skill": "lathe"}))]), says("1")]), ..Fake::default() });
+    let mut c = p.config(model.clone(), Some("a"));
+    c.settings = c.settings.allow("Skill").unwrap();
+    c.skills = vec![p.dir.path().join("skills")];
+    p.user.will(Answer::Yes);
+    let mut a = session::start(c).await.unwrap();
+    assert!(a.system().contains("Ada") && a.system().contains("Benutze Tabs für alles."), "{}", a.system());
+    a.say("hi", &mut |_| {}).await.unwrap();
+    let results = a.messages().iter().find_map(|m| if let Message::Results(r) = m { Some(r[0].text.clone()) } else { None }).unwrap();
+    assert!(results.contains("Übe."), "{results}");
+}

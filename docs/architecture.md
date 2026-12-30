@@ -492,7 +492,8 @@ These are plugins too, on top of the guard, which stays the one that decides:
 - **`habits`** stands between the user and the agent, and counts what they allow. After three times it asks them, and not the model, whether to
   make a rule of it.
 - **`fence`** runs a script in an AppContainer of Windows that reaches one folder and nothing else, so it needs no question
-  (`Access::Within`). It gives each file the right that it needs, writes that down first, and takes it back after.
+  (`Access::Within`). It gives each file the right that it needs, writes that down first, and takes it back after. Folders in `PATH`, an
+  active virtual environment and the library of a Python in `PATH` can only be read, since what is in there runs outside the fence.
 - **`clearance`** goes around every model of a session. It notes from which folders the session read, and lets no request out to a service
   that may not see one of them. What a command names is looked up on the disk. That only spares a question if the command is so plain that nothing
   in it can mean something else (`named::plain`). Any other one is asked about for all that it could mean.

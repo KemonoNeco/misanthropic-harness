@@ -16,7 +16,7 @@ use crate::store::{self, json, Line, Old, Saved, Saver, States, Trouble, LONGEST
 use crate::tools::jobs::Jobs;
 use crate::tools::mcp;
 use crate::tools::shelf::Shelves;
-use crate::tools::worktree::Place;
+use crate::tools::worktree::{free, Place};
 use crate::tools::{cut, todo, Access, Spec, Tool};
 use crate::used::Used;
 use futures::future::BoxFuture;
@@ -878,11 +878,15 @@ impl Agent {
     }
 
     /// The worktree that the agent is in. If it is still in one at the end, the user should hear of it, since nothing
-    /// removes it.
+    /// removes it. `None` too while a call that was stopped still makes or removes one, which nobody should wait for.
     pub fn worktree(&self) -> Option<PathBuf> {
         let (_, place) = self.session.as_ref()?;
-        let place = place.lock().unwrap_or_else(PoisonError::into_inner);
-        place.as_ref().map(|t| t.path().into())
+        free(place)?.as_ref().map(|t| t.path().into())
+    }
+
+    /// Whether a call that was stopped still makes or removes a worktree, so that nobody knows yet what will be there.
+    pub fn is_between_worktrees(&self) -> bool {
+        self.session.as_ref().is_some_and(|(_, place)| free(place).is_none())
     }
 
     /// Waits until there is news from a background task, or a message that came through [`Agent::steer`]. Then `go_on` tells
@@ -1251,6 +1255,8 @@ impl Agent {
                 Some(Ok(Some(end))) => {
                     // What the user said meanwhile may change what is wanted.
                     if self.steer.has_now() && !matches!(end, Ended::EndedBy { .. }) {
+                        // A stop that came with it was for the reply that has ended.
+                        self.steer.begin();
                         self.tell_halt();
                         // Only the last answer ends the turn, and nobody would hear of this one.
                         if let Ended::Answer(text) = end {
