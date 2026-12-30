@@ -69,6 +69,12 @@ impl Lines {
         Place { lines: self.clone(), number }
     }
 
+    /// Does this while nothing is handed over to any agent.
+    pub fn alone<T>(&self, work: impl FnOnce() -> T) -> T {
+        let _all = lock(&self.all);
+        work()
+    }
+
     /// Hands over what the owner wrote. `to` gives the way to the agent if it is at work.
     fn hand_over(&self, place: &Place, text: &str, to: impl FnOnce() -> Reach) -> Went {
         let mut all = lock(&self.all);

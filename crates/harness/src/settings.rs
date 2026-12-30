@@ -450,7 +450,8 @@ fn may_serve(r: &Rule, server: &str) -> bool {
 /// Characters that can start a second command, or send output to a file. For programs that only look for text, they don't count within quotes, as
 /// in `grep -E 'a|b' src`. Others can take such a text for a script.
 fn is_simple(command: &str, by_bash: bool) -> bool {
-    let looks = by_bash && ["grep", "egrep", "fgrep", "rg"].iter().any(|n| command.trim_start().strip_prefix(n).is_some_and(|r| r.starts_with(' ')));
+    let starts = |n: &&str| command.trim_start().strip_prefix(*n).is_some_and(|r| r.starts_with(' '));
+    let looks = by_bash && ["grep", "egrep", "fgrep", "rg"].iter().any(starts);
     // With any of these, a quote may not end where it seems to. `rg` can start a program for each file.
     let unsure = ['\\', '`', '$', '"', '#', '^', '\n', '\r', '\0'];
     let odd = |c: char| unsure.contains(&c) || matches!(c, '\u{2018}'..='\u{201f}');

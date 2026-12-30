@@ -3,7 +3,7 @@
 use crate::ask::Channel;
 use crate::media::POSTING;
 use crate::text::{exact, length, line};
-use misan_harness::plugin::{Hooks, Look};
+use misan_harness::plugin::{Hooks, Look, Then, Told};
 use misan_plugin_gpu_pause::Pause;
 use futures::future::BoxFuture;
 use misan_assistant::host::{Show, QUIET};
@@ -245,6 +245,12 @@ impl Drop for Gone {
 }
 
 impl Hooks for Progress {
+    /// What it had finished before a new message is in the answer, so it is not said next to a call as well.
+    fn user_message<'a>(&'a self, _: &'a Told<'a>) -> BoxFuture<'a, Then> {
+        self.void();
+        Box::pin(async { Then::GoOn })
+    }
+
     fn before_run<'a>(&'a self, c: &'a Look<'a>) -> BoxFuture<'a, Result<(), String>> {
         self.step(c.tool, c.input, c.agent.name.is_none());
         Box::pin(async { Ok(()) })

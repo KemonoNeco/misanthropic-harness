@@ -896,10 +896,16 @@ impl Agent {
         }
     }
 
-    fn tell_news(&mut self) {
+    /// Whether there is news from a background task that the model was not told yet.
+    pub fn has_news(&mut self) -> bool {
         while let Some(t) = self.news.as_mut().and_then(|n| n.from.try_recv().ok()) {
             self.untold.push(t);
         }
+        !self.untold.is_empty()
+    }
+
+    fn tell_news(&mut self) {
+        self.has_news();
         let mut news = std::mem::take(&mut self.untold);
         let mut room = NEWS.min(usize::try_from(self.limit()).unwrap_or(NEWS));
         let mut told = vec![];
@@ -1108,8 +1114,20 @@ impl Agent {
         self.close_open_calls();
         self.steer.begin();
         // What the user wrote can be about the news that came before it.
+        let from = self.messages.len();
         self.tell_news();
+        let to = self.messages.len();
         if let (_, Some(end)) = self.take_messages(true).await {
+            // The model heard nothing, so the news is still to be told.
+            let mut news = vec![];
+            for at in (from..to.min(self.messages.len())).rev() {
+                if let Message::Note(text) = &self.messages[at] {
+                    news.push(text.clone());
+                    self.leave_out(at);
+                }
+            }
+            news.reverse();
+            self.untold.splice(0..0, news);
             return Ok(end);
         }
         self.proceed(heard).await
