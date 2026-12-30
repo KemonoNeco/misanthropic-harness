@@ -62,6 +62,9 @@ pub struct Config {
     /// address each time, whatever their rules allow, and without a yes nothing starts and nothing is connected to. Such a server gets
     /// no key of the environment and ends with the session. See [`Agent::added_servers`]. Default: false.
     pub mcp_add: bool,
+    /// Servers that the user agreed to elsewhere for this session too. They come as if the agent had just proposed them and the user said yes: only
+    /// to the main agent, and [`Shelf::end_server`](crate::plugin::Shelf::end_server) takes them away. This needs `mcp_add`.
+    pub mcp_agreed: Vec<mcp::Agreed>,
     /// Language servers for the LSP tool. Take these only from the user, never from a project.
     pub lsp: Vec<lsp::Server>,
     /// Reads web pages for the agents. Without one, the session's model does.
@@ -157,6 +160,7 @@ impl Config {
             skills,
             mcp: vec![],
             mcp_add: false,
+            mcp_agreed: vec![],
             lsp: vec![],
             page_reader: None,
             summaries: None,
@@ -821,17 +825,20 @@ pub async fn start(mut c: Config) -> io::Result<Agent> {
         Arc::new(talk::AskUserQuestion::new(user.clone())),
         Arc::new(worktree::EnterWorktree::new(place.clone(), running.clone(), keep.clone())),
         Arc::new(worktree::ExitWorktree::new(place.clone(), running.clone(), servers, team.clone(), keep)),
-        Arc::new(workflow::Workflow::new(make, running.clone(), notices, settings.clone(), shared.clone(), role_names)),
+        Arc::new(workflow::Workflow::new(make, running.clone(), notices.clone(), settings.clone(), shared.clone(), role_names)),
     ]);
     tools.extend(c.screen.map(|s| Arc::new(computer::Computer::new(s, questions)) as Arc<dyn Tool>));
     tools.extend(c.findings.map(|to| Arc::new(findings::ReportFindings::new(to)) as Arc<dyn Tool>));
     tools.extend(memory.iter().flat_map(memory_tools::tools));
     tools.extend(past.iter().flat_map(|h| history::tools(h, &shared)));
+    let mut adds = None;
     if c.mcp_add {
         let names = c.mcp.iter().map(|s| s.name.clone()).collect();
         let (user, say, shared, store) = (user.clone(), say.clone(), shared.clone(), c.store.clone());
         let (shelves, settings) = (shelves.clone(), settings.clone());
-        tools.push(Arc::new(mcp_add::McpAdd::new(mcp_add::With { shelves, names, user, say, shared, settings, store })));
+        let with = Arc::new(mcp_add::With { shelves, names, user, say, shared, settings, store });
+        adds = Some(with.clone());
+        tools.push(Arc::new(mcp_add::McpAdd::new(with)));
     }
     let added = |t: &Arc<dyn Tool>| plugins.tools.iter().any(|p| Arc::ptr_eq(p, t));
     plugins.check_names(tools.iter().filter(|t| !added(t)).map(|t| t.spec().name.as_str()))?;
@@ -923,7 +930,7 @@ pub async fn start(mut c: Config) -> io::Result<Agent> {
         (worktree_before, agents_before) = (worktree.clone(), gone.clone());
         servers_before = old.state::<Vec<String>>(SERVERS)?.unwrap_or_default();
         // The user can have kept one, so that it is there from the start now.
-        servers_before.retain(|n| c.mcp.iter().all(|s| s.name != *n));
+        servers_before.retain(|n| c.mcp.iter().chain(c.mcp_agreed.iter().map(|a| &a.server)).all(|s| s.name != *n));
         if let Some(list) = old.state("tasks")? {
             tasks.restore(&list).map_err(damaged)?;
         }
@@ -938,6 +945,11 @@ pub async fn start(mut c: Config) -> io::Result<Agent> {
     }
     if let Some(text) = remembered {
         agent = agent.hears_first(text);
+    }
+    if let Some(with) = adds {
+        for text in mcp_add::adds(&with, std::mem::take(&mut c.mcp_agreed)).await {
+            notices.send(text);
+        }
     }
     let Some(saver) = saver else { return Ok(agent) };
     let (may_add, shelves) = (c.mcp_add, shelves.map(|s| Arc::downgrade(&s)));

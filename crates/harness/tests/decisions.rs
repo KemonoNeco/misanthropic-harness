@@ -550,7 +550,7 @@ fn whoever_can_answer_for_the_user_is_known() {
         ("plugins/outcomes/src/proof.rs", "Commands", SAYS), ("plugins/outcomes/src/shadow.rs", "Shadow", PASSES),
         ("programs/assistant/src/host/auto.rs", "Judged", SAYS), ("programs/assistant/src/host/auto.rs", "Auto", SAYS),
         ("programs/assistant/src/lib.rs", "Nobody", NOBODY), ("programs/assistant/src/main.rs", "Nobody", NOBODY), ("programs/discord/src/ask.rs", "Owner", PERSON),
-        // Of the steps that are not joined yet.
+        // Of goals, their bridge and misan.
         ("crates/harness/src/plugin/onlooker.rs", "Unasked", NOBODY), ("plugins/goals/src/engine.rs", "Named", PASSES),
         ("plugins/goals/src/meter.rs", "Asks", PASSES), ("plugins/goals/src/meter.rs", "Reviews", SAYS), ("programs/misan/src/main.rs", "Nobody", NOBODY),
     ];

@@ -4,6 +4,7 @@
 //! one that acts on another program, whatever the server claims about it. If a tool describes itself differently than in
 //! an earlier session, the user is asked before it is used, whatever their rules allow: they agreed to something else.
 
+pub use super::mcp_add::Agreed;
 use super::shelf::NAME;
 use super::shell::kill;
 use super::*;

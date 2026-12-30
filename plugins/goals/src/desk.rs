@@ -865,6 +865,10 @@ impl Desk {
             Ok(if said.trim().is_empty() { Ok(()) } else { me.tells(&task, &said) })
         });
         let told = went.await.map_err(failed)?;
+        // It can have ended where nobody could say so here, such as in a chat or in another program.
+        if info.state.has_ended() {
+            self.is_over(id);
+        }
         self.begins(id);
         told.map_err(|e| format!("Goal {id} goes on, but what you said was not noted: {e}"))?;
         Ok(format!("Goal {id} goes on."))
@@ -929,6 +933,7 @@ impl Desk {
         });
         done.await.map_err(failed)?.map_err(failed)?;
         if has_ended {
+            self.is_over(id);
             self.begins(id);
         }
         Ok(match (yes, has_ended) {

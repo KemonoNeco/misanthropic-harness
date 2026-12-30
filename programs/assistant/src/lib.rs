@@ -770,6 +770,8 @@ impl Parts {
         // It says who gets what is searched for, and a key.
         settings.guard(&self.home.join(search::FILE));
         settings.guard(&self.home.join(base::ID));
+        // It says whether Claude Code and Codex may change goals through `misan-bridge`. Beside it lies what that program noted for the user.
+        settings.close(&self.home.join("bridge").join("settings.json"));
         // Whatever can be switched off, no agent of any kind sets up the model server, also none that works in the background.
         if let Some(folder) = misan_plugin_engine::home::usual() {
             settings = misan_plugin_engine::Engine::new(folder).keeps_from(settings)?;

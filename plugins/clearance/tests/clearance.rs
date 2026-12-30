@@ -329,6 +329,72 @@ async fn commands_count_by_the_folders_that_stand_in_them() {
     }
 }
 
+/// Its whole name counts, and not that of a cleared folder with which it begins. A link in the project counts by where it leads.
+#[tokio::test]
+async fn a_folder_whose_name_goes_on_after_a_space_is_not_the_cleared_one() {
+    let w = World::new();
+    let private = w.at("private/a.txt");
+    let project = w.config(&model("cloud", vec![])).settings.project().to_path_buf();
+    let beside = project.with_file_name(format!("{} (old), 2", project.file_name().unwrap().to_str().unwrap()));
+    std::fs::create_dir(&beside).unwrap();
+    std::fs::copy(&private, beside.join("a.txt")).unwrap();
+    let file = display(&beside.join("a.txt"));
+    #[allow(unused_mut)]
+    let mut commands = vec![format!("cat '{file}'"), format!("cat \"{file}\"")];
+    let name = project.file_name().unwrap().to_str().unwrap();
+    commands.extend([format!("cat ../{name}' (old), 2'/a.txt"), format!("diff ../{name}{{,' (old), 2'}}/a.txt"), format!("tar -xzf../{name} (old), 2/a.txt")]);
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(private.parent().unwrap(), project.join("link")).unwrap();
+        std::fs::create_dir_all(project.join("sub")).unwrap();
+        std::os::unix::fs::symlink(private.parent().unwrap(), project.join("sub/link")).unwrap();
+        commands.extend(["cat link/a.txt", "cd sub && cat link/a.txt", "cat sub/li*/a.txt", "cat sub/l'ink'/a.txt",
+                         "(cd sub && cat link/a.txt)", "git -Csub show link/a.txt", "env --chdir=sub cat link/a.txt"].map(String::from));
+    }
+    for command in commands {
+        let cloud = model("cloud", vec![calls(&[("Bash", json!({"command": command}))])]);
+        let mut c = w.config(&cloud);
+        c.settings = c.settings.allow("Bash").unwrap();
+        say(&mut w.start(c, false).await, "go").await.unwrap();
+        let asked = w.asked();
+        assert!(asked.len() == 1 && asked[0].contains("May cloud see") && !cloud.sent().contains(SECRET), "{command}: {asked:?}");
+    }
+}
+
+/// Whoever says yes to this clears all, so it has to be asked where it is meant.
+#[tokio::test]
+async fn a_command_for_the_whole_disk_still_asks() {
+    for command in ["ls /", "find / -maxdepth 0", "sh -c 'ls /'", "echo 10 / 2; ls /"] {
+        let w = World::new();
+        let cloud = model("cloud", vec![calls(&[("Bash", json!({"command": command}))])]);
+        let mut c = w.config(&cloud);
+        c.settings = c.settings.allow("Bash").unwrap();
+        say(&mut w.start(c, false).await, "go").await.unwrap();
+        let asked = w.asked();
+        assert!(asked.len() == 1 && asked[0].contains("May cloud see"), "{command}: {asked:?}");
+    }
+}
+
+/// Daily work in a project that is cleared, as each has it, with a Python of its own.
+#[tokio::test]
+async fn daily_commands_ask_nothing() {
+    let w = World::new();
+    let project = w.config(&model("cloud", vec![])).settings.project().to_path_buf();
+    std::fs::create_dir_all(project.join(".venv/bin")).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("/usr/bin/env", project.join(".venv/bin/python")).unwrap();
+    let all = ["git diff HEAD^..", "git log main..x -- src", ".venv/bin/python -m pytest", "rg 'Some(..)' src", "cargo test 2>&1 | tail -5", "npm run build",
+               "git commit -F - <<'E'\nA fix\n\n* and/or (1/2), see (..)\nE", "sed -i 's/a/b/' a.txt", "ls 2>/dev/null", "echo \"10 / 2 // 3\"", "python3 -c \"print('a'.split('/'))\"", "find . -name '*.rs' -not -path './target/*'"];
+    let cloud = model("cloud", all.iter().map(|c| calls(&[("Bash", json!({"command": c}))])).collect());
+    let mut c = w.config(&cloud);
+    c.settings = c.settings.allow("Bash").unwrap();
+    let mut agent = w.start(c, false).await;
+    let _ = say(&mut agent, "go").await;
+    let asked = w.asked();
+    assert!(!asked.iter().any(|a| a.contains("May cloud see")), "{asked:?}");
+    assert!(cloud.sent().contains("not -path"), "not all of them were made");
+}
+
 #[cfg(windows)]
 #[tokio::test]
 async fn commands_count_in_whatever_way_the_folder_is_written() {

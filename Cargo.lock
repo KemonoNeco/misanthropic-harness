@@ -2228,6 +2228,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "misan-bridge"
+version = "0.1.0"
+dependencies = [
+ "jiff",
+ "misan-assistant",
+ "misan-database",
+ "misan-harness",
+ "misan-import",
+ "misan-plugin-clearance",
+ "misan-plugin-goals",
+ "misan-testkit",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "misan-database"
 version = "0.1.0"
 dependencies = [

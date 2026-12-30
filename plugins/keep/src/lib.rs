@@ -20,7 +20,7 @@ mod goals;
 mod servers;
 
 use book::Book;
-use goals::{Goals, Round, Whose};
+use goals::{Goals, Round, What, Whose};
 use misan_harness::session::Config;
 use misan_harness::settings::{display, Settings};
 use misan_plugin_own_tools::{remove, saved, OwnTools, Saved};
@@ -79,18 +79,23 @@ impl Keep {
     /// the user agreed to in the session in which they [began](Keep::begins) the goal, and what they agreed to when one of its workers
     /// asked, all workers have without a question until the goal [is over](Keep::is_over).
     pub fn joins_goal(&self, c: &mut Config, worker_of: Option<i64>) {
-        self.round(c, worker_of.map_or(Whose::Other, Whose::Worker));
+        self.round(c, self.goals.whose(worker_of));
     }
 
     /// The same without the tools that agents wrote.
     pub fn serves_goal(&self, c: &mut Config, worker_of: Option<i64>) {
-        self.serves_as(c, Round { goals: self.goals.clone(), whose: worker_of.map_or(Whose::Other, Whose::Worker) });
+        self.serves_as(c, Round { goals: self.goals.clone(), whose: self.goals.whose(worker_of) });
     }
 
     fn round(&self, c: &mut Config, whose: Whose) {
         let round = Round { goals: self.goals.clone(), whose };
         c.plugins.push(Arc::new(self.tools().along_with(Arc::new(round.clone()))));
         self.serves_as(c, round);
+    }
+
+    /// The user can begin goals in this program, so each question from now on says that a yes holds for their workers too.
+    pub fn has_goals(&self) {
+        self.goals.can_begin();
     }
 
     /// The user began this goal in the session that they are in, which is the one that began last, or went on with it there. If it isn't over,
@@ -188,9 +193,7 @@ impl Keep {
             ["keep", name, v] => self.keep_tool(name, number(v)?),
             ["ask", name] => self.ask_again(name),
             ["remove", name] => {
-                let texts = self.texts_of(name);
                 let to = remove(&self.folder(), name)?;
-                self.takes_back(&texts, None);
                 let kept = self.ask_again(name).err().filter(|_| self.texts.all::<Yes>().is_err());
                 let more = kept.map(|e| format!("\nBut your yes to it could not be taken back: {e}")).unwrap_or_default();
                 Ok(format!("It is gone, and can't be used any more. Its files are in {} now.{more}", display(&to)))
@@ -221,23 +224,14 @@ impl Keep {
         ))
     }
 
-    /// Has all goals ask again about these texts and this server, also those that the user begins later. Says whether one had a yes.
-    fn takes_back(&self, texts: &[String], server: Option<&str>) -> bool {
-        let had = self.goals.takes_back(texts, server);
-        for yeses in self.open().iter().filter_map(|o| o.yeses()) {
-            goals::takes_back(&yeses, texts, server);
-        }
-        had
-    }
-
-    /// The fingerprints of all versions of a tool.
-    fn texts_of(&self, name: &str) -> Vec<String> {
-        let is_it = |s: &Saved| s.name == name || s.name.strip_prefix("own_") == Some(name);
-        self.all().0.into_iter().filter(is_it).map(|s| s.fingerprint).collect()
+    /// Has all open sessions and all goals ask again about this. Says whether one had a yes.
+    fn takes_back(&self, what: What) -> bool {
+        let had = self.goals.takes_back(what);
+        self.open().iter().filter_map(|o| o.yeses()).fold(had, |had, y| goals::takes_back(&y, what) || had)
     }
 
     fn ask_again(&self, name: &str) -> Result<String, String> {
-        let in_goals = self.takes_back(&self.texts_of(name), None);
+        let was_open = self.takes_back(What::Tool(name.strip_prefix("own_").unwrap_or(name)));
         let name = if name.starts_with("own_") { name.into() } else { format!("own_{name}") };
         let mut had = false;
         self.texts.change(|all: &mut Vec<Yes>| {
@@ -245,9 +239,9 @@ impl Keep {
             all.retain(|y| y.name != name);
             had = all.len() < before;
         })?;
-        if !had && !in_goals {
-            return Err(format!("There is no yes to {name} that you keep. /tools shows all tools."));
+        if !had && !was_open {
+            return Err(format!("There is no yes to {name}. /tools shows all tools."));
         }
-        Ok(format!("{name} asks again. A yes that you gave in a session that is open now still holds there, but not for goals."))
+        Ok(format!("{name} asks again, also in the sessions that are open now and for goals."))
     }
 }
