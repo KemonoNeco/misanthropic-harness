@@ -223,10 +223,14 @@ pub(crate) const STEPS: &[&str] = &["
     END $$;
 ", "
     -- In which round of the task a node was last changed. What is quiet for some rounds can be shortened in the overview.
-    ALTER TABLE goal_nodes ADD COLUMN round BIGINT NOT NULL DEFAULT 0;
+    -- `stamp` grows with each change, also if somebody sets the clock back.
+    CREATE SEQUENCE goal_stamps;
+    ALTER TABLE goal_nodes ADD COLUMN round BIGINT NOT NULL DEFAULT 0, ADD COLUMN stamp BIGINT NOT NULL DEFAULT 0;
+    CREATE INDEX goal_links_digests ON goal_links(task, to_id) WHERE what = 'digests';
     CREATE FUNCTION goal_node_round() RETURNS trigger LANGUAGE plpgsql AS $$
     BEGIN
         NEW.round := coalesce((SELECT rounds FROM goal_tasks WHERE id = NEW.task), 0);
+        NEW.stamp := nextval('goal_stamps');
         RETURN NEW;
     END $$;
     CREATE TRIGGER goal_round BEFORE INSERT OR UPDATE ON goal_nodes FOR EACH ROW EXECUTE FUNCTION goal_node_round();

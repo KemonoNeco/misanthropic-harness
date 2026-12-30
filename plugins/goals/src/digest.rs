@@ -5,20 +5,21 @@
 //!   fact that leads to an open goal or to unfinished work. [`short_for`] looks at that anew each time, so what is opened or withdrawn
 //!   later is shown by itself again at once.
 //! - **What was dropped, turned down or withdrawn** is counted and named by the program, whoever wrote the text.
-//! - **Only what comes from the same folders** goes into one digest. Else one text from a folder that a session may not see would keep all
+//! - **Only what comes from the same folders outside of the project** goes into one digest. Else one text from a folder that a session may not see would keep all
 //!   others from it.
 //! - **It costs nothing while nothing changes:** no request, and nothing is written.
 
 use crate::forbids::sum_of;
-use crate::graph::{folders, Ready};
+use crate::graph::Ready;
 use crate::types::*;
-use crate::{lock_graph, Error, Task};
+use crate::{lock_graph, Error, Task, View};
+use misan_database::Work;
 use misan_harness::model::{Message, Model, Request, Stop};
 use misan_harness::tools::cut;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, UNIX_EPOCH};
+use std::time::Duration;
 
 /// How many rounds of the task a node has to stay as it is.
 pub const QUIET: u32 = 6;
@@ -50,6 +51,26 @@ const ASK: &str = "You shorten the record of finished work, for agents that go o
 #[derive(Clone, Debug, PartialEq)]
 pub struct Part {
     nodes: Vec<Node>,
+    /// Of each node, as it was then.
+    stamps: Vec<i64>,
+    /// Of all of them.
+    folders: Vec<PathBuf>,
+}
+
+/// Which node a digest was made for, if it is still as it was then.
+pub(crate) type Pairs = Vec<(NodeId, NodeId)>;
+
+fn pairs(w: &mut Work, task: TaskId) -> Result<Pairs, Error> {
+    let sql = "SELECT l.from_id, l.to_id FROM goal_links l JOIN goal_nodes d ON d.id = l.from_id JOIN goal_nodes n ON n.id = l.to_id
+               WHERE l.task = $1 AND l.what = 'digests' AND n.stamp < d.stamp";
+    Ok(w.rows(sql, &[&task.0])?.iter().map(|r| (NodeId(r.get(0)), NodeId(r.get(1)))).collect())
+}
+
+impl View {
+    /// Look at the graph first. Then a node that changes in between stands for itself.
+    pub(crate) fn digested(&self) -> Result<Pairs, Error> {
+        self.db().look(|w| pairs(w, self.id()))
+    }
 }
 
 /// A model that writes digests. It has to count for the budget of the task already, and to go through the guards of the program.
@@ -96,9 +117,16 @@ fn finished(g: &Graph) -> HashSet<NodeId> {
         to.entry(l.from).or_default().push(l.to);
         from.entry(l.to).or_default().push(l.from);
     }
+    // What led to a node leads to the one in its place too.
+    let mut replaced = HashSet::new();
+    for l in g.links.iter().filter(|l| l.what == What::Replaces) {
+        to.entry(l.to).or_default().push(l.from);
+        from.entry(l.from).or_default().push(l.to);
+        replaced.insert(l.to);
+    }
     let live = || g.nodes.iter().filter(|n| is_unfinished(n)).map(|n| n.id);
     // What leads there by way of nothing that was given up, and what it is a part of itself.
-    let needed = reach(live(), &from, |id| by_id.get(&id).is_some_and(|n| !is_void(n)));
+    let needed = reach(live(), &from, |id| by_id.get(&id).is_some_and(|n| !is_void(n) || replaced.contains(&id)));
     let around = reach(live(), &to, |_| true);
     let can = |n: &&Node| match n.kind {
         Kind::Goal => false,
@@ -110,17 +138,23 @@ fn finished(g: &Graph) -> HashSet<NodeId> {
     g.nodes.iter().filter(can).map(|n| n.id).collect()
 }
 
-/// For each digest of `seen` the nodes that it stands for just now. What changed since it was made stands for itself.
-pub(crate) fn short_for(g: &Graph, seen: &HashSet<NodeId>) -> BTreeMap<NodeId, BTreeSet<NodeId>> {
-    let (can, by_id) = (finished(g), g.nodes.iter().map(|n| (n.id, n)).collect::<HashMap<_, _>>());
+/// For each digest of `seen` the nodes that it stands for just now. What changed since it was made stands for itself, and a digest that
+/// stands for nothing any more is not in it.
+pub(crate) fn short_for(g: &Graph, pairs: &Pairs, seen: &HashSet<NodeId>) -> BTreeMap<NodeId, BTreeSet<NodeId>> {
+    let can = finished(g);
     let mut all: BTreeMap<_, BTreeSet<_>> = BTreeMap::new();
-    for l in g.links.iter().filter(|l| l.what == What::Digests && seen.contains(&l.from) && can.contains(&l.to)) {
-        let (Some(digest), Some(node)) = (by_id.get(&l.from), by_id.get(&l.to)) else { continue };
-        if node.changed <= digest.made {
-            all.entry(l.from).or_default().insert(l.to);
-        }
+    for (digest, node) in pairs.iter().filter(|(d, n)| seen.contains(d) && can.contains(n)) {
+        all.entry(*digest).or_default().insert(*node);
     }
-    all
+    let digests: HashSet<NodeId> = g.nodes.iter().filter(|n| n.kind == Kind::Digest).map(|n| n.id).collect();
+    loop {
+        let empty: Vec<NodeId> = all.values().flatten().filter(|n| digests.contains(n) && !all.contains_key(n)).copied().collect();
+        if empty.is_empty() {
+            return all;
+        }
+        all.values_mut().for_each(|of| empty.iter().for_each(|e| { of.remove(e); }));
+        all.retain(|_, of| !of.is_empty());
+    }
 }
 
 /// A digest in an overview: how many nodes it stands for and what became of them, and the beginning of the text if a model wrote one.
@@ -150,7 +184,10 @@ pub(crate) fn says(g: &Graph, all: &BTreeMap<NodeId, BTreeSet<NodeId>>, digest: 
     };
     let counts = by_state.iter().map(count).collect::<Vec<_>>().join(", ");
     let ends = found.first().zip(found.last()).map(|(a, b)| format!(" from #{a} to #{b}")).unwrap_or_default();
+    // The words of a model can't be put right.
+    let is_old = g.links.iter().filter(|l| l.what == What::Digests && l.from == digest.id).count() > all.get(&digest.id).map_or(0, BTreeSet::len);
     let text = match digest.text.strip_prefix(BY_MODEL_SAYS).and_then(|t| t.split_once(LIST)) {
+        Some(_) if is_old => ". The summary is left out, since some of its nodes changed".into(),
         Some((text, _)) => format!(". {BY_MODEL_SAYS}{}", line(text, LINE)),
         None => String::new(),
     };
@@ -170,7 +207,7 @@ impl Part {
 
     /// Where the texts are from. A model whose service may not see one of these must not get them.
     pub fn folders(&self) -> &[PathBuf] {
-        self.nodes.first().map_or(&[], |n| &n.folders)
+        &self.folders
     }
 
     fn list(&self, most: usize) -> String {
@@ -183,8 +220,7 @@ impl Part {
 
     /// Known by its nodes as they are, so that the same part gets one digest, however often this is tried.
     fn mark(&self) -> String {
-        let at = |n: &Node| n.changed.duration_since(UNIX_EPOCH).unwrap_or_default().as_micros();
-        let all: String = self.nodes.iter().map(|n| format!("{} {};", n.id, at(n))).collect();
+        let all: String = self.nodes.iter().zip(&self.stamps).map(|(n, at)| format!("{} {at};", n.id)).collect();
         format!("digest {}", sum_of(&all))
     }
 
@@ -208,7 +244,8 @@ impl Part {
         let reply = tokio::time::timeout(PATIENCE, writer.model.reply(ask, &mut nobody)).await.ok()?.ok()?;
         let text = reply.text.trim();
         let is_whole = reply.calls.is_empty() && matches!(reply.stop, Stop::Done) && !text.is_empty() && text.len() <= LONGEST;
-        is_whole.then(|| text.to_string())
+        // In one line, so that it can't look like the list of the program.
+        is_whole.then(|| line(text, usize::MAX))
     }
 }
 
@@ -216,30 +253,46 @@ impl Task {
     /// The parts that can be shortened now. None if nothing got old since the last time, or if the task has ended.
     pub fn to_shorten(&self) -> Result<Vec<Part>, Error> {
         // Mostly there is nothing to do, and then this is all that it costs.
-        let sql = "SELECT n.id FROM goal_nodes n JOIN goal_tasks t ON t.id = n.task
+        let sql = "SELECT n.id, n.stamp FROM goal_nodes n JOIN goal_tasks t ON t.id = n.task
                    WHERE n.task = $1 AND n.kind <> 'goal' AND n.round + $2 <= t.rounds AND t.state IN ('waiting', 'running', 'paused')
                    AND n.state IN ('done', 'dropped', 'reported', 'counts', 'turned_down', 'withdrawn', 'used', 'kept')
-                   AND (n.kind, n.state) <> ('item', 'reported')
-                   AND NOT EXISTS(SELECT 1 FROM goal_links l JOIN goal_nodes d ON d.task = l.task AND d.id = l.from_id
-                                  WHERE l.task = n.task AND l.to_id = n.id AND l.what = 'digests' AND n.changed <= d.made)";
-        let old = self.db().look(|w| w.rows(sql, &[&self.id().0, &i64::from(QUIET)]))?;
+                   AND (n.kind, n.state) <> ('item', 'reported')";
+        let mut old: HashMap<NodeId, i64> = self.db().look(|w| {
+            Ok::<_, Error>(w.rows(sql, &[&self.id().0, &i64::from(QUIET)])?.iter().map(|r| (NodeId(r.get(0)), r.get(1))).collect())
+        })?;
         if old.len() < LEAST {
             return Ok(vec![]);
         }
-        let old: HashSet<NodeId> = old.iter().map(|r| NodeId(r.get(0))).collect();
+        let digested = self.view().digested()?;
+        for (_, n) in &digested {
+            old.remove(n);
+        }
+        if old.len() < LEAST {
+            return Ok(vec![]);
+        }
+        let project = PathBuf::from(self.view().info()?.project);
+        let project = project.canonicalize().unwrap_or(project);
         let graph = self.view().graph()?;
         let can = finished(&graph);
-        let mut parts: BTreeMap<(bool, BTreeSet<PathBuf>), Vec<Node>> = BTreeMap::new();
-        for mut n in graph.nodes.into_iter().filter(|n| old.contains(&n.id) && can.contains(&n.id)) {
-            let from: BTreeSet<PathBuf> = std::mem::take(&mut n.folders).into_iter().collect();
-            n.folders = from.iter().cloned().collect();
-            parts.entry((n.kind == Kind::Digest, from)).or_default().push(n);
+        let digests = graph.nodes.iter().filter(|n| n.kind == Kind::Digest).map(|n| n.id).collect();
+        let short = short_for(&graph, &digested, &digests);
+        let mut parts: BTreeMap<(bool, BTreeSet<PathBuf>), Vec<(Node, i64)>> = BTreeMap::new();
+        for n in graph.nodes.into_iter().filter(|n| can.contains(&n.id) && (n.kind != Kind::Digest || short.contains_key(&n.id))) {
+            let Some(stamp) = old.get(&n.id) else { continue };
+            // All who work on the task may see the project, whatever they read in it.
+            let outside: BTreeSet<PathBuf> = n.folders.iter().filter(|f| !f.starts_with(&project)).cloned().collect();
+            parts.entry((n.kind == Kind::Digest, outside)).or_default().push((n, *stamp));
         }
-        let parts = parts.into_values().flat_map(|all| all.chunks(MOST).map(|c| Part { nodes: c.to_vec() }).collect::<Vec<_>>());
+        let part = |all: &[(Node, i64)]| {
+            let (nodes, stamps): (Vec<Node>, _) = all.iter().cloned().unzip();
+            let folders: BTreeSet<PathBuf> = nodes.iter().flat_map(|n| n.folders.iter().cloned()).collect();
+            Part { nodes, stamps, folders: folders.into_iter().collect() }
+        };
+        let parts = parts.into_values().flat_map(|all| all.chunks(MOST).map(part).collect::<Vec<_>>());
         Ok(parts.filter(|p| p.nodes.len() >= LEAST).collect())
     }
 
-    /// Saves a digest for this part, with a text of a model or, without one, of the program. Nothing if one of its nodes changed since. It is
+    /// Saves a digest for this part, with a text of a model or, without one, of the program. Nothing if one of its nodes changed since, or if another digest stands for one. It is
     /// a change like others ([`Change::is_digest`]). Those who wait for news of the work have no need to act on it.
     pub fn shorten(&self, part: &Part, by_model: Option<&str>) -> Result<Option<NodeId>, Error> {
         if part.nodes.is_empty() {
@@ -254,18 +307,18 @@ impl Task {
             ..NewNode::new(&part.mark(), Kind::Digest, &text)
         };
         let ready = Ready::new(&new)?;
-        let (ids, at): (Vec<_>, Vec<_>) = part.nodes.iter().map(|n| (n.id.0, n.changed)).unzip();
-        let from = folders(part.folders())?;
+        let ids: Vec<i64> = part.nodes.iter().map(|n| n.id.0).collect();
         self.db().work(|w| {
             lock_graph(w, self.id())?;
             // Saved already, perhaps with another text.
             if let Some(r) = w.rows("SELECT id FROM goal_nodes WHERE task = $1 AND by = $2", &[&self.id().0, &new.by])?.first() {
                 return Ok(Some(NodeId(r.get(0))));
             }
-            let sql = "SELECT count(*) FROM goal_nodes n JOIN unnest($2::bigint[], $3::timestamptz[]) u(id, at) ON u.id = n.id
-                       WHERE n.task = $1 AND n.changed = u.at AND n.folders <@ $4";
-            let same: i64 = w.rows(sql, &[&self.id().0, &ids, &at, &from])?[0].get(0);
-            if same != ids.len() as i64 { Ok(None) } else { ready.save(w, self).map(Some) }
+            let sql = "SELECT count(*) FROM goal_nodes n JOIN unnest($2::bigint[], $3::bigint[]) u(id, at) ON u.id = n.id
+                       WHERE n.task = $1 AND n.stamp = u.at";
+            let same: i64 = w.rows(sql, &[&self.id().0, &ids, &part.stamps])?[0].get(0);
+            let is_short = pairs(w, self.id())?.iter().any(|(_, n)| ids.contains(&n.0));
+            if same != ids.len() as i64 || is_short { Ok(None) } else { ready.save(w, self).map(Some) }
         })
     }
 }

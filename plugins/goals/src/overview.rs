@@ -164,7 +164,7 @@ pub(crate) fn overview(view: &View, most: usize, sight: &mut Sight) -> Result<Wo
     let (seen, hidden): (Vec<&Node>, Vec<&Node>) = graph.nodes.iter().partition(|n| sight.sees_node(n));
     // Only a digest that the session gets can stand for others.
     let digests: HashSet<NodeId> = seen.iter().filter(|n| n.kind == Kind::Digest).map(|n| n.id).collect();
-    let short = short_for(&graph, &digests);
+    let short = short_for(&graph, &view.digested()?, &digests);
     let shortened: HashSet<NodeId> = short.values().flatten().copied().collect();
     let all_seen = seen.iter().map(|n| n.id).collect::<HashSet<_>>();
     let seen: Vec<&Node> = seen.into_iter().filter(|n| !shortened.contains(&n.id)).collect();
@@ -322,6 +322,14 @@ pub(crate) fn one(view: &View, id: NodeId, sight: &mut Sight) -> Result<Result<W
     }
     for l in graph.links.iter().filter(|l| l.from == id || l.to == id) {
         text += &format!("\n#{} {} #{}", l.from, l.what, l.to);
+    }
+    if n.kind == Kind::Digest {
+        let same = view.digested()?;
+        let to = graph.links.iter().filter(|l| l.from == id && l.what == What::Digests).map(|l| l.to);
+        let changed: Vec<NodeId> = to.filter(|to| !same.contains(&(id, *to))).collect();
+        if !changed.is_empty() {
+            text += &format!("\nChanged since, so what stands here about them is old: {}", list(&changed));
+        }
     }
     let calls = view.evidence(id)?;
     if !calls.is_empty() {

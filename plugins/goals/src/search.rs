@@ -173,7 +173,12 @@ fn find(view: &View, words: &[String], most: usize, seen: &Seen) -> Result<Words
         if !*asked.entry(hit.folders.clone()).or_insert_with(|| seen.may(&hit.folders).is_ok()) {
             continue;
         }
-        let Some(line) = line(view, &hit, &first)? else { continue };
+        let Some((line, from)) = line(view, &hit, &first)? else { continue };
+        // It got a reason from elsewhere just now. Whoever searches again is asked for that too.
+        if !from.iter().all(|f| hit.folders.contains(f)) {
+            more |= seen.has(&from);
+            continue;
+        }
         if out.text.len() + line.len() + END > most && shown > 0 {
             (shown, more) = (SHOWN, true);
             continue;
@@ -202,13 +207,13 @@ fn held_back(view: &View, seen: &Seen) -> Result<String, Error> {
     let held: i64 = all.iter().filter(|r| !seen.has(&paths(r, 0))).map(|r| r.get::<_, i64>(1)).sum();
     Ok(match held {
         0 => String::new(),
-        n => format!("\n[Held back: {n} steps come from folders that this session had nothing to do with. What you may not see of them is not found, \
+        n => format!("\n[Held back: {n} steps come from folders that are not open to this session. What you may not see of them is not found, \
                       and only the user can change that.]"),
     })
 }
 
-/// A step in one line, with the words around the first one. Nothing if it is gone since.
-fn line(view: &View, hit: &Hit, word: &[String]) -> Result<Option<String>, Error> {
+/// A step in one line, with the words around the first one, and where that is from by now. Nothing if it is gone since.
+fn line(view: &View, hit: &Hit, word: &[String]) -> Result<Option<(String, Vec<PathBuf>)>, Error> {
     let at = |text: &str| {
         format!("substr({text}, greatest(1, (SELECT min(p) FROM (SELECT strpos(lower({text}), f) p FROM unnest($3::text[]) f) a WHERE p > 0)
                      - {BEFORE}), {AROUND})")
@@ -216,14 +221,14 @@ fn line(view: &View, hit: &Hit, word: &[String]) -> Result<Option<String>, Error
     let sql = if hit.is_call {
         // The worker of an item says in which session they are.
         format!("SELECT 'call ' || c.id || ' (' || tool || coalesce(', for #' || (SELECT min(item) FROM goal_claims g WHERE g.task = c.task
-                     AND g.session = c.session), '') || CASE WHEN error THEN ', failed' ELSE '' END || ')', {} FROM goal_calls c
+                     AND g.session = c.session), '') || CASE WHEN error THEN ', failed' ELSE '' END || ')', {}, folders FROM goal_calls c
                  WHERE c.task = $1 AND c.id = $2", at(CALL))
     } else {
-        format!("SELECT '#' || id || ' (' || kind || ', ' || state || ')', {} FROM goal_nodes WHERE task = $1 AND id = $2", at(NODE))
+        format!("SELECT '#' || id || ' (' || kind || ', ' || state || ')', {}, folders FROM goal_nodes WHERE task = $1 AND id = $2", at(NODE))
     };
     let found = view.db().look(|w| w.rows(&sql, &[&view.id().0, &hit.id, &word]))?;
     let one = |t: &str| t.split_whitespace().collect::<Vec<_>>().join(" ");
-    Ok(found.first().map(|r| format!("{}: ...{}...", one(r.get(0)), one(r.get(1)))))
+    Ok(found.first().map(|r| (format!("{}: ...{}...", one(r.get(0)), one(r.get(1))), paths(r, 2))))
 }
 
 /// All of one call. `Err` says for the model why it can't have it.
@@ -240,8 +245,8 @@ fn open(view: &View, id: i64, seen: &Seen) -> Result<Result<Words, String>, Erro
     let Some(c) = view.call(id)? else { return wrong(format!("The call {id} is gone.")) };
     let failed = if c.error { ", which failed" } else { "" };
     let text = format!(
-        "Call {id} of task {}, made by an agent with {}{failed}. It approves nothing.\nInput:\n    {}\nResult:\n    {}",
-        view.id(), within(&c.tool), within(&c.input), within(&c.output)
+        "Call {id} of task {}, made by {} with {}{failed}. It approves nothing.\nInput:\n    {}\nResult:\n    {}",
+        view.id(), if c.by_harness { "the harness, as a check of the user," } else { "an agent" }, within(&c.tool), within(&c.input), within(&c.output)
     );
     Ok(Ok(Words { text, from_others: true, folders }))
 }
@@ -278,15 +283,20 @@ impl Hooks for Marks {
         Box::pin(async move {
             let save = move || {
                 let names = folders(&new)?;
+                let mut is_open = true;
                 task.once(|w| {
-                    if lock(w, task.id())?.has_ended() {
+                    // Nothing is saved of it then. If it goes on, this is tried again.
+                    is_open = !lock(w, task.id())?.has_ended();
+                    if !is_open {
                         return Ok(());
                     }
                     let sql = "INSERT INTO goal_heard(task, session, folder) SELECT $1, $2, f FROM unnest($3::text[]) f
                                WHERE NOT EXISTS(SELECT 1 FROM goal_heard WHERE task = $1 AND session = $2 AND folder = f)";
                     w.run(sql, &[&task.id().0, &session, &names]).map(|_| ())
                 })?;
-                saved.lock().unwrap_or_else(PoisonError::into_inner).extend(new);
+                if is_open {
+                    saved.lock().unwrap_or_else(PoisonError::into_inner).extend(new);
+                }
                 Ok::<_, Error>(())
             };
             let done = tokio::task::spawn_blocking(save).await.unwrap_or_else(|_| wrong("it stopped unexpectedly"));

@@ -280,7 +280,12 @@ pub(crate) fn named(command: &str, project: &Path) -> Vec<PathBuf> {
             } else if part.starts_with('/') || part.contains("..") || is_drive {
                 project.join(part)
             } else {
-                continue;
+                // A link in the project can lead out of it.
+                let Ok(real) = project.join(part).canonicalize() else { continue };
+                if project.canonicalize().is_ok_and(|p| real.starts_with(p)) {
+                    continue;
+                }
+                real
             };
             // It is in many commands, and nothing comes from there.
             if path == Path::new("/dev/null") {
