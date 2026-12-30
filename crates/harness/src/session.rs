@@ -623,6 +623,10 @@ pub async fn start(mut c: Config) -> io::Result<Agent> {
         let theirs: Vec<_> = with_skills.into_iter().map(|own| own.map(|o| of(Some(o)))).collect();
         (of(None), theirs)
     });
+    for server in &c.mcp {
+        // A result can repeat what the server was sent.
+        server.hide_keys(&settings.env.hidden);
+    }
     let connecting = mcp::connect_with(&c.mcp, settings.project(), (&settings.env, local.as_ref()), c.store.as_ref(), c.model.window());
     let (found, (mut from_servers, mut failures)) = futures::join!(find_skills, connecting);
     let (skills, their_skills) = found?;

@@ -180,6 +180,11 @@ impl Session {
         let mut found: Vec<PathBuf> = match look.access {
             Access::Read(p) | Access::Change(p) | Access::Within(p) => p.real().iter().map(|p| folder_of(p)).collect(),
             Access::Shell(c) => named(c, look.project, settings),
+            // The script that a workflow is read from.
+            Access::Outside if look.tool == "Workflow" => {
+                let file = look.input["scriptPath"].as_str().map(|p| look.project.join(p)).filter(|p| !is_elsewhere(p));
+                file.and_then(|p| p.canonicalize().ok()).map(|p| folder_of(&p)).into_iter().collect()
+            }
             _ => vec![],
         };
         let (known, id) = {
