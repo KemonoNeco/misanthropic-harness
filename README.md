@@ -179,7 +179,7 @@ asked, so calls that need a yes don't run unless `--allow` covers them. For Clau
 
 ### Settings that all programs share
 
-`misan`, the assistant and the [Discord bot](programs/discord/README.md) have these. `--help` of each says the rest.
+`misan` and the assistant have all of these, and the [Discord bot](programs/discord/README.md) all but the last two. `--help` of each says the rest.
 
 - **Ollama by its own interface:** `--api ollama`. Only then does `--window` set how much the model holds, and what you wait for goes before what
   the program does by itself. This tests the connection, and shows the real context, whether calling a tool works, the speed, and how much of the
@@ -202,6 +202,8 @@ asked, so calls that need a yes don't run unless `--allow` covers them. For Clau
 - **Keeping requests to models** as they went out, to look at: `misan --requests DAYS`, or `misan-assistant requests on DAYS`. Off by default.
   Keys are left out, but all else is in there. The agent can't reach them, and they go when their time is over.
 - **What was used:** `misan --stats DIR` and `misan-assistant stats` show the tokens of each role, and how often each tool ran and failed.
+- **For the bot with `--work`**, both of these go through the assistant, whose home it is: `misan-assistant stats --home DATA/assistant-YOUR_ID`, where
+  `DATA` is `~/.misan-discord` unless you named another one.
 
 ### What was sent to the web
 

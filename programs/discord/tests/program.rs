@@ -32,6 +32,11 @@ fn the_connection_to_ollama_is_tested() {
     let (did, why) = check(&far.url, &[]);
     assert!(!did && why.contains("only local models") && far.asked().is_empty(), "{why}");
     assert!(check(&far.url, &["--local-only", "off"]).0 && far.asked().len() == 1, "else this shows nothing");
+    // One here that is passed on is refused in every conversation.
+    let hidden = Ollama::new();
+    hidden.passes_on();
+    let (did, why) = check(&hidden.url, &[]);
+    assert!(!did && why.contains("does not run m itself") && hidden.asked().is_empty(), "{why}");
     let (did, why) = check(&model.url, &["--api", "chat"]);
     assert!(!did && why.contains("--check needs --api ollama"), "{why}");
 }

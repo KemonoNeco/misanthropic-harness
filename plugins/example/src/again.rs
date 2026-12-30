@@ -12,7 +12,10 @@ const YES: &str = "Yes, until this session ends";
 
 /// The plugin, for one session. Give the session what [`Again::asks`] gives in place of the way to the user, too.
 #[derive(Clone, Default)]
-pub struct Again(Arc<Mutex<Option<(Arc<Settings>, Offers)>>>);
+pub struct Again(Arc<Mutex<Now>>);
+
+/// The settings of the session, and the way to offer something in it. Nothing before it began.
+type Now = Option<(Arc<Settings>, Offers)>;
 
 impl Again {
     pub fn asks(&self, user: Arc<dyn Approver>) -> Arc<dyn Approver> {

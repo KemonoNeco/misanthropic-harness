@@ -309,10 +309,11 @@ impl Choices {
         }
     }
 
-    /// Does what asks the service outside of a conversation, held to the switch for local models only if it is on.
+    /// Does what asks the service outside of a conversation, held as [`Choices::held`] does it.
     pub async fn under<T>(&self, work: impl Future<Output = T>) -> T {
         match self.local_only() {
             Some(l) => l.hold(work).await,
+            None if self.is_local() => LocalOnly::default().hold(work).await,
             None => work.await,
         }
     }

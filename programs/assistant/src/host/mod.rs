@@ -802,6 +802,7 @@ impl<F: Front> Host<F> {
             }
             self.tell_shown(thread, &others);
             tell_earlier(&others, earlier);
+            // What runs there may have begun by itself.
             room.awaited.fetch_add(1, Ordering::SeqCst);
             room.steered.fetch_add(1, Ordering::SeqCst);
             Reach::Works(steer)

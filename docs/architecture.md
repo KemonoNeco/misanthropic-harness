@@ -73,11 +73,11 @@ plugin, which `crates/harness/tests/layers.rs` checks.
 
 ## The window
 
-`crates/tui` stands beside your program in the picture above, not inside the base. The program `misan` in `programs/misan` is a small one that uses it. It uses only what every program can use: it is
+`crates/tui` stands beside your program in the picture above, not inside the base. It uses only what every program can use: it is
 the `Approver`, it hears `Options::events`, a small plugin tells it about messages and calls, and it reaches the agent
 through `Steer`. The agent runs in a task of its own, so the window never waits for it.
 
-How sessions and models are made is the program's matter, so the commands that need another one ask it through the `Program` trait.
+The program `misan` in `programs/misan` is a small one with this window. How sessions and models are made is the program's matter, so the commands that need another one ask it through the `Program` trait.
 With its `Beside`, a program can go along with one session: it can stand between the agent and the user, and hears how each turn
 ended.
 A new session starts beside the old one, which ends only once the new one is there. If that fails, the old one goes on.
@@ -102,6 +102,25 @@ request, it gets several, and each has to allow the call.
 A judge answers only what holds for one call. Which service may see a folder, and what a changed MCP server says about its tool, go to the user. It
 sees the scripts that a command would run, and the calls that the user declined. Its yes stands in the record with the name of its model.
 
+## What the guard knows of commands
+
+- A deny or ask rule can name a program as it is written, such as `Bash(./deploy.sh *)`. It then holds for `bash ./deploy.sh x` and
+  `X=1 ./deploy.sh` too, but not for the same file by another path. It also holds for what `find -exec`, `fd -x`, `trap` and the like start.
+- Git commands that can lose work ask, such as `worktree remove --force`, `branch -f`, `switch -C`, `checkout -f`, `gc --prune` and `filter-branch`.
+  `git checkout -b x`, `git stash list` and `git stash show` don't.
+- An allow rule for `grep` or `rg` also covers signs such as `|` within single quotes.
+- If a wildcard stands for too much to look through and could stand for a file with keys, the user is asked.
+- On Linux and macOS a command has no terminal, so a program that asks for a password fails at once. If a signal ended a command, its output says so.
+
+## Where content comes from
+
+- Text that was copied from others is also recognised behind JSON escapes. In Chinese, Japanese, Thai, Lao, Burmese and Khmer, 16 characters
+  count like 8 words.
+- For the clearance, the name of a folder in a command counts whole, also with spaces. Before the user was asked, nothing on another computer is
+  opened to find out where a name leads. It also asks about the folder of a script that a workflow is read from.
+- Keys that an MCP server gets are hidden in its results. A server on this computer is asked directly, and never through a proxy.
+- A reply that ended for a reason that nobody knows counts as cut off, and no call in it runs.
+
 ## Ollama, and who goes first
 
 `model::ollama` uses Ollama's own interface, since the other one has no place for the size of the context. Each request says that size, the
@@ -122,7 +141,8 @@ followed. So it covers the model, helpers, reviewers, sub-agents, the search, MC
 it leads is refused. It is saved with the session, and only the user lifts it.
 
 A model of Ollama whose name ends in `:cloud` or `-cloud` runs at ollama.com although the user's own Ollama answers. It counts as a service
-everywhere: for this switch, the clearance, the budget and reviews. If a name hides that and Ollama says so, the request is refused.
+everywhere: for this switch, the clearance, the budget and reviews. A name can hide that. If Ollama says so, the assistant and the bot refuse the
+request, since nobody was asked about that service. `misan` has no clearance, and refuses it only with the switch.
 
 Programs on this computer are not held to it, such as commands or an MCP server that is started as one. Nor are web pages.
 
@@ -170,18 +190,18 @@ gone learns nothing. A copy of the folder names the same port and has the same p
 `postmaster.pid` a random time, and only goes on if the server sees that time. A copy gets a server of its own. If another PostgreSQL has the
 old port after a crash, a new server is started on another one. The programs of the server get only the few variables of the environment that
 they need. The first program starts the server, others join, and the last one stops it, also if its own start failed. If a program
-is killed, the server goes on until the next one ends. Instead, the user can
-name a server that they run, with `--database postgresql://me@localhost:5432/misan`. It has to be on this computer, since the line isn't
-encrypted. The password comes from the variable named with `--database-password-env`, which no command gets. The address and the name of the
-variable are remembered with the sessions, the password never is. It is only sent if the server asks by SCRAM or MD5, and never through a socket.
-With MD5, whoever listens on the port while the server is down gets a sum that they can guess against, so SCRAM is better. Each home of the
-assistant needs a database of its own, and the check for a wrong database holds there too.
-The program files can also lie in another folder that several servers share (`Server::start_with_programs`). The programs of the user
-don't use that. The measure in eval/growth does. The last program that uses a server stops it. A thread can have the last copy of the
+is killed, the server goes on until the next one ends. The program files can also lie in another folder
+that several servers share (`Server::start_with_programs`). The programs of the user don't use that. The measure in eval/growth does. The last program that uses a server stops it. A thread can have the last copy of the
 database when a program ends, so misan, the assistant and Discord wait up to 5 seconds for that at their end (`all_let_go`). On Linux
 and macOS, the windows and Discord also end in good order if they get SIGTERM or their terminal is closed. After `nohup`, a closed
 terminal ends nothing. If a program is killed, or gets such a signal before its window is there, its server goes on until the next
 program ends. So does that of `upkeep --due` and of the other commands of the assistant.
+
+**A server of the user.** Instead, the user can name a server that they run, with `--database postgresql://me@localhost:5432/misan`. It has to be on this computer, since the line isn't
+encrypted. The password comes from the variable named with `--database-password-env`, which no command gets. The address and the name of the
+variable are remembered with the sessions, the password never is. It is only sent if the server asks by SCRAM or MD5, and never through a socket.
+With MD5, whoever listens on the port while the server is down gets a sum that they can guess against, so SCRAM is better. Each home of the
+assistant needs a database of its own, and the check for a wrong database holds there too.
 
 **One server for the data.** Two containers that share the folder see neither each other's processes nor ports, and two servers on the same
 data would destroy them. So the server holds a lock on the file `runs` as long as one of its processes lives, which all containers on the same
@@ -399,6 +419,14 @@ and instructions of its own. `host::Stage` is the side of the front in one open 
 
 So another way to talk is a program with a `Front` of its own. `programs/discord/tests/layers.rs` fails if the assistant needs Discord, or if the bot takes
 in the plugins that learn. Both run in one process.
+
+Messages keep the order in which they came, though the files of one may still load. `Host::line_up` gives each its place. `stop` also holds for a
+message whose files still load: the agent hears of it later, as one that asks for nothing. In auto mode, the judge answers nothing for a background
+agent that someone else caused. The owner is asked.
+
+Only a message of the owner changes a long task. A next step that was written in a conversation with others is marked as one that they may have
+had a say in. When a task is stopped, its round ends before the next request or call. A round that may read web pages reads nothing in the folder
+where the bot keeps its data.
 
 ## What keeps the work in bounds
 
