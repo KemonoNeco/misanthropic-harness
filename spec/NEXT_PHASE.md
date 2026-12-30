@@ -99,7 +99,7 @@ come after [Order of work](#order-of-work), with an order of their own. Size and
 | N57 | Self-made tools | N14 | large | plugin | |
 | N58 | Adding MCP servers while running | | medium | base | |
 | N59 | Browser setup | N58 | small | programs | |
-| N60 | Interactive terminal | | medium | plugin | |
+| N60 | Interactive terminal | | medium | plugin | yes, not run on Windows and macOS |
 | N61 | Coding-agent integration | N50 | medium | a program of its own | |
 | N62 | Traffic recording | N50, N65 | large | plugin | |
 | N63 | Approval history | N44, N65 | small | base | |
