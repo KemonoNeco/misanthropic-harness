@@ -683,3 +683,30 @@ async fn a_server_that_a_worker_proposes_says_for_whom_the_yes_is() {
     p.worker(&keep, Some(6), |s| s).await;
     assert_eq!(p.starts().len(), 4);
 }
+
+/// N63: a call that runs since the user agreed before is the decision of the user, and says how far that yes goes.
+#[tokio::test]
+async fn the_history_says_which_yes_of_the_user_a_call_runs_on() {
+    use misan_harness::decisions::{Decider, Wanted};
+    let p = Place::new();
+    let (keep, store) = (p.keep(), misan_testkit::store(&p.at("sessions")));
+    let saved = |c: &mut Config| c.store = Some(store.clone());
+    let mut mine = p.joined(|s| s, |c| (saved(c), keep.joins(c)).1, &keep).await;
+    makes(&mut mine, IT.1, json!([])).await;
+    keep.begins(2);
+    let mut worker = p.joined(|s| s, |c| (saved(c), keep.joins_goal(c, Some(2))).1, &keep).await;
+    assert_eq!(has(&mut worker).await.as_deref(), Some("one"));
+    keep.for_tools("keep it").unwrap();
+    keep.for_tools("keep own_it 1").unwrap();
+    let mut later = p.joined(|s| s, |c| (saved(c), keep.joins(c)).1, &keep).await;
+    assert_eq!(has(&mut later).await.as_deref(), Some("one"));
+
+    let all = store.decisions(&Wanted { tool: Some("own_it".into()), ..Wanted::default() }, None, 9).unwrap();
+    let who: Vec<_> = all.iter().map(|d| (d.decider, d.who.as_str())).collect();
+    let before = |s| (Decider::Person, s);
+    let (goal, kept) = ("user, before: own_it, in the session or by a worker of the same goal", "user, before: own_it, for all later sessions");
+    assert_eq!(who, [before(kept), before(goal)]);
+    // The question about the tool itself has the whole script, as the user saw it.
+    let offer = store.decisions(&Wanted { tool: Some("ToolOffer".into()), ..Wanted::default() }, None, 9).unwrap();
+    assert!(offer.len() == 1 && offer[0].says.as_ref().unwrap().contains(IT.1) && offer[0].who == "user", "{offer:?}");
+}
