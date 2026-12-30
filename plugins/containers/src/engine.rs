@@ -3,6 +3,7 @@
 use crate::folder::{Begun, Look, INSIDE};
 use crate::Limits;
 use misan_harness::settings::native;
+use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::ffi::OsString;
 use std::fs::File;
@@ -30,6 +31,11 @@ const ENV: &[&str] = &[
 const PROXIES: &[&str] = &["HTTP_PROXY", "HTTPS_PROXY", "FTP_PROXY", "NO_PROXY", "ALL_PROXY"];
 /// The programs that an image has to have, for the tools that work with files.
 const NEEDED: &str = "cat chmod find grep head mkdir mv rm sleep stat wc xargs";
+/// The part of the memory that all containers together may take. The rest is for the computer itself and what else runs on it.
+const SHARE: (u64, u64) = (3, 4);
+/// A container gets at least this much memory, and at least so much of it for `/tmp`, in MB.
+const LEAST: u32 = 256;
+const LEAST_KEPT: u32 = 16;
 const PLACE: &str = "misan.place";
 const PROGRAM: &str = "misan.program";
 
@@ -114,6 +120,8 @@ pub struct Engine {
     pub has_bash: AtomicBool,
     /// How many the service has. It refuses to give more.
     processors: f32,
+    /// What all containers together may take, in MB. Nothing if the service doesn't say what it has.
+    memory_mb: Option<u32>,
     user: (u32, u32),
     /// Held as long as the program runs. The system lets go of it whatever way the program ends.
     _lock: File,
@@ -200,7 +208,7 @@ impl Engine {
         let found = ask(&name, &texts(&["image", "inspect", "--format", "{{.Id}}", image])).await;
         let found = found.map_err(|e| format!("The image {image} is not here, and none is fetched unasked. The user can get it with \"{program} pull {image}\". ({e})"))?;
         let io = |e: io::Error| format!("The folder for containers can't be used: {e}");
-        for folder in ["programs", "begun", "busy", "nothing", "told"] {
+        for folder in ["programs", "begun", "busy", "live", "nothing", "told"] {
             std::fs::create_dir_all(own.join(folder)).map_err(io)?;
         }
         let id = number();
@@ -221,8 +229,11 @@ impl Engine {
             Some(n @ 1..) => n as f32,
             _ => std::thread::available_parallelism().map_or(1.0, |n| n.get() as f32),
         };
+        let memory = if is_podman { "{{.Host.MemTotal}}" } else { "{{.MemTotal}}" };
+        let memory = ask(&name, &texts(&["info", "--format", memory])).await.ok().and_then(|n| n.parse::<u64>().ok());
+        let memory_mb = memory.map(|n| u32::try_from((n >> 20) * SHARE.0 / SHARE.1).unwrap_or(u32::MAX)).filter(|n| *n > 0);
         let has_bash = AtomicBool::new(false);
-        let engine = Engine { program: name, is_podman, own: own.into(), place, id, image: found, has_bash, processors, user, _lock: lock };
+        let engine = Engine { program: name, is_podman, own: own.into(), place, id, image: found, has_bash, processors, memory_mb, user, _lock: lock };
         let engine = Arc::new(engine);
         engine.sweep().await;
         engine.try_out(image).await?;
@@ -287,9 +298,9 @@ impl Engine {
             let all = std::fs::read_dir(self.own.join(of))?.flatten();
             Ok(all.filter(|e| self.is_over(program_of(&e.file_name().to_string_lossy()))).map(|e| e.path()).collect())
         };
-        let (programs, busy, begun) = {
+        let (programs, busy, live, begun) = {
             let _all = one_at_a_time(&self.own)?;
-            (over("programs")?, over("busy")?, over("begun")?)
+            (over("programs")?, over("busy")?, over("live")?, over("begun")?)
         };
         let label = format!("label={PLACE}={}", self.place);
         let mut gone = Ok(());
@@ -316,7 +327,7 @@ impl Engine {
             std::fs::remove_file(file)?;
         }
         // Only now others may work in these folders.
-        for file in busy {
+        for file in busy.into_iter().chain(live) {
             std::fs::remove_file(file)?;
         }
         for file in programs {
@@ -354,11 +365,13 @@ impl Engine {
     /// Waits until no other command runs in this folder, in one above it or in one below it, and no container is started for them.
     /// Else such a command could put a link in the place of a folder while Docker mounts it here, and so open any folder of this
     /// computer, or do the same while files are put aside. Who came first is first.
-    pub async fn turn(self: &Arc<Self>, folder: &Path) -> Result<Turn, String> {
-        let mine = self.line_up(folder).map_err(|e| format!("Nothing was run, since it could not be noted: {e}"))?;
+    ///
+    /// It also waits until what those before it may use leaves enough for these limits, wherever they work.
+    pub async fn turn(self: &Arc<Self>, folder: &Path, limits: &Limits) -> Result<Turn, String> {
+        let mine = self.line_up(folder, limits).map_err(|e| format!("Nothing was run, since it could not be noted: {e}"))?;
         let (mut since, mut last) = (tokio::time::Instant::now(), None);
         loop {
-            let first = self.before(&mine, folder).map_err(|e| format!("Nothing was run, since nobody knows who else works in the folder: {e}"))?;
+            let first = self.before(&mine).map_err(|e| format!("Nothing was run, since nobody knows who else works in the folder: {e}"))?;
             let Some((number, is_left)) = first else { return Ok(mine) };
             // The time counts for each one before this, so that only one that does not end is an error.
             if last.replace(number) != Some(number) {
@@ -375,32 +388,67 @@ impl Engine {
     }
 
     /// Takes the last place in the line of those who want a folder for themselves.
-    fn line_up(&self, folder: &Path) -> io::Result<Turn> {
+    fn line_up(&self, folder: &Path, limits: &Limits) -> io::Result<Turn> {
         let _all = one_at_a_time(&self.own)?;
         let names = std::fs::read_dir(self.own.join("busy"))?.flatten().map(|e| place_in_line(&e.path()));
         let number = names.max().unwrap_or_default() + 1;
         let mine = Turn(self.own.join("busy").join(format!("{}.{number}", self.id)));
-        std::fs::write(&mine.0, folder.to_string_lossy().as_bytes())?;
+        let fits = self.fits(limits);
+        let entry = Entry { folder: folder.to_string_lossy().into(), memory_mb: fits.memory_mb, processors: fits.processors };
+        std::fs::write(&mine.0, serde_json::to_vec(&entry)?)?;
         Ok(mine)
     }
 
     /// The first one before this who wants the same folder, or one above or below it: the number, and whether the program is gone. Its
-    /// container may still run.
-    fn before(&self, mine: &Turn, folder: &Path) -> io::Result<Option<(u64, bool)>> {
+    /// container may still run. If all of them leave too little of the computer, it is the first of all.
+    fn before(&self, mine: &Turn) -> io::Result<Option<(u64, bool)>> {
         let _all = one_at_a_time(&self.own)?;
-        let mut first = None;
+        let own: Entry = serde_json::from_slice(&std::fs::read(&mine.0)?)?;
+        let mut all = vec![];
         for e in std::fs::read_dir(self.own.join("busy"))?.flatten() {
             let number = place_in_line(&e.path());
-            if number >= place_in_line(&mine.0) || first.as_ref().is_some_and(|(n, _)| *n < number) {
+            if number >= place_in_line(&mine.0) {
                 continue;
             }
             // One whose turn ended just now is gone.
-            let Ok(other) = std::fs::read_to_string(e.path()) else { continue };
-            if folder.starts_with(&other) || Path::new(&other).starts_with(folder) {
-                first = Some((number, e.file_name()));
-            }
+            let Ok(other) = std::fs::read(e.path()) else { continue };
+            // One that can't be read could be in this folder.
+            all.push((number, serde_json::from_slice::<Entry>(&other).ok(), e.file_name()));
         }
-        Ok(first.map(|(number, name)| (number, self.is_over(program_of(&name.to_string_lossy())))))
+        all.sort_by_key(|(number, ..)| *number);
+        let overlaps = |o: &Option<Entry>| o.as_ref().is_none_or(|o| Path::new(&own.folder).starts_with(&o.folder) || Path::new(&o.folder).starts_with(&own.folder));
+        let used = |all: &[(u64, Option<Entry>, OsString)]| all.iter().filter_map(|(_, o, _)| o.as_ref()).fold((0u32, 0f32), |(m, p), o| (m.saturating_add(o.memory_mb), p + o.processors));
+        let (memory, processors) = used(&all);
+        let has_room = processors + own.processors <= self.processors
+            && self.memory_mb.is_none_or(|most| memory.saturating_add(own.memory_mb).saturating_add(self.kept_by_all()) <= most);
+        let first = all.iter().find(|(_, o, _)| !has_room || overlaps(o));
+        Ok(first.map(|(number, _, name)| (*number, self.is_over(program_of(&name.to_string_lossy())))))
+    }
+
+    /// These limits, with no more than one container may have here: at most half of what is for all, since the other half is for what others keep
+    /// in `/tmp` between two commands.
+    fn fits(&self, l: &Limits) -> Limits {
+        let memory_mb = self.memory_mb.map_or(l.memory_mb, |most| l.memory_mb.min((most / 2).max(LEAST)));
+        Limits { memory_mb, processors: l.processors.min(self.processors), ..l.clone() }
+    }
+
+    /// What all containers that are there may keep in `/tmp`, in MB.
+    fn kept_by_all(&self) -> u32 {
+        let all = std::fs::read_dir(self.own.join("live")).into_iter().flatten().flatten();
+        all.filter_map(|e| std::fs::read_to_string(e.path()).ok()?.parse::<u32>().ok()).fold(0, u32::saturating_add)
+    }
+
+    /// Notes a container that is about to start, with what it may keep in `/tmp`: as much as its limits say, or what others leave of the half that is
+    /// for that.
+    fn notes_live(&self, l: &Limits) -> io::Result<(PathBuf, Limits)> {
+        let _all = one_at_a_time(&self.own)?;
+        let mut fits = self.fits(l);
+        if let Some(most) = self.memory_mb {
+            fits.temporary_mb = fits.temporary_mb.min((most / 2).saturating_sub(self.kept_by_all()).max(LEAST_KEPT));
+        }
+        let file = self.own.join("live").join(format!("{}.{}", self.id, number()));
+        std::fs::write(&file, fits.temporary_mb.to_string())?;
+        Ok((file, fits))
     }
 
     fn note(&self, folder: &str, text: &str) -> io::Result<PathBuf> {
@@ -454,7 +502,7 @@ impl Engine {
         more(&["--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--read-only"]);
         more(&["--tmpfs", &format!("/tmp:rw,nosuid,nodev,exec,mode=1777,size={}m", l.temporary_mb)]);
         let memory = format!("{}m", l.memory_mb);
-        more(&["--memory", &memory, "--memory-swap", &memory, "--cpus", &l.processors.min(self.processors).to_string()]);
+        more(&["--memory", &memory, "--memory-swap", &memory, "--cpus", &l.processors.to_string()]);
         more(&["--pids-limit", &l.processes.to_string()]);
         more(&["--label", &format!("{PLACE}={}", self.place), "--label", &format!("{PROGRAM}={}", self.id)]);
         more(&["--label", &format!("misan.task={}", way.task)]);
@@ -488,6 +536,14 @@ impl Engine {
         more(&["--entrypoint", "/bin/sh", &self.image, "-c", "echo ready $$; exec cat >/dev/null"]);
         Ok(args)
     }
+}
+
+/// Somebody in the line of those who run commands, with what theirs may use.
+#[derive(Deserialize, Serialize)]
+struct Entry {
+    folder: String,
+    memory_mb: u32,
+    processors: f32,
 }
 
 /// Which program a file is about, by its name.
@@ -527,6 +583,18 @@ pub struct Live {
     /// Its input. The container ends with it.
     _held: Option<ChildStdin>,
     client: Mutex<Child>,
+    noted: Noted,
+}
+
+/// That a container is there. The note goes with this.
+struct Noted(Option<PathBuf>);
+
+impl Drop for Noted {
+    fn drop(&mut self) {
+        if let Some(file) = self.0.take() {
+            let _ = std::fs::remove_file(file);
+        }
+    }
 }
 
 impl Live {
@@ -534,11 +602,13 @@ impl Live {
         look.fits(folder)?;
         let name = format!("misan-{}", number());
         let user = engine.user(folder).map_err(|e| format!("The task folder can't be opened: {e}"))?;
-        let args = engine.arguments(&name, way, folder, look, user)?;
+        let (noted, limits) = engine.notes_live(&way.limits).map_err(|e| format!("The container could not be noted: {e}"))?;
+        let noted = Noted(Some(noted));
+        let args = engine.arguments(&name, &Way { limits, ..way.clone() }, folder, look, user)?;
         let mut client = command(&engine.program, &args).stdin(Stdio::piped()).spawn().map_err(|e| format!("The container did not start: {e}"))?;
         let (held, out, err) = (client.stdin.take(), client.stdout.take(), client.stderr.take());
         // From here on it is removed, whatever happens.
-        let mut live = Live { program: engine.program.clone(), name, user, keeper: 0, look: look.clone(), _held: held, client: Mutex::new(client) };
+        let mut live = Live { program: engine.program.clone(), name, user, keeper: 0, look: look.clone(), _held: held, client: Mutex::new(client), noted };
         let mut line = String::new();
         let read = async {
             if let Some(out) = out {
@@ -665,11 +735,17 @@ impl Drop for Live {
         // was only about to start, and it waits for nothing here.
         let _ = self.client.get_mut().unwrap_or_else(PoisonError::into_inner).start_kill();
         let (program, name) = (self.program.clone(), self.name.clone());
+        let noted = Noted(self.noted.0.take());
         std::thread::spawn(move || {
+            // Its memory counts until it is gone.
+            let mut noted = Some(noted);
             for wait in [0, 1, 4] {
                 std::thread::sleep(Duration::from_secs(wait));
-                let _ = remove(&program, &name);
+                if remove(&program, &name).is_ok() {
+                    noted = None;
+                }
             }
+            drop(noted);
         });
     }
 }
@@ -680,14 +756,46 @@ mod tests {
 
     /// One without a service: its client is a program that says nothing.
     fn engine(own: &Path) -> Arc<Engine> {
-        for folder in ["programs", "begun", "busy", "told"] {
+        for folder in ["programs", "begun", "busy", "live", "told"] {
             std::fs::create_dir_all(own.join(folder)).unwrap();
         }
         let id = number();
         let lock = File::create(own.join("programs").join(&id)).unwrap();
         lock.lock().unwrap();
         let (own, place, image, has_bash) = (own.into(), String::new(), String::new(), Default::default());
-        Arc::new(Engine { program: "true".into(), is_podman: false, own, place, id, image, has_bash, processors: 1.0, user: (0, 0), _lock: lock })
+        Arc::new(Engine { program: "true".into(), is_podman: false, own, place, id, image, has_bash, processors: 4.0, memory_mb: Some(8_000), user: (0, 0), _lock: lock })
+    }
+
+    fn small() -> Limits {
+        Limits { memory_mb: 100, processors: 0.5, ..Limits::default() }
+    }
+
+    /// Commands in different folders wait for each other only if the computer has not enough for all of them. No one is so large that it never
+    /// gets its turn.
+    #[tokio::test(start_paused = true)]
+    async fn all_that_run_at_once_fit_into_the_computer() {
+        let dir = tempfile::tempdir().unwrap();
+        let e = engine(dir.path());
+        let of = |memory_mb, processors| Limits { memory_mb, processors, ..Limits::default() };
+        let soon = async |at: &'static str, l: Limits| tokio::time::timeout(Duration::from_secs(5), e.turn(Path::new(at), &l)).await.ok().map(|t| t.unwrap());
+        let a = soon("/a", of(3_000, 1.0)).await.unwrap();
+        let b = soon("/b", of(3_000, 1.0)).await.unwrap();
+        assert!(soon("/c", of(3_000, 1.0)).await.is_none(), "9 GB of 8");
+        assert!(soon("/c", of(1_000, 3.0)).await.is_none(), "5 processors of 4");
+        let c = soon("/c", of(1_000, 2.0)).await.unwrap();
+        // What waiting containers may hold in `/tmp` counts too.
+        drop(c);
+        std::fs::write(dir.path().join("live/1-1.x"), "1500").unwrap();
+        assert!(soon("/c", of(1_000, 2.0)).await.is_none());
+        drop((a, b));
+        // Larger than the computer, it gets what one can have.
+        let whole = soon("/c", of(64_000, 32.0)).await.unwrap();
+        let fits = e.fits(&of(64_000, 32.0));
+        assert_eq!((fits.memory_mb, fits.processors), (4_000, 4.0));
+        drop(whole);
+        // `/tmp` of all together never takes more than half.
+        let given: u32 = (0..10).map(|_| e.notes_live(&Limits { temporary_mb: 900, ..Limits::default() }).unwrap().1.temporary_mb).sum();
+        assert!((2_500..2_700).contains(&given), "{given}");
     }
 
     #[tokio::test(start_paused = true)]
@@ -698,7 +806,7 @@ mod tests {
         let order = Mutex::new(vec![]);
         let one = async |i: usize| {
             tokio::time::sleep(Duration::from_secs(i as u64)).await;
-            let turn = engines[i % 2].turn(Path::new(["/task", "/task/sub"][i % 2])).await;
+            let turn = engines[i % 2].turn(Path::new(["/task", "/task/sub"][i % 2]), &small()).await;
             order.lock().unwrap().push((i, turn.as_ref().err().cloned()));
             tokio::time::sleep(Duration::from_secs(600)).await;
             drop(turn);
@@ -706,10 +814,11 @@ mod tests {
         tokio::join!(one(0), one(1), one(2), one(3));
         assert_eq!(*order.lock().unwrap(), [(0, None), (1, None), (2, None), (3, None)]);
         // Another folder waits for nobody, and nobody waits longer since others gave up before.
-        let _stuck = engines[0].turn(Path::new("/task")).await.unwrap();
-        engines[1].turn(Path::new("/other")).await.unwrap();
+        let _stuck = engines[0].turn(Path::new("/task"), &small()).await.unwrap();
+        engines[1].turn(Path::new("/other"), &small()).await.unwrap();
         let start = tokio::time::Instant::now();
-        let (a, b) = tokio::join!(engines[0].turn(Path::new("/task")), engines[1].turn(Path::new("/task")));
+        let small = small();
+        let (a, b) = tokio::join!(engines[0].turn(Path::new("/task"), &small), engines[1].turn(Path::new("/task"), &small));
         assert!(a.is_err() && b.is_err() && start.elapsed() < TURN + Duration::from_secs(5), "{:?}", start.elapsed());
     }
 
@@ -725,12 +834,12 @@ mod tests {
         for i in 0..40 {
             std::fs::write(own.join(format!("begun/12-ab.{i}")), begun.to_string()).unwrap();
         }
-        std::fs::write(own.join("busy/12-ab.1"), task.to_str().unwrap()).unwrap();
+        std::fs::write(own.join("busy/12-ab.1"), serde_json::json!({"folder": task, "memory_mb": 1, "processors": 0.1}).to_string()).unwrap();
         let count = |of: &str| std::fs::read_dir(own.join(of)).unwrap().count();
         let others = async {
             let mut seen = 0;
             while count("begun") > 0 {
-                engine.turn(Path::new("/other")).await.unwrap();
+                engine.turn(Path::new("/other"), &small()).await.unwrap();
                 // Nobody gets the folder itself before all was done.
                 if count("told") > 0 && count("begun") > 0 {
                     assert!(own.join("busy/12-ab.1").exists());
@@ -742,7 +851,7 @@ mod tests {
         };
         let ((), (), seen) = tokio::join!(engine.sweep(), engine.sweep(), others);
         assert!(seen > 0, "all others stood still");
-        engine.turn(&task).await.unwrap();
+        engine.turn(&task, &small()).await.unwrap();
         engine.told(None, |all| assert!(all.len() == 40 && all[0].1.contains("cut off"), "{all:?}"));
         assert_eq!(["begun", "busy"].map(count), [0, 0]);
     }
