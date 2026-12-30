@@ -55,8 +55,20 @@ pub async fn next(
     commands: Vec<String>,
     cleared: Option<(&Database, &Clearance, &str)>,
 ) -> Result<Option<Trial>, String> {
+    next_in(None, proof, model, key, commands, cleared).await
+}
+
+/// The same for the assistant of this home, so that it can say how a folder is cleared there.
+pub async fn next_in(
+    home: Option<&Path>,
+    proof: &Path,
+    model: Arc<dyn Model>,
+    key: Option<(&str, &str)>,
+    commands: Vec<String>,
+    cleared: Option<(&Database, &Clearance, &str)>,
+) -> Result<Option<Trial>, String> {
     let said = |e: std::io::Error| e.to_string();
-    let limits = cleared.map(|(db, c, service)| Limits::new(db, c, service, proof)).transpose()?;
+    let limits = cleared.map(|(db, c, service)| Limits::new(db, c, service, proof, home)).transpose()?;
     let proof = Proof::open(proof).map_err(said)?;
     let Some(run) = proof.next().map_err(said)? else { return Ok(None) };
     let settings = proof.close(Settings::new(&run.work).map_err(said)?)?;
@@ -96,7 +108,7 @@ struct Limits {
 }
 
 impl Limits {
-    fn new(db: &Database, all: &Clearance, service: &str, proof: &Path) -> Result<Limits, String> {
+    fn new(db: &Database, all: &Clearance, service: &str, proof: &Path, home: Option<&Path>) -> Result<Limits, String> {
         let said = |e: std::io::Error| e.to_string();
         let real = |f: &Path| f.canonicalize().unwrap_or_else(|_| f.into());
         let sources = Proof::open(proof).map_err(said)?.sources();
@@ -108,8 +120,8 @@ impl Limits {
         // Also if the assistant keeps it, since the runs are in there.
         needed.insert(real(proof));
         if let Some(first) = all.not_cleared(service, &needed).map_err(said)?.first() {
-            let first = display(first);
-            return Err(format!("{service} may not see what is in {first}, which this proof needs. Allow it with: misan-assistant clear {service} \"{first}\""));
+            let how = home.map_or_else(|| format!("misan-assistant clear {service} \"{}\"", display(first)), |h| crate::to_clear(service, first, h));
+            return Err(format!("{service} may not see what is in {}, which this proof needs. Allow it with: {how}", display(first)));
         }
         // Those of programs that were killed.
         db.forget_unheld(RUN).map_err(|e| e.to_string())?;

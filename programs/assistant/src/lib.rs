@@ -292,6 +292,13 @@ impl Choices {
 }
 
 /// One that is gone keeps nobody from talking.
+/// The command that clears a folder in this very home. Without its name, that would be done in the usual one.
+pub fn to_clear(service: &str, folder: &Path, home: &Path) -> String {
+    let home = std::path::absolute(home).unwrap_or_else(|_| home.into());
+    let show = misan_harness::settings::display;
+    format!("misan-assistant clear {service} \"{}\" --home \"{}\"", show(folder), show(&home))
+}
+
 fn allow(all: &Clearance, service: &str, folder: &Path) -> io::Result<()> {
     all.allow(service, folder).or_else(|e| if folder.is_dir() { Err(e) } else { Ok(()) })
 }
@@ -562,14 +569,20 @@ impl Assistant {
         p.kept().map_or_else(Some, |k| k.fence.err())
     }
 
+    /// The command with which the user clears a folder for this assistant.
+    pub fn to_clear(&self, service: &str, folder: &Path) -> String {
+        to_clear(service, folder, &self.parts.home)
+    }
+
     /// A conversation: a new one, or the saved one with this id in the folder where it was.
     pub fn conversation(&self, resume: Option<&str>) -> Result<Config, String> {
         let p = &self.parts;
         let (own, learned) = self.missing(resume)?;
         if let Some(first) = own.iter().chain(&learned).next() {
             let service = self.service().unwrap_or_default();
+            let how = self.to_clear(&service, first);
             let first = misan_harness::settings::display(first);
-            return Err(format!("{service} may not see what is in {first}, which this conversation needs. Close the assistant, and allow it with: misan-assistant clear {service} \"{first}\" --home \"{}\"", misan_harness::settings::display(&p.home)));
+            return Err(format!("{service} may not see what is in {first}, which this conversation needs. Close the assistant, and allow it with: {how}"));
         }
         let project = self.project(resume)?;
         let mut c = p.config(&project)?;

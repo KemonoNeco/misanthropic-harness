@@ -248,6 +248,12 @@ and instructions of its own. `host::Stage` is the side of the front in one open 
 So another way to talk is a program with a `Front` of its own. `programs/discord/tests/layers.rs` fails if the assistant needs Discord, or if the bot takes
 in the plugins that learn. Both run in one process.
 
+**`programs/bridge`** shows goals to Claude Code and Codex over MCP, on its standard input and output. It joins the database of the home, asks no
+model and starts no work. For each text, it asks the clearance about the folders that this came from, and once more right before the answer goes
+out. A text of unknown origin is held back. Which service it is says the command line, never the client. A hint from there is saved as a text by
+others, from the folder `bridge/from-claude` or `bridge/from-codex` in the home, so no other service gets it unless you clear that folder. It lets
+go of the database two seconds after a call, since Claude Code kills its servers half a second after it asks them to end.
+
 ## Tools that come later
 
 Tools can come while a session runs. They come to a shelf (`tools/shelf.rs`), where ToolSearch looks each time it is called. The system prompt, the list of tools at
@@ -280,7 +286,8 @@ These are plugins too, on top of the guard, which stays the one that decides:
 - **`fence`** runs a script in an AppContainer of Windows that reaches one folder and nothing else, so it needs no question
   (`Access::Within`). It gives each file the right that it needs, writes that down first, and takes it back after.
 - **`clearance`** goes around every model of a session. It notes from which folders the session read, and lets no request out to a service
-  that may not see one of them.
+  that may not see one of them. What a command names is looked up on the disk. That only spares a question if the command is so plain that nothing
+  in it can mean something else (`named::plain`). Any other one is asked about for all that it could mean.
 - **`scripts`** runs a script of the agent that can do nothing but call tools that read. Once it has read a file, or if it holds a key, it can't go to the web any more.
 - **`own-tools`** lets an agent write tools as scripts that can only call other tools. The user says yes to the exact text. The files are read again before
   each use, and what was read is what runs. The yes ends with the session.
