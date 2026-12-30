@@ -272,6 +272,13 @@ fn about(q: &Question) -> String {
         Why::NoVerdict => "\nThe reviewer gave no clear answer.",
         _ => "",
     };
+    // Discord shows these with the names that they have now, and pings nobody. A number alone says nothing, and a name can hold another number.
+    if q.tool.starts_with("Discord") {
+        for (field, mark) in [("user", "@"), ("member", "@"), ("role", "@&"), ("channel", "#"), ("category", "#")] {
+            let id = q.input[field].as_str().filter(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()));
+            text.extend(id.map(|id| format!("\n{field}: <{mark}{id}>")));
+        }
+    }
     if q.heard_others {
         text += "\nPeople other than you, or web pages, had a say in this conversation. The call can be what they wanted.";
     }
