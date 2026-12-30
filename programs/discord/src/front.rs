@@ -54,6 +54,9 @@ const WORK: &str = "You are a member of a Discord server, and your owner's agent
     - ViewMedia shows media that came with a message. React, SendSticker and SendPoll are there for when they fit. Remind posts something later, or gives \
     you a task at that time.";
 
+/// What labels of what is learned here begin with.
+pub const SERVICE: &str = "discord";
+
 /// The assistant, as people in Discord talk with it.
 pub type Rooms = Host<Discord>;
 
@@ -116,6 +119,10 @@ fn reads_people(tool: &str) -> bool {
 
 impl Front for Discord {
     type Stage = Side;
+
+    fn service(&self) -> &'static str {
+        SERVICE
+    }
 
     fn post<'a>(&'a self, thread: u64, text: &'a str) -> BoxFuture<'a, Result<(), String>> {
         self.desk.channel().post(thread, text)

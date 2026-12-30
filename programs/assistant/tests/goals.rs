@@ -595,6 +595,9 @@ impl Approver for AsksAt {
 impl host::Front for AtHome {
     type Stage = Quiet;
 
+    fn service(&self) -> &'static str {
+        "town"
+    }
     fn post<'a>(&'a self, thread: u64, text: &'a str) -> BoxFuture<'a, Result<(), String>> {
         self.0.posted.lock().unwrap().push((thread, text.into()));
         Box::pin(async { Ok(()) })
@@ -676,9 +679,9 @@ fn in_town(dir: &Path, model: &Arc<Talker>, town: &Arc<Town>) -> Arc<host::Host<
     std::fs::create_dir_all(&home).unwrap();
     let base = Base::at(&home, misan_database::testing::place(&home.join("sessions"))).unwrap();
     let choices = Choices { url: Some("http://127.0.0.1:1/v1".into()), model: Some("friend".into()), ..Choices::default() };
-    let setup = host::Setup { owner: OWNER, model: model.clone(), data, database: misan_import::Wanted::Last, project: None, work: Some(work), mcp: vec![], allow: vec![], choices, key: None, web: false, keys: vec![], thinks: None, efforts: vec![], pause: Default::default() };
+    let setup = host::Setup { owner: OWNER, model: model.clone(), data, home: None, database: misan_import::Wanted::Last, project: None, work: Some(work), mcp: vec![], allow: vec![], choices, key: None, web: false, keys: vec![], thinks: None, efforts: vec![], pause: Default::default() };
     let host = Arc::new(host::Host::open(setup, Arc::new(AtHome(town.clone())), &base).unwrap());
-    [CHANNEL, DIRECT].iter().for_each(|at| host.keep(*at, *at).unwrap());
+    [(CHANNEL, Some(9)), (DIRECT, None)].into_iter().for_each(|(at, server)| host.keep(at, at, server).unwrap());
     host
 }
 

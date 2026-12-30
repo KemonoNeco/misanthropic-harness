@@ -528,9 +528,13 @@ impl Bot {
                 let (rooms, rest) = (self.rooms.clone(), rest.to_string());
                 tokio::task::spawn_blocking(move || rooms.auto(&rest)).await.unwrap_or_else(|_| "That did not work.".into())
             }
+            // It can have learned that elsewhere.
+            "learned" | "undo-learned" if !in_private => "I only show that in our direct messages.".into(),
             "learned" => self.rooms.learned(None),
             "undo-learned" => self.rooms.learned(Some(rest)),
+            "tasks" if !in_private && rest.is_empty() => "I show my long tasks only in our direct messages, since others can read this.".into(),
             "tasks" => self.rooms.tasks(rest),
+            "tools" | "mcp" if !in_private => "I only show that in our direct messages.".into(),
             "tools" | "mcp" => match self.rooms.brought() {
                 Some(keep) => brought(self.posts.as_ref(), at, keep, c.name, rest).await,
                 None => String::new(),
@@ -595,10 +599,16 @@ impl Bot {
 
     /// The owner works in direct messages and in channels, too.
     fn settle(&self, at: u64, by: u64, guild: Option<GuildId>, open: bool) {
-        if open || (guild.is_none() && by == self.owner) {
-            if let Err(e) = self.rooms.keep_direct(at) {
-                eprintln!("The conversation in {at} could not be saved: {e}");
-            }
+        let (is_direct, server) = (guild.is_none() && by == self.owner, guild.map(GuildId::get));
+        let kept = if open || is_direct {
+            self.rooms.keep_direct(at, server)
+        } else if server.is_some() {
+            self.rooms.settle(at, server)
+        } else {
+            Ok(())
+        };
+        if let Err(e) = kept {
+            eprintln!("The conversation in {at} could not be saved: {e}");
         }
     }
 
@@ -723,7 +733,7 @@ impl Bot {
         if !in_thread {
             // From here on, what else comes in the channel is another conversation. In the new one, this message is the first.
             place = self.rooms.line_up(thread, by);
-            if let Err(e) = self.rooms.keep(thread, at) {
+            if let Err(e) = self.rooms.keep(thread, at, Some(m.guild_id.map_or(0, GuildId::get))) {
                 eprintln!("The thread {thread} could not be saved: {e}");
             }
         }

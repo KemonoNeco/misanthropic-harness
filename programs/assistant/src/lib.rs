@@ -6,13 +6,16 @@
 
 mod base;
 pub mod bounds;
+pub mod bring;
 pub mod cloud;
 pub mod connect;
 mod goals;
 pub mod host;
 mod jobs;
+pub mod places;
 pub mod requests;
 pub mod search;
+pub mod services;
 pub mod trial;
 
 pub use base::Base;
@@ -28,6 +31,7 @@ use misan_harness::guard::{Answer, Approver, Question};
 use misan_harness::local::{is_cloud_name, on_this_computer as is_local, LocalOnly, Reach};
 use misan_harness::model::http::Sizes;
 use misan_harness::model::Model;
+use misan_harness::place::Place;
 use misan_harness::record::Recorder;
 use misan_harness::requests::Requests;
 use misan_harness::session::Config;
@@ -677,6 +681,9 @@ impl Assistant {
         let project = self.project(resume)?;
         let mut c = p.config(&project)?;
         c.resume = resume.map(String::from);
+        // One from where others read goes on there too, so what is said in it here is said to them.
+        let label = resume.map(|id| p.store.get(id)).transpose().map_err(|e| e.to_string())?.and_then(|s| s.place).filter(|l| places::is_shared(l));
+        c.place = Some(label.map_or_else(|| Place::private(places::WINDOW), |l| places::again(&p.home, &l, true, true)));
         if let Some(s) = p.search.get() {
             s.offer(&mut c);
         }
@@ -875,6 +882,9 @@ impl Parts {
         settings.guard(&self.home.join(misan_plugin_crew::FILE));
         // It says who gets what is searched for, and a key.
         settings.guard(&self.home.join(search::FILE));
+        // It says whose word counts at which service, and what these keep says who reads what is said there.
+        settings.guard(&self.home.join(places::FILE));
+        self.data_of_places().iter().for_each(|d| settings.guard(&host::book_in(d)));
         settings.guard(&self.home.join(base::ID));
         // It says whether Claude Code and Codex may change goals through `misan-bridge`. Beside it lies what that program noted for the user.
         settings.close(&self.home.join("bridge").join("settings.json"));
@@ -928,21 +938,18 @@ impl Parts {
     /// All that the assistant and the program around it keep, such as memories and conversations, but for where this folder lies.
     fn own_files(&self, but: &Path) -> std::io::Result<Vec<PathBuf>> {
         let home = self.home.canonicalize()?;
-        let mut at = self.around.get().filter(|a| home.starts_with(a)).unwrap_or(&home).clone();
-        if !but.starts_with(&at) {
-            return Ok(vec![at]);
+        let at = self.around.get().filter(|a| home.starts_with(a)).unwrap_or(&home).clone();
+        let mut closed = beside(&at, &home, but)?;
+        for data in self.data_of_places().iter().filter(|d| !d.starts_with(&at) && d.is_dir()) {
+            // Where they talk elsewhere, the program for that keeps things too.
+            closed.extend(beside(data, &home, but)?);
         }
-        let mut closed = vec![];
-        loop {
-            let all = std::fs::read_dir(&at)?.map(|e| Ok(e?.path())).collect::<std::io::Result<Vec<_>>>()?;
-            let (around, others): (Vec<_>, Vec<_>) = all.into_iter().partition(|p| but.starts_with(p));
-            closed.extend(others);
-            // Down to the home, if the folder lies in that.
-            match around.into_iter().find(|p| home.starts_with(p)) {
-                Some(next) => at = next,
-                None => return Ok(closed),
-            }
-        }
+        Ok(closed)
+    }
+
+    /// Where programs of other places keep their own files.
+    fn data_of_places(&self) -> Vec<PathBuf> {
+        places::read(&self.home).unwrap_or_default().into_values().filter_map(|at| at.data).collect()
     }
 
     fn kept(&self) -> Result<Kept, String> {
@@ -971,6 +978,10 @@ impl Parts {
             folders: if withheld { Some(vec![]) } else { self.choices.folders() },
             record: Some(self.home.join("record")),
             used: Arc::default(),
+            place: {
+                let home = self.home.clone();
+                Arc::new(move |label, others| places::again(&home, label, !others, false))
+            },
             ..self.reviews.clone()
         }
     }
@@ -984,6 +995,25 @@ impl Parts {
     fn local_model(&self) -> Option<LocalModel> {
         let c = &self.choices;
         c.is_local().then(|| LocalModel { address: c.url.clone().unwrap_or_default(), model: c.model.clone(), key: self.key.clone() })
+    }
+}
+
+/// All in this folder but for where this one lies, down to the home.
+fn beside(at: &Path, home: &Path, but: &Path) -> io::Result<Vec<PathBuf>> {
+    let mut at = at.to_path_buf();
+    if !but.starts_with(&at) {
+        return Ok(vec![at]);
+    }
+    let mut closed = vec![];
+    loop {
+        let all = std::fs::read_dir(&at)?.map(|e| Ok(e?.path())).collect::<io::Result<Vec<_>>>()?;
+        let (around, others): (Vec<_>, Vec<_>) = all.into_iter().partition(|p| but.starts_with(p));
+        closed.extend(others);
+        // Down to the home, if the folder lies in that.
+        match around.into_iter().find(|p| home.starts_with(p)) {
+            Some(next) => at = next,
+            None => return Ok(closed),
+        }
     }
 }
 

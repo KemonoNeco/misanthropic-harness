@@ -133,6 +133,11 @@ struct Starting {
 }
 
 impl Known {
+    /// Whether the owner wrote the message that is answered, and what is done now is for them.
+    pub fn is_for(&self, owner: u64) -> bool {
+        self.speaker == owner && self.cause == owner
+    }
+
     pub fn say(&mut self, text: &str) {
         self.said.push_back(text.into());
         self.said.drain(..self.said.len().saturating_sub(KNOWN));

@@ -63,10 +63,7 @@ pub(super) fn refuses(tool: &str, known: &Mutex<Known>, owner: u64, is_private: 
     if !["GoalPropose", "GoalShow"].contains(&tool) {
         return None;
     }
-    let is_theirs = {
-        let known = lock(known);
-        known.speaker == owner && known.cause == owner
-    };
+    let is_theirs = lock(known).is_for(owner);
     match tool {
         _ if !is_theirs => Some("Goals are only for your owner, when they wrote the message that you answer.".into()),
         "GoalShow" if !is_private => Some("Others can read this conversation, so tell your owner to ask you in their direct messages how their goals stand.".into()),

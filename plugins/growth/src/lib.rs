@@ -6,6 +6,7 @@
 //! [`Config::shapes_self`](misan_harness::session::Config::shapes_self) whether the agent may change itself unasked. Each
 //! part can be switched off alone, and then has no tools, no text in the prompt and no cost.
 
+mod bring;
 mod digest;
 mod drafts;
 mod elsewhere;
@@ -24,6 +25,7 @@ mod tidy;
 mod topics;
 mod voice;
 
+pub use bring::{bring, Brought};
 pub use drafts::{of as drafts, Draft};
 pub use goal::{learn, went_over, Past};
 pub use known::Known;

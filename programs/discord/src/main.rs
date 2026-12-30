@@ -2,11 +2,13 @@
 
 use misan_assistant::host::{Setup, Thinks};
 use misan_assistant::connect::{Connection, Kind, OLLAMA};
+use misan_assistant::bring::take_over;
 use misan_assistant::search::{self, Service};
+use misan_assistant::services::Services;
 use misan_assistant::{Choices, Part};
 use misan_discord::ask::{Channel, Desk};
 use misan_discord::bot::{intents, Bot, Posts};
-use misan_discord::front::{Discord, Rooms};
+use misan_discord::front::{Discord, Rooms, SERVICE};
 use misan_discord::limits::Limits;
 use misan_discord::media::Loader;
 use misan_discord::reach;
@@ -81,9 +83,15 @@ misan-discord --owner ID --model NAME [options]
   --local-only WHAT on: only models on this computer are asked, and search services and MCP servers elsewhere are not used. HOST[:PORT],... is the
                     same, with these other computers that you trust as much. It is remembered for the next start and all
                     conversations, and only off lifts it. What is said still goes over Discord
-  --data DIR        where conversations are saved (default: .misan-discord in your home folder). Their database is a PostgreSQL server
-                    of this program, which the first start fetches once (about 30 MB)
-  --database DIR    where that lies, if it can't be started beside the conversations. It is remembered with them. Or the address
+  --home DIR        the home of your assistant, with all that it knows and its conversations (default with --work: .misan-assistant in
+                    your home folder, the same as that of misan-assistant). So here you talk with the same assistant as in its
+                    window. What it learns says where that was, such as discord:dm:USER or discord:server:SERVER:USER, and in a
+                    server it only recalls what it learned there, unless you ask it for more. What it learned in --data before is
+                    taken over once
+  --data DIR        where the bot keeps its own files, such as which conversation goes on in which channel, and reminders (default:
+                    .misan-discord in your home folder). Without --work, the conversations are here too. Their database is a
+                    PostgreSQL server of this program, which the first start fetches once (about 30 MB)
+  --database DIR    where that lies, if it can't be started beside the conversations. It is remembered with them. A home that has one keeps it. Or the address
                     of a server that you run on this computer, such as postgresql://me@localhost:5432/misan. With another --owner, or
                     with and without --work, it has to be another database there
   --database-password-env NAME
@@ -132,6 +140,7 @@ struct Args {
     efforts: Vec<String>,
     reach: Option<Reach>,
     data: Option<PathBuf>,
+    home: Option<PathBuf>,
     database: Option<String>,
     /// The variable with the password for a database at an address.
     password_env: Option<String>,
@@ -207,6 +216,7 @@ impl Args {
                 "--choice" => a.choices.push(value()?),
                 "--local-only" => a.reach = Some(value()?.parse()?),
                 "--data" => a.data = Some(value()?.into()),
+                "--home" => a.home = Some(value()?.into()),
                 "--database" => a.database = Some(value()?),
                 "--database-password-env" => a.password_env = Some(value()?),
                 "--accept-database" => a.accept_database = true,
@@ -270,6 +280,16 @@ impl Args {
         self.data.clone().or_else(|| std::env::home_dir().map(|h| h.join(".misan-discord"))).ok_or("Say with --data where to save.".into())
     }
 
+    /// The home of the assistant that works.
+    fn home(&self) -> Result<Option<PathBuf>, String> {
+        if self.work.is_none() {
+            return if self.home.is_some() { Err("--home is for the assistant that works, so it needs --work.".into()) } else { Ok(None) };
+        }
+        let usual = || std::env::home_dir().map(|h| h.join(misan_assistant::USUAL)).ok_or("Say with --home where the assistant keeps everything.".to_string());
+        let home = self.home.clone().map_or_else(usual, Ok)?;
+        std::path::absolute(home).map(Some).map_err(|e| e.to_string())
+    }
+
     /// Does what asks the service before there is any conversation, held as those are.
     async fn under<T>(&self, work: impl std::future::Future<Output = T>) -> T {
         let choices = Choices { url: Some(self.url().into()), model: self.model.clone(), reach: self.reach.clone(), ..Choices::default() };
@@ -281,6 +301,10 @@ impl Args {
     async fn begin(&mut self, key: Option<&str>) -> Result<PathBuf, Failed> {
         let data = self.data()?;
         self.reach = reach::remembered(&data, self.reach.take())?;
+        // Or what they said last in the window.
+        if let Some(home) = self.home()?.filter(|_| self.reach.is_none()) {
+            self.reach = Choices::read(&home)?.reach;
+        }
         // Not if another model can take its place at the same service, since the size would then be that of the first.
         if !self.claude && self.picked.is_none() && !self.check {
             self.under(self.service(key).find_size()).await;
@@ -355,16 +379,26 @@ struct Taken {
     key: Option<(String, String)>,
     database: Wanted,
     search: Option<Service>,
+    services: Services,
 }
 
 impl Taken {
     fn of(args: &Args) -> Result<Taken, Failed> {
         let data = args.data()?;
         let found = search::read(&data, |name| std::env::var(name).ok())?;
+        let home = args.home()?;
+        // What can't be used here is no reason not to talk.
+        let mut services = match &home {
+            Some(h) => Services::read(h, &args.choices(), Some(&|t: &str| eprintln!("{t}")))?,
+            None => Services::default(),
+        };
+        // Who judges calls here is up to auto mode.
+        services.reviewers = None;
         let token = take(args.token_env.as_deref().unwrap_or("DISCORD_TOKEN"))?;
         let key = args.key_env.as_deref().map(take).transpose()?;
         let owner = args.owner.unwrap_or_default();
-        let database = Setup::wanted(&data, owner, args.work.is_some(), args.database.as_deref(), args.password_env.as_deref())?;
+        services.forget_variables(&args.choices());
+        let database = Setup::wanted(&data, owner, args.work.is_some(), home.as_deref(), args.database.as_deref(), args.password_env.as_deref())?;
         // Only now, since it can be the same variable as that of the model.
         let search = found.map(|(service, variable)| {
             variable.iter().for_each(|v| std::env::remove_var(v));
@@ -373,12 +407,13 @@ impl Taken {
         if search.as_ref().is_some_and(|s| s.lacks_key()) {
             eprintln!("The bot can't search the web, since the variable that search.json names has no key in it.");
         }
-        Ok(Taken { token, key, database, search })
+        Ok(Taken { token, key, database, search, services })
     }
 }
 
 async fn run(mut args: Args, taken: Taken) -> Result<(), Failed> {
-    let Taken { token, key, database, search } = taken;
+    let Taken { token, key, database, search, services } = taken;
+    let home = args.home()?;
     let owner = args.owner.unwrap_or_default();
     let port = args.port();
     let secret_key = key.as_ref().map(|(_, k)| k.clone());
@@ -407,7 +442,10 @@ async fn run(mut args: Args, taken: Taken) -> Result<(), Failed> {
     let servers_api = server_tools.map(|r| Arc::new(r) as Arc<dyn misan_plugin_discord_server::Api>);
     let keys = [Some(token), key].into_iter().flatten().collect();
     let choices = args.choices();
-    let choices = Choices { window: args.window, sizes: args.sizes, off: args.off, passed: args.trust_reviews, quiet: args.quiet, browser: args.browser, ..choices }.priced(args.price.as_deref())?;
+    // It is the same assistant as in the window, so what the user chose there about its work holds here too. The model is that of the options here.
+    let there = home.as_deref().map(Choices::read).transpose()?.unwrap_or_default();
+    let off = args.off.into_iter().chain(there.off).collect();
+    let choices = Choices { window: args.window, sizes: args.sizes, off, passed: args.trust_reviews, quiet: args.quiet.or(there.quiet), browser: args.browser, working: there.working, key_files: there.key_files, handover: there.handover, dollars_a_month: there.dollars_a_month, ..choices }.priced(args.price.as_deref())?;
     let channels_file = data.join("channels.json");
     let channels = match std::fs::read(&channels_file) {
         Ok(b) => serde_json::from_slice(&b)?,
@@ -415,7 +453,7 @@ async fn run(mut args: Args, taken: Taken) -> Result<(), Failed> {
     };
     let pause = Pause::default();
     let discord = Discord::new(desk.clone(), owner, data.clone(), args.media, servers_api, about, pause.clone())?;
-    let setup = Setup { owner, model, data, database, project: args.project, work: args.work, mcp: args.mcp.as_ref().map(|f| servers(f)).transpose()?.unwrap_or_default(), choices, key: secret_key, allow: args.allow, web: args.web, keys, thinks: Some(thinks), efforts, pause: pause.clone() };
+    let setup = Setup { owner, model, data, home, database, project: args.project, work: args.work, mcp: args.mcp.as_ref().map(|f| servers(f)).transpose()?.unwrap_or_default(), choices, key: secret_key, allow: args.allow, web: args.web, keys, thinks: Some(thinks), efforts, pause: pause.clone() };
     // Before the bot is there for anyone, since the first time takes a while.
     let tell = |t: &str| eprintln!("{t}");
     let base = if args.accept_database { setup.accept(&tell) } else { setup.start(&tell) }.map_err(|e| match e.kind() {
@@ -426,11 +464,27 @@ async fn run(mut args: Args, taken: Taken) -> Result<(), Failed> {
     if args.accept_database {
         return Ok(());
     }
-    let rooms = Rooms::open(setup, Arc::new(discord), &base)?;
+    // Once it had a home of its own here.
+    if setup.home.is_some() {
+        let (old, new) = (setup.own_home(), base.home().to_path_buf());
+        if let Err(e) = take_over(&old, &base, SERVICE, owner, &tell) {
+            if e.kind() == std::io::ErrorKind::PermissionDenied {
+                return Err(e.into());
+            }
+            eprintln!("What the assistant learned in {} could not all be taken over into {}. The next start tries it again: {e}", old.display(), new.display());
+        }
+    }
+    let rooms = Rooms::open(setup, Arc::new(discord), &base)?.with_services(services);
     let rooms = Arc::new(match search {
         Some(s) => rooms.with_search(s),
         None => rooms,
     });
+    if let Some(a) = rooms.assistant() {
+        let service = a.service().unwrap_or_default();
+        for folder in a.missing(None)?.1 {
+            eprintln!("{service} may not see what the assistant learned in {}, so it can't talk in the threads where it works. This allows it: {}", folder.display(), a.to_clear(&service, &folder));
+        }
+    }
     // While the model is off, nothing begins by itself.
     let (host, off) = (rooms.clone(), args.switch.clone());
     let card = args.gpu_pause.clone().zip(port);
@@ -516,6 +570,16 @@ mod tests {
         assert!(read("--owner 1 --model m --accept-database").unwrap().accept_database);
         let e = read("--database=postgresql://ann:zebra@localhost/x").err().unwrap();
         assert!(e.contains("--database") && !e.contains("zebra"), "{e}");
+    }
+
+    /// So it is the same assistant as in the window.
+    #[test]
+    fn with_work_it_uses_the_home_of_the_assistant() {
+        let home = |more: &str| read(&format!("--owner 1 --model m {more}")).unwrap().home();
+        assert_eq!(home("").unwrap(), None);
+        assert_eq!(home("--work w").unwrap(), std::env::home_dir().map(|h| h.join(misan_assistant::USUAL)));
+        assert!(home("--work w --home other").unwrap().unwrap().ends_with("other"));
+        assert!(home("--home other").is_err());
     }
 
     #[test]

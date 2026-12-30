@@ -195,6 +195,66 @@ struct State {
     whole: Vec<((Scope, String), u64)>,
 }
 
+/// Copies the memories of another folder into this one, labelled as learned there. What is there already stays as it is, and one of the same name
+/// comes under another. The other folder stays as it is too. Gives how many came.
+pub fn bring(from: &Path, to: &Path, label: &str, ending: &str) -> io::Result<usize> {
+    let list = |at: &Path| match std::fs::read_dir(at) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(vec![]),
+        all => all?.map(|e| Ok(e?.path())).collect::<io::Result<Vec<_>>>(),
+    };
+    let mut folders = vec![(from.join("user"), to.join("user"))];
+    for at in list(&from.join("projects"))? {
+        if let Some(name) = at.file_name().filter(|_| at.is_dir()) {
+            folders.push((at.clone(), to.join("projects").join(name)));
+        }
+    }
+    let mut came = 0;
+    for (old, new) in folders {
+        for path in list(&old)? {
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else { continue };
+            // A link could lead anywhere.
+            if !path.symlink_metadata()?.is_file() {
+                continue;
+            }
+            if name == PROJECT {
+                private_folder(&new)?;
+                if !new.join(name).exists() {
+                    std::fs::copy(&path, new.join(name))?;
+                }
+                continue;
+            }
+            let Some(stem) = name.strip_suffix(".md") else { continue };
+            let text = with_label(&files::lossy(&std::fs::read(&path)?), label);
+            private_folder(&new)?;
+            let short = cut(stem, NAME_BYTES.saturating_sub(ending.len() + 5)).trim_end_matches('-').to_string();
+            let names = std::iter::once(stem.to_string()).chain((1..).map(|n| if n == 1 { format!("{short}-{ending}") } else { format!("{short}-{ending}-{n}") }));
+            for name in names {
+                match File::options().write(true).create_new(true).open(new.join(format!("{name}.md"))) {
+                    Ok(mut f) => {
+                        f.write_all(text.as_bytes())?;
+                        came += 1;
+                        break;
+                    }
+                    // It came at an earlier try.
+                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => if std::fs::read(new.join(format!("{name}.md")))? == text.as_bytes() { break },
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+    }
+    Ok(came)
+}
+
+/// The text of a memory with this label, if it has none.
+fn with_label(text: &str, label: &str) -> String {
+    let text = text.replace("\r\n", "\n");
+    match text.strip_prefix("---\n").and_then(|t| t.split_once("\n---")) {
+        Some((head, _)) if head.lines().any(|l| l.starts_with("place:")) => text,
+        Some((head, rest)) => format!("---\n{head}\nplace: {label}\n---{rest}"),
+        None => format!("---\nplace: {label}\n---\n{text}"),
+    }
+}
+
 /// A place in the project could be written by anyone who can write to the project.
 pub(crate) fn check(folder: &Path, project: &Path) -> io::Result<()> {
     private_folder(folder)?;

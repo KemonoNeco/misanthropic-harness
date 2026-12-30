@@ -157,6 +157,7 @@ fn open_with(dir: tempfile::TempDir, owner: u64, change: impl FnOnce(&mut Setup,
     std::fs::create_dir_all(&media).unwrap();
     std::fs::write(media.join("cat.gif"), "meow").unwrap();
     let mut setup = Setup {
+        home: None,
         owner,
         model: model.clone(),
         data: dir.path().join("data"),
@@ -710,7 +711,7 @@ fn work_in(dir: tempfile::TempDir, change: impl FnOnce(&mut Setup, &mut Discord)
         s.work = Some(work);
         change(s, d);
     });
-    t.rooms.keep(THREAD, 7).unwrap();
+    t.rooms.keep(THREAD, 7, Some(9)).unwrap();
     t
 }
 
@@ -1221,7 +1222,7 @@ async fn a_tool_of_its_own_needs_the_owners_yes_to_its_whole_text() {
 #[tokio::test]
 async fn a_file_for_one_conversation_is_not_there_in_others_and_goes_once_it_was_posted() {
     let t = at_work();
-    t.rooms.keep(11, 7).unwrap();
+    t.rooms.keep(11, 7, Some(9)).unwrap();
     t.hear(OWNER, "Hello").await;
     let file = t.dir.path().join(format!("data/outbox/{THREAD}/tax.pdf"));
     std::fs::write(&file, "private").unwrap();
@@ -1582,7 +1583,7 @@ async fn what_was_finished_before_a_new_message_is_posted_once() {
     std::fs::write(work.join("w.txt"), "w").unwrap();
     let w = work.join("w.txt");
     let t = open_with(dir, OWNER, move |s, _| (s.model, s.work) = (model, Some(work)));
-    t.rooms.keep(THREAD, 7).unwrap();
+    t.rooms.keep(THREAD, 7, Some(9)).unwrap();
     let Test { rooms, channel, dir: _dir, .. } = t;
     let rooms = Arc::new(rooms);
     assert!(late.1.set(rooms.clone()).is_ok());
@@ -1624,6 +1625,10 @@ async fn the_owner_sees_in_private_who_decided_and_exports_it() {
         bot.command(5, in_private, false, c, rest).await
     };
     assert_eq!(types("!decisions", false).await, "I only show that in our direct messages.");
+    // The same home has what was learned and done elsewhere.
+    for (text, shows) in [("!learned", "only"), ("!tasks", "only"), ("!tools", "only"), ("!mcp", "only")] {
+        assert!(types(text, false).await.contains(shows) && !types(text, true).await.contains("only show"), "{text}");
+    }
     let said = types("!decisions", true).await;
     // A long text comes as a file.
     let all = if said.contains("text.txt") { lock(&t.channel.sent).last().unwrap().clone() } else { said };

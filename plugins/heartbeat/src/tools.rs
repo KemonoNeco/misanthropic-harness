@@ -4,6 +4,7 @@ use crate::state::{is_name, seconds, Status, Task};
 use crate::Heartbeat;
 use futures::future::BoxFuture;
 use misan_harness::guard::Job;
+use misan_harness::place::{Place, BEFORE};
 use misan_harness::plugin::Registry;
 use misan_harness::tools::jobs::Notices;
 use misan_harness::settings::{display, Below, Settings};
@@ -53,7 +54,7 @@ pub(crate) fn all(of: &Heartbeat, to: &mut Registry) {
     });
     let about = "Sets up a task that you work on by yourself while nobody is there, one step in a round, until it is done. The user is asked first.";
     let settings = to.settings().clone();
-    let one = |which, spec| LongTasks { which, spec, of: of.clone(), settings: settings.clone(), utc_offset: to.utc_offset(), others: to.notices() };
+    let one = |which, spec| LongTasks { which, spec, of: of.clone(), settings: settings.clone(), utc_offset: to.utc_offset(), others: to.notices(), place: to.place().cloned() };
     let tools = [
         one(Which::Start, Spec::new("LongTask", about, start)),
         one(Which::Update, Spec::new("LongTaskUpdate", "Changes where a long task stands.", update)),
@@ -77,6 +78,7 @@ struct LongTasks {
     utc_offset: i32,
     /// For what can hold text by others.
     others: Notices,
+    place: Option<Place>,
 }
 
 #[derive(Deserialize)]
@@ -201,8 +203,20 @@ impl LongTasks {
             t.had_web |= by_others && (a.next.is_some() || a.note.is_some());
             a.next.iter().for_each(|n| t.next = n.trim().into());
             a.note.iter().for_each(|n| t.note(now, n));
-            Ok(format!("Saved.\n{}", t.line(!t.by_others())))
+            Ok(if self.is_shared() { "Saved.".into() } else { format!("Saved.\n{}", t.line(!t.by_others())) })
         })
+    }
+
+    fn is_shared(&self) -> bool {
+        self.place.as_ref().is_some_and(Place::is_shared)
+    }
+
+    /// Where others read, the tasks count as something from elsewhere.
+    fn tells(&self, text: String) -> String {
+        match &self.place {
+            Some(p) if p.is_shared() => p.tells(&[BEFORE.to_string()], text),
+            _ => text,
+        }
     }
 
     /// `by_others` says whether the conversation held text by others.
@@ -218,22 +232,25 @@ impl LongTasks {
                 Ok(format!("The long task {} is set up. Its first round comes within about an hour, outside of quiet hours.", task.name))
             }
             Which::Update => self.update(args("LongTaskUpdate", input)?, by_others),
-            Which::Read => match args::<Read>("LongTaskRead", input)?.name {
+            Which::Read => {
+                self.place.iter().try_for_each(Place::may_look_elsewhere)?;
+                match args::<Read>("LongTaskRead", input)?.name {
                 Some(name) => {
                     let t = self.of.task(&name)?;
                     let whole = t.whole(50, self.utc_offset);
                     if !t.by_others() {
-                        return Ok(whole);
+                        return Ok(self.tells(whole));
                     }
                     // Not as the result, which would count as the harness's own words.
-                    self.others.send_by_others(&format!("The long task {name}. Its rounds read web pages, or others were heard where it was changed, so the log and the next step can hold what they said."), &whole);
+                    self.others.send_by_others(&format!("The long task {name}. Its rounds read web pages, or others were heard where it was changed, so the log and the next step can hold what they said."), &self.tells(whole));
                     Ok("It comes in the next message.".into())
                 }
                 None => {
                     let all: Vec<_> = self.of.tasks()?.iter().map(|t| t.line(!t.by_others())).collect();
-                    Ok(if all.is_empty() { "There are no long tasks.".into() } else { all.join("\n") })
+                    Ok(if all.is_empty() { "There are no long tasks.".into() } else { self.tells(all.join("\n")) })
                 }
-            },
+                }
+            }
         }
     }
 }
@@ -255,7 +272,7 @@ impl Tool for LongTasks {
     }
 
     fn run(&self, job: Job) -> BoxFuture<'static, Output> {
-        let me = LongTasks { which: self.which, spec: self.spec.clone(), of: self.of.clone(), settings: self.settings.clone(), utc_offset: self.utc_offset, others: self.others.clone() };
+        let me = LongTasks { which: self.which, spec: self.spec.clone(), of: self.of.clone(), settings: self.settings.clone(), utc_offset: self.utc_offset, others: self.others.clone(), place: self.place.clone() };
         blocking(move || me.call(job.input(), job.says().map(|s| s.to_string()).as_ref(), job.heard_others()).into())
     }
 }

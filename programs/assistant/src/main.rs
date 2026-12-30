@@ -1,10 +1,10 @@
 //! `misan-assistant`: the assistant in the terminal, and the work that it does by itself while the window is closed.
 
 use futures::future::BoxFuture;
-use misan_assistant::bounds::Reviewers;
-use misan_assistant::cloud::{self, Cloud};
+use misan_assistant::cloud;
 use misan_assistant::connect::{Kind, OLLAMA};
-use misan_assistant::{requests, search, Assistant, Base, Choices, Part};
+use misan_assistant::services::Services;
+use misan_assistant::{places, requests, Assistant, Base, Choices, Part};
 use misan_harness::decisions::To;
 use misan_harness::guard::{Answer, Approver, Question};
 use misan_harness::local::Reach;
@@ -15,7 +15,6 @@ use misan_harness::session::Config;
 use misan_harness::store::Which;
 use misan_import::{option_name, Wanted as WantedDatabase};
 use misan_plugin_traffic::setting;
-use misan_plugin_crew::Setup;
 use misan_plugin_goals::{Desk, Order, Wanted};
 use misan_plugin_growth::Reviews;
 use misan_plugin_habits::Habits;
@@ -646,7 +645,11 @@ fn goal_help() -> String {
 
 async fn talk(assistant: Assistant, choices: Choices, key: Option<String>, newest: bool) -> Result<(), Failure> {
     let resume = match newest {
-        true => Some(assistant.store().list(&Which { most: 1, ..Which::default() })?.pop().ok_or("There is no conversation yet.")?.id),
+        true => {
+            // Those at other places go on there.
+            let all = assistant.store().list(&Which::default())?;
+            Some(all.into_iter().find(|s| s.place.as_deref().is_none_or(|p| p == places::WINDOW)).ok_or("There is no conversation yet.")?.id)
+        }
         false => None,
     };
     let assistant = cleared(assistant, resume.as_deref())?;
@@ -904,23 +907,12 @@ fn with_database(args: &Args, base: &Base, choices: &Choices) -> Result<(), Fail
 struct Keys {
     key: Option<String>,
     model: Arc<dyn Model>,
-    cloud: Option<Cloud>,
-    reviewers: Option<Reviewers>,
-    search: Option<misan_plugin_search::Service>,
-    crew: Option<Setup>,
+    services: Services,
 }
 
 impl Keys {
     fn take(home: &Path, choices: &Choices) -> Result<Keys, Failure> {
-        // Without the name, since somebody may have put the key itself there.
-        let variable = |file| move |name: &str| std::env::var(name).map(|k| k.trim().to_string()).map_err(|_| format!("The variable that key_env in {file} names is not set."));
-        let cloud = Cloud::read(home, variable("cloud.json"))?;
-        let reviewers = Reviewers::beside(home, choices, variable("reviewers.json"))?;
-        // Without the key it only can't search, which is no reason not to start.
-        let file = home.join(misan_plugin_crew::FILE);
-        // Also a link that leads nowhere is one that the user meant.
-        let crew = file.symlink_metadata().is_ok().then(|| Setup::read(&file, &mut |name| std::env::var(name).map_err(|_| "a variable that key_env names is not set".into()))).transpose()?;
-        let (search, key_of_search) = search::read(home, |name| std::env::var(name).ok())?.unzip();
+        let services = Services::read(home, choices, None)?;
         // Before there are other threads. The commands of the agent must not get the keys.
         let key = match &choices.key_env {
             Some(name) => {
@@ -933,11 +925,8 @@ impl Keys {
         };
         // Before those of the others are gone, since it can be the same one.
         let model = choices.model(None, key.as_deref())?;
-        // Claude without a named variable reads its own ones again for each /model. Its commands don't get them anyway.
-        let of_claude = |n: &str| choices.url.is_none() && choices.key_env.is_none() && ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"].iter().any(|v| n.eq_ignore_ascii_case(v));
-        let others = cloud.iter().filter_map(|c| c.key_env()).chain(reviewers.iter().flat_map(|r| r.names())).chain(crew.iter().flat_map(|c| c.keys().keys().map(String::as_str))).chain(key_of_search.iter().flatten().map(String::as_str));
-        others.filter(|n| !of_claude(n)).for_each(|name| std::env::remove_var(name));
-        Ok(Keys { key, model, cloud, reviewers, search, crew })
+        services.forget_variables(choices);
+        Ok(Keys { key, model, services })
     }
 }
 
@@ -986,8 +975,8 @@ fn with_model(args: Args, base: &Base, choices: Choices, keys: Keys, is_new: boo
     if let What::Try(proof) = &args.what {
         return try_proof(proof, args.commands.clone(), &choices, keys, base.home(), Some(base));
     }
-    let Keys { key, model, cloud, reviewers, search, crew } = keys;
-    if search.as_ref().is_some_and(|s| s.lacks_key()) && args.what == What::Talk {
+    let Keys { key, model, services } = keys;
+    if services.search.as_ref().is_some_and(|s| s.lacks_key()) && args.what == What::Talk {
         println!("The assistant can't search the web, since the variable that search.json names has no key in it.");
     }
     let runtime = runtime()?;
@@ -996,22 +985,7 @@ fn with_model(args: Args, base: &Base, choices: Choices, keys: Keys, is_new: boo
         runtime.block_on(choices.find_size(key.as_deref()));
     }
     let assistant = Assistant::open(base, choices.clone(), key.clone(), model, args.project.as_deref(), Reviews::default())?;
-    let assistant = match cloud {
-        Some(cloud) => assistant.with_cloud(cloud),
-        None => assistant,
-    };
-    let assistant = match search {
-        Some(s) => assistant.with_search(s),
-        None => assistant,
-    };
-    let assistant = match crew {
-        Some(c) => assistant.with_crew(c),
-        None => assistant,
-    };
-    let assistant = match reviewers {
-        Some(r) => assistant.with_reviewers(r),
-        None => assistant,
-    };
+    let assistant = services.join(assistant);
     if is_new || args.what == What::Retry {
         let n = assistant.retry()?;
         if args.what == What::Retry {

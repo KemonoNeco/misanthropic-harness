@@ -22,7 +22,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 /// How reviews and tidy-ups run.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Reviews {
     /// The model has shown that it judges well. Without this, what it changes about the agent and its skills waits as a draft.
     pub passed: bool,
@@ -52,7 +52,7 @@ pub struct Reviews {
     pub record: Option<PathBuf>,
     /// Makes the place of a conversation from its label, and from whether other people wrote in it. What a review keeps is learned there, and in a
     /// place that others read, it only sees what was learned there. Without this, conversations with a label count as private.
-    pub place: fn(&str, bool) -> Place,
+    pub place: Arc<dyn Fn(&str, bool) -> Place + Send + Sync>,
     /// Reviews until a tidy-up is due, and days, if there was a review meanwhile.
     pub tidy_after: u32,
     pub tidy_days: u64,
@@ -75,7 +75,7 @@ impl Default for Reviews {
             people: vec![],
             reads_people: |_| false,
             record: None,
-            place: |label, _| Place::private(label),
+            place: Arc::new(|label, _| Place::private(label)),
             tidy_after: 20,
             tidy_days: 7,
             used: Arc::default(),

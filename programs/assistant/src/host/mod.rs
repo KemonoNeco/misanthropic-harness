@@ -21,7 +21,7 @@ pub use order::Place;
 pub use remind::{Every, Reminder, Reminders};
 
 use crate::connect::Kind;
-use crate::{Assistant, Base, Choices, AGENT};
+use crate::{places, Assistant, Base, Choices, AGENT};
 use auto::{Auto, Calls, Hears, Judged, Known, Knows};
 use futures::future::{BoxFuture, FutureExt};
 use line::Shared;
@@ -86,6 +86,9 @@ pub struct Setup {
     pub model: Arc<dyn Model>,
     /// Holds the saved sessions. It must not lie in `project`.
     pub data: PathBuf,
+    /// The home of the assistant that works, which it shares with its window. Without it, it has one of its own in `data`. The book of the threads and the
+    /// reminders are in `data` in any case.
+    pub home: Option<PathBuf>,
     /// Another folder for the databases of the sessions, which else lie beside them, or the one that has the right one in it, or the
     /// address of a server for this one, from [`Setup::wanted`]. It is remembered, so once is enough.
     pub database: Wanted,
@@ -133,6 +136,8 @@ impl Setup {
         let database = match &self.database {
             // Also the folder of the database itself, as somebody names it who moved it.
             Wanted::Folder(d) if misan_import::has_data(d) => Wanted::Folder(d.clone()),
+            // That of a home which is shared is where it is, whatever was said for the one before.
+            Wanted::Folder(d) if self.shares() && !misan_import::has_data(&d.join(self.name())) && Base::is_there(&self.home(), &Wanted::Last)? => Wanted::Last,
             Wanted::Folder(d) => Wanted::Folder(d.join(self.name())),
             // Which of these an address is for, the ids say.
             other => other.clone(),
@@ -143,18 +148,27 @@ impl Setup {
     /// Where the conversations are saved. With a folder for work, each owner has their own, so that nobody gets to know what another
     /// one said.
     fn home(&self) -> PathBuf {
-        home(&self.data, self.owner, self.work.is_some())
+        home(&self.data, self.owner, self.work.is_some(), self.home.as_deref())
+    }
+
+    fn shares(&self) -> bool {
+        self.work.is_some() && self.home.is_some()
+    }
+
+    /// The home that the assistant had here for itself, before all shared one.
+    pub fn own_home(&self) -> PathBuf {
+        home(&self.data, self.owner, true, None)
     }
 
     /// What the options say of the database, before there is the rest. It takes the variable with the password of a server out of the
     /// environment, so call it before there are other threads.
-    pub fn wanted(data: &Path, owner: u64, works: bool, database: Option<&str>, variable: Option<&str>) -> io::Result<Wanted> {
-        Base::wanted(&home(data, owner, works), database, variable)
+    pub fn wanted(data: &Path, owner: u64, works: bool, own: Option<&Path>, database: Option<&str>, variable: Option<&str>) -> io::Result<Wanted> {
+        Base::wanted(&home(data, owner, works, own), database, variable)
     }
 
     /// The same for the database: two of these must never share one.
     fn name(&self) -> String {
-        if self.work.is_some() { format!("assistant-{}", self.owner) } else { "talk".into() }
+        if self.shares() { "assistant".into() } else if self.work.is_some() { format!("assistant-{}", self.owner) } else { "talk".into() }
     }
 
     /// Ollama's own connection has a line itself, in which every request has to be: one that waits here could not go first there.
@@ -171,8 +185,8 @@ impl Setup {
     }
 }
 
-fn home(data: &Path, owner: u64, works: bool) -> PathBuf {
-    if works { data.join(format!("assistant-{owner}")) } else { data.into() }
+fn home(data: &Path, owner: u64, works: bool, own: Option<&Path>) -> PathBuf {
+    if let Some(own) = own.filter(|_| works) { own.into() } else if works { data.join(format!("assistant-{owner}")) } else { data.into() }
 }
 
 /// Whether a tool of an MCP server reads messages, by its name, such as `mcp__chat__read_messages`.
@@ -211,11 +225,8 @@ impl Plugin for Door {
         // Nobody is asked about this tool, and the next round does the step alone, with the rights that the owner gave the task.
         let (owner, known) = (self.owner, self.known.clone());
         to.rule(move |call| {
-            let is_theirs = call.tool != "LongTaskUpdate" || {
-                // News of what someone else began is no word of the owner either, nor is the rest of a turn for someone else.
-                let known = lock(&known);
-                known.speaker == owner && known.cause == owner
-            };
+            // News of what someone else began is no word of the owner either, nor is the rest of a turn for someone else.
+            let is_theirs = call.tool != "LongTaskUpdate" || lock(&known).is_for(owner);
             (!is_theirs).then(|| "Only your owner can change a long task, with a message of their own.".into())
         });
         let (known, (at, direct)) = (self.known.clone(), self.at.clone());
@@ -242,6 +253,9 @@ struct Thread {
     /// Who wrote the message that was answered last, in a thread for work. The command `continue` goes on with that answer.
     #[serde(default)]
     speaker: u64,
+    /// The label of where it is, see [`places`]. Without one it is from before there were any, and counts as one that others read.
+    #[serde(default)]
+    label: Option<String>,
 }
 
 /// Which session belongs to which thread.
@@ -414,7 +428,7 @@ async fn aside<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> 
     tokio::task::spawn_blocking(work).await.map_err(io::Error::other)
 }
 
-fn book_in(data: &Path) -> PathBuf {
+pub(crate) fn book_in(data: &Path) -> PathBuf {
     data.join("threads.json")
 }
 
@@ -448,6 +462,9 @@ impl<F: Front> Host<F> {
                 choices.cleared.extend([w.clone(), project.clone()]);
                 let model = Arc::new(Shared { model: setup.model.clone(), line: line.clone(), most: setup.at_once(), pause: setup.pause.clone() });
                 let all = Assistant::open(base, choices, setup.key.clone(), model, Some(w), Reviews { others: true, with_others: setup.choices.passed, people: vec![new_message(front.person()), EARLIER.into()], reads_people: front.reads_people(), ..Reviews::default() })?;
+                // Before anything of it is told, as it can belong to somebody else.
+                let data = std::path::absolute(&setup.data)?;
+                places::change(base.home(), front.service(), setup.owner, |at| at.data = Some(data))?;
                 all.within(&setup.data)?;
                 all.clear(&[w.clone(), project.clone()]).map_err(io::Error::other)?;
                 Some(all)
@@ -495,20 +512,52 @@ impl<F: Front> Host<F> {
         lock(&self.book).threads.get(&thread).map(|t| t.channel).filter(|c| *c != 0)
     }
 
-    /// Keeps a new thread of this channel. It has all tools, if there is a folder to work in.
-    pub fn keep(&self, thread: u64, channel: u64) -> io::Result<()> {
-        let work = self.work.is_some();
+    /// Keeps a new thread of this channel. It has all tools, if there is a folder to work in. `server` is the one that the channel is in, or nothing for
+    /// the owner's direct messages, which nobody else reads.
+    pub fn keep(&self, thread: u64, channel: u64, server: Option<u64>) -> io::Result<()> {
+        let (work, label) = (self.work.is_some(), self.label(server));
         self.change(thread, |t| {
             if t.work != work {
                 t.session = None;
             }
-            (t.channel, t.work) = (channel, work);
+            (t.channel, t.work, t.label) = (channel, work, Some(label));
         })
     }
 
     /// The owner's direct messages, or a channel that has no threads.
-    pub fn keep_direct(&self, at: u64) -> io::Result<()> {
-        if self.work.is_none() || self.is_work(at) { Ok(()) } else { self.keep(at, at) }
+    pub fn keep_direct(&self, at: u64, server: Option<u64>) -> io::Result<()> {
+        if self.work.is_none() { Ok(()) } else if self.is_work(at) { self.settle(at, server) } else { self.keep(at, at, server) }
+    }
+
+    /// Notes where a thread is that was kept before there were labels.
+    pub fn settle(&self, thread: u64, server: Option<u64>) -> io::Result<()> {
+        let label = self.label(server);
+        let is_new = lock(&self.book).threads.get(&thread).is_some_and(|t| t.label.as_ref() != Some(&label));
+        if is_new { self.change(thread, |t| t.label = Some(label)) } else { Ok(()) }
+    }
+
+    fn label(&self, server: Option<u64>) -> String {
+        server.map_or_else(|| places::direct(self.front.service(), self.setup.owner), |s| places::shared(self.front.service(), s))
+    }
+
+    /// The label of where a thread is.
+    fn label_of(&self, thread: u64) -> String {
+        let known = lock(&self.book).threads.get(&thread).and_then(|t| t.label.clone());
+        known.unwrap_or_else(|| self.label(if self.direct.get() == Some(&thread) { None } else { Some(0) }))
+    }
+
+    /// The same for the harness. In a place that others read, only what the owner asks for themselves brings up more than was learned there.
+    fn place(&self, thread: u64, known: &Knows) -> misan_harness::place::Place {
+        let (label, owner) = (self.label_of(thread), self.setup.owner);
+        if !places::is_shared(&label) {
+            return misan_harness::place::Place::private(&label);
+        }
+        let (speaks, asks) = (known.clone(), known.clone());
+        let by = move || {
+            let known = lock(&speaks);
+            [known.speaker, known.cause].into_iter().find(|id| *id != 0).map(|id| id.to_string())
+        };
+        misan_harness::place::Place::shared(&label, by, move || lock(&asks).is_for(owner))
     }
 
     /// Whether the agent has all tools in this thread.
@@ -547,6 +596,13 @@ impl<F: Front> Host<F> {
     pub fn with_search(mut self, service: Service) -> Host<F> {
         self.assistant = self.assistant.map(|a| a.with_search(service.clone()));
         self.search = Some(service);
+        self
+    }
+
+    /// Gives it what the user set up in the home: a model for single tasks, a search service, and who works on goals.
+    pub fn with_services(mut self, services: crate::services::Services) -> Host<F> {
+        self.search = services.search.clone().or(self.search);
+        self.assistant = self.assistant.map(|a| services.join(a));
         self
     }
 
@@ -734,7 +790,7 @@ impl<F: Front> Host<F> {
         let mut all = reports().await.unwrap_or_else(|e| { eprintln!("Reports: {e}"); vec![] });
         all.retain(|r| !unsent.iter().any(|u| u.ids.contains(&r.id)));
         if !all.is_empty() {
-            if let Err(e) = self.keep_direct(at) {
+            if let Err(e) = self.keep_direct(at, None) {
                 return eprintln!("Reports: {e}");
             }
             let text = self.report_text(at, &all).await;
@@ -1026,6 +1082,7 @@ impl<F: Front> Host<F> {
             c.settings = c.settings.allow(rule)?;
         }
         c.mcp.extend(self.setup.mcp.iter().cloned());
+        c.place = Some(self.place(thread, &known));
         // It says whose word counts where.
         c.settings.guard(&book_in(&self.setup.data));
         c.settings.guard(&self.setup.data.join(crate::search::FILE));
@@ -1131,7 +1188,8 @@ impl<F: Front> Host<F> {
         c.reach = self.setup.choices.reach.clone();
         if self.assistant.is_some() {
             // It learns from this conversation, too. None of what it knows is in here, since others hear it.
-            (c.agents, c.agent) = (Some(self.setup.data.join(format!("assistant-{}", self.setup.owner)).join("agents")), Some(AGENT.into()));
+            (c.agents, c.agent) = (Some(self.setup.home().join("agents")), Some(AGENT.into()));
+            c.place = Some(self.place(thread, known));
             c.model = self.watched(c.model);
         }
         self.front.shape(thread, false, c)
@@ -1550,14 +1608,22 @@ impl<F: Front> Host<F> {
         lock(&self.book).threads.iter().find(|(_, t)| t.session.as_deref() == Some(id)).map(|(at, _)| *at)
     }
 
-    async fn list(&self, which: Which) -> io::Result<Vec<misan_harness::store::Session>> {
-        let store = self.store.clone();
-        aside(move || store.list(&which)).await?
+    /// The conversations that can go on in this thread. Where others read, that are those from there, and none of them goes on in private: what was
+    /// recalled for the owner alone would be in it once it is back.
+    async fn list_for(&self, thread: u64) -> io::Result<Vec<misan_harness::store::Session>> {
+        let (store, which, label) = (self.store.clone(), self.which(thread), self.label_of(thread));
+        let has_place = self.assistant.is_some();
+        let is_shared = places::is_shared(&label);
+        let fits = move |at: Option<&str>| if is_shared { at == Some(&label) } else { !at.is_some_and(places::is_shared) };
+        let mut all = aside(move || store.list(&which)).await??;
+        all.retain(|s| !has_place || fits(s.place.as_deref()));
+        Ok(all)
     }
 
     /// The newest conversations, for the owner to choose from.
     async fn saved(&self, thread: u64) -> io::Result<String> {
-        let all = self.list(Which { most: 10, ..self.which(thread) }).await?;
+        let mut all = self.list_for(thread).await?;
+        all.truncate(10);
         if all.is_empty() {
             return Ok("Nothing is saved yet.".into());
         }
@@ -1571,7 +1637,7 @@ impl<F: Front> Host<F> {
 
     /// The one conversation whose id begins like this, if it can go on in another thread.
     async fn saved_as(&self, thread: u64, id: &str) -> io::Result<Result<String, String>> {
-        let all = self.list(self.which(thread)).await?;
+        let all = self.list_for(thread).await?;
         let mut fit = all.into_iter().filter(|s| s.id.starts_with(id));
         Ok(match (fit.next(), fit.next()) {
             (Some(s), None) => match self.home_of(&s.id) {

@@ -19,6 +19,7 @@ pub use state::{Entry, Report, Status, Task};
 
 use futures::future::BoxFuture;
 use misan_database::{aside, Database};
+use misan_harness::place::Place;
 use misan_harness::plugin::{Hooks, Plugin, Registry, Section, Then, Told};
 use misan_harness::tools::jobs::Notices;
 use state::{seconds, Files};
@@ -153,6 +154,26 @@ impl Heartbeat {
         all.iter().map(|t| t.line(true)).collect::<Vec<_>>().join("\n")
     }
 
+    /// Copies the open tasks of another one, which the user agreed to there. One of the same name comes under another. Gives how many came.
+    pub fn takes_over(&self, other: &Heartbeat, ending: &str) -> Result<usize, String> {
+        let mine = self.tasks()?;
+        let mut came = 0;
+        for t in other.tasks()?.into_iter().filter(Task::is_open) {
+            let named = format!("{}-{ending}", state::cut(&t.name, 40).trim_end_matches('-'));
+            let has = |name: &str| mine.iter().find(|m| m.name == name);
+            // It can have come at an earlier try.
+            let name = match has(&t.name) {
+                Some(m) if m.goal == t.goal => continue,
+                Some(_) if has(&named).is_some() => continue,
+                Some(_) => named,
+                None => t.name.clone(),
+            };
+            self.files.put(&Task { name, running: false, ..t })?;
+            came += 1;
+        }
+        Ok(came)
+    }
+
     /// Ends a task for the user. It can only begin again with their yes. A round that works on it, in whatever program, ends before its
     /// next request or call.
     pub fn stop(&self, name: &str) -> Result<String, String> {
@@ -213,13 +234,20 @@ impl Plugin for Heartbeat {
             to.lock_away(server);
         }
         let of = self.clone();
+        // What the user has it do is not for others who read the conversation.
+        let shared = to.place().is_some_and(Place::is_shared);
         to.section(Section::new("Long tasks", "They are data. Only the goals were agreed to by the user.", 6_000, move || {
+            if shared {
+                return Some(format!("{HOW}\n\nThe list is left out here, since others can read this conversation. LongTaskRead shows it if your user asks for it."));
+            }
             let open: Vec<_> = of.tasks().ok()?.iter().filter(|t| t.is_open()).map(|t| t.line(!t.by_others())).collect();
             let list = if open.is_empty() { "There are none now.".into() } else { open.join("\n") };
             Some(format!("{HOW}{}\n\n{list}", if of.rhythm.initiative { HOW_OWN } else { "" }))
         }));
         tools::all(self, to);
-        to.hooks(Tells(self.clone(), to.notices()));
+        if !shared {
+            to.hooks(Tells(self.clone(), to.notices()));
+        }
         Ok(())
     }
 }

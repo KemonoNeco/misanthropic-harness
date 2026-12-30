@@ -54,7 +54,8 @@ impl Room {
         self.0.iter().map(|(_, upto, by)| upto + by).max().unwrap_or(0)
     }
 
-    fn new_number(&self, old: i64) -> i64 {
+    /// The number that an event of the old store has here.
+    pub fn new_number(&self, old: i64) -> i64 {
         self.0.iter().rev().find(|(after, upto, _)| *after < old && old <= *upto).map_or(old, |(.., by)| old + by)
     }
 
@@ -238,6 +239,24 @@ impl Store {
         }
         let Ok(_alone) = self.lock(&whole.session.id) else { return Ok(Arrived::Apart) };
         self.db().work(|t| add_rest(t, &whole, room)).map_err(failed)
+    }
+
+    /// Takes over all sessions of another store under this name, once each. Those without a label get this one. The other store stays as it is.
+    /// Gives their numbers here, and how many are new.
+    pub fn take_all(&self, other: &Store, name: &str, label: &str) -> io::Result<(Room, usize)> {
+        let list = |archived| other.list(&super::Which { archived, ..Default::default() });
+        let all: Vec<_> = list(false)?.into_iter().chain(list(true)?).map(|s| s.id).collect();
+        // One after the other, since all of them at once can be a lot.
+        let numbers = all.iter().map(|id| Ok((id.clone(), other.whole(id)?.events.iter().map(|e| e.id).collect()))).collect::<io::Result<BTreeMap<String, BTreeSet<i64>>>>()?;
+        let highest = numbers.values().filter_map(|n| n.last()).max().copied().unwrap_or(0);
+        let room = self.room_for(name, &numbers, highest)?;
+        let mut new = 0;
+        for id in &all {
+            let mut whole = other.whole(id)?;
+            whole.session.place.get_or_insert_with(|| label.into());
+            new += usize::from(self.take_over(&whole, &room)? == Arrived::New);
+        }
+        Ok((room, new))
     }
 
     /// What is kept for all sessions, by its key and then by name.

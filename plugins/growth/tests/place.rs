@@ -28,10 +28,10 @@ fn note(name: &str, text: &str) -> Value {
 }
 
 fn how(w: &World) -> Reviews {
-    let place = |label: &str, others: bool| match label.starts_with("discord:server") {
+    let place = std::sync::Arc::new(|label: &str, others: bool| match label.starts_with("discord:server") {
         true => Place::shared(label, move || (!others).then(|| "5".into()), || false),
         false => Place::private(label),
-    };
+    });
     Reviews { place, others: true, people: vec!["A new message, by".into()], with_others: true, ..w.reviews() }
 }
 

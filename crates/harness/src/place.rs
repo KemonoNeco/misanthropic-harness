@@ -5,6 +5,7 @@
 //! A label is a name with colons, from the outer place to the inner one, such as `window`, `discord:dm:5` or `discord:server:7:5` for
 //! what the person 5 said in the server 7. The harness knows none of these names: the program gives them.
 
+pub use crate::memory::bring as bring_memories;
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
