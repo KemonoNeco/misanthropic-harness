@@ -325,8 +325,7 @@ impl Args {
         config.plugins.push(Arc::new(Scripts));
         config.plugins.push(Arc::new(Terminals));
         if let Some(keep) = self.keep.as_ref().filter(|_| !is_inside) {
-            config.plugins.push(Arc::new(keep.tools()));
-            keep.serves(&mut config);
+            keep.joins(&mut config);
         }
         if let Some(folder) = &self.sessions {
             let store = self.store(folder, config.settings.project())?;

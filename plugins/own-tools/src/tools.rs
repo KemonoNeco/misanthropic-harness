@@ -30,11 +30,6 @@ fn plain(name: &str) -> &str {
     name.strip_prefix(PREFIX).unwrap_or(name)
 }
 
-/// A call that the user is always asked about, with these words.
-fn asked(says: String) -> Plan {
-    Plan { always_ask: true, says: Some(says), ..Access::Own.into() }
-}
-
 /// Keys don't belong into a tool, since its text is kept and shown.
 fn has_key(job: &Job, text: &Text) -> bool {
     job.holds_key(&text.meta) || job.holds_key(&text.script)
@@ -262,7 +257,7 @@ impl Tool for Offer {
             Some((n, fine)) => format!("Tried so far: {n}. The last trial {}.", if *fine { "ended without an error" } else { "failed" }),
         });
         // The number always means this text, so it is what is kept after the yes.
-        Ok(asked(text.question(&head)))
+        Ok(s.asked(text.question(&head)))
     }
     fn run(&self, job: Job) -> BoxFuture<'static, Output> {
         let (input, shared) = (job.input().clone(), self.1.clone());
@@ -417,7 +412,7 @@ impl Tool for Back {
         true
     }
     fn plan(&self, input: &Value, _: &Path) -> Result<Plan, String> {
-        Back::read(&self.1, input).map(|(_, _, says)| asked(says))
+        Back::read(&self.1, input).map(|(_, _, says)| self.1.asked(says))
     }
     fn run(&self, job: Job) -> BoxFuture<'static, Output> {
         let shared = self.1.clone();
@@ -484,7 +479,7 @@ impl Tool for Own {
         let (text, says) = self.read()?;
         text.takes(input)?;
         Ok(match says {
-            Some(says) => asked(says),
+            Some(says) => self.shared.asked(says),
             // By itself it touches nothing. The guard decides about each of its calls.
             None => Access::Own.into(),
         })

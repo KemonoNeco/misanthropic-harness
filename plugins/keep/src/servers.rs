@@ -3,13 +3,15 @@
 //! A kept one starts with each session, exactly as the user agreed to it, but in a folder of its own and not in the project. There an
 //! agent could put files that change what the same command does. Its tools still ask before each call, as any do.
 
+use crate::goals::{has, notes, Round, Whose, Yeses};
 use crate::Keep;
-use misan_harness::plugin::{Plugin, Registry, Shelf};
+use futures::future::BoxFuture;
+use misan_harness::plugin::{Called, Hooks, Look, Plugin, Registry, Shelf, Then};
 use misan_harness::session::Config;
 use misan_harness::settings::{display, Decision, Paths, Settings, Subject};
 use misan_harness::tools::mcp::{At, Server};
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::fs::File;
 use std::io::{self, Read};
@@ -22,13 +24,27 @@ pub const FOLDER: &str = "servers";
 /// `npx` may have to load the program first.
 const CONNECT: Duration = Duration::from_secs(120);
 
-/// The sessions of the program that are open, with their settings.
-pub type Sessions = Arc<Mutex<Vec<(Shelf, Arc<Settings>)>>>;
+/// A session of the program that is open.
+#[derive(Clone)]
+pub struct Open {
+    shelf: Shelf,
+    settings: Arc<Settings>,
+    round: Round,
+}
 
-/// A server that the user keeps.
+impl Open {
+    /// What the user agreed to there.
+    pub fn yeses(&self) -> Option<Yeses> {
+        self.round.yeses()
+    }
+}
+
+pub type Sessions = Arc<Mutex<Vec<Open>>>;
+
+/// A server that the user keeps, or that they agreed to for a goal.
 #[derive(Clone, Deserialize, Serialize)]
-struct Kept {
-    name: String,
+pub struct Kept {
+    pub name: String,
     #[serde(flatten)]
     at: Where,
     /// The files that it names, with what was in them.
@@ -54,6 +70,14 @@ impl Kept {
             kept.files.push((path, stamp));
         }
         Ok(kept)
+    }
+
+    pub fn exactly(&self) -> String {
+        self.server(Path::new("")).exactly()
+    }
+
+    pub fn is(&self, other: &Kept) -> bool {
+        self.name == other.name && self.exactly() == other.exactly()
     }
 
     fn server(&self, home: &Path) -> Server {
@@ -101,6 +125,12 @@ impl Kept {
     fn only_there(&self, project: &Path) -> Option<&str> {
         let leads = |w: &&str| [".", ".."].contains(w) || ["./", "../", ".\\", "..\\"].iter().any(|s| w.starts_with(s));
         self.words().filter(|w| !Path::new(w).is_absolute() && !w.is_empty()).find(|w| leads(w) || project.join(w).is_file())
+    }
+
+    /// Says why the user's yes to it can't hold in other sessions.
+    fn stays_here(&self, home: &Path, settings: &Settings) -> Option<String> {
+        let there = |w: &str| format!("{w} is a path in this project, and it would start elsewhere");
+        self.only_there(settings.project()).map(there).or_else(|| self.trouble(home, settings))
     }
 
     /// Says why it must not start in a session with these settings.
@@ -157,10 +187,37 @@ fn stamp(path: &Path) -> io::Result<String> {
     }
 }
 
-/// Notes the session, and tells the user which servers did not start.
+/// Notes the session and what the user agrees to there, and tells the user which servers did not start.
 struct Here {
-    sessions: Sessions,
+    keep: Keep,
+    round: Round,
     left_out: Vec<String>,
+}
+
+/// Notes a server right after the yes, so that it holds for a goal also once this session is over, and only for what the files are now.
+struct Notes(Keep);
+
+impl Hooks for Notes {
+    fn after_call<'a>(&'a self, call: &'a Called<'a>) -> BoxFuture<'a, Then> {
+        Box::pin(async move {
+            if call.tool == "McpAdd" && call.ran && !call.error {
+                let keep = self.0.clone();
+                // It reads whole programs.
+                let _ = tokio::task::spawn_blocking(move || keep.notes_servers()).await;
+            }
+            Then::GoOn
+        })
+    }
+}
+
+/// The server that this call proposes, with the program as the agent wrote it.
+fn proposed(input: &Value) -> Option<Server> {
+    let args = input["args"].as_array().into_iter().flatten().filter_map(Value::as_str);
+    match (input["command"].as_str(), input["url"].as_str()) {
+        (Some(program), _) => Some(Server::command("s", program, args)),
+        (_, Some(url)) => Some(Server::url("s", url)),
+        _ => None,
+    }
 }
 
 impl Plugin for Here {
@@ -171,17 +228,26 @@ impl Plugin for Here {
         for text in &self.left_out {
             to.events().tell(text, json!({"left_out": text}));
         }
-        let mut all = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
-        all.retain(|(shelf, _)| !shelf.is_over());
-        all.push((to.shelf(), to.settings().clone()));
+        let open = Open { shelf: to.shelf(), settings: to.settings().clone(), round: self.round.clone() };
+        let mut all = self.keep.sessions.lock().unwrap_or_else(PoisonError::into_inner);
+        all.retain(|o| !o.shelf.is_over());
+        all.push(open.clone());
+        drop(all);
+        to.hooks(Notes(self.keep.clone()));
+        let home = self.keep.home.clone();
+        // It is asked about each time anyway. This only says what else the yes is for.
+        to.asks(move |look: &Look| {
+            let server = Some(look).filter(|l| l.tool == "McpAdd").and_then(|l| proposed(l.input))?;
+            let why_not = Kept::of(&server, &home).map_or_else(Some, |k| k.stays_here(&home, &open.settings));
+            open.round.about(why_not)
+        });
         Ok(())
     }
 }
 
 impl Keep {
-    /// Lets the agent of this session propose MCP servers, and starts those that the user keeps. Call it once all rules of the user are
-    /// in the settings, since what they deny doesn't start.
-    pub fn serves(&self, c: &mut Config) {
+    /// Lets the agent of this session propose MCP servers, and starts those that the user agreed to for it.
+    pub(crate) fn serves_as(&self, c: &mut Config, round: Round) {
         c.mcp_add = true;
         let mut left_out = vec![];
         match self.servers.all::<Kept>() {
@@ -195,16 +261,53 @@ impl Keep {
             }
             Err(e) => left_out.push(format!("The MCP servers that you keep did not start. {e}")),
         }
-        c.plugins.push(Arc::new(Here { sessions: self.sessions.clone(), left_out }));
+        if let Whose::Worker(goal) = round.whose {
+            // From here on a yes to one of its workers counts.
+            drop(round.goals.own(goal));
+            self.notes_servers();
+            for given in round.goals.servers(goal) {
+                let server = given.server(&self.home);
+                let same = c.mcp.iter().find(|s| s.name == server.name);
+                let why = match same {
+                    Some(s) if s.exactly() == server.exactly() => continue,
+                    Some(_) => Some("there is another one of that name".into()),
+                    None => given.stays_here(&self.home, &c.settings),
+                };
+                match why {
+                    None => c.mcp.push(server),
+                    Some(why) => left_out.push(format!("The MCP server {} did not start for this worker of goal {goal}: {why}.", given.name)),
+                }
+            }
+        }
+        c.plugins.push(Arc::new(Here { keep: self.clone(), round, left_out }));
+    }
+
+    pub(crate) fn open(&self) -> Vec<Open> {
+        self.sessions.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    /// The yeses of the session in which the user is.
+    pub(crate) fn of_the_user(&self) -> Option<Yeses> {
+        let of = |o: Open| if let Whose::User(yeses) = o.round.whose { Some(yeses) } else { None };
+        self.open().into_iter().filter(|o| !o.shelf.is_over()).filter_map(of).next_back()
+    }
+
+    /// Notes the servers that were added in the open sessions, as their files are now. What can't be read is asked about again.
+    fn notes_servers(&self) {
+        for o in self.open() {
+            let Some(yeses) = o.yeses() else { continue };
+            for s in o.shelf.servers().iter().filter(|s| !has(&yeses, &s.name, &s.exactly())) {
+                if let Ok(kept) = Kept::of(s, &self.home) {
+                    notes(&yeses, kept);
+                }
+            }
+        }
     }
 
     /// Those that were added in the open sessions, each with the settings there.
     fn added(&self) -> Vec<(Server, Shelf, Arc<Settings>)> {
-        let all = self.sessions.lock().unwrap_or_else(PoisonError::into_inner).clone();
-        let of = |(shelf, settings): (Shelf, Arc<Settings>)| -> Vec<_> {
-            shelf.servers().into_iter().map(|s| (s, shelf.clone(), settings.clone())).collect()
-        };
-        all.into_iter().flat_map(of).collect()
+        let of = |o: Open| -> Vec<_> { o.shelf.servers().into_iter().map(|s| (s, o.shelf.clone(), o.settings.clone())).collect() };
+        self.open().into_iter().flat_map(of).collect()
     }
 
     /// The servers that agents proposed, for the user. This changes nothing.
@@ -215,6 +318,10 @@ impl Keep {
         let mut lines: Vec<_> = kept.iter().map(line).collect();
         let added = self.added().into_iter().map(|(s, ..)| s).filter(|s| !is_kept(s));
         lines.extend(added.map(|s| format!("{}, until this session ends: {}", s.name, s.exactly())));
+        for s in self.goals.all_servers() {
+            let goals = self.goals.with(|g| g.has_server(&s)).unwrap_or_default();
+            lines.push(format!("{}, for the workers of {goals} until that ends: {}", s.name, s.exactly()));
+        }
         if lines.is_empty() {
             lines.push("There is no MCP server that an agent proposed.".into());
         }
@@ -288,13 +395,14 @@ impl Keep {
 
     fn remove_server(&self, name: &str) -> Result<String, String> {
         let ended = self.added().into_iter().filter(|(_, shelf, _)| shelf.end_server(name)).count() > 0;
+        let in_goals = self.takes_back(&[], Some(name));
         let mut had = false;
         self.servers.change(|all: &mut Vec<Kept>| {
             let before = all.len();
             all.retain(|k| k.name != name);
             had = all.len() < before;
         })?;
-        Ok(match (had, ended) {
+        Ok(match (had || in_goals, ended) {
             (_, true) => format!("{name} is gone."),
             (true, false) => format!("{name} does not start any more. If this session began with it, it is there until the session ends."),
             (false, false) => return Err(none(name)),
