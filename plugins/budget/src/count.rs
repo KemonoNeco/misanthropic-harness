@@ -233,12 +233,13 @@ impl State {
 
     /// A text for the user if most of the limit is used up, once a month. Open requests don't count yet, since most of them will
     /// cost far less than what was taken for them.
-    fn warning(&mut self, month: &str, limit: Money) -> Option<String> {
+    fn warning(&mut self, month: &str, limit: Money, hears: bool) -> Option<String> {
         let of = self.months.get_mut(month)?;
         let sum = |price: fn(&Used) -> Money| of.models.values().map(price).sum::<Money>();
         let (spent, guessed) = (sum(|u| u.cost.plus(u.at_most)), sum(|u| u.at_most));
         // A higher limit is another one, and most of that can be used up later.
-        if !spent.reaches(WARN, limit) || of.told && of.told_for.is_none_or(|l| limit <= l) {
+        // Told is only what somebody hears.
+        if !hears || !spent.reaches(WARN, limit) || of.told && of.told_for.is_none_or(|l| limit <= l) {
             return None;
         }
         (of.told, of.told_for) = (true, Some(limit));
@@ -363,25 +364,33 @@ impl Budget {
         purse.and_then(|t| Purse::read(&t)).map(|p| Some(p.show(purpose, &month))).map_err(cant)
     }
 
-    /// Counts for one purpose what was spent for another, such as for a goal what was asked before there was one. The other one can spend nothing
-    /// after that. Both have to be there. The month has it all the same, and what is still under way stays at its highest price. Twice is
+    /// Sets the limit for one purpose, and counts for it what was spent for another, such as for a goal what was asked before there was one. Both
+    /// happens or nothing, and until then nothing goes out for the first. The other one can spend nothing after that. The month has it all the same, and what is still under way stays at its highest price. Twice is
     /// the same as once. It waits for the database.
-    pub fn moves(&self, from: &str, to: &str) -> Result<(), String> {
+    pub fn moves(&self, from: &str, to: &str, limit: impl Into<Option<Money>>) -> Result<(), String> {
+        let limit = limit.into();
         let (first, other) = (text_name(from)?, text_name(to)?);
         let none = || Err(Error::Other(format!("Nothing is counted for {from}.")));
         let step = |before: &str, its: Option<&str>| {
             let missing = || Error::Other(format!("No limit is set for {to}."));
             let (mut old, mut new) = (Purse::read(before)?, Purse::read(its.ok_or_else(missing)?)?);
             new.takes(&mut old);
+            new.set(limit);
             Ok((Some(old.text()?), Some(new.text()?), String::new()))
         };
-        self.0.db.shared(&first, none).and_then(|c| c.change_two(&other, step)).map(|_| ()).map_err(cant)
+        let old = self.0.db.shared(&first, none).map_err(cant)?;
+        if first == other {
+            return Err(format!("What was spent for {to} counts for it already."));
+        }
+        // It has to be there for that step, and may not spend before.
+        self.0.db.shared(&other, || Purse::new(Some(Money::default())).text()).map_err(cant)?;
+        Ok(old).and_then(|c| c.change_two(&other, step)).map(|_| ()).map_err(cant)
     }
 
     /// Takes the highest price of a request. It goes back if the request does not go out after all. Also gives a text for the user
     /// if most of the limit is used up by what went before.
-    pub(crate) fn reserve(&self, model: &str, at: &str, price: Money) -> (Option<String>, Result<Reserved, No>) {
-        self.take(None, true, model, at, price)
+    pub(crate) fn reserve(&self, hears: bool, model: &str, at: &str, price: Money) -> (Option<String>, Result<Reserved, No>) {
+        self.take(None, hears, model, at, price)
     }
 
     /// The same for a purpose, from its limit and that of the month in one step. `hears` says whether the user can be told something.
@@ -409,7 +418,7 @@ impl Budget {
             while s.months.len() > MONTHS {
                 s.months.pop_first();
             }
-            let warning = s.warning(&month, limit);
+            let warning = s.warning(&month, limit, hears);
             let left = limit.minus(s.month(&month, limit).spent());
             if let Some(name) = purpose {
                 let Some(p) = &mut purse else {
@@ -508,16 +517,16 @@ impl Reserved {
     }
 
     /// Puts the price right. Gives a text for the user if most of the limit is used up now, once a month.
-    pub fn settle(self, price: &Price, usage: Usage) -> Result<Option<String>, String> {
-        self.close(|used, _| add(used, usage, price.of(usage)))
+    pub fn settle(self, hears: bool, price: &Price, usage: Usage) -> Result<Option<String>, String> {
+        self.close(hears, |used, _| add(used, usage, price.of(usage)))
     }
 
     /// Nobody knows what it cost, so it counts at its highest price for good. Gives the same text.
-    pub fn lost(self) -> Result<Option<String>, String> {
-        self.close(keep)
+    pub fn lost(self, hears: bool) -> Result<Option<String>, String> {
+        self.close(hears, keep)
     }
 
-    fn close(mut self, count: impl Fn(&mut Used, Money)) -> Result<Option<String>, String> {
+    fn close(mut self, hears: bool, count: impl Fn(&mut Used, Money)) -> Result<Option<String>, String> {
         let limit = self.budget.0.limit;
         let told = self.budget.0.change(self.purpose.as_deref(), |s, purse| {
             // Else it took longer than a day, and stays at its highest price.
@@ -526,7 +535,7 @@ impl Reserved {
             if let Some((p, o)) = purse.and_then(|p| p.open.remove(&self.id).map(|o| (p, o))) {
                 count(p.used(&o), o.price);
             }
-            s.warning(&o.month, limit)
+            s.warning(&o.month, limit, hears)
         });
         self.over = told.is_ok();
         told
@@ -736,7 +745,7 @@ mod tests {
     }
 
     fn take(b: &Budget, dollars: u64) -> Result<Reserved, No> {
-        b.reserve("m", "s", Money::dollars(dollars)).1
+        b.reserve(true, "m", "s", Money::dollars(dollars)).1
     }
 
     fn used(input: u64) -> Usage {
@@ -759,7 +768,7 @@ mod tests {
         // What is known costs what it costs, and all of the limit can be used.
         let mut sent = take(&b, 4).ok().unwrap();
         sent.sent();
-        assert_eq!(sent.settle(&TOKEN, used(1_000_000)), Ok(None));
+        assert_eq!(sent.settle(true, &TOKEN, used(1_000_000)), Ok(None));
         assert_eq!(b.this_month().unwrap().spent(), Money::dollars(7));
         assert!(take(&b, 3).is_ok());
     }
@@ -814,7 +823,7 @@ mod tests {
         let take = |b: &Budget, dollars| b.reserve_for("g", true, "m", "s", Money::dollars(dollars)).1;
         let mut sent = take(&b, 10).ok().unwrap();
         sent.sent();
-        sent.lost().unwrap();
+        sent.lost(true).unwrap();
         assert!(take(&b, 1).is_err() && b.purpose("g").unwrap().unwrap().ran_out);
         let next = at(dir.path(), EVE + DAY, 0);
         assert!(!next.purpose("g").unwrap().unwrap().ran_out);
@@ -840,7 +849,7 @@ mod tests {
         for _ in 0..9 {
             let mut r = take(&b, 1).ok().unwrap();
             r.sent();
-            told.push(r.settle(&TOKEN, used(1_000_000)).unwrap().is_some());
+            told.push(r.settle(true, &TOKEN, used(1_000_000)).unwrap().is_some());
         }
         assert_eq!(told, [false, false, false, false, false, false, false, true, false]);
     }
@@ -856,7 +865,7 @@ mod tests {
         let tells = |b: &Budget| {
             let mut r = take(b, 1).ok().unwrap();
             r.sent();
-            r.settle(&TOKEN, used(1_000_000)).unwrap().is_some()
+            r.settle(true, &TOKEN, used(1_000_000)).unwrap().is_some()
         };
         let b = with(10);
         assert_eq!((0..9).filter(|_| tells(&b)).count(), 1);
@@ -874,7 +883,7 @@ mod tests {
         for _ in 0..9 {
             let mut r = take(&b, 1).ok().unwrap();
             r.sent();
-            told.push(r.lost().unwrap());
+            told.push(r.lost(true).unwrap());
         }
         assert_eq!(told.iter().map(Option::is_some).collect::<Vec<_>>(), [false, false, false, false, false, false, false, true, false]);
         let text = told[7].as_ref().unwrap();
@@ -883,7 +892,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let b = at(dir.path(), EVE, 0);
         take(&b, 9).ok().unwrap().sent();
-        let next = |dollars| b.reserve("m", "s", Money::dollars(dollars));
+        let next = |dollars| b.reserve(true, "m", "s", Money::dollars(dollars));
         let (text, taken) = next(5);
         assert!(text.is_some() && taken.is_err());
         assert!(next(1).0.is_none());
@@ -897,12 +906,12 @@ mod tests {
         open.sent();
         let mut small = take(&b, 1).ok().unwrap();
         small.sent();
-        assert_eq!(small.settle(&TOKEN, used(1_000)), Ok(None));
-        assert_eq!(open.settle(&TOKEN, used(1_000)), Ok(None));
+        assert_eq!(small.settle(true, &TOKEN, used(1_000)), Ok(None));
+        assert_eq!(open.settle(true, &TOKEN, used(1_000)), Ok(None));
         // It comes when it is true.
         let mut large = take(&b, 9).ok().unwrap();
         large.sent();
-        assert!(large.settle(&TOKEN, used(8_500_000)).unwrap().is_some());
+        assert!(large.settle(true, &TOKEN, used(8_500_000)).unwrap().is_some());
     }
 
     #[test]
@@ -941,7 +950,7 @@ mod tests {
         assert!(take(&b, 5).is_err());
         let mut sent = take(&b, 4).ok().unwrap();
         sent.sent();
-        sent.lost().unwrap();
+        sent.lost(true).unwrap();
         // Not a second time, neither by another program nor after the file is gone.
         let next = at(dir.path(), EVE, 0);
         assert_eq!(next.this_month().unwrap().spent(), Money::dollars(10));
@@ -966,7 +975,7 @@ mod tests {
             assert!(matches!(take(&b, 1), Err(No::Failed(why)) if why.contains("earlier version") && why.contains(OLD)), "{before}");
             assert!(take(&at(dir.path(), EVE, 0), 1).is_err(), "{before}");
             // What was under way still counts, and the user sees that this is not all.
-            under_way.settle(&TOKEN, used(1_000_000)).unwrap();
+            under_way.settle(true, &TOKEN, used(1_000_000)).unwrap();
             let month = b.this_month().unwrap();
             assert_eq!(month.spent(), Money::dollars(1 + u64::from(before)));
             assert!(month.to_string().contains("missing in this count"), "{month}");
@@ -988,7 +997,7 @@ mod tests {
             let b = at(dir.path(), EVE, 0);
             let mut own = take(&b, 1).ok().unwrap();
             own.sent();
-            own.settle(&TOKEN, used(1_000_000)).unwrap();
+            own.settle(true, &TOKEN, used(1_000_000)).unwrap();
             // It counts, and once more after somebody looked.
             for spent in [3, 5] {
                 old(dir.path(), before + spent);
@@ -1053,7 +1062,7 @@ mod tests {
         }
         assert!(matches!(take(&b, 1), Err(No::Failed(_))));
         assert!(b.this_month().is_err());
-        assert!(sent.settle(&TOKEN, used(1_000_000)).is_err());
+        assert!(sent.settle(true, &TOKEN, used(1_000_000)).is_err());
         // Once it is back, that one counts at its highest price.
         std::fs::rename(&away, own.folder.join("data")).unwrap();
         assert_eq!(b.this_month().unwrap().spent(), Money::dollars(3));

@@ -285,4 +285,7 @@ pub(crate) const STEPS: &[&str] = &["
     CREATE TRIGGER goal_stays_whole BEFORE TRUNCATE ON goal_brought FOR EACH STATEMENT EXECUTE FUNCTION goal_graph_stays();
     -- The user wants one agent that plans and works, and no crew.
     ALTER TABLE goal_tasks ADD COLUMN alone BOOLEAN NOT NULL DEFAULT FALSE;
+", "
+    -- How long a call ran until it was saved, in milliseconds, so that what happened meanwhile is known. Nothing if nobody saw it begin.
+    ALTER TABLE goal_calls ADD COLUMN took BIGINT;
 "];

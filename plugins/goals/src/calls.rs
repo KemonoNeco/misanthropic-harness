@@ -19,6 +19,7 @@ use misan_harness::tools::{picture, Access};
 use serde_json::Value;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
@@ -53,6 +54,7 @@ struct Begun {
     sum: Option<String>,
     /// What it changes, which can be the files of a task in another folder.
     files: Vec<PathBuf>,
+    since: Instant,
 }
 
 /// A call that the harness makes for a proof. It saves that itself.
@@ -104,6 +106,8 @@ pub(crate) struct Saved<'a> {
     pub read: Option<(&'a str, Part)>,
     pub from_others: bool,
     pub folders: &'a [String],
+    /// When it began, if somebody saw that.
+    pub since: Option<Instant>,
 }
 
 /// Which lines of a file an agent saw, and whether they go to its end.
@@ -195,14 +199,15 @@ impl Saved<'_> {
             whole = is_whole(before.chain([part]).collect());
         }
         let sql = "INSERT INTO goal_calls(task, by, node, session, tool, input, output, error, ran, inner_call, by_harness, from_others,
-                       folders, path, hash, changes, part_hash, from_line, to_line, to_end)
-                   VALUES($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20)
+                       folders, path, hash, changes, part_hash, from_line, to_line, to_end, took)
+                   VALUES($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21)
                    ON CONFLICT (task, by) DO UPDATE SET by = excluded.by RETURNING id";
         let (goal, changes) = self.check.map(|(g, c)| (g.0, c)).unzip();
         let (first, last, is_end) = (part.map(|p| p.first), part.map(|p| p.last), part.map(|p| p.is_end));
+        let took = self.since.map(|s| s.elapsed().as_millis() as i64);
         let added = w.rows(sql, &[
             &task.id().0, &self.mark, &goal, &session, &self.tool, &self.input, &self.output, &self.error, &self.ran, &self.inner,
-            &self.check.is_some(), &self.from_others, &self.folders, &self.path, &sum.filter(|_| whole), &changes, &sum, &first, &last, &is_end,
+            &self.check.is_some(), &self.from_others, &self.folders, &self.path, &sum.filter(|_| whole), &changes, &sum, &first, &last, &is_end, &took,
         ])?;
         Ok(added[0].get(0))
     }
@@ -372,7 +377,7 @@ impl Seen {
         let (from_others, folders) = self.heard_of_all()?;
         let tool = &clean(tool);
         let (path, mark, input, output, folders) = (name.as_deref(), &mark, &input, &output, &folders);
-        let call = Saved { mark, tool, input, output, error, ran, inner, check: None, path, read, from_others, folders };
+        let call = Saved { mark, tool, input, output, error, ran, inner, check: None, path, read, from_others, folders, since: begun.as_ref().map(|b| b.since) };
         let changes = ran && does == Does::MayChange;
         if changes {
             self.owed.store(true, Ordering::SeqCst);
@@ -454,7 +459,7 @@ impl Hooks for Sees {
             now.folders.extend(folders);
             now.touched.extend(files.iter().cloned());
         }
-        let mut begun = Begun { agent: call.agent.id, tool: call.tool.into(), input: call.input.clone(), does, path, sum: None, files };
+        let mut begun = Begun { agent: call.agent.id, tool: call.tool.into(), input: call.input.clone(), does, path, sum: None, files, since: Instant::now() };
         let seen = self.0.clone();
         Box::pin(async move {
             let look = move || {

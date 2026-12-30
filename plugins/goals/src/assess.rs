@@ -7,6 +7,7 @@
 //! - **It closes nothing.** What it says is saved, and [`proof`](crate::proof) decides.
 
 use crate::calls::Seen;
+use crate::desk::plain;
 use crate::frozen::in_one_line;
 use crate::manager::{HandedIn, Verdict};
 use crate::overview;
@@ -447,13 +448,15 @@ fn leads(tools: &Tools, graph: &crate::Graph, others: &AtomicBool) -> String {
 /// The last run of each command that looks like tests, how it ended, and what came after it.
 fn tests_that_ran(view: &View, tools: &Tools, most: usize, others: &AtomicBool) -> Result<String, Error> {
     let mut out = vec![];
-    for run in view.test_runs(TESTS)? {
+    let runs = view.test_runs(TESTS)?;
+    let left = runs.left_out();
+    for run in runs.some {
         if !tools.may_see(&run.folders) {
             out.push(format!("Call {} rests on folders that you may not see.", run.call));
             continue;
         }
         others.fetch_or(run.from_others, Ordering::SeqCst);
-        let after = run.after(|c| if tools.may_see(&c.folders) { in_one_line(cut(&c.command, COMMAND)) } else { "[one from folders that you may not see]".into() });
+        let after = run.after(|c| if tools.may_see(&c.folders) { plain(cut(&c.command, COMMAND)) } else { "[one from folders that you may not see]".into() });
         others.fetch_or(run.later.iter().any(|c| c.from_others && tools.may_see(&c.folders)), Ordering::SeqCst);
         let how = match run.ended {
             Some(true) => "It ended without an error.",
@@ -461,9 +464,10 @@ fn tests_that_ran(view: &View, tools: &Tools, most: usize, others: &AtomicBool) 
             None => "It went on in the background, so nobody saw here how it ended.",
         };
         // With a mark before each line, so that none of them looks like a word of the harness.
-        let output: String = without_middle(run.output.trim(), most / TESTS).lines().map(|l| format!("\n  | {l}")).collect();
-        out.push(format!("Call {}: {}\n{how} {after} The end of its output:{output}", run.call, in_one_line(cut(&run.command, COMMAND))));
+        let output: String = without_middle(run.output.trim(), most / TESTS).lines().map(|l| format!("\n  | {}", plain(l))).collect();
+        out.push(format!("Call {}: {}\n{how} {after} The end of its output:{output}", run.call, plain(cut(&run.command, COMMAND))));
     }
+    out.extend(left);
     Ok(if out.is_empty() { "None. No agent ran anything that looks like tests.".into() } else { out.join("\n") })
 }
 

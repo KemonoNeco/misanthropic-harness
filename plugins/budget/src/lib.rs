@@ -100,11 +100,15 @@ impl Paid {
         }
     }
 
+    fn is_heard(&self) -> bool {
+        self.events().as_ref().is_some_and(Events::is_heard)
+    }
+
     fn reserve(&self, price: Money) -> Result<Reserved, No> {
-        let hears = self.events().as_ref().is_some_and(Events::is_heard);
+        let hears = self.is_heard();
         let (warning, taken) = match &self.purpose {
             Some(p) => self.budget.reserve_for(p, hears, &self.name, &self.service, price),
-            None => self.budget.reserve(&self.name, &self.service, price),
+            None => self.budget.reserve(hears, &self.name, &self.service, price),
         };
         self.tell(Ok(warning));
         if let (Err(No::Out { why, news }), Some(e)) = (&taken, &*self.events()) {
@@ -138,6 +142,7 @@ impl Paid {
             Err(No::Out { why, .. } | No::Failed(why)) => return Err(no(why)),
         };
         taken.sent();
+        let hears = self.is_heard();
         let mut said = false;
         let mut hear = |t: &str| {
             said |= !t.is_empty();
@@ -149,7 +154,7 @@ impl Paid {
                 // Services charge nothing for what they turn away. Of anything else nobody knows, so the highest price stays.
                 let free = matches!(e.kind, ErrorKind::Auth | ErrorKind::Credit | ErrorKind::RateLimit | ErrorKind::Rejected | ErrorKind::NotAllowed)
                     && !said;
-                let work = move || if free { taken.free(); Ok(None) } else { taken.lost() };
+                let work = move || if free { taken.free(); Ok(None) } else { taken.lost(hears) };
                 self.tell(blocking(work).await.and_then(|r| r));
                 return Err(e);
             }
@@ -158,7 +163,7 @@ impl Paid {
         // A service that does not count leaves zeros.
         let counted = u.input > 0 && (u.output > 0 || (reply.text.is_empty() && reply.calls.is_empty()));
         let price = self.price;
-        self.tell(blocking(move || if counted { taken.settle(&price, u) } else { taken.lost() }).await.and_then(|r| r));
+        self.tell(blocking(move || if counted { taken.settle(hears, &price, u) } else { taken.lost(hears) }).await.and_then(|r| r));
         Ok(reply)
     }
 }
