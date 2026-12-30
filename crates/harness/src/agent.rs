@@ -1041,6 +1041,8 @@ impl Agent {
     pub async fn go_on(&mut self, heard: &mut (dyn FnMut(&str) + Send)) -> Result<Ended, ModelError> {
         self.close_open_calls();
         self.steer.begin();
+        // What the user wrote can be about the news that came before it.
+        self.tell_news();
         if let (_, Some(end)) = self.take_messages(true).await {
             return Ok(end);
         }

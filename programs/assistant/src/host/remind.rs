@@ -38,6 +38,27 @@ pub struct Reminder {
     /// What the owner wrote when they asked for the task. The text above is by the agent.
     #[serde(default)]
     pub asked: Option<String>,
+    /// The day and time that were meant, in local time, for one that repeats. `at` can be another, such as on a day that skips this time or
+    /// after the time zone changed.
+    #[serde(default)]
+    pub local: Option<DateTime>,
+    /// Who caused the turn in which a task was set, for the limit of questions. That can be someone else than `who`, if the owner wrote in the
+    /// middle of it.
+    #[serde(default)]
+    pub cause: Option<u64>,
+}
+
+/// When one is to come. `meant` is the local time that was asked for, which a day can skip.
+#[derive(Debug, PartialEq)]
+struct When {
+    at: Timestamp,
+    meant: Option<DateTime>,
+}
+
+impl From<Timestamp> for When {
+    fn from(at: Timestamp) -> When {
+        When { at, meant: None }
+    }
 }
 
 #[derive(Default, Deserialize, Serialize)]
@@ -77,7 +98,9 @@ impl Reminders {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn add(&self, thread: u64, who: u64, at: Timestamp, text: &str, every: Option<Every>, task: bool, asked: Option<String>) -> Result<String, String> {
+    fn add(&self, thread: u64, who: u64, when: impl Into<When>, text: &str, every: Option<Every>, task: bool, asked: Option<(String, u64)>) -> Result<String, String> {
+        let When { at, meant } = when.into();
+        let (asked, cause) = asked.unzip();
         let mut all = self.all();
         if all.open.iter().filter(|r| r.thread == thread).count() >= MOST {
             return Err(format!("There are {MOST} open reminders here already. Take one back first, with its number in `cancel`: {}.", all.open.iter().filter(|r| r.thread == thread).map(|r| r.id.to_string()).collect::<Vec<_>>().join(", ")));
@@ -87,7 +110,8 @@ impl Reminders {
         }
         all.last += 1;
         let id = all.last;
-        all.open.push(Reminder { id, thread, who, at, text: text.into(), every, task, asked });
+        let local = every.is_some().then(|| meant.unwrap_or_else(|| at.to_zoned_datetime(self.zone.clone()).datetime()));
+        all.open.push(Reminder { id, thread, who, at, text: text.into(), every, task, asked, local, cause });
         if let Err(e) = self.save(&all) {
             all.open.pop();
             return Err(format!("It could not be saved: {e}"));
@@ -139,29 +163,31 @@ impl Reminders {
             None => None,
         };
         // In local time, so that 9:00 stays 9:00 when the clocks change.
-        let mut next = step.map(|s| (s, all.open[at].at.to_zoned_datetime(self.zone.clone())));
-        while let Some((step, zoned)) = &mut next {
-            match zoned.checked_add(*step) {
-                Ok(later) => *zoned = later,
-                Err(_) => next = None,
+        let mut local = all.open[at].local.unwrap_or_else(|| all.open[at].at.to_zoned_datetime(self.zone.clone()).datetime());
+        let next = step.and_then(|step| {
+            loop {
+                local = local.checked_add(step).ok()?;
+                let next = local.to_zoned_datetime(self.zone.clone()).ok()?.timestamp();
+                if next > now {
+                    return Some((next, local));
+                }
             }
-            if next.as_ref().is_some_and(|(_, z)| z.timestamp() > now) {
-                break;
-            }
-        }
+        });
         match next {
-            Some((_, zoned)) => all.open[at].at = zoned.timestamp(),
+            Some((next, local)) => (all.open[at].at, all.open[at].local) = (next, Some(local)),
             None => drop(all.open.remove(at)),
         }
         self.save(&all)
     }
 
     /// When it is to be, from what the model gave.
-    fn time(&self, input: &Value, now: &ZonedDateTime) -> Result<Timestamp, String> {
+    fn time(&self, input: &Value, now: &ZonedDateTime) -> Result<When, String> {
+        let mut meant = None;
         let at = match (input["in_minutes"].as_u64(), input["at"].as_str()) {
             (Some(m), None) => now.checked_add(Span::new().try_minutes(m as i64).map_err(|_| "That is too far away.")?),
             (None, Some(t)) => {
                 let t: DateTime = t.trim().replace(' ', "T").parse().map_err(|_| "Write `at` like 2026-01-31T09:00, in local time.")?;
+                meant = Some(t);
                 t.to_zoned_datetime(self.zone.clone())
             }
             _ => return Err("Give either in_minutes or at.".into()),
@@ -170,7 +196,7 @@ impl Reminders {
         if at <= *now {
             return Err(format!("That is over already: it is {} now.", self.local(now.timestamp())));
         }
-        Ok(at.timestamp())
+        Ok(When { at: at.timestamp(), meant })
     }
 }
 
@@ -186,8 +212,8 @@ pub(super) struct RemindTool {
     all: Arc<Reminders>,
 }
 
-/// Whose message is being answered, and what it says if it is by the owner.
-pub(super) type Who = Arc<dyn Fn() -> (u64, Option<String>) + Send + Sync>;
+/// Whose message is being answered, what it says if it is by the owner, and who caused the turn.
+pub(super) type Who = Arc<dyn Fn() -> (u64, Option<String>, u64) + Send + Sync>;
 
 pub(super) fn tools(thread: u64, works: bool, owner: u64, who: Who, all: &Arc<Reminders>) -> [RemindTool; 2] {
     let set = json!({
@@ -252,7 +278,7 @@ impl Tool for RemindTool {
 
     fn run(&self, job: Job) -> BoxFuture<'static, Output> {
         let input = job.input();
-        let (who, asked) = (self.who)();
+        let (who, asked, cause) = (self.who)();
         // Models give it to either tool.
         let result = if let Some(id) = cancels(input) {
             self.all.cancel(self.thread, id, who, self.owner)
@@ -264,7 +290,7 @@ impl Tool for RemindTool {
                 _ => None,
             };
             let at = self.all.time(input, &ZonedDateTime::now().with_time_zone(self.all.zone.clone()));
-            at.and_then(|at| self.all.add(self.thread, who, at, input["text"].as_str().unwrap_or_default().trim(), every, is_task, asked.filter(|_| is_task)))
+            at.and_then(|at| self.all.add(self.thread, who, at, input["text"].as_str().unwrap_or_default().trim(), every, is_task, asked.filter(|_| is_task).map(|a| (a, cause))))
         } else {
             Ok(self.all.list(self.thread))
         };
@@ -311,6 +337,43 @@ mod tests {
     }
 
     #[test]
+    fn a_time_that_one_day_skips_is_back_on_the_next() {
+        let dir = tempfile::tempdir().unwrap();
+        // 2:30 in Berlin, which 29 March 2026 does not have.
+        open(&dir).add(1, 7, at("2026-03-28T01:30:00Z"), "tea", Some(Every::Day), false, None).unwrap();
+        for (now, next) in [("2026-03-28T01:30:00Z", "2026-03-29T01:30:00Z"), ("2026-03-29T01:30:00Z", "2026-03-30T00:30:00Z")] {
+            // Also over a restart.
+            open(&dir).done(1, at(now)).unwrap();
+            assert_eq!(open(&dir).due(at("2030-01-01T00:00:00Z"))[0].at, at(next));
+        }
+    }
+
+    #[test]
+    fn one_that_begins_on_a_day_without_its_time_has_it_from_the_next_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = open(&dir);
+        let first = r.time(&json!({"at": "2026-03-29T02:30"}), &at("2026-03-28T12:00:00Z").to_zoned_datetime(r.zone.clone())).unwrap();
+        r.add(1, 7, first, "tea", Some(Every::Day), false, None).unwrap();
+        r.done(1, at("2026-03-29T01:30:00Z")).unwrap();
+        assert_eq!(r.due(at("2030-01-01T00:00:00Z"))[0].at, at("2026-03-30T00:30:00Z"));
+    }
+
+    #[test]
+    fn a_weekly_one_keeps_its_day_in_another_time_zone() {
+        let dir = tempfile::tempdir().unwrap();
+        let there = |zone: &str| Reminders { zone: TimeZone::get(zone).unwrap(), ..open(&dir) };
+        // Monday at 22:00 in New York, which is Tuesday in Berlin.
+        there("America/New_York").add(1, 7, at("2026-06-02T02:00:00Z"), "tea", Some(Every::Week), false, None).unwrap();
+        for (zone, now, next) in [
+            ("Europe/Berlin", "2026-06-02T02:00:00Z", "2026-06-08T20:00:00Z"),
+            ("America/New_York", "2026-06-08T20:00:00Z", "2026-06-16T02:00:00Z"),
+        ] {
+            there(zone).done(1, at(now)).unwrap();
+            assert_eq!(open(&dir).due(at("2030-01-01T00:00:00Z"))[0].at, at(next), "{zone}");
+        }
+    }
+
+    #[test]
     fn a_thread_only_reaches_its_own() {
         let dir = tempfile::tempdir().unwrap();
         let r = open(&dir);
@@ -335,9 +398,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let r = open(&dir);
         let now = at("2026-01-10T08:00:00Z").to_zoned_datetime(r.zone.clone());
-        assert_eq!(r.time(&json!({"at": "2026-01-10T10:30"}), &now), Ok(at("2026-01-10T09:30:00Z")));
-        assert_eq!(r.time(&json!({"at": "2026-01-10 10:30"}), &now), Ok(at("2026-01-10T09:30:00Z")));
-        assert_eq!(r.time(&json!({"in_minutes": 5}), &now), Ok(at("2026-01-10T08:05:00Z")));
+        assert_eq!(r.time(&json!({"at": "2026-01-10T10:30"}), &now).map(|w| w.at), Ok(at("2026-01-10T09:30:00Z")));
+        assert_eq!(r.time(&json!({"at": "2026-01-10 10:30"}), &now).map(|w| w.at), Ok(at("2026-01-10T09:30:00Z")));
+        assert_eq!(r.time(&json!({"in_minutes": 5}), &now).map(|w| w.at), Ok(at("2026-01-10T08:05:00Z")));
         for wrong in [json!({}), json!({"at": "2026-01-10T09:00"}), json!({"at": "soon"}), json!({"in_minutes": 0}), json!({"in_minutes": 5, "at": "2026-01-11T09:00"})] {
             assert!(r.time(&wrong, &now).is_err(), "{wrong}");
         }

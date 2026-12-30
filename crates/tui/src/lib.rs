@@ -215,13 +215,13 @@ impl Running {
     /// Ends the agent. Gives the worktree that it was still in.
     async fn end(self, app: App) -> Option<PathBuf> {
         let Running { mut work, steer, news } = self;
-        // Questions that are open count as not answered.
-        drop(app);
-        drop(news);
         for id in steer.unread() {
             steer.take_back(id);
         }
+        // Before the questions go. An agent that hears that nobody answers would begin its next call.
         steer.stop();
+        drop(app);
+        drop(news);
         match tokio::time::timeout(LAST_WORDS, &mut work).await {
             Ok(done) => done.ok().flatten(),
             Err(_) => {
