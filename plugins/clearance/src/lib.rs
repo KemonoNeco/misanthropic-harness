@@ -144,6 +144,24 @@ impl Session {
         self.clearance.load_soon().is_ok_and(|book| self.against(service, &book).is_empty())
     }
 
+    /// Counts these folders as read here, since the session is given a text that comes from them, such as what another agent did there.
+    /// Call it before the text gets to the session. From then on, no request goes to a service that one of them isn't cleared for. A file
+    /// counts by its folder. If this fails, don't hand over the text. It waits for the database.
+    pub fn counts(&self, folders: &[PathBuf]) -> io::Result<()> {
+        let mut all = BTreeSet::new();
+        for f in folders {
+            all.insert(folder_of(&real(f)?));
+        }
+        // What the harness keeps is from all conversations.
+        if all.iter().any(|f| self.clearance.is_own(f)) {
+            all.extend(self.clearance.read()?);
+            all.retain(|f| !self.clearance.is_own(f));
+        }
+        // Here at once, also if saving fails and somebody hands over the text all the same.
+        self.now().read.extend(all.iter().cloned());
+        self.note(&all.into_iter().collect::<Vec<_>>())
+    }
+
     fn now(&self) -> std::sync::MutexGuard<'_, Now> {
         self.now.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -256,6 +274,25 @@ async fn aside<T: Send + 'static>(work: impl FnOnce() -> io::Result<T> + Send + 
 
 fn call_text(look: &Look) -> String {
     format!("{:?} {} {}", look.agent.name, look.tool, look.input)
+}
+
+/// Where this leads, also if it is gone by now. Else a link or `..` in it could make it look like something in a cleared folder.
+fn real(path: &Path) -> io::Result<PathBuf> {
+    let whole = std::path::absolute(path)?;
+    for there in whole.ancestors() {
+        let real = match there.canonicalize() {
+            Ok(real) => real,
+            // A link that leads nowhere is there all the same.
+            Err(e) if e.kind() == io::ErrorKind::NotFound && there.symlink_metadata().is_err() => continue,
+            Err(e) => return Err(e),
+        };
+        let rest = whole.strip_prefix(there).map_err(io::Error::other)?;
+        if rest.components().all(|c| matches!(c, std::path::Component::Normal(_))) {
+            return Ok(if rest.as_os_str().is_empty() { real } else { real.join(rest) });
+        }
+        break;
+    }
+    Err(io::Error::new(io::ErrorKind::InvalidInput, format!("It can't be told where {} leads.", display(path))))
 }
 
 fn folder_of(path: &Path) -> PathBuf {

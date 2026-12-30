@@ -5,6 +5,7 @@
 //! there later, neither count is whole any more, so nothing goes out until the user has moved that file away. What it had then is added.
 
 use crate::price::{Money, Price};
+use crate::purpose::{is_stuck, of_month, spent, text_name, News, Purpose, Purse};
 use misan_database::{Database, Error, Shared};
 use misan_harness::layers;
 use misan_harness::model::Usage;
@@ -83,26 +84,32 @@ pub struct Month {
 impl Month {
     /// What counts against the limit.
     pub fn spent(&self) -> Money {
-        self.models.values().map(|u| u.cost.plus(u.at_most)).sum()
+        spent(&self.models)
     }
 }
 
 impl fmt::Display for Month {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         write!(f, "{}: {} of {}", self.month, self.spent(), self.limit)?;
-        for (name, u) in &self.models {
-            write!(f, "\n- {name} ({}): {} for {} requests, ", u.at, u.cost, u.requests)?;
-            match u.usage.cached.filter(|c| *c > 0 || u.cache_told).map(|c| c.min(u.usage.input)) {
-                Some(cached) => write!(f, "{} tokens in, {cached} from the cache", u.usage.input - cached)?,
-                None => write!(f, "{} tokens in, not known how many from the cache", u.usage.input)?,
-            }
-            write!(f, ", {} out", u.usage.output)?;
-            if u.unknown > 0 {
-                write!(f, ". At most {} more for {} requests whose cost is not known", u.at_most, u.unknown)?;
-            }
-        }
+        list(&self.models, f)?;
         self.missing.iter().try_for_each(|why| write!(f, "\n{why}"))
     }
+}
+
+/// One line for each model.
+pub(crate) fn list(models: &BTreeMap<String, Used>, f: &mut fmt::Formatter) -> fmt::Result {
+    for (name, u) in models {
+        write!(f, "\n- {name} ({}): {} for {} requests, ", u.at, u.cost, u.requests)?;
+        match u.usage.cached.filter(|c| *c > 0 || u.cache_told).map(|c| c.min(u.usage.input)) {
+            Some(cached) => write!(f, "{} tokens in, {cached} from the cache", u.usage.input - cached)?,
+            None => write!(f, "{} tokens in, not known how many from the cache", u.usage.input)?,
+        }
+        write!(f, ", {} out", u.usage.output)?;
+        if u.unknown > 0 {
+            write!(f, ". At most {} more for {} requests whose cost is not known", u.at_most, u.unknown)?;
+        }
+    }
+    Ok(())
 }
 
 #[derive(Debug, Default, Deserialize, Serialize)]
@@ -140,12 +147,26 @@ struct OfMonth {
 }
 
 #[derive(Debug, Deserialize, Serialize)]
-struct Open {
+pub(crate) struct Open {
     month: String,
-    model: String,
-    at: String,
-    price: Money,
-    since: u64,
+    pub model: String,
+    pub at: String,
+    pub price: Money,
+    pub since: u64,
+}
+
+pub(crate) fn used<'a>(models: &'a mut BTreeMap<String, Used>, model: &str, at: &str) -> &'a mut Used {
+    let used = models.entry(model.into()).or_default();
+    if used.at != at {
+        used.at = at.into();
+    }
+    used
+}
+
+/// Counts a request at its highest price for good.
+pub(crate) fn keep(used: &mut Used, price: Money) {
+    used.unknown += 1;
+    used.at_most = used.at_most.plus(price);
 }
 
 impl Used {
@@ -189,7 +210,7 @@ impl State {
     fn add_later(&mut self) {
         let Some((sum, later)) = self.later.take() else { return };
         for (month, model, more) in later.since(&std::mem::take(&mut self.known)) {
-            let used = self.used(month, model, &more.at);
+            let used = used(&mut self.months.entry(month.clone()).or_default().models, model, &more.at);
             used.requests = used.requests.saturating_add(more.requests);
             used.usage.input = used.usage.input.saturating_add(more.usage.input);
             used.usage.output = used.usage.output.saturating_add(more.usage.output);
@@ -203,19 +224,8 @@ impl State {
         (self.old, self.known) = (Some(sum), later);
     }
 
-    fn used(&mut self, month: &str, model: &str, at: &str) -> &mut Used {
-        let used = self.months.entry(month.into()).or_default().models.entry(model.into()).or_default();
-        if used.at != at {
-            used.at = at.into();
-        }
-        used
-    }
-
-    /// Counts a request at its highest price for good.
-    fn keep(&mut self, o: Open) {
-        let used = self.used(&o.month, &o.model, &o.at);
-        used.unknown += 1;
-        used.at_most = used.at_most.plus(o.price);
+    fn used(&mut self, o: &Open) -> &mut Used {
+        used(&mut self.months.entry(o.month.clone()).or_default().models, &o.model, &o.at)
     }
 
     /// A text for the user if most of the limit is used up, once a month. Open requests don't count yet, since most of them will
@@ -237,10 +247,7 @@ impl State {
     fn month(&self, month: &str, limit: Money) -> Month {
         let mut models = self.months.get(month).map(|m| m.models.clone()).unwrap_or_default();
         for o in self.open.values().filter(|o| o.month == month) {
-            let used = models.entry(o.model.clone()).or_default();
-            used.at.clone_from(&o.at);
-            used.unknown += 1;
-            used.at_most = used.at_most.plus(o.price);
+            keep(used(&mut models, &o.model, &o.at), o.price);
         }
         Month { month: month.into(), limit, models, missing: None }
     }
@@ -251,6 +258,10 @@ impl State {
 pub(crate) enum No {
     /// It could cost this much, and only so much is left.
     Limit { price: Money, left: Money },
+    /// Too little is left for its purpose or of the month.
+    Out { why: String, news: News },
+    /// The same, but only until requests end that are under way.
+    Busy(String),
     Failed(String),
 }
 
@@ -304,7 +315,7 @@ impl Budget {
     /// The same for another month, such as 2026-11.
     pub fn month(&self, month: &str) -> Result<Month, String> {
         // First, since what is missing can be in the count after it.
-        let missing = self.0.change(|s| self.0.look(s, month))?;
+        let missing = self.0.change(None, |s, _| self.0.look(s, month))?;
         let state = state(&self.0.count().and_then(Shared::read).map_err(cant)?).map_err(cant)?;
         Ok(Month { missing, ..state.month(month, self.0.limit) })
     }
@@ -316,32 +327,116 @@ impl Budget {
         day
     }
 
+    /// Sets how much may be spent for a purpose, such as a goal. What was spent for it so far stays. The limit of the month holds too, and
+    /// with `None` it is the only one. As long as nothing was set, nothing goes out for the purpose, so that none is without a limit by
+    /// mistake. This is for the user to say, never for an agent. It waits for the database.
+    pub fn limit_for(&self, purpose: &str, limit: impl Into<Option<Money>>) -> Result<(), String> {
+        let (name, limit) = (text_name(purpose)?, limit.into());
+        let set = |before: &str| {
+            let mut purse = Purse::read(before)?;
+            purse.set(limit);
+            let after = purse.text()?;
+            Ok(((after != before).then_some(after), String::new()))
+        };
+        let count = self.0.db.shared(&name, || Purse::new(limit).text());
+        count.and_then(|c| c.change(set)).map(|_| ()).map_err(cant)
+    }
+
+    /// What was spent for a purpose, or nothing if it never had a limit. It waits for the database.
+    pub fn purpose(&self, purpose: &str) -> Result<Option<Purpose>, String> {
+        let mut is_there = true;
+        let none = || {
+            is_there = false;
+            Err(Error::Other("It has no limit.".into()))
+        };
+        let purse = self.0.db.shared(&text_name(purpose)?, none).and_then(|c| c.read());
+        // If the line broke, another program can have set it before the second try.
+        if !is_there && purse.is_err() {
+            return Ok(None);
+        }
+        let month = of_month(&self.now(), self.0.limit);
+        purse.and_then(|t| Purse::read(&t)).map(|p| Some(p.show(purpose, &month))).map_err(cant)
+    }
+
     /// Takes the highest price of a request. It goes back if the request does not go out after all. Also gives a text for the user
     /// if most of the limit is used up by what went before.
     pub(crate) fn reserve(&self, model: &str, at: &str, price: Money) -> (Option<String>, Result<Reserved, No>) {
+        self.take(None, true, model, at, price)
+    }
+
+    /// The same for a purpose, from its limit and that of the month in one step. `hears` says whether the user can be told something.
+    pub(crate) fn reserve_for(
+        &self, purpose: &str, hears: bool, model: &str, at: &str, price: Money,
+    ) -> (Option<String>, Result<Reserved, No>) {
+        self.take(Some(purpose), hears, model, at, price)
+    }
+
+    fn take(
+        &self, purpose: Option<&str>, hears: bool, model: &str, at: &str, price: Money,
+    ) -> (Option<String>, Result<Reserved, No>) {
         let (month, now, limit) = (self.now(), seconds((self.0.clock)()), self.0.limit);
-        let taken = self.0.change(|s| {
+        let taken = self.0.change(purpose, |s, mut purse| {
             if let Some(why) = self.0.look(s, &month) {
                 return (None, Err(No::Failed(why)));
             }
             // No request takes a day. The program that sent these is gone, or the turn was stopped.
-            let old: Vec<_> = s.open.iter().filter(|(_, o)| o.since + DAY < now).map(|(id, _)| *id).collect();
-            old.iter().filter_map(|id| s.open.remove(id)).collect::<Vec<_>>().into_iter().for_each(|o| s.keep(o));
+            let before = now.saturating_sub(DAY);
+            let old: Vec<_> = s.open.iter().filter(|(_, o)| o.since < before).map(|(id, _)| *id).collect();
+            old.iter().filter_map(|id| s.open.remove(id)).collect::<Vec<_>>().into_iter().for_each(|o| keep(s.used(&o), o.price));
+            if let Some(p) = &mut purse {
+                p.close_old(before);
+            }
             while s.months.len() > MONTHS {
                 s.months.pop_first();
             }
             let warning = s.warning(&month, limit);
             let left = limit.minus(s.month(&month, limit).spent());
+            if let Some(name) = purpose {
+                let Some(p) = &mut purse else {
+                    let why = format!("no limit is set for {name}, so nothing is sent for it that costs money.");
+                    return (warning, Err(No::Out { why, news: News::Nothing }));
+                };
+                // Without what is under way, since most of that will cost far less than what was taken for it.
+                let stuck = |o: &&Open| is_stuck(o.since, now);
+                let of_this = |o: &&Open| o.month == month;
+                let stuck_month: Money = s.open.values().filter(of_this).filter(stuck).map(|o| o.price).sum();
+                let left_month = limit.minus(s.months.get(&month).map(|m| spent(&m.models)).unwrap_or_default()).minus(stuck_month);
+                let own = p.limit.map(|l| (l.minus(spent(&p.models)).minus(p.open.values().filter(stuck).map(|o| o.price).sum()), l));
+                let open: Money = p.open.values().filter(|o| !stuck(o)).map(|o| o.price).sum();
+                let out = if let Some((left, limit)) = own.filter(|(left, limit)| limit.is_zero() || price > *left) {
+                    Some((None, left, limit, name))
+                } else if price > left_month {
+                    Some((Some(of_month(&month, limit)), left_month, limit, month.as_str()))
+                } else {
+                    None
+                };
+                if let Some((which, left, limit, of)) = out {
+                    let why = format!("the next request for {name} can cost {price}, and {left} are left of the {limit} for {of}.");
+                    return (warning, Err(No::Out { why, news: p.is_out(price, which, hears) }));
+                }
+                if own.is_some_and(|(own, _)| price > own.minus(open)) || price > left {
+                    let why = format!("this request can cost {price}, and requests that are still under way could use up what is left for {name}.");
+                    return (warning, Err(No::Busy(why)));
+                }
+                p.goes_out(price);
+                // In both counts it is the same number, and here none is used again.
+                s.next = s.next.max(p.last);
+                p.last = s.next + 1;
+            }
             if price > left {
                 return (warning, Err(No::Limit { price, left }));
             }
             s.next += 1;
-            s.open.insert(s.next, Open { month: month.clone(), model: model.into(), at: at.into(), price, since: now });
+            let open = || Open { month: month.clone(), model: model.into(), at: at.into(), price, since: now };
+            s.open.insert(s.next, open());
+            if let Some(p) = purse {
+                p.open.insert(s.next, open());
+            }
             (warning, Ok(s.next))
         });
         // If the answer got lost, the price can be taken all the same, which is the safe side.
         let (warning, id) = taken.unwrap_or_else(|why| (None, Err(No::Failed(why))));
-        (warning, id.map(|id| Reserved { budget: self.clone(), id, sent: false, over: false }))
+        (warning, id.map(|id| Reserved { budget: self.clone(), purpose: purpose.map(String::from), id, sent: false, over: false }))
     }
 }
 
@@ -361,6 +456,7 @@ fn add(used: &mut Used, usage: Usage, cost: Money) {
 /// If it goes after that without [`Reserved::settle`], the price stays taken.
 pub(crate) struct Reserved {
     budget: Budget,
+    purpose: Option<String>,
     id: u64,
     sent: bool,
     /// The count is right already.
@@ -380,22 +476,24 @@ impl Reserved {
 
     /// Puts the price right. Gives a text for the user if most of the limit is used up now, once a month.
     pub fn settle(self, price: &Price, usage: Usage) -> Result<Option<String>, String> {
-        self.close(|s, o| add(s.used(&o.month, &o.model, &o.at), usage, price.of(usage)))
+        self.close(|used, _| add(used, usage, price.of(usage)))
     }
 
     /// Nobody knows what it cost, so it counts at its highest price for good. Gives the same text.
     pub fn lost(self) -> Result<Option<String>, String> {
-        self.close(State::keep)
+        self.close(keep)
     }
 
-    fn close(mut self, count: impl Fn(&mut State, Open)) -> Result<Option<String>, String> {
+    fn close(mut self, count: impl Fn(&mut Used, Money)) -> Result<Option<String>, String> {
         let limit = self.budget.0.limit;
-        let told = self.budget.0.change(|s| {
+        let told = self.budget.0.change(self.purpose.as_deref(), |s, purse| {
             // Else it took longer than a day, and stays at its highest price.
             let o = s.open.remove(&self.id)?;
-            let month = o.month.clone();
-            count(s, o);
-            s.warning(&month, limit)
+            count(s.used(&o), o.price);
+            if let Some((p, o)) = purse.and_then(|p| p.open.remove(&self.id).map(|o| (p, o))) {
+                count(p.used(&o), o.price);
+            }
+            s.warning(&o.month, limit)
         });
         self.over = told.is_ok();
         told
@@ -407,15 +505,18 @@ impl Drop for Reserved {
         if self.over {
             return;
         }
-        let (budget, id, sent) = (self.budget.clone(), self.id, self.sent);
+        let (budget, purpose, id, sent) = (self.budget.clone(), self.purpose.take(), self.id, self.sent);
         let (tell, done) = std::sync::mpsc::channel();
         // Mostly this is async work that was given up, which can't wait for a database that doesn't answer.
         let beside = move || {
             // If that fails, the highest price stays, which is the safe side. If it was cut off, the next request tells the user
             // when most is used up.
-            let _ = budget.0.change(|s| {
+            let _ = budget.0.change(purpose.as_deref(), |s, purse| {
                 if let (Some(o), true) = (s.open.remove(&id), sent) {
-                    s.keep(o);
+                    keep(s.used(&o), o.price);
+                }
+                if let Some((p, o)) = purse.and_then(|p| p.open.remove(&id).map(|o| (p, o))).filter(|_| sent) {
+                    keep(p.used(&o), o.price);
                 }
             });
             // Before anyone hears of it, since the last one to go stops the server.
@@ -511,15 +612,23 @@ impl Inner {
     }
 
     /// Reads the state, changes it and saves it if it is another one then. No other program can do so in between. If the line to
-    /// the database breaks off, `change` can run again, but it counts once.
-    fn change<T: DeserializeOwned + Serialize>(&self, mut change: impl FnMut(&mut State) -> T) -> Result<T, String> {
-        let step = |before: &str| {
-            let mut state = state(before)?;
-            let done = change(&mut state);
-            let after = json(&state)?;
-            Ok(((after != before).then_some(after), json(&done)?))
+    /// the database breaks off, `change` can run again, but it counts once. With a purpose, it also gets the count for that, unless
+    /// there is none. Both are saved in one step.
+    fn change<T: DeserializeOwned + Serialize>(
+        &self, purpose: Option<&str>, mut change: impl FnMut(&mut State, Option<&mut Purse>) -> T,
+    ) -> Result<T, String> {
+        let mut step = |before: &str, its: Option<&str>| {
+            let (mut state, mut purse) = (state(before)?, its.map(Purse::read).transpose()?);
+            let done = change(&mut state, purse.as_mut());
+            let (after, its_after) = (json(&state)?, purse.map(|p| p.text()).transpose()?);
+            Ok(((after != before).then_some(after), its_after.filter(|t| Some(t.as_str()) != its), json(&done)?))
         };
-        let done = self.count().and_then(|c| c.change(step)).map_err(cant)?;
+        let name = purpose.map(text_name).transpose()?;
+        let done = self.count().and_then(|c| match &name {
+            Some(name) => c.change_two(name, step),
+            None => c.change(|before| step(before, None).map(|(new, _, done)| (new, done))),
+        });
+        let done = done.map_err(cant)?;
         serde_json::from_str(&done).map_err(|e| cant(Error::Other(e.to_string())))
     }
 
@@ -551,7 +660,7 @@ fn state(text: &str) -> Result<State, Error> {
     serde_json::from_str(text).map_err(|e| Error::Other(format!("What the database has as the count can't be read: {e}.")))
 }
 
-fn json(what: &impl Serialize) -> Result<String, Error> {
+pub(crate) fn json(what: &impl Serialize) -> Result<String, Error> {
     serde_json::to_string(what).map_err(|e| Error::Other(e.to_string()))
 }
 
@@ -637,6 +746,46 @@ mod tests {
             assert!(take(&next, 3).is_ok());
             assert_eq!(next.this_month().unwrap().spent(), Money::dollars(7));
         }
+    }
+
+    #[test]
+    fn a_purpose_gets_back_what_did_not_go_out_and_does_not_wait_long_for_a_program_that_died() {
+        let dir = tempfile::tempdir().unwrap();
+        let hour = 60 * 60;
+        let first = at(dir.path(), EVE - 3 * DAY, 0);
+        first.limit_for("g", Money::dollars(5)).unwrap();
+        let take = |b: &Budget| b.reserve_for("g", true, "m", "s", Money::dollars(5)).1;
+        drop(take(&first).ok().unwrap());
+        let mut sent = take(&first).ok().unwrap();
+        sent.sent();
+        assert!(matches!(take(&first), Err(No::Busy(_))));
+        // Nothing of it runs any more, not even what tidies up.
+        std::mem::forget(sent);
+        // Also if its clock was wrong.
+        for later in [EVE - 3 * DAY + 2 * hour, EVE - DAY, EVE - 9 * DAY] {
+            assert!(matches!(take(&at(dir.path(), later, 0)), Err(No::Out { .. })), "{later}");
+        }
+        let next = at(dir.path(), EVE, 0);
+        assert!(take(&next).is_err());
+        assert_eq!(next.purpose("g").unwrap().unwrap().spent(), Money::dollars(5));
+        // It is closed for good.
+        let text = next.0.db.shared("budget for g", || unreachable!()).unwrap().read().unwrap();
+        assert!(Purse::read(&text).unwrap().open.is_empty(), "{text}");
+    }
+
+    #[test]
+    fn a_month_that_ran_out_is_over_in_the_next_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let b = at(dir.path(), EVE, 0);
+        b.limit_for("g", Money::dollars(100)).unwrap();
+        let take = |b: &Budget, dollars| b.reserve_for("g", true, "m", "s", Money::dollars(dollars)).1;
+        let mut sent = take(&b, 10).ok().unwrap();
+        sent.sent();
+        sent.lost().unwrap();
+        assert!(take(&b, 1).is_err() && b.purpose("g").unwrap().unwrap().ran_out);
+        let next = at(dir.path(), EVE + DAY, 0);
+        assert!(!next.purpose("g").unwrap().unwrap().ran_out);
+        assert!(take(&next, 1).is_ok());
     }
 
     #[test]

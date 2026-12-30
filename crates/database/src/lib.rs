@@ -22,7 +22,7 @@ pub mod testing;
 
 pub use named::Address;
 pub use server::{all_let_go, real, Server};
-pub use shared::Shared;
+pub use shared::{Shared, Two};
 pub use tokio_postgres::types::ToSql;
 pub use tokio_postgres::Row;
 

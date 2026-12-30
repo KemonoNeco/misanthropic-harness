@@ -153,7 +153,8 @@ impl Clearance {
 
     /// Whether the harness wrote what is there, so that the folders that were read count instead.
     pub fn is_own(&self, path: &Path) -> bool {
-        self.own.iter().any(|o| within(path, o))
+        // One that was made since can lie behind a link.
+        self.own.iter().any(|o| within(path, o) || o.canonicalize().is_ok_and(|o| within(path, &o)))
     }
 
     /// The lists just now. If the database doesn't answer, this can take minutes, so async work does it on a thread of its own.
