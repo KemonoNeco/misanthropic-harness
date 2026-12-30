@@ -1965,8 +1965,8 @@ impl Guard {
         let safe = match &plan.access {
             Access::Read(_) | Access::Own => true,
             Access::Change(p) | Access::Within(p) => self.settings.may_change(p),
-            // `plan.only_looks` is no reason yet to ask nobody: the plan of the user says nothing of that, so they decide first.
-            Access::Outside | Access::Shell(_) | Access::Web(_) => false,
+            Access::Outside => plan.only_looks,
+            Access::Shell(_) | Access::Web(_) => false,
         };
         if safe {
             return Ok(false);
