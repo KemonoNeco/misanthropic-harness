@@ -42,7 +42,8 @@ misan goal WHAT --model NAME [options]    a goal that agents work on until it is
                     what a million tokens of the model cost in dollars, such as 0.28,0.03,0.42, with those from its cache in the
                     middle, or left out. A goal needs it if the model costs money
   --dollars-a-month N
-                    what all goals together can cost in a month (default: 50)
+                    what all goals in the same database can cost together in a month (default: 50). Another folder for
+                    --sessions has a database of its own, unless --database names the same, and so a count of its own
   --project DIR     the folder to work in (default: this one)
   --allow RULE      calls to allow without asking, such as \"Bash(cargo test *)\". Can be repeated
   --sessions DIR    save sessions in this folder, which must lie outside the project. Their database is a PostgreSQL server
@@ -70,6 +71,11 @@ Goals need --sessions, which also holds them. With another computer in --url, na
 nothing. Else it counts as one that costs money: then give --price, and each goal a limit, such as --money 5.
 For goal set and goal suggest, each of these can be an option, or a line below the goal, such as check: cargo test
 ";
+
+/// How many minutes the user's clock is ahead of UTC. A month of costs begins with theirs.
+fn utc_offset() -> i32 {
+    jiff::ZonedDateTime::now().offset().seconds() / 60
+}
 
 type Failed = Box<dyn std::error::Error + Send + Sync>;
 

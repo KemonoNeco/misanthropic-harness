@@ -64,9 +64,7 @@ impl Rooms {
         let price = p.choices.price.ok_or("Say with --price what a million of its tokens cost in dollars, such as --price 0.28,0.03,0.42.")?;
         // Claude's own API charges a quarter more for what goes into its cache, and a reply doesn't tell that apart here.
         let price = if p.choices.url.is_none() { Price { input: price.input.saturating_add(price.input.div_ceil(4)), ..price } } else { price };
-        let month = p.cloud.get().map_or(Budget::DEFAULT, |c| c.limit);
-        let budget = Budget::open(&p.shared, &p.home.join("budget"), month, crate::now().utc_offset).map_err(|e| e.to_string())?;
-        Ok((budget, price))
+        Ok((p.budget()?, price))
     }
 }
 

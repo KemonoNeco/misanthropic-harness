@@ -646,7 +646,7 @@ impl Desk {
         }
         let can = match r.task.state {
             _ if self.0.house.is_none() => String::new(),
-            TaskState::OutOfBudget if r.task.why.contains(NO_MONEY) => format!("{before}go {id} money: 10 goes on with that much in all."),
+            TaskState::OutOfBudget if r.task.why.contains(NO_MONEY) => format!("{before}go {id} money: 10 goes on with that much in all, as far as the limit of the month allows."),
             TaskState::Waiting | TaskState::Paused if !self.0.mine.borrow().contains(&id) => format!("{before}go {id} goes on with it."),
             TaskState::OutOfBudget => format!("{before}go {id} rounds: {} goes on with more. tokens: and time: go the same way.", r.task.budget.rounds.saturating_mul(2)),
             TaskState::NeedsUser => format!("{before}go {id} goes on, with your answer behind it if you were asked something. {before}yes {id} says that you looked and it is reached."),

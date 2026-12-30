@@ -80,7 +80,7 @@ impl Rooms {
         // No earlier version counted anything here.
         let old = self.args.sessions.as_deref().unwrap_or(Path::new(".")).join("budget");
         let month = self.args.month.map_or(Budget::DEFAULT, misan_plugin_budget::Money::dollars);
-        Ok((Budget::open(&self.db, &old, month, 0).map_err(|e| e.to_string())?, price))
+        Ok((Budget::open(&self.db, &old, month, crate::utc_offset()).map_err(|e| e.to_string())?, price))
     }
 }
 

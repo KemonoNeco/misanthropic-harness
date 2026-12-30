@@ -42,7 +42,7 @@ misan-assistant stats              how fast the models were, how much came from 
 misan-assistant requests           whether each request to a model is kept as it went out, with the reply, for you to look at. on DAYS
                                    turns that on for so many days (default: 7), and off turns it off, both from the next
                                    start. Keys are left out, but all else is in there. It is off at first
-misan-assistant costs              what the model at a service cost this month that the assistant can send tasks to. It is set in
+misan-assistant costs              what goals cost this month, and the model at a service that the assistant can send tasks to. That is set in
                                    cloud.json in its home: see programs/assistant/src/cloud.rs. In the same way, search.json sets a
                                    service to search the web with: see programs/assistant/src/search.rs
 misan-assistant clear [SERVICE DIR]
@@ -65,6 +65,9 @@ It remembers these, so you give them once:
                     what a million tokens of the model cost in dollars, such as 0.28,0.03,0.42, with those from its cache in the
                     middle, or left out. A goal needs it if the model costs money, and a limit such as goal set ... --money 5.
                     Another model or --url forgets it
+  --dollars-a-month N
+                    what all goals and the model in cloud.json together can cost in a month (default: 50). If cloud.json says
+                    another number, the smaller one counts. Conversations with the model itself are not counted
   --clear DIR       the service of a model that is not on this computer may see what is in this folder, and go over the
                     conversations there later. For others, you are asked. Can be repeated
   --unclear DIR     takes that back
@@ -244,6 +247,10 @@ fn read(all: &[String]) -> Result<(Args, PathBuf, Changes), Failure> {
                 let v = misan_plugin_budget::Price::dollars(&value()?)?;
                 *names_price = true;
                 remembered.push(Box::new(move |c| c.price = Some(v)));
+            }
+            "--dollars-a-month" => {
+                let v = value()?.parse().map_err(|_| "--dollars-a-month needs a whole number.")?;
+                remembered.push(Box::new(move |c| c.dollars_a_month = Some(v)));
             }
             "--clear" => {
                 // The whole path, since the next start can be in another folder.
@@ -734,7 +741,7 @@ fn without_database(args: &Args, home: &Path, choices: &Choices) -> Result<(), F
             println!("{}", if *on { "Windows now starts it once an hour." } else { "Windows does not start it any more." });
         }
         What::Report => report(home, None)?,
-        What::Costs => println!("{}", misan_tui::clean(&cloud::costs(home, None, offset())?)),
+        What::Costs => println!("{}", misan_tui::clean(&cloud::costs(home, None, choices, offset())?)),
         What::Clear(_) => show_cleared(choices.service().map(|s| (s, choices.cleared.iter().cloned().collect())).into_iter().collect()),
         What::Stats => println!("{}", misan_tui::clean(&stats(home)?)),
         What::Requests(to) => {
@@ -765,7 +772,7 @@ fn with_database(args: &Args, base: &Base, choices: &Choices) -> Result<(), Fail
     match &args.what {
         What::Report => report(base.home(), Some(base)),
         What::Costs => {
-            println!("{}", misan_tui::clean(&cloud::costs(base.home(), Some(base), offset())?));
+            println!("{}", misan_tui::clean(&cloud::costs(base.home(), Some(base), choices, offset())?));
             Ok(())
         }
         What::Clear(which) => {
@@ -1007,6 +1014,14 @@ mod tests {
             let error = given(&all, Choices::default()).unwrap_err().to_string();
             assert!(error.contains(says), "{all:?}: {error}");
         }
+    }
+
+    #[test]
+    fn the_limit_of_the_month_is_remembered_whatever_the_model() {
+        let (_, _, c) = given(&["--model", "a", "--price", "1,2", "--dollars-a-month", "20"], Choices::default()).unwrap();
+        let (_, _, c) = given(&["--model", "b"], c).unwrap();
+        assert!(c.dollars_a_month == Some(20) && c.price.is_none());
+        assert!(given(&["--dollars-a-month", "2.5"], c).unwrap_err().to_string().contains("a whole number"));
     }
 
     #[test]

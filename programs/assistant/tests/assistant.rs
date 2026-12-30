@@ -677,7 +677,7 @@ async fn a_task_goes_to_the_model_elsewhere_only_from_cleared_folders_and_its_co
     let sent = far.0.lock().unwrap().clone();
     assert!(sent.len() == 1 && sent[0].contains("Do this: Hello") && !sent[0].contains("PRIVATE"), "{sent:?}");
     // $3 and $15 for a million: 1,000 tokens and 10.
-    let costs = misan_assistant::cloud::costs(home.path(), Some(&base(home.path())), 0).unwrap();
+    let costs = misan_assistant::cloud::costs(home.path(), Some(&base(home.path())), &Choices::default(), 0).unwrap();
     assert!(costs.contains("cloud (far.example): $0.01 for 1 requests"), "{costs}");
     // Without the file, nothing is left of it, and a conversation starts as before.
     std::fs::remove_file(&file).unwrap();

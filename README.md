@@ -287,7 +287,8 @@ It remembers these options. `--help` shows the others.
     login. You see the text that goes out and are asked each time. It works in its auto mode, in a copy of your last commit, on a branch that you can
     merge if you want it. It is told to stay there, but nothing holds it there.
   - **To a model at a service**, if you set one in `cloud.json` in its home, as [cloud.rs](programs/assistant/src/cloud.rs) shows. It only gets something
-    once you cleared the folders for that service. No more than $50 a month is spent, or what you set. `misan-assistant costs` shows the sum.
+    once you cleared the folders for that service. No more than $50 a month is spent on it and on goals together, or what you set there or with
+    `--dollars-a-month`. `misan-assistant costs` shows the sum. This counts for one home. In `misan`, it counts for the goals in one database.
 - **Its check for keys and private folders is a safety net.** It goes by what a command says. A program that opens such a file by itself, such as a
   Python script outside the fence, is not noticed, so what it read could later go to Claude or a service.
 - **Each part can be off:** `--off character`, `skills`, `kinds` (of memory: people, projects and tasks), `reviews`, `outcomes`, `folders`, `undo`, `scripts`,
