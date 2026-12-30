@@ -313,6 +313,9 @@ pub trait Money: Send + Sync {
     fn say(&self) -> String;
 }
 
+/// Other models in it, such as those for pages or summaries, draw from the budget of the task, but the limit in money is only around the one
+/// that is given. If they cost money, the program puts their limit around them.
+///
 /// Makes a session as the program makes each: with the settings of the project, the way to the user, and where it is saved.
 pub type Make = Arc<dyn Fn(Arc<dyn Model>) -> Result<Config, String> + Send + Sync>;
 

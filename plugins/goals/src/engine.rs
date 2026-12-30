@@ -15,6 +15,7 @@ use crate::claims::Claim;
 use crate::graph::CHANNEL;
 use crate::meter::{is_no_room, locked, questions, short, wrap_up_most, Asks, Meter, Metered, Missed, Reviews};
 use crate::planner::{Planned, Round};
+use crate::proof::Wanted;
 use crate::types::*;
 use crate::worker::Worked;
 use crate::{mode, Error, Goals, Looked, Proofs, Proves, Report, Running, Task, Tools};
@@ -96,6 +97,8 @@ pub(crate) struct Hall {
     pub meter: Arc<Meter>,
     pub missed: Arc<Missed>,
     pub care: Arc<Care>,
+    /// What the user set, from before any agent of this program could change it.
+    wanted: Arc<Mutex<Wanted>>,
     refused: Mutex<Refusals>,
     /// One question at a time, whoever asks.
     turn: Arc<tokio::sync::Mutex<()>>,
@@ -172,6 +175,10 @@ impl Hall {
         }
         let mut c = p.ready.config;
         c.refused = both(&c.refused, &locked(&self.refused));
+        // The next one can run what another wrote, such as the check.
+        let me = self.clone();
+        let written = aside(move || me.task().written(me.care.project())).await;
+        c.written.extend(written.map_err(crate::planner::fault)?);
         c.approver = Arc::new(Named { user: c.approver, who: p.who.clone(), turn: self.turn.clone() });
         (p.change)(&mut c);
         c.resume = p.resume;
@@ -279,6 +286,7 @@ impl Plugin for Sits {
     fn register(&self, to: &mut Registry) -> io::Result<()> {
         self.hall.meter.counts(to.used());
         let mut proofs: Proofs = self.hall.goals.proofs(self.hall.task().id()).map_err(io::Error::other)?;
+        proofs = proofs.wants(self.hall.wanted.clone());
         if let Some(looks) = &self.looks {
             proofs = looks.shows.clone().into_iter().fold(proofs, Proofs::shows);
         }
@@ -396,7 +404,9 @@ impl Goals {
         for n in run.task().view().graph()?.nodes.into_iter().filter(|n| n.state == State::Reported && n.kind == Kind::Item) {
             run.task().set(n.id, State::Done, Words { text: n.why, from_others: n.from_others, folders: n.folders })?;
         }
+        let wanted = Arc::new(Mutex::new(Wanted::of(run.task().view())?));
         Ok(Engine(Arc::new(Hall {
+            wanted,
             care: Care::new(run.task().clone(), project, tells),
             refused: Mutex::new(run.task().refused()?),
             local: Arc::new(Semaphore::new(crew.local_at_once)),
@@ -476,7 +486,7 @@ struct Now {
     missing: Option<Words>,
     is_told: bool,
     /// What the planner said last.
-    said: String,
+    said: Words,
     brake: Brake,
     /// Items that wait, since the model of whoever took them was away: how often, and until when.
     waits: HashMap<NodeId, (usize, Instant)>,
@@ -545,7 +555,7 @@ impl Engine {
         let mut now = Now {
             missing: None,
             is_told: false,
-            said: String::new(),
+            said: Words::default(),
             brake: Brake::default(),
             waits: HashMap::new(),
             planner: (0, None),
@@ -621,7 +631,7 @@ impl Engine {
                     now.changed.get_or_insert((time, last));
                 }
                 // The planner first, since it may change what is to be done.
-                let settled = now.changed.is_some_and(|(first, last)| time >= last + SETTLES || time >= first + AT_MOST) || (now.changed.is_some() && now.said.is_empty() && items.is_empty());
+                let settled = now.changed.is_some_and(|(first, last)| time >= last + SETTLES || time >= first + AT_MOST) || (now.changed.is_some() && now.said.text.is_empty() && items.is_empty());
                 let is_quiet = time >= now.quiet_since + hall.crew.quiet;
                 let is_idle = at.open.is_empty() && items.is_empty();
                 let may = !plans && now.planner.1.is_none_or(|t| time >= t);
@@ -645,9 +655,9 @@ impl Engine {
                     }
                 } else if may && is_idle && (now.changed.is_none() || is_last) {
                     // The planner has nothing more in mind, so the proofs are looked for.
-                    if now.is_told && !is_last && mode::needs(&now.said).is_none() {
+                    if now.is_told && !is_last && mode::needs(&now.said.text).is_none() {
                         let missing = now.missing.as_ref().map(|w| w.text.clone()).unwrap_or_default();
-                        let text = format!("The planner knows of no more work, but a goal is still open. {}\n{}", short(now.said.trim(), WHY), missing);
+                        let text = format!("The planner knows of no more work, but a goal is still open. {}\n{}", short(now.said.text.trim(), WHY), missing);
                         return Ok(Some(End::NeedsUser(hall.reason(&text) + &self.unanswered())));
                     }
                     (plans, now.quiet_since, now.planner.1) = (true, time, None);
@@ -753,10 +763,10 @@ impl Engine {
         match came {
             Came::Planned(round, Ok(planned)) => {
                 now.planner = (0, None);
-                if round != Round::Quiet || !planned.answer.trim().is_empty() {
+                if round != Round::Quiet || !planned.answer.text.trim().is_empty() {
                     now.said = planned.answer;
                 }
-                if now.said.is_empty() {
+                if now.said.text.is_empty() {
                     now.said = "The planner said nothing.".into();
                 }
             }
@@ -820,7 +830,7 @@ impl Engine {
         let (words, is_again) = match looked {
             Looked::Reached => (Words::from("The proof ran, but a goal is still open."), true),
             Looked::NeedsUser(what) => {
-                let said = mode::needs(&now.said).map(|n| hall.reason(n)).filter(|n| *n != what);
+                let said = mode::needs(&now.said.text).map(|n| hall.reason(n)).filter(|n| *n != what);
                 let text = said.into_iter().chain([hall.reason(&what)]).collect::<Vec<_>>().join("\n");
                 return Some(End::NeedsUser(text + &self.unanswered()));
             }
@@ -891,7 +901,7 @@ impl Engine {
         if is_ours {
             hall.care.looks_over().await;
         }
-        let (said, wish) = (short(&now.said, SAID), *locked(&hall.wish));
+        let (said, wish) = (short(&now.said.text, SAID), *locked(&hall.wish));
         let more = match (&end, &hall.crew.money) {
             (Some(End::OutOfBudget), Some(m)) if m.is_used_up() => format!("The money for this goal is used up: {}.", m.say()),
             (Some(End::OutOfBudget | End::Blocked(_)), _) if now.is_unlooked => mode::UNLOOKED.into(),
@@ -927,12 +937,25 @@ async fn give_back(claim: Arc<Claim>) -> Result<(), Error> {
 
 /// Looks for the proofs in a session of its own, which has the tools for the checks and asks no model but the one that judges. `said` is what the
 /// planner said last.
-async fn looks(hall: &Arc<Hall>, said: &str) -> Looked {
+async fn looks(hall: &Arc<Hall>, said: &Words) -> Looked {
     let judge = hall.crew.judge.as_ref().unwrap_or(&hall.crew.planner);
     let ready = match hall.ready(judge).await {
         Ok(ready) => ready,
         Err(fault) => return Looked::Unknown(format!("Who judges can't begin: {fault:?}")),
     };
+    let (h, model, shows, folders) = (hall.clone(), judge.model.clone(), ready.shows.clone(), said.folders.clone());
+    let sees = aside(move || {
+        let tools = h.goals.tools(h.task().id(), Role::Checks, model)?;
+        Ok(shows.into_iter().fold(tools, Tools::shows).may_see(&folders))
+    });
+    let said = match sees.await {
+        Ok(true) => said.text.clone(),
+        // The user hears the words themselves. That it says to need them has to be judged all the same.
+        Ok(false) if mode::needs(&said.text).is_some() => "NEEDS THE USER: What for is in a text that you may not see.".into(),
+        Ok(false) => "What the planner said is in a text that you may not see.".into(),
+        Err(e) => return Looked::Unknown(e.to_string()),
+    };
+    let said = said.as_str();
     let looks = Arc::new(AtLook { needs: mode::needs(said).map(String::from), shows: ready.shows.clone(), found: Mutex::default() });
     let _room = if judge.local { hall.local.clone().acquire_owned().await.ok() } else { None };
     let said = said.to_string();
@@ -944,7 +967,11 @@ async fn looks(hall: &Arc<Hall>, said: &str) -> Looked {
         change: Box::new(move |c| {
             // The model that was made for it is the one that judges.
             let own = std::mem::replace(&mut c.model, Arc::new(Repeats(said)));
-            c.judge.get_or_insert(own);
+            // It repeats what the planner said, so it can't review a call either.
+            if matches!(c.review, Some(Review::BySession)) {
+                c.review = Some(Review::By(own.clone()));
+            }
+            c.judge = Some(own);
             (c.store, c.memory, c.summaries) = (None, None, None);
             c.off.push(Feature::Memory);
         }),

@@ -31,7 +31,7 @@ pub(crate) fn room(window: Option<u64>) -> usize {
 }
 
 /// In lines of its own, a text can't look like another part of the graph.
-fn within(text: &str) -> String {
+pub(crate) fn within(text: &str) -> String {
     text.trim().replace(['\r', '\u{2028}', '\u{2029}', '\u{85}', '\u{b}', '\u{c}'], "\n").replace('\n', "\n    ")
 }
 

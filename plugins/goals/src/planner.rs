@@ -31,6 +31,8 @@ const TASK: &str = "You plan the work on a task of a user. You don't do the work
     - If only the user can bring it on, and no item would help, begin your answer with \"NEEDS THE USER:\" and say what you need.\n\
     - You can't change the goals, their proofs or the budget, and the plan allows no call.";
 
+const HIDDEN: &str = "A goal is still open. What is missing is in a text that you may not see. Look at the goals and their criteria, and at what is there.";
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum Round {
     /// Something changed.
@@ -44,8 +46,8 @@ pub(crate) enum Round {
 }
 
 pub(crate) struct Planned {
-    /// Its last words.
-    pub answer: String,
+    /// Its last words, with where they come from.
+    pub answer: Words,
 }
 
 /// Whether the planner has to hear of this change. What workers find while they are at an item comes with the end of that.
@@ -108,9 +110,11 @@ pub(crate) async fn plans(hall: &Arc<Hall>, round: Round, missing: Option<Words>
         let (all, graph) = (task.news()?, task.view().graph()?);
         let overview = tools.overview()?;
         let last = all.last().map(|c| c.id);
-        Ok((tools.clone(), overview, news(&all, &graph, &tools), last))
+        // Who judges can have seen more than this model may.
+        let missing = missing.map(|w| if tools.may_see(&w.folders) { w } else { Words::from(HIDDEN) });
+        Ok((tools.clone(), overview, news(&all, &graph, &tools), last, missing))
     };
-    let (tools, overview, news, last) = aside(look).await.map_err(fault)?;
+    let (tools, overview, news, last, missing) = aside(look).await.map_err(fault)?;
     let place = Place {
         who: format!("The planner ({})", hand.name),
         tools: Some(tools),
@@ -167,7 +171,7 @@ pub(crate) async fn plans(hall: &Arc<Hall>, round: Round, missing: Option<Words>
             return Err(e);
         }
     };
-    let answer = seat.settings.for_saving(answer.trim());
+    let answer = seat.words(seat.settings.for_saving(answer.trim()));
     let h = hall.clone();
     // Kept for after a restart. If it can't be saved, the next round hears of these once more.
     let _ = aside(move || last.map_or(Ok(()), |id| h.task().seen(id))).await;

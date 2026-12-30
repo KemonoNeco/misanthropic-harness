@@ -8,7 +8,7 @@ use crate::{note, Error, Report, Running, Task};
 use misan_harness::guard::{Refusals, Shared};
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 /// Files that are named to the user at once, and bytes of words that are repeated to them.
@@ -34,6 +34,10 @@ pub(crate) struct Care {
 impl Care {
     pub fn new(task: Task, project: PathBuf, tells: Tells) -> Arc<Care> {
         Arc::new(Care { task, project, tells, limits: Mutex::default() })
+    }
+
+    pub fn project(&self) -> &Path {
+        &self.project
     }
 
     pub fn tell(&self, text: &str, data: Value) {
@@ -129,6 +133,12 @@ impl Task {
         let rows = self.db().look(|w| w.rows("SELECT refused FROM goal_tasks WHERE id = $1", &[&self.id().0]))?;
         let text: &str = rows.first().map_or("", |r| r.get(0));
         if text.is_empty() { Ok(Refusals::default()) } else { serde_json::from_str(text).map_err(|e| Error::Other(format!("What was refused before can't be read: {e}"))) }
+    }
+
+    /// The files that agents of this task changed with a tool.
+    pub(crate) fn written(&self, project: &Path) -> Result<Vec<PathBuf>, Error> {
+        let sql = "SELECT path FROM goal_calls WHERE task = $1 AND ran AND NOT error AND path IS NOT NULL AND tool <> 'Read' GROUP BY path ORDER BY max(id)";
+        Ok(self.db().look(|w| w.rows(sql, &[&self.id().0]))?.iter().map(|r| project.join(r.get::<_, &str>(0))).collect())
     }
 
     /// Adds what was refused in a session.

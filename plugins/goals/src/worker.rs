@@ -7,6 +7,7 @@
 use crate::care::aside;
 use crate::claims::Claim;
 use crate::engine::{Fault, Hall, Place};
+use crate::frozen::in_one_line;
 use crate::overview;
 use crate::planner::fault;
 use crate::proof::without_middle;
@@ -91,9 +92,9 @@ fn told(hall: &Hall, tools: &Tools, item: NodeId, most: usize) -> Result<Words, 
     let view = hall.task().view();
     let graph = view.graph()?;
     let Some(n) = graph.nodes.iter().find(|n| n.id == item) else { return crate::wrong(format!("There is no item {item}.")) };
-    let mut out = Words { text: format!("Your item, #{item}:\n{}", n.text.trim()), from_others: n.from_others, folders: vec![] };
+    let mut out = Words { text: format!("Your item, #{item}:\n{}", overview::within(&n.text)), from_others: n.from_others, folders: vec![] };
     if !n.why.trim().is_empty() {
-        out.text += &format!("\nWhat was said about it before: {}", without_middle(n.why.trim(), WHY));
+        out.text += &format!("\nWhat was said about it before: {}", overview::within(&without_middle(n.why.trim(), WHY)));
     }
     // Up to the goals that it is a part of. If it is a part of none, all that are open.
     let mut left = vec![item];
@@ -113,14 +114,14 @@ fn told(hall: &Hall, tools: &Tools, item: NodeId, most: usize) -> Result<Words, 
     let each = (most / 2 / of.len().max(1)).max(400);
     for g in of {
         let how = g.proof.as_ref().map(overview::proof).unwrap_or_default();
-        out.text += &format!("\n#{}: {}\n    Proof: {how}", g.id, without_middle(g.text.trim(), each));
+        out.text += &format!("\n#{}: {}\n    Proof: {how}", g.id, overview::within(&without_middle(g.text.trim(), each)));
     }
     let (mut hints, mut hidden) = (String::new(), 0);
     let is_about = |n: &Node| graph.links.iter().any(|l| l.from == n.id && l.to == item) || !graph.links.iter().any(|l| l.from == n.id);
     for h in graph.nodes.iter().filter(|n| n.kind == Kind::Hint && n.state == State::Open && is_about(n)) {
         if tools.may_see(&h.folders) {
             out.from_others |= h.from_others;
-            hints += &format!("\n- {}", h.text.trim());
+            hints += &format!("\n- {}", overview::within(&h.text));
         } else {
             hidden += 1;
         }
@@ -131,7 +132,7 @@ fn told(hall: &Hall, tools: &Tools, item: NodeId, most: usize) -> Result<Words, 
     if hidden > 0 {
         out.text += &format!("\n{hidden} hints are left out, since they rest on folders that you may not see.");
     }
-    let limits: Vec<_> = view.in_force()?.iter().filter(|l| tools.may_see(&l.folders)).map(|l| l.path.clone()).collect();
+    let limits: Vec<_> = view.in_force()?.iter().filter(|l| tools.may_see(&l.folders)).map(|l| in_one_line(&l.path)).collect();
     if !limits.is_empty() {
         out.text += &format!("\n\nNobody may change these, since the user said so:\n{}", without_middle(&limits.join("\n"), most / 4));
     }
@@ -209,6 +210,7 @@ async fn does(hall: &Arc<Hall>, hand: &Hand, claim: &Arc<Claim>, ready: Prepared
     let h = hall.clone();
     let folders = aside(move || Ok(h.task().view().node(item)?.map(|n| n.folders).unwrap_or_default())).await.map_err(fault)?;
     let (h, c, model, shows) = (hall.clone(), claim.clone(), hand.model.clone(), ready.shows.clone());
+    let before = claim.session().map(String::from);
     let most = overview::room(hand.model.window()) * 2;
     let look = move || {
         let tools = h.goals.tools(h.task().id(), Role::Worker(item), model)?;
@@ -216,11 +218,16 @@ async fn does(hall: &Arc<Hall>, hand: &Hand, claim: &Arc<Claim>, ready: Prepared
         // What it is told of counts as read by it.
         tools.knows(&folders);
         let told = told(&h, &tools, item, most)?;
-        Ok((tools, told))
+        // The whole conversation of the one before comes with its session. If this model may not see where that read, it begins anew.
+        let resume = match before {
+            Some(s) if tools.may_see(&h.task().view().read_in(&s)?) => Some(s),
+            _ => None,
+        };
+        Ok((tools, told, resume))
     };
-    let (tools, told) = aside(look).await.map_err(fault)?;
+    let (tools, told, resume) = aside(look).await.map_err(fault)?;
     // Without a store nobody can go on in a session.
-    let resume = claim.session().map(String::from).filter(|_| ready.config.store.is_some());
+    let resume = resume.filter(|_| ready.config.store.is_some());
     let goes_on = resume.is_some();
     let place = Place {
         who: format!("{} (item {item})", hand.name),
