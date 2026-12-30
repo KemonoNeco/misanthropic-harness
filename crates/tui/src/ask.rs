@@ -12,7 +12,7 @@ use tokio::sync::oneshot::Sender;
 
 /// A question can come up while the user types a message, and those keys must not answer it. So it takes keys only after
 /// none was pressed for this long.
-const QUIET: Duration = Duration::from_millis(500);
+pub const QUIET: Duration = Duration::from_millis(500);
 
 /// A field for typing. AltGr counts as Ctrl and Alt on Windows, so signs such as `@` need care.
 pub fn type_in(field: &mut TextArea, event: Event) {
@@ -50,6 +50,10 @@ pub struct Typing {
     /// The question above it, which is read like that about a call.
     pub about: Asking,
     text: String,
+    /// Keys came before it took any, so the user may have typed the beginning in vain.
+    pub missed: bool,
+    /// The user was writing a message, and could go on with that without looking. So this begins only with an Enter.
+    pub waits: bool,
     to: Option<Sender<Option<Secret>>>,
 }
 
@@ -103,9 +107,9 @@ impl Open {
         Open::Asking(Asking::new(title, clean(&q.to_string()), Some(to), now))
     }
 
-    pub fn password(ask: &SecretAsk, to: Sender<Option<Secret>>, now: Instant) -> Open {
+    pub fn password(ask: &SecretAsk, to: Sender<Option<Secret>>, writes: bool, now: Instant) -> Open {
         let about = Asking::new("Type a password?", clean(&ask.to_string()), None, now);
-        Open::Typing(Typing { about, text: String::new(), to: Some(to) })
+        Open::Typing(Typing { about, text: String::new(), missed: false, waits: writes, to: Some(to) })
     }
 
     pub fn picks(choices: Vec<Choice>, to: Sender<Option<Vec<String>>>, now: Instant) -> Open {
@@ -140,6 +144,9 @@ impl Open {
         };
         if now < *ready {
             *ready = now + QUIET;
+            if let Open::Typing(t) = self {
+                t.missed = true;
+            }
             return;
         }
         match self {
@@ -158,7 +165,7 @@ impl Typing {
     fn press(&mut self, event: Event) {
         let key = match event {
             // The end of the line is not a part of it.
-            Event::Paste(text) if self.about.seen => return self.text.push_str(text.lines().next().unwrap_or_default()),
+            Event::Paste(text) if self.about.seen && !self.waits => return self.text.push_str(text.split(['\r', '\n']).next().unwrap_or_default()),
             Event::Key(k) => k,
             _ => return,
         };
@@ -167,6 +174,7 @@ impl Typing {
         let plain = alt_gr || !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
         match key.code {
             KeyCode::Esc => self.give(None),
+            KeyCode::Enter if self.waits => self.waits = !self.about.seen,
             KeyCode::Enter if !self.text.is_empty() => {
                 let text = std::mem::take(&mut self.text);
                 self.give(Some(Secret::new(text)));
@@ -174,7 +182,7 @@ impl Typing {
             KeyCode::Backspace => drop(self.text.pop()),
             KeyCode::Char('u') if !plain => self.text.clear(),
             // Who asks for it stands in the question, so that has to be read first.
-            KeyCode::Char(c) if plain && self.about.seen => self.text.push(c),
+            KeyCode::Char(c) if plain && self.about.seen && !self.waits => self.text.push(c),
             KeyCode::Up | KeyCode::Down | KeyCode::PageUp | KeyCode::PageDown => self.about.press(Event::Key(key)),
             _ => {}
         }

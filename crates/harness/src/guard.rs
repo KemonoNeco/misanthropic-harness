@@ -2233,16 +2233,21 @@ fn exact(text: &str, f: &mut std::fmt::Formatter) -> std::fmt::Result {
     Ok(())
 }
 
+/// Marks further lines of a text, so that none can pass for one of the question itself.
+fn further(text: &str) -> String {
+    text.replace('\n', "\n  | ")
+}
+
 /// The question for a password in plain text, with all that helps the user to see who wants it.
 impl std::fmt::Display for SecretAsk {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        exact(&format!("A program asks for a password. The agent says it is for: {:?}\nWhat runs: {}", self.what, self.program), f)?;
+        exact(&format!("A program asks for a password. The agent says it is for: {:?}\nWhat runs: {}", self.what, further(&self.program)), f)?;
         if self.sent.len() > 1 {
-            exact(&format!("\nAll that was sent to this terminal:\n{}", self.sent.join("\n")), f)?;
+            exact(&format!("\nAll that was sent to this terminal:\n{}", self.sent.iter().map(|l| further(l)).collect::<Vec<_>>().join("\n")), f)?;
         }
         if !self.agent_wrote.is_empty() {
             let files: Vec<_> = self.agent_wrote.iter().map(|p| display(p)).collect();
-            exact(&format!("\nCareful: this may run what the agent wrote or could have written itself, and that would get the password: {}", files.join(", ")), f)?;
+            exact(&format!("\nCareful: this may run what the agent wrote or could have written itself, and that would get the password: {}", further(&files.join(", "))), f)?;
         }
         if self.heard_others {
             write!(f, "\nCareful: the agent read text from outside before, which can have led it here.")?;

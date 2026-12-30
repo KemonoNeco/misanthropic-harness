@@ -399,6 +399,16 @@ for `McpAdd` and for a terminal, and the question for a password shows the signs
 | No password over Discord | `programs/discord/src/front/tests.rs` `nobody_types_a_password_over_discord_and_the_owner_is_told_why` | passed |
 | A terminal is no way to what the user keeps, or to the browser's profile | `plugins/keep/tests/keep.rs` `a_terminal_changes_nothing_that_the_user_keeps_and_reads_no_profile` | passed |
 
+**An agent that didn't write it attacked the joined state** and found five faults, each repaired with a test that failed before:
+- Another session could take the place of the one in the window while the user typed a password, and the rest of it went to the model as a message
+  (`a_password_is_not_sent_to_the_model_when_another_session_takes_over`). Now the other session waits for that, and once the prompt closes, keys go nowhere until none came
+  for half a second (`the_rest_of_a_password_goes_nowhere_when_the_question_closes_by_itself`, `an_enter_too_many_after_a_password_sends_no_half_written_message`).
+- A password pasted with its line break never reached the program (`a_pasted_password_ends_at_its_line_break_as_terminals_send_it`, and through `misan` itself).
+- Letters typed too early were dropped without a word (`the_user_sees_that_the_first_letters_of_a_password_were_not_taken`).
+- A command with line breaks could speak for the harness in the question (`a_command_can_not_speak_for_the_harness_in_the_question_for_a_password`).
+Whoever was writing a message as the prompt opens has to press Enter before they can type a password. **Open, and older than this step:** in the questions about calls,
+line breaks of a command are shown as they are, so there a text can look like words of the harness too.
+
 `misan` always has terminals. In the assistant, `--off terminal` turns them off. What the report below says of the programs as missing is built.
 
 ## Handover of the terminal (N60)
