@@ -9,7 +9,7 @@ use misan_harness::settings::Settings;
 use misan_plugin_budget::{Budget, Price};
 use misan_plugin_clearance::Clearance;
 use misan_plugin_crew::{Gear, Own, Parts, Rooms, Setup};
-use misan_plugin_goals::{Crew, House, Limited, TaskId};
+use misan_plugin_goals::{Crew, Hand, House, Limited, Prepared, TaskId};
 use misan_plugin_keep::Keep;
 use misan_testkit::{calls, says};
 use serde_json::{json, Value};
@@ -67,6 +67,7 @@ impl T {
             clears: Box::new(|service, folder| format!("clears {service} {}", folder.display())),
             local_only: None,
             gear: Arc::new(Gear { keep: Some(Keep::new(self.dir.path().join("home"))), may_keep: Box::new(|_| true), scripts: true, terminals: true, browser: None }),
+            knows: None,
             tests: None,
             budget: Box::new(move || Budget::open(&db, &folder, Budget::DEFAULT, 0).map_err(|e| e.to_string())),
             month: "Say another one.".into(),
@@ -211,6 +212,40 @@ async fn a_service_that_may_not_see_the_project_gets_nothing() {
     assert!(shows(&[t.project()]).is_ok() && shows(&[t.dir.path().join("p"), t.dir.path().to_path_buf()]).is_err());
     let may_see = got.others.unwrap().may_see;
     assert!(!may_see("api.other.com"));
+}
+
+/// What was learned in conversations goes to those who work on a goal only if all of their services may see all that it is from.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_was_learned_only_goes_where_all_of_it_may_be_seen() {
+    let t = T::new();
+    let (lists, private) = (Clearance::open(&t.db, "clearance", None, &[]).unwrap(), t.dir.path().join("private"));
+    std::fs::create_dir(&private).unwrap();
+    // A conversation that read there, and could have noted what stands there.
+    lists.session(true).counts(&[private.clone()]).unwrap();
+    lists.allow("api.example.com", &t.project()).unwrap();
+    let text = format!(r#"{{{TWO}, "workers": ["small", "strong"], "judge": "small"}}"#);
+    let knows: misan_plugin_crew::Joins = Arc::new(|c| {
+        c.hold_back.push("learned".into());
+        Ok(())
+    });
+    let parts = |lists: &Clearance| Parts { clearance: Some(lists.clone()), knows: Some(knows.clone()), ..t.parts(&text) };
+    let got = |c: &Crew, h: &Hand| (h.prepare)((c.make)(h.model.clone()).unwrap(), &[]).unwrap();
+    let has = |p: &Prepared| p.config.hold_back.contains(&"learned".to_string());
+    // Also the one on this computer goes without, since the other one reads what it writes.
+    let c = t.crew(parts(&lists), None).await.unwrap();
+    assert!(c.workers.iter().chain([&c.planner]).all(|h| !has(&got(&c, h)) && got(&c, h).knows.is_empty()));
+
+    lists.allow("api.example.com", &private).unwrap();
+    let c = t.crew(parts(&lists), None).await.unwrap();
+    for h in c.workers.iter().chain([&c.planner]) {
+        let p = got(&c, h);
+        assert!(has(&p) && p.knows.contains(&private.canonicalize().unwrap()), "{} {:?}", h.name, p.knows);
+    }
+    assert!(!has(&got(&c, c.judge.as_ref().unwrap())), "who judges only goes by the work");
+
+    // A conversation read elsewhere while they work. The next session of the one at the service goes without.
+    lists.session(true).counts(&[t.dir.path().join("budget").parent().unwrap().to_path_buf()]).unwrap();
+    assert_eq!(c.workers.iter().map(|h| has(&got(&c, h))).collect::<Vec<_>>(), [true, false]);
 }
 
 /// A server for GGUF files, which says how many conversations it keeps room for.

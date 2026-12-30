@@ -323,7 +323,8 @@ worktrees of a repository share theirs. Agents share them too, unless a program 
 - You can change or delete the files yourself, and add fields of your own at their head. All earlier versions are in the folder `old`.
 - If you move or rename a project, or make a repository around it, its next sessions offer to take over the old memories, and ask you first.
 
-To do without it, leave the folder out, or switch it off with `off`, also for a single agent: `off = ["memory"]` in its `agent.toml`.
+To do without it, leave the folder out, or switch it off with `off`, also for a single agent: `off = ["memory"]` in its `agent.toml`. With
+`"memory-saving"` it can only read.
 
 ### History
 
@@ -410,6 +411,7 @@ its place, close the assistant first.
 - **Files with keys or passwords** are refused, unless you name one with `--key-file`.
 - **What a model learns alone is a draft** until a trusted one or you agree. You hear of new ones at the next start, and say yes or no in the conversation. `--trust-reviews` says that yours is good enough. Your memory
   is saved either way, with your own words as proof for what is about you.
+- **It can propose [goals](docs/goals.md#in-the-conversations-of-the-assistant)** that other agents work on beside your conversation. Each begins only with your yes. They can read what it learned, and it learns from them.
 - **It can't approve anything.** What it wrote about itself stands in the prompt as its own words, and the guard doesn't read it. Text
   that is copied from the web is not taken over without asking. That check only knows copies of 8 words or more, so a
   change after a conversation with text by others is marked, and shown to you first.

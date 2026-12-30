@@ -81,6 +81,8 @@ fn rooms(args: &Arc<Args>, (db, goals): (Database, Goals), local: Option<LocalOn
             terminals: true,
             browser: crate::own_folder().filter(|_| args.browser).map(|f| f.join("browser")),
         }),
+        // A session of this program keeps nothing of others.
+        knows: None,
         tests,
         budget: Box::new(budget),
         month: "--dollars-a-month sets another one at the next start.".into(),

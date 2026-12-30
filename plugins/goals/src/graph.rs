@@ -435,6 +435,12 @@ impl View {
     }
 
     /// The last session of its one agent, what that said last, and the tests that it changed, if there are any.
+    /// Whether it shares its map with no other goal, as [`Task::keeps_apart`] has it.
+    pub fn is_apart(&self) -> Result<bool, Error> {
+        let rows = self.db.look(|w| w.rows("SELECT apart FROM goal_tasks WHERE id = $1", &[&self.id.0]))?;
+        Ok(rows.first().is_some_and(|r| r.get(0)))
+    }
+
     /// Where a text about the whole task can come from: why it is in its state, what was said last and what the looks at the goals brought. Nobody
     /// keeps that for each, so this is all that anyone who worked on it had to do with, also through the earlier tasks that it can read. Whoever
     /// shows such a text to a model or a service elsewhere asks this first.

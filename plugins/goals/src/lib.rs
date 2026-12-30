@@ -43,6 +43,7 @@ mod report;
 mod search;
 mod suggest;
 mod tables;
+mod talk;
 mod tools;
 mod types;
 mod worker;
@@ -65,6 +66,7 @@ pub use reading::folders_in;
 pub use report::Report;
 pub use search::{Find, Found, Step};
 pub use suggest::{suggest_criteria, Suggested};
+pub use talk::Talks;
 pub use tools::Tools;
 pub use types::*;
 
@@ -106,7 +108,8 @@ impl Goals {
         Ok(goals)
     }
 
-    /// Adds a task to the end of the queue. Only the user sets goals, so no tool of a model may lead here. With it, they say yes to its checks
+    /// Adds a task to the end of the queue. Only the user sets goals, so a tool of a model may only lead here after they said yes to all of it in person
+    /// ([`Talks`]). With it, they say yes to its checks
     /// ([`Goals::agree`]).
     pub fn add(&self, new: &NewTask) -> Result<TaskId, Error> {
         let id = graph::add_task(&self.db, new)?;

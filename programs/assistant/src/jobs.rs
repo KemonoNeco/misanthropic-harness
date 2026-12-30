@@ -1,22 +1,23 @@
-//! What the assistant does by itself: it goes over conversations that ended, tidies up what it keeps, and works on long tasks.
+//! What the assistant does by itself: it goes over conversations and goals that ended, tidies up what it keeps, and works on long tasks.
 
 use crate::{Part, Parts, AGENT};
 use futures::future::BoxFuture;
 use misan_harness::plugin::Plugin;
 use misan_harness::session::Config;
-use misan_plugin_growth::{due, review, tidy_due, tidy_up, Done, Failed, Reviews};
+use misan_plugin_goals::{Goals, Role, TaskId, TaskInfo};
+use misan_plugin_growth::{due, learn, review, tidy_due, tidy_up, went_over, Done, Failed, Past, Reviews};
 use misan_plugin_heartbeat::round::{cannot, round, How};
 use misan_plugin_heartbeat::{Heartbeat, OWN};
 use misan_plugin_upkeep::{Due, Failure, Job, Limits, LocalModel, Meter};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
-use std::time::{Duration, SystemTime};
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub(crate) fn all(parts: &Arc<Parts>) -> Vec<Arc<dyn Job>> {
     let mut all: Vec<Arc<dyn Job>> = vec![];
     if parts.choices.has(Part::Reviews) {
-        all.extend([Arc::new(Review(parts.clone())) as Arc<dyn Job>, Arc::new(TidyUp(parts.clone()))]);
+        all.extend([Arc::new(Review(parts.clone())) as Arc<dyn Job>, Arc::new(TidyUp(parts.clone())), Arc::new(GoalReview(parts.clone(), OnceLock::new()))]);
     }
     if parts.heartbeat.is_some() {
         all.push(Arc::new(Beat(parts.clone())));
@@ -146,6 +147,93 @@ impl Job for Review {
 
     fn limits(&self) -> Limits {
         self.0.limits(Limits { runs: 20, tokens: 300_000, for_a_run: 150_000 })
+    }
+
+    fn local_model(&self) -> Option<LocalModel> {
+        self.0.local_model()
+    }
+}
+
+/// Goes over the goals that ended, for what helps with later work. All that comes of it waits for the user as a draft.
+struct GoalReview(Arc<Parts>, OnceLock<Goals>);
+
+impl GoalReview {
+    fn goals(&self) -> Result<Goals, String> {
+        if let Some(goals) = self.1.get() {
+            return Ok(goals.clone());
+        }
+        let goals = Goals::open(&self.0.shared).map_err(|e| e.to_string())?;
+        Ok(self.1.get_or_init(|| goals).clone())
+    }
+
+    /// A security test is no work to learn from: what it found is about weaknesses, and belongs nowhere else.
+    fn is_due(&self, goals: &Goals, how: &Reviews, t: &TaskInfo, now: SystemTime) -> Result<Option<SystemTime>, String> {
+        let agents = self.0.home.join("agents");
+        let Some(ended) = t.ended.filter(|_| t.state.has_ended() && t.used.rounds > 0) else { return Ok(None) };
+        if now.duration_since(ended).is_ok_and(|d| d < how.rest) || !how.may_see(&t.project) || went_over(&agents, AGENT, t.id.0, since_1970(ended)) {
+            return Ok(None);
+        }
+        let is_apart = goals.earlier(t.id).map_err(|e| e.to_string())?.map_or(Ok(true), |v| v.is_apart()).map_err(|e| e.to_string())?;
+        Ok(Some(ended).filter(|_| !is_apart && !misan_plugin_security::is_test(&t.title)))
+    }
+
+    /// What the review gets to read. Nothing if the goal is gone or goes on again.
+    fn past(&self, id: TaskId, model: Arc<dyn misan_harness::model::Model>, how: &Reviews) -> Result<Option<(Past, PathBuf)>, String> {
+        let said = |e: misan_plugin_goals::Error| e.to_string();
+        let goals = self.goals()?;
+        let Some(info) = goals.earlier(id).map_err(said)?.map(|v| v.info()).transpose().map_err(said)? else { return Ok(None) };
+        let Some(ended) = info.ended.filter(|_| info.state.has_ended()) else { return Ok(None) };
+        let service = self.0.choices.service();
+        let session = self.0.clearance.as_ref().map(|c| c.session(true));
+        let how = how.clone();
+        // What comes of it can reach all conversations, so these folders count as read by them.
+        let shows = move |folders: &[PathBuf]| {
+            if !folders.iter().all(|f| how.may_see(&f.to_string_lossy())) {
+                return Err("the model may not see its folder".into());
+            }
+            session.as_ref().map_or(Ok(()), |s| s.hands(service.as_deref(), folders))
+        };
+        shows(&[PathBuf::from(&info.project)])?;
+        let words = goals.tools(id, Role::Checks, model).map_err(said)?.shows(Arc::new(shows)).overview().map_err(said)?;
+        let folders = words.folders.iter().map(|f| f.to_string_lossy().into_owned()).chain([info.project.clone()]).collect();
+        Ok(Some((Past { id: id.0, ended: since_1970(ended), record: words.text, folders, others: words.from_others }, info.project.into())))
+    }
+}
+
+fn since_1970(at: SystemTime) -> u64 {
+    at.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
+impl Job for GoalReview {
+    fn name(&self) -> &str {
+        "goal-review"
+    }
+
+    fn due(&self, now: SystemTime) -> Result<Vec<Due>, String> {
+        let (goals, how) = (self.goals()?, self.0.reviews());
+        let mut all = vec![];
+        for t in goals.tasks().map_err(|e| e.to_string())? {
+            all.extend(self.is_due(&goals, &how, &t, now)?.map(|since| Due { key: t.id.to_string(), since }));
+        }
+        Ok(all)
+    }
+
+    fn run<'a>(&'a self, key: &'a str, meter: &'a Meter) -> BoxFuture<'a, Result<(), Failure>> {
+        Box::pin(async move {
+            let (me, id) = (GoalReview(self.0.clone(), self.1.clone()), key.parse().map(TaskId).map_err(|_| Failure::Failed(format!("{key} is no goal.")))?);
+            let make = move || {
+                let how = me.0.reviews();
+                let Some((past, project)) = me.past(id, me.0.model.clone(), &how).map_err(Failure::Failed)? else { return Ok(None) };
+                Ok(Some((past, me.0.later(&project).map_err(Failure::Failed)?, how)))
+            };
+            let Some((past, config, mut how)) = aside(&self.0, make).await? else { return Ok(()) };
+            let _spent = within(meter, &mut how);
+            ended(learn(config, &self.0.growth, AGENT, &past, &how).await)
+        })
+    }
+
+    fn limits(&self) -> Limits {
+        self.0.limits(Limits { runs: 5, tokens: 200_000, for_a_run: 100_000 })
     }
 
     fn local_model(&self) -> Option<LocalModel> {

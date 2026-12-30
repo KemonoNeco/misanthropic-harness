@@ -128,11 +128,12 @@ pub(crate) async fn plans(hall: &Arc<Hall>, round: Round, missing: Option<Words>
         ready.slot.has_place().await;
     }
     let window = ready.model.window();
-    let (h, model, shows) = (hall.clone(), ready.model.clone(), ready.prepared.shows.clone());
+    let (h, model, shows, knows) = (hall.clone(), ready.model.clone(), ready.prepared.shows.clone(), ready.prepared.knows.clone());
     let look = move || {
         let task = h.task();
         let tools = h.goals.tools(task.id(), Role::Planner, model)?;
         let tools = shows.into_iter().fold(tools, Tools::shows);
+        tools.knows(&knows);
         // The record is only longer without it, so nothing has to wait for that.
         if let Err(e) = by_program(task) {
             let text = format!("Finished work could not be shortened for the planner, which gets it as it is. {e}");

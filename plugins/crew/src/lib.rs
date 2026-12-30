@@ -338,6 +338,8 @@ pub struct Parts {
     pub clears: Clears,
     pub local_only: Option<LocalOnly>,
     pub gear: Arc<Gear>,
+    /// Gives a session what was learned in conversations, to read only. It only gets that if all services that work here are cleared for all of it.
+    pub knows: Option<Joins>,
     /// Goals that are security tests. Nothing if nobody knows where the user keeps their list, and then no session of such a goal starts.
     pub tests: Option<Arc<Tests>>,
     /// Where costs are counted. It can wait for the database.
@@ -394,7 +396,7 @@ pub struct Rooms {
 }
 
 /// Gives a session what its agent has beside its own tools.
-type Joins = Arc<dyn Fn(&mut Config) -> Result<(), String> + Send + Sync>;
+pub type Joins = Arc<dyn Fn(&mut Config) -> Result<(), String> + Send + Sync>;
 
 fn locked<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
@@ -448,12 +450,16 @@ impl House for Rooms {
         let gear = self.parts.gear.clone();
         let keep = gear.keep.clone().filter(|_| (gear.may_keep)(project));
         let may_have_tools = self.may_have_tools()?;
+        // A test has its own tools, and its commands run in a container of its own, whose only way out is its list.
+        let is_test = goal.zip(self.parts.tests.as_ref()).map_or(Ok(false), |(goal, tests)| tests.has(goal))?;
+        // What one of them learned from it can go to all others. Who judges only gets what the work itself shows, and a test nothing at all.
+        let knows = self.parts.knows.as_ref().filter(|_| may_have_tools && !is_test);
         // Only workers have what the user agreed to for the goal. All others ask, also the one that judges.
         let (of_all, kept) = (gear.clone(), keep.clone());
         let of_others: Joins = Arc::new(move |c| of_all.joins(c, kept.as_ref(), None, may_have_tools));
-        let planner = self.hand(setup.lead(), role, goal, Some(&of_others))?;
-        let workers = setup.workers().iter().map(|w| self.hand(w, "the worker", goal, None)).collect::<Result<Vec<_>, _>>()?;
-        let judge = setup.judge.as_ref().map(|j| self.hand(j, "the judge", goal, Some(&of_others))).transpose()?;
+        let planner = self.hand(setup.lead(), role, goal, Some(&of_others), knows)?;
+        let workers = setup.workers().iter().map(|w| self.hand(w, "the worker", goal, None, knows)).collect::<Result<Vec<_>, _>>()?;
+        let judge = setup.judge.as_ref().map(|j| self.hand(j, "the judge", goal, Some(&of_others), None)).transpose()?;
         let mut crew = Crew { judge, manager: setup.manager.is_some(), ..Crew::new((self.parts.make)(project), planner, workers) };
         // Each of them gets what is in the project.
         if let Some(clearance) = &self.parts.clearance {
@@ -469,8 +475,6 @@ impl House for Rooms {
             Some(goal) if is_inside => Ok(gear.joins_inside(c, keep.as_ref(), goal.0, may_have_tools)),
             _ => gear.joins(c, keep.as_ref(), goal.map(|g| g.0), may_have_tools).map(|()| vec![]),
         });
-        // A test has its own tools, and its commands run in a container of its own, whose only way out is its list.
-        let is_test = goal.zip(self.parts.tests.as_ref()).map_or(Ok(false), |(goal, tests)| tests.has(goal))?;
         crew.equips = (!is_test).then_some(equips);
         crew.at_once = setup.at_once.unwrap_or(crew.workers.len());
         // With more at once than there are workers, some stand for several.
@@ -578,14 +582,14 @@ impl Rooms {
         Ok(true)
     }
 
-    fn hand(&self, names: &Names, role: &str, goal: Option<TaskId>, gear: Option<&Joins>) -> Result<Hand, String> {
-        let mut all = names.all().iter().map(|n| self.one(n, role, goal, gear)).collect::<Result<Vec<_>, _>>()?;
+    fn hand(&self, names: &Names, role: &str, goal: Option<TaskId>, gear: Option<&Joins>, knows: Option<&Joins>) -> Result<Hand, String> {
+        let mut all = names.all().iter().map(|n| self.one(n, role, goal, gear, knows)).collect::<Result<Vec<_>, _>>()?;
         let mut first = all.remove(0);
         first.then = all;
         Ok(first)
     }
 
-    fn one(&self, name: &str, role: &str, goal: Option<TaskId>, gear: Option<&Joins>) -> Result<Hand, String> {
+    fn one(&self, name: &str, role: &str, goal: Option<TaskId>, gear: Option<&Joins>, knows: Option<&Joins>) -> Result<Hand, String> {
         let mut own = self.model(name)?;
         if own.service.is_none() {
             // What counts as here costs nothing and gets all, so it is held to being here, such as a server that hands on some of its models.
@@ -593,7 +597,7 @@ impl Rooms {
         }
         let paid = self.costs(&own);
         let money = goal.filter(|_| paid).map(|g| self.purse(name, &own, g)).transpose()?.flatten();
-        let prepare = prepare(self.parts.clearance.clone(), own.service.clone(), gear.cloned());
+        let prepare = prepare(self.parts.clearance.clone(), own.service.clone(), gear.cloned(), knows.cloned());
         // On top of all else, for each hand, so that a test has its rules and tools and no others.
         let prepare = match (goal, &self.parts.tests) {
             (Some(goal), Some(tests)) => tests.around(goal, prepare),
@@ -656,28 +660,26 @@ impl Rooms {
 }
 
 /// The guards of a session: which service may see what it reads and hears of.
-fn prepare(clearance: Option<Clearance>, service: Option<String>, gear: Option<Joins>) -> Prepare {
+fn prepare(clearance: Option<Clearance>, service: Option<String>, gear: Option<Joins>, knows: Option<Joins>) -> Prepare {
     Arc::new(move |mut config, _| {
         let Some(clearance) = clearance.clone() else {
-            gear.iter().try_for_each(|g| g(&mut config))?;
-            return Ok(Prepared { config, shows: None, others: None });
+            gear.iter().chain(&knows).try_for_each(|g| g(&mut config))?;
+            return Ok(Prepared { config, shows: None, knows: vec![], others: None });
         };
-        let session = clearance.session(false);
+        // Conversations can have read elsewhere since the work began. Then this session goes without.
+        let failed = |e: std::io::Error| e.to_string();
+        let is_open = service.as_ref().map_or(Ok(true), |s| clearance.withheld(s).map(|w| w.is_empty())).map_err(failed)?;
+        let knows = knows.as_ref().filter(|_| is_open);
+        let from = if knows.is_some() { clearance.read().map_err(failed)?.into_iter().collect() } else { vec![] };
+        knows.iter().try_for_each(|k| k(&mut config))?;
+        let session = clearance.session(knows.is_some());
         let at = service.clone();
         let mut config = session.guards(config, |_| at.clone());
         gear.iter().try_for_each(|g| g(&mut config))?;
         let (of, at) = (session.clone(), service.clone());
-        let shows: Shows = Arc::new(move |folders: &[PathBuf]| {
-            for f in folders {
-                let missing = at.as_ref().map_or(Ok(vec![]), |s| clearance.missing(s, f, false)).map_err(|e| e.to_string())?;
-                if !missing.is_empty() {
-                    return Err("the user has not cleared its folder for this service".into());
-                }
-            }
-            of.counts(folders).map_err(|e| e.to_string())
-        });
+        let shows: Shows = Arc::new(move |folders: &[PathBuf]| of.hands(at.as_deref(), folders));
         let (around, may) = (session.clone(), session);
         let others = Others { around: Arc::new(move |m, s| around.main_model(m, s)), may_see: Arc::new(move |s| may.may_see(s)) };
-        Ok(Prepared { config, shows: Some(shows), others: Some(others) })
+        Ok(Prepared { config, shows: Some(shows), knows: from, others: Some(others) })
     })
 }

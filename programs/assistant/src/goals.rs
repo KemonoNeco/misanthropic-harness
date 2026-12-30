@@ -1,20 +1,21 @@
 //! Goals of the user in the assistant: `/goal` in its window, `misan-assistant goal` without one, and what a chat may do with them.
 
-use crate::{cloud, Assistant, Part, BROWSER};
+use crate::{cloud, Assistant, Part, AGENT, BROWSER};
 use misan_harness::features::Feature;
 use misan_harness::guard::Approver;
 use misan_harness::plugin::Plugin;
+use misan_harness::session::Config;
 use misan_plugin_budget::Price;
 use misan_plugin_crew::{Gear, Own, Rooms};
 use misan_plugin_goals::{Desk, Goals, House, Make};
 use misan_plugin_habits::Habits;
-use misan_plugin_security::{as_goal, Findings, Targets, Tests};
+use misan_plugin_security::{as_goal, is_test, Findings, Targets, Tests};
 use std::path::Path;
 use std::sync::Arc;
 
 impl Assistant {
-    /// Who works on goals: the model of the assistant, or whoever the user set in `crew.json`. They get nothing that was learned in conversations, and
-    /// change nothing about who the assistant is.
+    /// Who works on goals: the model of the assistant, or whoever the user set in `crew.json`. They can read what was learned in conversations, if all
+    /// of their services may see that. They change nothing of it, and get nothing of who the assistant is.
     fn rooms(&self, goals: Goals, user: Arc<dyn Approver>, tell: Arc<dyn Fn(&str) + Send + Sync>) -> Rooms {
         let p = &self.parts;
         // What the assistant does by itself waits meanwhile, since both would want the same model.
@@ -54,6 +55,14 @@ impl Assistant {
                 Ok(c)
             })
         };
+        let learned = p.clone();
+        let knows = move |c: &mut Config| {
+            let memory = learned.home.join("memory");
+            // In a folder with the memory in it, a session can have none.
+            let has_place = misan_harness::session::can_remember(&memory, c.settings.project());
+            learned.growth.shares(&learned.home.join("agents").join(AGENT), has_place.then_some(&*memory), c);
+            Ok(())
+        };
         // The limit of the month is the same as for tasks that it sends elsewhere.
         let budget = move || counts.budget();
         let home = p.home.clone();
@@ -76,6 +85,7 @@ impl Assistant {
                 terminals: p.choices.has(Part::Terminal),
                 browser: p.choices.browser.then(|| p.home.join(BROWSER)),
             }),
+            knows: Some(Arc::new(knows)),
             tests,
             budget: Box::new(budget),
             month: "--dollars-a-month sets another one at the next start, unless cloud.json has a smaller one.".into(),
@@ -104,6 +114,28 @@ impl Assistant {
         let targets = Targets::of_user().ok_or("Nobody knows where your home folder is, and the list is kept there.")?;
         let (typed, all) = (typed.to_string(), self.own_goals().await?);
         tokio::task::spawn_blocking(move || targets.command(&typed, Some(&all))).await.map_err(|e| e.to_string())?
+    }
+
+    /// Lets the agent of this conversation propose goals and see how they stand. The conversation has to be the one that was made last, and `user` whoever
+    /// sits at it. Never for one in which others write, such as in a chat. One that is kept apart from all others gets nothing.
+    pub fn talks_of_goals(&self, c: &mut Config, goals: &Desk, user: Arc<dyn Approver>) {
+        if self.apart {
+            return;
+        }
+        let mut talks = goals.talks(user, c.model.clone()).takes(|title| match is_test(title) {
+            true => Err("Only the user begins a security test, with /targets test.".into()),
+            false => Ok(()),
+        });
+        let session = self.session.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+        if let Some(session) = session {
+            let (of, service) = (session.clone(), self.service());
+            talks = talks.shows(Arc::new(move |folders| of.hands(service.as_deref(), folders))).tells(move |service| match session.may_see(service) {
+                true => Ok(()),
+                false => Err(format!("{service} works on goals, and may not see all that this conversation had to do with, so you can't propose one here. The user can type it \
+                    themselves with /goal set.")),
+            });
+        }
+        c.plugins.push(Arc::new(talks));
     }
 
     /// The same where they can only be shown, paused and stopped, such as in a chat.

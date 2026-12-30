@@ -13,6 +13,8 @@ pub enum Feature {
     /// What is kept from one session to the next. It also needs a folder, in
     /// [`Config::memory`](crate::session::Config::memory).
     Memory,
+    /// Changing what is kept there. Without it, a session with a memory only reads it.
+    MemorySaving,
     /// Searching earlier sessions. It also needs a store, in [`Config::store`](crate::session::Config::store).
     History,
     /// Steps in when an agent repeats itself.
@@ -32,6 +34,7 @@ impl Feature {
     pub fn tools(self) -> &'static [&'static str] {
         match self {
             Feature::Memory => &["MemoryRead", "MemorySave", "MemoryDelete", "MemoryAdopt"],
+            Feature::MemorySaving => &["MemorySave", "MemoryDelete", "MemoryAdopt"],
             Feature::History => &["HistorySearch", "HistoryRead"],
             Feature::LoopGuard => &[],
             Feature::Tasks => &["TaskCreate", "TaskGet", "TaskUpdate", "TaskList"],

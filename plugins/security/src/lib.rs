@@ -38,7 +38,7 @@ mod tools;
 pub use area::Area;
 pub use resolve::{Kind, Resolver, System};
 pub use store::{Finding, Map, Records, Try};
-pub use desk::{as_goal, Findings, Tests};
+pub use desk::{as_goal, is_test, Findings, Tests};
 pub use targets::{Frozen, Limits, Pinned, PinnedPorts, Ports, Target, Targets};
 
 use gate::Gate;

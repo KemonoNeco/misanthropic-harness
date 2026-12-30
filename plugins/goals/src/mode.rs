@@ -44,6 +44,7 @@ use misan_harness::tools::jobs::{Jobs, Notices};
 use misan_harness::tools::{cut, Access};
 use serde_json::{json, Value};
 use std::future::Future;
+use std::path::PathBuf;
 use std::io;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
@@ -193,6 +194,8 @@ struct Inner {
     model: Mutex<Option<Arc<dyn Model>>>,
     money: Mutex<Option<Arc<dyn Money>>>,
     shows: Mutex<Option<Shows>>,
+    /// As in [`Prepared::knows`].
+    knows: Mutex<Vec<PathBuf>>,
     meter: Arc<Meter>,
     missed: Arc<Missed>,
     /// The task as it was when this program went on with it.
@@ -365,6 +368,7 @@ impl Mode {
             with,
             model: Mutex::default(),
             shows: Mutex::default(),
+            knows: Mutex::default(),
             money: Mutex::default(),
             meter,
             missed: Arc::default(),
@@ -393,6 +397,12 @@ impl Mode {
     /// Who decides which folders the session may hear of, see [`Tools::shows`]. Set it before the session starts.
     pub fn shows(self, shows: Shows) -> Mode {
         *locked(&self.0.shows) = Some(shows);
+        self
+    }
+
+    /// The folders that the memory of the session is from, as in [`Prepared::knows`]. Set them before the session starts.
+    pub fn knows(self, folders: Vec<PathBuf>) -> Mode {
+        *locked(&self.0.knows) = folders;
         self
     }
 
@@ -1203,6 +1213,8 @@ impl Plugin for Mode {
                 if let Some(shows) = locked(&self.0.shows).clone() {
                     tools = tools.shows(shows);
                 }
+                let knows = locked(&self.0.knows).clone();
+                tools.knows(&knows);
                 tools.register(to)?;
                 // It keeps the background jobs of the session alive, so it belongs to the session and not to the mode.
                 let proofs = goals.proofs(id).map_err(io::Error::other)?;

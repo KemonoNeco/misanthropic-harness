@@ -29,7 +29,7 @@ use futures::future::{BoxFuture, OptionFuture};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, PoisonError, TryLockError, Weak};
 
@@ -397,6 +397,11 @@ fn works_in(place: &worktree::Place) -> Option<Option<PathBuf>> {
         Err(TryLockError::WouldBlock) => return None,
     };
     Some(place.as_ref().map(|t| t.path().to_path_buf()))
+}
+
+/// Whether a session in this project can have its memory in this folder. If not, one with it does not start.
+pub fn can_remember(folder: &Path, project: &Path) -> bool {
+    memory::check(folder, project).is_ok()
 }
 
 pub async fn start(mut c: Config) -> io::Result<Agent> {

@@ -421,6 +421,8 @@ All of it is built on the base, in crates that the base doesn't know:
 - **After a conversation**, `upkeep` works out from the saved sessions which were not reviewed yet. Nothing has to be running at the
   right moment. A review is a session that is not saved. It gets a digest of the talk without what tools returned, has a few tools
   and nobody to ask.
+- **Goals** connect to this in both directions. Their agents get the notes, skills and memory to read only (`Growth::shares`, `crew::Parts::knows`), and a
+  goal that has ended is gone over like a conversation, but only for drafts, since nothing in its record is the user's word (`growth::learn`).
 - **The prompt stays the same to the byte** within a session, since the service's cache depends on it. Changes come in with the next
   session or summary.
 - **Nothing is deleted.** Each change keeps the version before it in `learned/`, so one step takes it back.

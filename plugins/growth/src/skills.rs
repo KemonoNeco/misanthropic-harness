@@ -204,7 +204,7 @@ pub fn run(here: &Here, job: &Job) -> Result<String, String> {
     let a: Args = args(NAME, job.input())?;
     let evidence = evidence(here, job, &a)?;
     let joined: Vec<_> = a.joins.iter().map(|n| file(n)).collect();
-    let others = job.heard_others() || here.learned.had_others(&joined);
+    let others = job.heard_others() || here.mode.has_others() || here.learned.had_others(&joined);
     if here.mode.drafts() {
         files(here, &a)?;
         return drafts::add(here, true, job, &evidence, others);
@@ -256,6 +256,10 @@ fn evidence(here: &Here, job: &Job, a: &Args) -> Result<String, String> {
     }
     if matches!(here.mode, Mode::TidyUp { .. }) {
         return Err("A tidy-up only joins skills and puts them away.".into());
+    }
+    if let Mode::Goal { name, .. } = &here.mode {
+        // There is no user in it to be quoted. It is a draft in any case.
+        return Ok(name.clone());
     }
     let talk = job.talk();
     let parts = talk.parts();

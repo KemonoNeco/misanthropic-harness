@@ -75,12 +75,25 @@ fn open_by(home: &Path, model: &Arc<Friend>, choices: Choices) -> Assistant {
     Assistant::open(&base, choices, None, model.clone(), None, Reviews { rest: Duration::ZERO, ..Reviews::default() }).unwrap()
 }
 
+/// A note and a memory from earlier conversations.
+fn learned(home: &Path) {
+    let files = [
+        ("agents/assistant/learned/notes/offline.md", "cargo needs --offline here\n"),
+        ("memory/user/release-day.md", "---\nname: release-day\ndescription: Releases come out on Mondays\n---\nReleases come out on Mondays.\n"),
+    ];
+    for (file, text) in files {
+        std::fs::create_dir_all(home.join(file).parent().unwrap()).unwrap();
+        std::fs::write(home.join(file), text).unwrap();
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_goal_is_worked_on_beside_the_conversations_and_a_chat_only_shows_it() {
     let (home, model, user) = (tempfile::tempdir().unwrap(), Arc::new(Friend::default()), Arc::new(Yes::default()));
     let a = open(home.path(), "http://127.0.0.1:1/v1", &model);
     std::fs::create_dir_all(home.path().join("agents/assistant")).unwrap();
     std::fs::write(home.path().join("agents/assistant/SELF.md"), "I love walnuts.\n").unwrap();
+    learned(home.path());
     let told = Arc::new(Mutex::new(vec![]));
     let to = told.clone();
     let desk = a.goals("/goal ", user.clone(), move |t| to.lock().unwrap().push(t.to_string())).await.unwrap();
@@ -90,9 +103,14 @@ async fn a_goal_is_worked_on_beside_the_conversations_and_a_chat_only_shows_it()
     assert!(told.contains("Goal 1, Have a file, is done.") && home.path().join("workspace/made").exists(), "{told}");
     let asked = user.0.lock().unwrap().clone();
     assert!(asked.len() == 1 && asked[0].starts_with("friend as the worker (item ") && asked[0].contains("touch made"), "{asked:?}");
-    // It is no conversation with the assistant: nothing of who that is gets there, nor can it be changed from there.
+    // It is no conversation with the assistant: nothing of who that is gets there, nor can it or what it learned be changed from there.
     let sent = model.0.lock().unwrap().clone();
-    assert!(sent.iter().all(|s| !s.contains("walnuts") && !s.contains("SelfChange") && !s.contains("Memory")), "{sent:?}");
+    assert!(sent.iter().all(|s| ["walnuts", "SelfChange", "SkillSave", "MemorySave", "MemoryDelete"].iter().all(|t| !s.contains(t))), "{sent:?}");
+    // They read what was learned. Who judges doesn't.
+    let (judges, works): (Vec<_>, Vec<_>) = sent.iter().partition(|s| s.contains("in this form and with this code:"));
+    for text in ["cargo needs --offline here", "Releases come out on Mondays", "MemoryRead"] {
+        assert!(!works.is_empty() && works.iter().all(|s| s.contains(text)) && judges.iter().all(|s| !s.contains(text)), "{text}: {sent:?}");
+    }
 
     let chat = a.goals_shown("").await.unwrap();
     assert!(chat.command("").await.unwrap().contains("is done: Have a file"));
@@ -470,4 +488,81 @@ async fn a_self_made_tool_of_a_worker_in_a_container_runs_its_commands_in_there(
     // The release of Alpine stands in no file of this computer, so it ran in there. Nothing asked: a command inside needs no yes.
     assert!(!Path::new("/etc/alpine-release").exists() && home.path().join("workspace/made").exists(), "{results}");
     assert!(asked.is_empty(), "{asked:?}");
+}
+
+/// Follows a script in a conversation, and works on goals as the friend does.
+struct Talker(Friend, Mutex<Vec<Reply>>);
+
+impl Model for Talker {
+    fn name(&self) -> &str {
+        "friend"
+    }
+    fn is_local(&self) -> bool {
+        true
+    }
+    fn reply<'a>(&'a self, r: Request<'a>, heard: &'a mut Heard<'a>) -> BoxFuture<'a, Result<Reply, ModelError>> {
+        let is_talk = r.tools.iter().any(|t| ["GoalPropose", "SelfChange"].contains(&t.name.as_str()));
+        let mut script = self.1.lock().unwrap();
+        let next = (is_talk && !script.is_empty()).then(|| script.remove(0));
+        drop(script);
+        let friend = self.0.reply(r, heard);
+        Box::pin(async move { if let Some(next) = next { Ok(next) } else { friend.await } })
+    }
+}
+
+/// The whole way: the agent proposes a goal in a conversation, the user agrees, others work on it, and what the agent learns from it waits for the
+/// user. A goal has nothing that the user said in it.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_agent_proposes_a_goal_and_learns_from_it_once_it_ended() {
+    let (home, user) = (tempfile::tempdir().unwrap(), Arc::new(Yes::default()));
+    std::fs::create_dir_all(home.path().join("workspace")).unwrap();
+    let model = Arc::new(Talker(Friend::default(), Mutex::new(vec![
+        one("GoalPropose", json!({"goal": "Security test: my shop"})),
+        one("GoalPropose", json!({"goal": "Have a file", "check": "test -f made", "dollars": 3})),
+        says("It is under way."),
+    ])));
+    let base = Base::at(home.path(), misan_database::testing::place(&home.path().join("sessions"))).unwrap();
+    let price = Some(Price { input: 1_000_000, cached: 100_000, output: 2_000_000 });
+    let cleared = vec![home.path().join("workspace").canonicalize().unwrap()];
+    let choices = Choices { url: Some("https://models.example/v1".into()), model: Some("friend".into()), price, cleared, ..Choices::default() };
+    let a = Assistant::open(&base, choices, None, model.clone(), None, Reviews { rest: Duration::ZERO, ..Reviews::default() }).unwrap();
+    let desk = a.goals("/goal ", user.clone(), |_| ()).await.unwrap();
+    let mut c = a.conversation(None).unwrap();
+    a.talks_of_goals(&mut c, &desk, user.clone());
+    let mut agent = misan_harness::session::start(c).await.unwrap();
+    // It learns from what happens after its first conversation began, by the second.
+    tokio::time::sleep(Duration::from_millis(1_100)).await;
+    agent.say("Please see to it that there is a file.", &mut |_| {}).await.unwrap();
+    let asked = user.0.lock().unwrap().join("\n");
+    assert!(asked.contains("Your agent proposes a goal") && asked.contains("test -f made") && asked.contains("at most $3.00") && asked.contains("models.example") && !asked.contains("my shop"), "{asked}");
+    let sent = model.0 .0.lock().unwrap().join("\n");
+    assert!(!sent.contains("my shop") || sent.contains("Only the user begins a security test"), "{sent}");
+    tokio::time::timeout(Duration::from_secs(60), desk.rests()).await.unwrap();
+    assert!(home.path().join("workspace/made").exists());
+    drop(agent);
+
+    *model.1.lock().unwrap() = vec![];
+    let looked = a.upkeep().unwrap().run_due().await;
+    assert!(looked.failed.is_empty() && looked.problems.is_empty(), "{looked:?}");
+    let goals = |l: &misan_plugin_upkeep::Looked| l.done.iter().filter(|i| i.job == "goal-review").count();
+    assert_eq!(goals(&looked), 1, "{looked:?}");
+    let review = model.0 .0.lock().unwrap().iter().filter(|s| s.contains("Go over the record below")).cloned().collect::<Vec<_>>();
+    assert!(review[0].contains("I made it") && review[0].contains("SkillSave") && !review[0].contains("MemorySave"), "{review:?}");
+    assert_eq!(goals(&a.upkeep().unwrap().run_due().await), 0, "it is not done again");
+
+    // The end is known by the second.
+    tokio::time::sleep(Duration::from_millis(1_100)).await;
+    // It ends anew, and this time something comes of it.
+    let text = desk.command("no 1 it has to be there twice").await.unwrap();
+    assert!(text.contains("is open again"), "{text}");
+    desk.command("stop 1").await.unwrap();
+    tokio::time::timeout(Duration::from_secs(60), desk.rests()).await.unwrap();
+    let note = json!({"what": "note", "name": "files", "text": "A file is made with touch here", "reason": "It worked"});
+    *model.1.lock().unwrap() = vec![one("SelfChange", note), says("I noted how a file is made.")];
+    let looked = a.upkeep().unwrap().run_due().await;
+    assert_eq!(goals(&looked), 1, "{looked:?}");
+    let learned = misan_plugin_growth::learned::Learned::new(&home.path().join("agents/assistant"), 0);
+    let drafts = misan_plugin_growth::drafts(&learned);
+    assert!(drafts.len() == 1 && drafts[0].evidence == "goal 1" && learned.read("learned/notes/files.md").is_none(), "{drafts:?}");
+    assert!(drafts[0].projects.as_ref().unwrap().contains(&home.path().join("workspace").canonicalize().unwrap().display().to_string()), "{drafts:?}");
 }

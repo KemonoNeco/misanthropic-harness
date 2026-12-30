@@ -164,6 +164,7 @@ pub fn spec(here: &Here) -> Spec {
             kinds.push("together");
             text += "\ntogether: `text` is one line on what you two did in this conversation, for a later talk.";
         }
+        Mode::Goal { .. } => {}
         Mode::TidyUp { drafts, .. } => {
             if !drafts {
                 kinds.push("draft");
@@ -203,7 +204,7 @@ pub fn plan(here: &Here, input: &Value) -> Result<(Plan, Vec<String>), String> {
     };
     let fits = match (a.what, &here.mode) {
         (What::Together, m) => matches!(m, Mode::Review { .. }),
-        (What::Draft, m) => !matches!(m, Mode::Review { .. } | Mode::TidyUp { drafts: true, .. }),
+        (What::Draft, m) => !matches!(m, Mode::Review { .. } | Mode::TidyUp { drafts: true, .. } | Mode::Goal { .. }),
         (What::Keep | What::Observation, m) => !matches!(m, Mode::TidyUp { .. }),
         _ => true,
     };
@@ -299,6 +300,7 @@ pub fn run(here: &Here, job: &Job) -> Result<String, String> {
         }
         What::Observation if says_little(&a.quote) => return Err("An observation needs a quote that shows it, or a figure.".into()),
         What::Observation => quote(here, job, &a)?,
+        What::Note if matches!(here.mode, Mode::Goal { .. }) => here.mode.name().unwrap_or_default(),
         // What was done rests on the conversation as a whole.
         What::Together => String::new(),
         _ if a.quote.is_empty() => String::new(),
@@ -334,7 +336,7 @@ pub fn run(here: &Here, job: &Job) -> Result<String, String> {
     }
     // What a topic rests on can come from a conversation with text by others.
     let topics: Vec<_> = a.topics.iter().map(|t| topics::file(t)).collect();
-    let others = job.heard_others() || here.learned.had_others(&topics) || (a.what == What::Note && read_marked(here));
+    let others = job.heard_others() || here.mode.has_others() || here.learned.had_others(&topics) || (a.what == What::Note && read_marked(here));
     let done = if matches!(a.what, What::Myself | What::Note) && here.mode.drafts() {
         files(here, &a).and_then(|_| drafts::add(here, false, job, &evidence, others))
     } else {

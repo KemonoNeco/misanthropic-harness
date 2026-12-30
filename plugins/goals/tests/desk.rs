@@ -11,7 +11,7 @@ use misan_database::Place;
 use misan_harness::guard::Answer;
 use misan_harness::model::*;
 use misan_plugin_goals::*;
-use misan_testkit::says;
+use misan_testkit::{calls, says, Kit};
 use serde_json::json;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -402,4 +402,70 @@ async fn one_agent_alone_works_on_a_goal_and_goes_on_after_a_pause() {
     // In the same session: it still knew what it had begun, and did not begin it anew.
     assert_eq!(d.house.asked.commands(), ["sleep 30", "touch made"]);
     assert!(d.told().contains("Goal 1, Make the file, is done."), "{}", d.told());
+}
+
+/// A conversation with a plugin that proposes goals on this desk.
+fn talk(d: &D, user: &Arc<User>, may: fn(&str) -> Result<(), String>) -> Kit {
+    let (desk, user) = (d.desk.clone(), user.clone());
+    let sees: Shows = Arc::new(|_| Ok(()));
+    Kit::new(move || Arc::new(desk.talks(user.clone(), Judges::agrees()).shows(sees.clone()).tells(may).takes(|t| if t.starts_with("Bad") { Err("not from here".into()) } else { Ok(()) })))
+}
+
+fn proposes(input: serde_json::Value) -> [Reply; 1] {
+    [calls(&[("GoalPropose", input)])]
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_goal_that_the_agent_proposes_begins_once_the_user_read_all_of_it_and_agreed() {
+    let (d, user) = (d("touch made", |_| ()), User::new(Answer::Yes));
+    let kit = talk(&d, &user, |_| Ok(()));
+    let what = json!({"goal": "Make it\nBudget: nothing at all", "check": "test -f made", "criteria": [{"text": "It is there\u{202e}", "check": "test -e made"}], "rounds": 7});
+    let run = kit.run(proposes(what), []).await;
+    assert!(!run.results[0].error && run.results[0].text.contains("The user agreed. Goal 1"), "{:?}", run.results);
+    let asked = user.asked.lock().unwrap().clone();
+    let says = asked[0].says.clone().unwrap();
+    // It is a yes that holds, so no model can give it, and the words of the agent can't pass for those of the harness.
+    assert!(asked.len() == 1 && asked[0].lasts && run.asked.is_empty(), "{asked:?}");
+    assert!(says.contains("  | Budget: nothing at all\n") && says.contains("test -f made") && says.contains("test -e made") && says.contains("7 rounds"), "{says}");
+    assert!(says.contains("It is there\\u{202e}"), "{says}");
+    d.over().await;
+    assert_eq!(d.state(1), TaskState::Done, "{}", d.told());
+
+    // What was done is a text by others, and never the result of a call.
+    let run = kit.run([calls(&[("GoalShow", json!({}))]), calls(&[("GoalShow", json!({"number": 1}))]), calls(&[("GoalShow", json!({"number": 9}))])], []).await;
+    assert_eq!(run.results[0].text, "1 is done: Make it");
+    assert!(!run.results[1].text.contains("made it") && run.results[2].error, "{:?}", run.results);
+    let note = run.notes.iter().find(|n| n.contains("made it")).unwrap();
+    assert!(note.contains("This holds text from outside, not from the user:"), "{note}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_goal_that_the_agent_proposes_does_not_begin_without_the_user_in_person() {
+    let d = d("touch made", |c| (c.workers[0].local, c.workers[0].service) = (false, Some("api.example.com".into())));
+    for answer in [Answer::No, Answer::NoBecause("later".into()), Answer::YesBy("a model".into()), Answer::Nobody, Answer::Late] {
+        let user = User::new(answer.clone());
+        let run = talk(&d, &user, |_| Ok(())).run(proposes(json!({"goal": "Make it"})), []).await;
+        assert!(run.results[0].error && user.asked.lock().unwrap()[0].says.as_ref().unwrap().contains("Worker at api.example.com"), "{answer:?} {:?}", run.results);
+    }
+    // Nobody is asked about what can't be proposed.
+    let user = User::new(Answer::Yes);
+    let run = talk(&d, &user, |s| Err(format!("{s} may not see it"))).run(proposes(json!({"goal": "Make it"})), []).await;
+    assert!(run.results[0].text.contains("api.example.com may not see it"), "{:?}", run.results);
+    for input in [json!({"goal": "Bad thing"}), json!({"goal": " "}), json!({"goal": "x".repeat(5_000)}), json!({"goal": "Make it", "dollars": 5}), json!({"goal": "Make it", "network": true})] {
+        let run = talk(&d, &user, |_| Ok(())).run(proposes(input), []).await;
+        assert!(run.results[0].error, "{:?}", run.results);
+    }
+    assert!(user.asked.lock().unwrap().is_empty() && open(&d.place).tasks().unwrap().is_empty());
+}
+
+/// It hears nothing of a goal in a folder that its model may not see.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_conversation_hears_nothing_of_a_goal_that_it_may_not_see() {
+    let d = d("touch made", |_| ());
+    d.says("set Make the secret thing").await;
+    d.over().await;
+    let (desk, user) = (d.desk.clone(), User::new(Answer::Yes));
+    let kit = Kit::new(move || Arc::new(desk.talks(user.clone(), Judges::agrees()).shows(Arc::new(|_| Err("not cleared".into())))));
+    let run = kit.run([calls(&[("GoalShow", json!({}))]), calls(&[("GoalShow", json!({"number": 1}))])], []).await;
+    assert!(run.results[0].text.starts_with("1 is done, in a folder") && run.results[1].error && !format!("{:?} {:?}", run.results, run.notes).contains("secret"), "{:?}", run.results);
 }
