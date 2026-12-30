@@ -1,9 +1,8 @@
 //! Reading for a program that works on no task, such as one that shows the goals to another program. It changes nothing, not even the state
 //! of a task that was left behind by a crash.
 
-use crate::graph::paths;
-use crate::{tables, tools, wrong, Call, Error, Goals, NodeId, View};
-use misan_database::{Database, Row};
+use crate::{tables, tools, wrong, Error, Goals, NodeId, View};
+use misan_database::Database;
 use std::path::{Path, PathBuf};
 
 impl Goals {
@@ -38,29 +37,6 @@ impl View {
     pub fn all_evidence(&self) -> Result<Vec<(NodeId, i64)>, Error> {
         let sql = "SELECT node, call FROM goal_evidence WHERE task = $1 ORDER BY node, call";
         Ok(self.db().look(|w| w.rows(sql, &[&self.id().0]))?.iter().map(|r| (NodeId(r.get(0)), r.get(1))).collect())
-    }
-
-    /// Those of these calls that are in this task, the oldest first.
-    pub fn calls_of(&self, ids: &[i64]) -> Result<Vec<Call>, Error> {
-        let sql = "SELECT id, session, tool, input, output, error, ran, inner_call, by_harness, node, path, from_others, folders, at
-                   FROM goal_calls WHERE task = $1 AND id = ANY($2) ORDER BY id";
-        let call = |r: &Row| Call {
-            id: r.get(0),
-            session: r.get(1),
-            tool: r.get(2),
-            input: r.get(3),
-            output: r.get(4),
-            error: r.get(5),
-            ran: r.get(6),
-            inner: r.get(7),
-            by_harness: r.get(8),
-            goal: r.get::<_, Option<i64>>(9).map(NodeId),
-            path: r.get(10),
-            from_others: r.get(11),
-            folders: paths(r, 12),
-            at: r.get(13),
-        };
-        Ok(self.db().look(|w| w.rows(sql, &[&self.id().0, &ids]))?.iter().map(call).collect())
     }
 
     /// All saved sessions that had to do with this task.

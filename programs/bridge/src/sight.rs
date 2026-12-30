@@ -32,11 +32,18 @@ impl<'a> Sight<'a> {
 
     /// Whether the client may see a text from there. If not, the answer says that something is held back.
     pub fn sees(&self, from: &Origin) -> bool {
+        let may = self.may_show(from);
+        if !may {
+            self.held.set(true);
+        }
+        may
+    }
+
+    /// The same without a word about it, for what was looked at before by [`Sight::sees`].
+    pub fn may_show(&self, from: &Origin) -> bool {
         let may = from.as_ref().is_some_and(|all| !all.is_empty() && all.iter().all(|f| self.is_open(f)));
         if may {
             self.shown.borrow_mut().extend(from.iter().flatten().cloned());
-        } else {
-            self.held.set(true);
         }
         may
     }

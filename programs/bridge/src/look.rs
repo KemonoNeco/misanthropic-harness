@@ -9,7 +9,6 @@ use misan_database::{random, Error};
 use misan_harness::local::Reach;
 use misan_harness::settings::display;
 use misan_plugin_goals::*;
-use std::collections::HashSet;
 use std::path::PathBuf;
 use std::time::SystemTime;
 
@@ -98,6 +97,7 @@ impl Page<'_> {
     fn by(n: &Node) -> &'static str {
         match (n.kind, n.from_others) {
             (k, _) if k.is_aim() => "set by the user",
+            (Kind::Digest, _) => "in the place of older entries",
             (_, true) => "written by an agent or another program that had read texts by others",
             _ => "written by an agent",
         }
@@ -453,7 +453,7 @@ impl<'a> Answers<'a> {
         if words.len() > WORDS {
             return no(format!("`words` has {} bytes, and the most is {WORDS}.", words.len()));
         }
-        let words: HashSet<String> = words.to_lowercase().split_whitespace().map(String::from).collect();
+        let words: Vec<String> = words.split_whitespace().map(String::from).collect();
         let kind = match sort {
             Some(Sort::Goal) => Some(Kind::Goal),
             Some(Sort::Criterion) => Some(Kind::Criterion),
@@ -463,31 +463,37 @@ impl<'a> Answers<'a> {
             // What was found, if nothing says what else.
             None => words.is_empty().then_some(Kind::Fact),
         };
-        if state.is_some_and(|s| State::ALL.iter().all(|a| a.name() != s)) {
-            return no(format!("There is no such state. These are there: {}.", State::ALL.iter().map(|s| s.name()).collect::<Vec<_>>().join(", ")));
-        }
+        let state = match state.map(|s| State::ALL.iter().find(|a| a.name() == s).copied().ok_or(s)).transpose() {
+            Ok(state) => state,
+            Err(_) => return no(format!("There is no such state. These are there: {}.", State::ALL.iter().map(|s| s.name()).collect::<Vec<_>>().join(", "))),
+        };
+        // As it is shown, so that no search tells what a key begins with.
+        let small: Vec<String> = words.iter().map(|w| w.to_lowercase()).collect();
+        let fits = |n: &Node| {
+            let text = self.home.clean(&format!("{}\n{}", n.text, n.why)).to_lowercase();
+            small.iter().all(|w| text.contains(w.as_str()))
+        };
+        let what = Find { words, kind, state, calls: false };
         let all = match goal {
             Some(id) => vec![self.one(goals, id, page)?],
             None => self.all(goals, page)?,
         };
         let mut is_empty = true;
         for s in all {
-            let mut has_head = false;
+            // All of them, whatever is looked for.
             for n in &s.graph.nodes {
-                if !page.sees_node(&s, n) {
-                    continue;
+                let _ = page.sees_node(&s, n);
+            }
+            let mut sees = |step: &Step, _: bool| matches!(step, Step::Node(n) if page.sight.may_show(&of_node(&s.project, n)) && fits(n));
+            let found = s.view.find(&what, &mut sees, usize::MAX)?.steps;
+            if !found.is_empty() {
+                is_empty = false;
+                page.line(&format!("In goal {}:", s.info.id));
+            }
+            for step in &found {
+                if let Step::Node(n) = step {
+                    page.node(&s, n, ONE);
                 }
-                // As it is shown, so that no search tells what a key begins with.
-                let text = self.home.clean(&format!("{}\n{}", n.text, n.why)).to_lowercase();
-                let fits = kind.is_none_or(|k| k == n.kind) && state.is_none_or(|s| s == n.state.name());
-                if !fits || !words.iter().all(|w| text.contains(w.as_str())) {
-                    continue;
-                }
-                if !has_head {
-                    page.line(&format!("In goal {}:", s.info.id));
-                }
-                (has_head, is_empty) = (true, false);
-                page.node(&s, n, ONE);
             }
         }
         if is_empty {
