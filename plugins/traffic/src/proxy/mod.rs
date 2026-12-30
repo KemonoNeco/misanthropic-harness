@@ -14,6 +14,7 @@ mod exchange;
 mod front;
 mod pass;
 
+pub use certificates::pem;
 pub use exchange::{Outcome, Passed};
 pub use front::{Answers, Asked, Front, Reply};
 
