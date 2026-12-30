@@ -781,7 +781,7 @@ pub(crate) async fn screened(
         words(&t.spec().schema, &mut text);
         let name = t.spec().name.as_str();
         let text = Incoming { tool: name, input: None, text: &text };
-        match hold_back(say, user, text, vec![], hidden).await {
+        match hold_back(say, user, text, vec![], hidden, None).await {
             None => left.push(t),
             Some(no) => notes.push(format!(
                 "The tool {name} can't be used in this session, since a plugin found something in its description that may \
