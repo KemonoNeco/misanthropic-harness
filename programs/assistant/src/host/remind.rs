@@ -3,7 +3,7 @@
 
 use super::line;
 use futures::future::BoxFuture;
-use jiff::{civil::{DateTime, Time}, tz::TimeZone, Span, Timestamp, ZonedDateTime};
+use jiff::{civil::DateTime, tz::TimeZone, Span, Timestamp, ZonedDateTime};
 use misan_harness::guard::Job;
 use misan_harness::tools::{Access, Output, Plan, Spec, Tool};
 use serde::{Deserialize, Serialize};
@@ -38,9 +38,10 @@ pub struct Reminder {
     /// What the owner wrote when they asked for the task. The text above is by the agent.
     #[serde(default)]
     pub asked: Option<String>,
-    /// The local time of day of one that repeats. On a day that skips this time, `at` is later.
+    /// The day and time that were meant, in local time, for one that repeats. `at` can be another, such as on a day that skips this time or
+    /// after the time zone changed.
     #[serde(default)]
-    pub clock: Option<Time>,
+    pub local: Option<DateTime>,
 }
 
 #[derive(Default, Deserialize, Serialize)]
@@ -90,7 +91,8 @@ impl Reminders {
         }
         all.last += 1;
         let id = all.last;
-        all.open.push(Reminder { id, thread, who, at, text: text.into(), every, task, asked, clock: None });
+        let local = every.is_some().then(|| at.to_zoned_datetime(self.zone.clone()).datetime());
+        all.open.push(Reminder { id, thread, who, at, text: text.into(), every, task, asked, local });
         if let Err(e) = self.save(&all) {
             all.open.pop();
             return Err(format!("It could not be saved: {e}"));
@@ -142,20 +144,18 @@ impl Reminders {
             None => None,
         };
         // In local time, so that 9:00 stays 9:00 when the clocks change.
-        let local = all.open[at].at.to_zoned_datetime(self.zone.clone()).datetime();
-        let clock = all.open[at].clock.unwrap_or(local.time());
+        let mut local = all.open[at].local.unwrap_or_else(|| all.open[at].at.to_zoned_datetime(self.zone.clone()).datetime());
         let next = step.and_then(|step| {
-            let mut day = local.date();
             loop {
-                day = day.checked_add(step).ok()?;
-                let next = day.to_datetime(clock).to_zoned_datetime(self.zone.clone()).ok()?.timestamp();
+                local = local.checked_add(step).ok()?;
+                let next = local.to_zoned_datetime(self.zone.clone()).ok()?.timestamp();
                 if next > now {
-                    return Some(next);
+                    return Some((next, local));
                 }
             }
         });
         match next {
-            Some(next) => (all.open[at].at, all.open[at].clock) = (next, Some(clock)),
+            Some((next, local)) => (all.open[at].at, all.open[at].local) = (next, Some(local)),
             None => drop(all.open.remove(at)),
         }
         self.save(&all)
@@ -324,6 +324,21 @@ mod tests {
             // Also over a restart.
             open(&dir).done(1, at(now)).unwrap();
             assert_eq!(open(&dir).due(at("2030-01-01T00:00:00Z"))[0].at, at(next));
+        }
+    }
+
+    #[test]
+    fn a_weekly_one_keeps_its_day_in_another_time_zone() {
+        let dir = tempfile::tempdir().unwrap();
+        let there = |zone: &str| Reminders { zone: TimeZone::get(zone).unwrap(), ..open(&dir) };
+        // Monday at 22:00 in New York, which is Tuesday in Berlin.
+        there("America/New_York").add(1, 7, at("2026-06-02T02:00:00Z"), "tea", Some(Every::Week), false, None).unwrap();
+        for (zone, now, next) in [
+            ("Europe/Berlin", "2026-06-02T02:00:00Z", "2026-06-08T20:00:00Z"),
+            ("America/New_York", "2026-06-08T20:00:00Z", "2026-06-16T02:00:00Z"),
+        ] {
+            there(zone).done(1, at(now)).unwrap();
+            assert_eq!(open(&dir).due(at("2030-01-01T00:00:00Z"))[0].at, at(next), "{zone}");
         }
     }
 
