@@ -153,7 +153,7 @@ impl Security {
             return Err("Security testing is off. Only the user can turn it on, in the window.".into());
         }
         let (of, at) = (goals.clone(), goal);
-        let which = tokio::task::spawn_blocking(move || Ok::<_, misan_database::Error>(of.task(at, "security test")?.map(|t| t.view().info()).transpose()?));
+        let which = tokio::task::spawn_blocking(move || of.task(at, "security test")?.map(|t| t.view().info()).transpose());
         let which = which.await.map_err(|e| e.to_string())?.map_err(|e| format!("The goal can't be read: {e}."))?;
         let which = which.ok_or_else(|| format!("There is no goal {goal}."))?;
         let which = format!("{goal} {} {:?}", which.title, which.made);
