@@ -576,7 +576,7 @@ fn a_program_that_ends_right_after_a_message_leaves_no_server() {
 #[cfg(target_os = "linux")]
 #[test]
 fn a_window_that_is_closed_or_told_to_end_leaves_no_server() {
-    for signal in ["-HUP", "-TERM"] {
+    for signal in ["-HUP", "-TERM", "the terminal is gone"] {
         let home = misan_testkit::home();
         let home = home.path();
         let (program, at) = (env!("CARGO_BIN_EXE_misan-assistant"), home.display());
@@ -600,7 +600,11 @@ fn a_window_that_is_closed_or_told_to_end_leaves_no_server() {
         // This is how it takes the whole terminal.
         until("no window", &|| std::fs::read(&log).is_ok_and(|b| b.windows(8).any(|w| w == b"\x1b[?1049h")));
         assert!(pid(home).is_some());
-        assert!(Command::new("kill").args([signal, &find().unwrap().to_string()]).status().unwrap().success());
+        if signal.starts_with('-') {
+            assert!(Command::new("kill").args([signal, &find().unwrap().to_string()]).status().unwrap().success());
+        } else {
+            script.kill().unwrap();
+        }
         until("still there", &|| find().is_none());
         assert_eq!(pid(home), None, "{signal}");
         script.wait().unwrap();
