@@ -42,17 +42,40 @@ pub const WEB: &[&str] = &["WebSearch", "WebFetch"];
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Scripts;
 
+/// Turns a call of a script into the one that is made in its place, for an agent whose tools go by other names, such as one that works in a
+/// container. Nothing leaves it as it is. Which tools a script may call goes by the names that it knows, and the guard decides about the call that is made.
+pub type Turns = Arc<dyn Fn(&str, &Value) -> Option<(String, Value)> + Send + Sync>;
+
+impl Scripts {
+    /// The same for a session in which the calls are turned into others.
+    pub fn turning(self, turns: Turns) -> impl Plugin {
+        Turning(turns)
+    }
+}
+
+struct Turning(Turns);
+
 impl Plugin for Scripts {
     fn name(&self) -> &str {
         "scripts"
     }
     fn register(&self, to: &mut Registry) -> io::Result<()> {
-        to.tool(ToolScript(spec()));
+        to.tool(ToolScript(spec(), None));
         Ok(())
     }
 }
 
-struct ToolScript(Spec);
+impl Plugin for Turning {
+    fn name(&self) -> &str {
+        "scripts"
+    }
+    fn register(&self, to: &mut Registry) -> io::Result<()> {
+        to.tool(ToolScript(spec(), Some(self.0.clone())));
+        Ok(())
+    }
+}
+
+struct ToolScript(Spec, Option<Turns>);
 
 fn all() -> String {
     [LOOK, WEB].concat().join(", ")
@@ -120,10 +143,10 @@ impl Tool for ToolScript {
     }
 
     fn run(&self, job: Job) -> BoxFuture<'static, Output> {
-        let a = Args::read(job.input());
+        let (a, turns) = (Args::read(job.input()), self.1.clone());
         Box::pin(async move {
             match a {
-                Ok(a) => run(a.script, a.args, job, Rights::default()).await,
+                Ok(a) => run(a.script, a.args, job, Rights { turns, ..Rights::default() }).await,
                 Err(e) => Output::error(e),
             }
         })
@@ -144,11 +167,12 @@ pub struct Rights {
     /// Set once the script knows something that it could send away in a form that nobody recognises: what it read, or a key that it
     /// was given. The web tools are closed to it from then on. Commands are not, so whoever lets it run some has to look after them.
     pub knows: Arc<AtomicBool>,
+    pub turns: Option<Turns>,
 }
 
 impl Default for Rights {
     fn default() -> Rights {
-        Rights { tools: [LOOK, WEB].concat().iter().map(|t| t.to_string()).collect(), pretend: HashMap::new(), knows: Arc::default() }
+        Rights { tools: [LOOK, WEB].concat().iter().map(|t| t.to_string()).collect(), pretend: HashMap::new(), knows: Arc::default(), turns: None }
     }
 }
 
@@ -156,14 +180,17 @@ impl Default for Rights {
 #[derive(Clone)]
 struct Calls {
     caller: Caller,
+    turns: Option<Turns>,
     /// Whose words it got so far.
     whose: Arc<Mutex<Whose>>,
 }
 
 impl Calls {
     async fn make(self, c: Call) -> Result<String, String> {
-        let gave = self.caller.call(&c.tool, c.input).await;
-        self.whose.lock().unwrap_or_else(PoisonError::into_inner).hears(&c.tool, &gave);
+        let turned = self.turns.as_ref().and_then(|t| t(&c.tool, &c.input));
+        let (tool, input) = turned.unwrap_or_else(|| (c.tool.clone(), c.input));
+        let gave = self.caller.call(&tool, input).await;
+        self.whose.lock().unwrap_or_else(PoisonError::into_inner).hears(&tool, &gave);
         if gave.error {
             return Err(format!("{}: {}", c.tool, gave.text));
         }
@@ -185,9 +212,9 @@ pub async fn run(script: String, args: Option<Value>, job: Job, rights: Rights) 
     // The model never sees the keys of the environment, but a user can have written one in a message.
     let has_key = job.holds_key(&script) || args.as_ref().is_some_and(|v| job.holds_key(&v.to_string()));
     drop(job);
-    let Rights { tools, pretend, knows } = rights;
+    let Rights { tools, pretend, knows, turns } = rights;
     knows.fetch_or(has_key, Ordering::SeqCst);
-    let calls = Calls { caller, whose: Arc::default() };
+    let calls = Calls { caller, turns, whose: Arc::default() };
     let mut pretended = vec![];
     // The calls come here in the order in which the script makes them, so none overtakes the first look.
     let ran = run_calls(script, args.map(|v| v.to_string()), (CALLS, TIME), |c| {

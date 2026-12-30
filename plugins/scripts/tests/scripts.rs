@@ -609,3 +609,23 @@ async fn a_dropped_turn_stops_the_script_and_its_session_goes_on() {
     let calls = format!("{:?}", store.talk(&id).unwrap().parts());
     assert_eq!(calls.matches("ToolScript").count(), 3, "{calls}");
 }
+
+/// An agent in a container has the usual tools under other names, and a script finds them by those that it knows.
+#[tokio::test]
+async fn a_call_can_be_turned_into_another_one_which_the_guard_decides_about() {
+    let turns = || Arc::new(|tool: &str, input: &serde_json::Value| (tool == "Grep").then(|| ("Glob".to_string(), json!({"pattern": input["pattern"]})))) as misan_plugin_scripts::Turns;
+    let script = "try { return await call('Grep', {pattern: '*.txt'}) + await call('Read', {file_path: 'a.txt'}) } catch (e) { return 'no: ' + e }";
+    let run = async |deny: &'static str| {
+        let kit = Kit::with(move || Arc::new(Scripts.turning(turns())), move |mut c| {
+            c.settings = c.settings.deny(deny).unwrap();
+            c
+        });
+        std::fs::write(kit.project().join("a.txt"), "eggs").unwrap();
+        kit.run(vec![calls(&[("ToolScript", json!({"script": script}))]), says("done")], vec![]).await.results.remove(0).text
+    };
+    let fine = run("Bash").await;
+    assert!(fine.contains("a.txt") && fine.contains("eggs"), "{fine}");
+    // A rule for the one that is made holds, whatever the script calls it.
+    let no = run("Glob").await;
+    assert!(no.contains("no: ") && no.contains("Grep") && !no.contains("eggs"), "{no}");
+}

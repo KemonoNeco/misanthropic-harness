@@ -200,7 +200,7 @@ impl Tool for Try {
             // Nobody agreed to this text yet.
             let may = |t: &String| !ACT.contains(&t.as_str()) || pretend.contains_key(t);
             let tools = text.about.calls.iter().filter(|t| may(t)).cloned().collect();
-            let out = run(text.script, Some(given), job, Rights { tools, pretend, ..Rights::default() }).await;
+            let out = run(text.script, Some(given), job, Rights { tools, pretend, turns: shared.turns.clone(), ..Rights::default() }).await;
             let mut now = shared.now();
             let tried = now.tried.entry(number).or_default();
             *tried = (tried.0 + 1, !out.error);
@@ -504,9 +504,10 @@ impl Tool for Own {
             }
             let knows = Arc::new(AtomicBool::new(false));
             shared.now().running.push((name, knows.clone()));
+            let turns = shared.turns.clone();
             let _running = Running(shared, knows.clone());
             let given = Some(job.input().clone());
-            run(text.script, given, job, Rights { tools: text.about.calls, knows, ..Rights::default() }).await
+            run(text.script, given, job, Rights { tools: text.about.calls, knows, turns, ..Rights::default() }).await
         })
     }
 }

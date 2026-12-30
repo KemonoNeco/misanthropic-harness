@@ -16,6 +16,7 @@ use files::Files;
 use misan_harness::plugin::{Look, Plugin, Registry, Shelf, State};
 use misan_harness::settings::{Decision, Settings, Subject};
 use misan_harness::tools::{Access, Plan, Spec};
+pub use misan_plugin_scripts::Turns;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::{HashMap, HashSet};
@@ -36,6 +37,7 @@ pub struct OwnTools {
     files: Files,
     kept: Arc<Keeps>,
     others: Option<Arc<dyn Others>>,
+    turns: Option<Turns>,
 }
 
 /// Those for whom a yes of one session holds too, such as all workers of a goal. The program says who they are and when it ends.
@@ -55,7 +57,7 @@ type Keeps = dyn Fn(&str) -> bool + Send + Sync;
 impl OwnTools {
     /// Keeps the tools in this folder, which must not lie in the project. They can only read, until the program says otherwise.
     pub fn new(folder: impl Into<PathBuf>) -> OwnTools {
-        OwnTools { files: Files { folder: folder.into(), acts: false }, kept: Arc::new(|_| false), others: None }
+        OwnTools { files: Files { folder: folder.into(), acts: false }, kept: Arc::new(|_| false), others: None, turns: None }
     }
 
     /// Lets tools also call those that change files and run commands. Each such call is still asked about as if the agent made it.
@@ -80,6 +82,12 @@ impl OwnTools {
     /// Lets a yes hold for others too, and theirs here.
     pub fn along_with(mut self, others: Arc<dyn Others>) -> OwnTools {
         self.others = Some(others);
+        self
+    }
+
+    /// For an agent whose tools go by other names, see [`Turns`].
+    pub fn turning(mut self, turns: Turns) -> OwnTools {
+        self.turns = Some(turns);
         self
     }
 
@@ -180,6 +188,7 @@ struct Shared {
     files: Files,
     kept: Arc<Keeps>,
     others: Option<Arc<dyn Others>>,
+    turns: Option<Turns>,
     now: Mutex<Now>,
     /// Held while the drafts are saved, so that an older state never follows a newer one.
     saving: Mutex<()>,
@@ -355,6 +364,7 @@ impl Plugin for OwnTools {
             files: self.files.clone(),
             kept: self.kept.clone(),
             others: self.others.clone(),
+            turns: self.turns.clone(),
             now: Mutex::new(Now { drafts, ..Now::default() }),
             saving: Mutex::default(),
             state,

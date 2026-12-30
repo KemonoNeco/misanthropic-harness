@@ -245,7 +245,7 @@ impl Plugin for Here {
             let server = Some(look).filter(|l| l.tool == "McpAdd").and_then(|l| Server::proposed_by(l.input, l.project))?;
             let kept = Kept::unread(&server, &home);
             let other = open.round.has_other(&kept).then(|| "the goal has another server of that name".into());
-            open.round.about(other.or_else(|| kept.stays_here(&home, &open.settings)))
+            open.round.about_server(other.or_else(|| kept.stays_here(&home, &open.settings)))
         });
         Ok(())
     }
