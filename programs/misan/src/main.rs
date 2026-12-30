@@ -317,13 +317,21 @@ impl Args {
     fn config(&self, resume: Option<&str>, newest: bool) -> Result<Config, Failed> {
         let name = self.model.as_deref().ok_or("Say with --model which model to use. --help shows all options.")?;
         let mut config = self.config_in(self.project(), self.model(name, self.effort.as_deref())?)?;
+        if let Some(keep) = self.keep_for(self.project()) {
+            keep.joins(&mut config);
+        }
         if let Some(store) = &config.store {
             config.resume = self.which(store, config.settings.project(), resume, newest)?;
         }
         Ok(config)
     }
 
-    /// A new session with this model in this folder.
+    /// What agents bring into the sessions of this project. Nothing if the project would hold it.
+    fn keep_for(&self, project: &Path) -> Option<&Keep> {
+        self.keep.as_ref().filter(|_| !holds_own(project))
+    }
+
+    /// A new session with this model in this folder, still without what [`Args::keep_for`] gives it.
     fn config_in(&self, project: &Path, model: Arc<dyn Model>) -> Result<Config, Failed> {
         let mut settings = Settings::new(project)?;
         for rule in &self.allow {
@@ -345,7 +353,7 @@ impl Args {
         config.reach = self.reach.clone();
         config.requests = self.kept.clone();
         // Then the project could bring along tools that count as the user's, or programs that npx starts for the browser.
-        let is_inside = own_folder().is_some_and(|own| real(&own).starts_with(real(config.settings.project())));
+        let is_inside = holds_own(config.settings.project());
         match own_folder().map(|f| f.join("browser")) {
             Some(_) if self.browser && is_inside => {
                 return Err("There can be no browser in this project, since your own folder .misan lies in it. Start in another folder.".into());
@@ -363,9 +371,6 @@ impl Args {
         }
         config.plugins.push(Arc::new(Scripts));
         config.plugins.push(Arc::new(Terminals));
-        if let Some(keep) = self.keep.as_ref().filter(|_| !is_inside) {
-            keep.joins(&mut config);
-        }
         if let Some(folder) = &self.sessions {
             config.store = Some(self.store(folder, config.settings.project())?);
         }
@@ -376,6 +381,11 @@ impl Args {
 /// Where this program keeps things of the user, whatever the project is.
 fn own_folder() -> Option<PathBuf> {
     std::env::home_dir().filter(|h| h.is_absolute()).map(|h| h.join(".misan"))
+}
+
+/// Whether the user's own folder lies in this project.
+fn holds_own(project: &Path) -> bool {
+    own_folder().is_some_and(|own| real(&own).starts_with(real(project)))
 }
 
 /// Where a path leads, also if its end is not there yet.

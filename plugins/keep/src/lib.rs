@@ -82,6 +82,11 @@ impl Keep {
         self.round(c, worker_of.map_or(Whose::Other, Whose::Worker));
     }
 
+    /// The same without the tools that agents wrote.
+    pub fn serves_goal(&self, c: &mut Config, worker_of: Option<i64>) {
+        self.serves_as(c, Round { goals: self.goals.clone(), whose: worker_of.map_or(Whose::Other, Whose::Worker) });
+    }
+
     fn round(&self, c: &mut Config, whose: Whose) {
         let round = Round { goals: self.goals.clone(), whose };
         c.plugins.push(Arc::new(self.tools().along_with(Arc::new(round.clone()))));

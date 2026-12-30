@@ -97,3 +97,104 @@ async fn a_model_elsewhere_works_on_no_goal_without_a_limit() {
     let why = desk.command("set Have a file").await.unwrap_err();
     assert!(why.contains("costs money") && model.0.lock().unwrap().is_empty(), "{why}");
 }
+
+/// Does what it is told for each step of a conversation or of a worker.
+struct Script {
+    /// For the conversation, one after another.
+    talk: Mutex<std::vec::IntoIter<Reply>>,
+    /// The same for the workers.
+    work: Mutex<std::vec::IntoIter<Reply>>,
+    /// For a sub-agent of a worker.
+    sub: Mutex<std::vec::IntoIter<Reply>>,
+    /// The requests of the sub-agent.
+    of_sub: Mutex<u64>,
+    results: Mutex<Vec<String>>,
+}
+
+/// The tokens of each request of the sub-agent, far more than all others together.
+const EACH: u64 = 100_000;
+
+impl Model for Script {
+    fn name(&self) -> &str {
+        "friend"
+    }
+    fn is_local(&self) -> bool {
+        true
+    }
+    fn reply<'a>(&'a self, r: Request<'a>, _: &'a mut Heard<'a>) -> BoxFuture<'a, Result<Reply, ModelError>> {
+        let text = |m: &Message| match m {
+            Message::User(t) | Message::Note(t) => t.clone(),
+            Message::Results(all) => all.iter().map(|r| r.text.clone()).collect::<Vec<_>>().join("\n"),
+            Message::Assistant(r) => format!("{} {:?}", r.text, r.calls),
+        };
+        let all = r.messages.iter().map(text).collect::<Vec<_>>().join("\n");
+        let next = |from: &Mutex<std::vec::IntoIter<Reply>>| {
+            self.results.lock().unwrap().push(r.messages.last().map(text).unwrap_or_default());
+            from.lock().unwrap().next().unwrap_or_else(|| says("fine"))
+        };
+        let is_sub = all.contains("write the tool now") && !all.contains("You are a worker on a task");
+        let reply = match () {
+            () if all.contains("go on, friend") => next(&self.talk),
+            () if all.contains("in this form and with this code:") => {
+                let form = all.split("with this code:\n").nth(1).unwrap().lines().next().unwrap();
+                says(&form.replace("\"yes\" or \"no\"", "\"yes\"").replace("\"met\" or \"not met\"", "\"met\""))
+            }
+            () if all.contains("You are a worker on a task") => next(&self.work),
+            () if is_sub => next(&self.sub),
+            () if all.contains("You plan the work") && !all.contains("Make the file") => calls(&[("GoalPlan", json!({"action": "item", "text": "Make the file"}))]),
+            () => says("fine"),
+        };
+        *self.of_sub.lock().unwrap() += is_sub as u64;
+        let usage = misan_harness::model::Usage { input: if is_sub { EACH } else { 10 }, cached: None, output: 1 };
+        Box::pin(async move { Ok(Reply { usage, ..reply }) })
+    }
+}
+
+fn one(tool: &str, input: serde_json::Value) -> Reply {
+    calls(&[(tool, input)])
+}
+
+fn load(what: &str) -> Reply {
+    one("ToolSearch", json!({"query": format!("select:{what}")}))
+}
+
+/// The user agreed to a tool in the conversation, and began a goal there. Its worker uses the tool without a second question, and is asked about
+/// what that does. A sub-agent of the worker writes another tool, which the budget of the goal pays for.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_worker_has_the_tools_that_the_user_agreed_to_where_they_began_the_goal() {
+    let (home, user) = (tempfile::tempdir().unwrap(), Arc::new(Yes::default()));
+    let own = |name: &str| json!({"name": name, "about": "Makes it.", "calls": ["Bash"], "script": "return await call('Bash', {command: 'touch made', description: 'd'})"});
+    let write = json!({"description": "d", "prompt": "write the tool now", "run_in_background": false});
+    let model = Arc::new(Script {
+        talk: Mutex::new(vec![load("ToolDraft,ToolOffer"), one("ToolDraft", own("it")), one("ToolOffer", json!({"draft": 1}))].into_iter()),
+        work: Mutex::new(vec![load("own_it"), one("own_it", json!({})), one("Agent", write), one("GoalDone", json!({"text": "I made it"}))].into_iter()),
+        sub: Mutex::new(vec![load("ToolDraft"), one("ToolDraft", own("other"))].into_iter()),
+        of_sub: Mutex::default(),
+        results: Mutex::default(),
+    });
+    let base = Base::at(home.path(), misan_database::testing::place(&home.path().join("sessions"))).unwrap();
+    std::fs::create_dir_all(home.path().join("workspace")).unwrap();
+    let choices = Choices { url: Some("http://127.0.0.1:1/v1".into()), model: Some("friend".into()), off: vec![misan_assistant::Part::Reviews], ..Choices::default() };
+    let a = Assistant::open(&base, choices, None, model.clone(), None, Reviews::default()).unwrap();
+    let mut c = a.conversation(None).unwrap();
+    c.approver = user.clone();
+    let mut talk = misan_harness::session::start(c).await.unwrap();
+    talk.say("go on, friend", &mut |_| {}).await.unwrap();
+    assert_eq!(user.0.lock().unwrap().len(), 1, "{:?}", model.results.lock().unwrap());
+    user.0.lock().unwrap().clear();
+
+    let desk = a.goals("/goal ", user.clone(), |_| ()).await.unwrap();
+    desk.command("set Have a file\ncheck: test -f made").await.unwrap();
+    tokio::time::timeout(Duration::from_secs(60), desk.rests()).await.unwrap();
+    let shown = desk.command("show 1").await.unwrap();
+    let (asked, results) = (user.0.lock().unwrap().clone(), model.results.lock().unwrap().join("\n"));
+    assert!(asked.len() == 1 && asked[0].starts_with("friend as the worker (item ") && asked[0].contains("touch made"), "{asked:?}\n{results}");
+    assert!(shown.contains("is done") && home.path().join("workspace/made").exists(), "{shown}");
+    assert!(results.contains("Draft 1 of own_other is kept"), "{results}");
+    let took = *model.of_sub.lock().unwrap();
+    let used = shown.split("rounds, ").last().and_then(|t| t.split(" tokens").next()?.replace(',', "").parse::<u64>().ok()).unwrap();
+    assert!(took >= 3 && used >= took * EACH, "{took} requests: {shown}");
+
+    // Now that it is over, its yes is gone, and the conversation keeps its own.
+    assert!(!a.keep().unwrap().for_tools("").unwrap().contains("goal 1"));
+}
