@@ -67,7 +67,7 @@ pub struct Asked {
 }
 
 impl Asked {
-    fn of(r: &Request) -> Asked {
+    pub fn of(r: &Request) -> Asked {
         let text = |m: &Message| match m {
             Message::User(t) | Message::Note(t) => t.clone(),
             Message::Results(all) => all.iter().map(|r| r.text.clone()).collect::<Vec<_>>().join("\n"),

@@ -330,6 +330,11 @@ pub struct Crew {
     pub workers: Vec<Hand>,
     /// Judges whether a goal is reached. Without one, the model of the planner does.
     pub judge: Option<Hand>,
+    /// Whether the planner is a manager: it also looks at each result before it counts, and turns down what isn't right. For a strong model
+    /// that leads cheaper ones.
+    pub manager: bool,
+    /// So often the manager turns down an item before it is blocked.
+    pub times_down: u32,
     /// How many work at once, and how many models on this computer among all, the planner too.
     pub at_once: usize,
     pub local_at_once: usize,
@@ -344,7 +349,7 @@ impl Crew {
     /// With one worker at a time.
     pub fn new(make: Make, planner: Hand, workers: Vec<Hand>) -> Crew {
         let waits = [60, 300, 900].map(Duration::from_secs).into();
-        Crew { make, planner, workers, judge: None, at_once: 1, local_at_once: 1, quiet: Duration::from_secs(600), waits, money: None }
+        Crew { make, planner, workers, judge: None, manager: false, times_down: 3, at_once: 1, local_at_once: 1, quiet: Duration::from_secs(600), waits, money: None }
     }
 
     /// The name of one that costs money, if there is one.

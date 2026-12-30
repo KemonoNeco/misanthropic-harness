@@ -194,11 +194,14 @@ async fn gone(hall: &Arc<Hall>, item: NodeId) -> Result<Worked, Fault> {
     Ok(if matches!(state, Some(State::Open | State::Claimed)) { Worked::Lost } else { Worked::Over })
 }
 
-/// Takes an item as done that was handed in, with what the worker said. Nobody looks over the work of a worker yet. False if it wasn't.
+/// Takes an item as done that was handed in, with what the worker said, unless a manager looks at it first. False if it wasn't handed in.
 async fn counts(hall: &Arc<Hall>, item: NodeId) -> Result<bool, Fault> {
     let h = hall.clone();
     let set = move || {
         let Some(n) = h.task().view().node(item)?.filter(|n| n.state == State::Reported) else { return Ok(false) };
+        if h.crew.manager {
+            return Ok(true);
+        }
         h.task().set(item, State::Done, Words { text: n.why, from_others: n.from_others, folders: n.folders })?;
         Ok(true)
     };
@@ -222,14 +225,15 @@ async fn does(hall: &Arc<Hall>, post: &Post, hand: &Hand, claim: &Arc<Claim>, re
         // What it is told of counts as read by it.
         tools.knows(&folders);
         let told = told(&h, &tools, item, most)?;
+        let is_down = h.task().view().times_down(item)? > 0;
         // The whole conversation of the one before comes with its session. If this model may not see where that read, it begins anew.
         let resume = match before {
             Some(s) if tools.may_see(&h.task().view().read_in(&s)?) => Some(s),
             _ => None,
         };
-        Ok((tools, told, resume))
+        Ok((tools, told, resume, is_down))
     };
-    let (tools, told, resume) = aside(look).await.map_err(fault)?;
+    let (tools, told, resume, is_down) = aside(look).await.map_err(fault)?;
     // Without a store nobody can go on in a session.
     let resume = resume.filter(|_| ready.config.store.is_some());
     let goes_on = resume.is_some();
@@ -248,7 +252,9 @@ async fn does(hall: &Arc<Hall>, post: &Post, hand: &Hand, claim: &Arc<Claim>, re
     // Saved before the first request, so that another worker can go on in it after a crash.
     let (c, session) = (claim.clone(), seat.agent.address().session().to_string());
     aside(move || c.begin(&session)).await.map_err(fault)?;
-    if goes_on {
+    if goes_on && is_down {
+        seat.notices.send("Your work on this item was looked at and turned down. Why stands below. Do what is missing, check it, and hand the item in again with GoalDone.");
+    } else if goes_on {
         seat.notices.send("Your work on this item was broken off. Look first at how far it is, since the last call may have been cut off, and then go on.");
     } else {
         seat.notices.send(TASK);

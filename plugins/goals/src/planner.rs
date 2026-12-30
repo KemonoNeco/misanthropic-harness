@@ -37,6 +37,10 @@ const TASK: &str = "You plan the work on a task of a user. You don't do the work
     - If only the user can bring it on, and no item would help, begin your answer with \"NEEDS THE USER:\" and say what you need.\n\
     - You can't change the goals, their proofs or the budget, and the plan allows no call.";
 
+const MANAGER: &str = "The workers are smaller models than you. So give them small items that say exactly what has to be there in the end and how that is shown. \
+    Each result is looked at in your name before it counts. One that was turned down goes back to a worker with the reason, and after a few times it is \
+    blocked: then plan it in another way.";
+
 const HIDDEN: &str = "A goal is still open. What is missing is in a text that you may not see. Look at the goals and their criteria, and at what is there.";
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -61,6 +65,8 @@ fn wakes(c: &Change) -> bool {
     let is_users = c.who == "user";
     match c.what.as_str() {
         _ if c.who == "planner" => false,
+        // What it turned down itself goes back to a worker, and only what that is no good for needs another plan.
+        _ if c.who == crate::manager::NAME => matches!(c.what.as_str(), "done" | "blocked"),
         "limit" => is_users,
         _ if c.node.is_none() => false,
         "added" | "linked" | "map" => is_users,
@@ -151,6 +157,9 @@ pub(crate) async fn plans(hall: &Arc<Hall>, round: Round, missing: Option<Words>
     let before = hall.given.swap(last.unwrap_or(0), Ordering::SeqCst);
     let most = room(window);
     seat.notices.send(TASK);
+    if hall.crew.manager {
+        seat.notices.send(MANAGER);
+    }
     let tell = |what: &str, words: Words| {
         if words.text.trim().is_empty() {
         } else if words.from_others {

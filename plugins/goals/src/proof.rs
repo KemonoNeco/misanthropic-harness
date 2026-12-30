@@ -21,7 +21,8 @@ use crate::calls::{changed_by_check, shorter, Saved, Seen, Sees};
 use crate::frozen::{self, in_one_line};
 use crate::measure::{known, Before};
 use crate::graph::{change, nodes, Said};
-use crate::assess::{self, Judge, Judged};
+use crate::assess::{self, Judge, Judged, No};
+use crate::manager::{HandedIn, Verdict};
 use crate::{clean, lock_graph, mark, note, wrong, Error, Goals, Kind, Looked, Looks, Node, NodeId, Proof, Proves, Shows, State, Task};
 use crate::{TaskId, TaskState, Try, View, Words};
 use futures::future::BoxFuture;
@@ -583,6 +584,11 @@ impl Prover {
             Ok(if bad.is_empty() { Ok(()) } else { Err(Kept::Back(touched("before it could be looked at", &bad))) })
         })
         .await
+    }
+
+    /// Whether what a worker handed in is right.
+    pub(crate) async fn checks(&self, handed: HandedIn) -> Result<Verdict, No> {
+        self.judge.asks_item(handed, self.seen.clone()).await
     }
 
     /// Closes it if nothing is missing. Else it says what is.

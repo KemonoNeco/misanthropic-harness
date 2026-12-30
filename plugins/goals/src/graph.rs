@@ -540,38 +540,43 @@ impl Task {
         }
         self.once(|w| {
             lock_graph(w, self.id())?;
-            let sql = "SELECT kind, state = $3 AND why = $4 AND (from_others OR NOT $5) AND folders @> $6, state
-                       FROM goal_nodes WHERE task = $1 AND id = $2";
-            let found = w.rows(sql, &[&self.id().0, &id.0, &state.name(), &why.text, &why.from_others, &why.folders])?;
-            let Some(old) = found.first() else { return no_node(self.id(), id) };
-            if Kind::of(old.get(0))?.is_aim() {
-                return wrong("A goal or a criterion only closes through its proof, and only the user drops it.");
-            }
-            claims::take_away(w, id, state)?;
-            if old.get(1) {
-                return Ok(());
-            }
-            change(w, self, id, state, &why)?;
-            // A goal that was proven after the fact was gone doesn't rest on it.
-            let is_gone = |s| matches!(s, State::Withdrawn | State::TurnedDown);
-            if !is_gone(state) || is_gone(State::of(old.get(2))?) {
-                return Ok(());
-            }
-            // Over all that it led to, such as an item that is a part of the goal.
-            let sql = "WITH RECURSIVE led(id) AS (
-                           SELECT $2::bigint UNION SELECT l.to_id FROM goal_links l JOIN led ON l.from_id = led.id
-                           WHERE l.task = $1 AND l.what IN ('supports', 'part_of'))
-                       SELECT n.id FROM goal_nodes n JOIN led ON n.id = led.id WHERE n.state = 'proven' ORDER BY n.id";
-            for r in w.rows(sql, &[&self.id().0, &id.0])? {
-                let text = format!("What it rested on is gone ({id}): {}", why.text);
-                let gone = Said { text, from_others: why.from_others, folders: why.folders.clone() };
-                let node = NodeId(r.get(0));
-                // What was found before must not close it again.
-                proof::result(w, self, node, &Found { by: Looks::Fact, ..Found::new(&format!("{mark} {node}"), false, "") })?;
-                change(w, self, node, State::Open, &gone)?;
-            }
-            Ok(())
+            self.sets(w, id, state, &why, &mark)
         })
+    }
+
+    /// The same in a step of the caller, who has locked the graph. `mark` is a new one for each.
+    pub(crate) fn sets(&self, w: &mut Work, id: NodeId, state: State, why: &Said, mark: &str) -> Result<(), Error> {
+        let sql = "SELECT kind, state = $3 AND why = $4 AND (from_others OR NOT $5) AND folders @> $6, state
+                   FROM goal_nodes WHERE task = $1 AND id = $2";
+        let found = w.rows(sql, &[&self.id().0, &id.0, &state.name(), &why.text, &why.from_others, &why.folders])?;
+        let Some(old) = found.first() else { return no_node(self.id(), id) };
+        if Kind::of(old.get(0))?.is_aim() {
+            return wrong("A goal or a criterion only closes through its proof, and only the user drops it.");
+        }
+        claims::take_away(w, id, state)?;
+        if old.get(1) {
+            return Ok(());
+        }
+        change(w, self, id, state, why)?;
+        // A goal that was proven after the fact was gone doesn't rest on it.
+        let is_gone = |s| matches!(s, State::Withdrawn | State::TurnedDown);
+        if !is_gone(state) || is_gone(State::of(old.get(2))?) {
+            return Ok(());
+        }
+        // Over all that it led to, such as an item that is a part of the goal.
+        let sql = "WITH RECURSIVE led(id) AS (
+                       SELECT $2::bigint UNION SELECT l.to_id FROM goal_links l JOIN led ON l.from_id = led.id
+                       WHERE l.task = $1 AND l.what IN ('supports', 'part_of'))
+                   SELECT n.id FROM goal_nodes n JOIN led ON n.id = led.id WHERE n.state = 'proven' ORDER BY n.id";
+        for r in w.rows(sql, &[&self.id().0, &id.0])? {
+            let text = format!("What it rested on is gone ({id}): {}", why.text);
+            let gone = Said { text, from_others: why.from_others, folders: why.folders.clone() };
+            let node = NodeId(r.get(0));
+            // What was found before must not close it again.
+            proof::result(w, self, node, &Found { by: Looks::Fact, ..Found::new(&format!("{mark} {node}"), false, "") })?;
+            change(w, self, node, State::Open, &gone)?;
+        }
+        Ok(())
     }
 
     /// The user doesn't want this goal or criterion any more. Programs call it for them, and no tool of a model may lead here.

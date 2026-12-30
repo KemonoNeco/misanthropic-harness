@@ -60,7 +60,7 @@ fn everybody(input: u64) -> (Arc<Does>, Roles) {
         let (role, reply) = match () {
             () if told.contains("with this code:\n") => {
                 let form = told.split("with this code:\n").nth(1).unwrap().lines().next().unwrap();
-                ("judge", says(&form.replace("\"yes\" or \"no\"", "\"yes\"").replace("\"met\" or \"not met\"", "\"met\"")))
+                (if told.contains(" that the worker had to do") { "manager" } else { "judge" }, says(&form.replace("\"yes\" or \"no\"", "\"yes\"").replace("\"met\" or \"not met\"", "\"met\"")))
             }
             () if told.contains("count the words") && !told.contains("The user set a goal") && !told.contains("You are a worker") => ("helper", says("three")),
             () if told.contains("You plan the work") => ("planner", if replies(r) == 0 && !told.contains("make it") { item("make it") } else { says("fine") }),
@@ -83,7 +83,7 @@ fn everybody(input: u64) -> (Arc<Does>, Roles) {
 /// 3.15, the part in money: main agent, planner, worker, their helpers and the one that judges. A role without it would not be in the sum.
 #[tokio::test(flavor = "multi_thread")]
 async fn whoever_works_for_a_goal_draws_from_its_money() {
-    for alone in [false, true] {
+    for (alone, manager) in [(false, false), (false, true), (true, false)] {
         let t = T::new(&[("Make it", check("test -f made"))], Budget::default());
         let (model, roles) = everybody(100);
         let purse = Purse::new(&t, Dollars::dollars(5));
@@ -95,10 +95,13 @@ async fn whoever_works_for_a_goal_draws_from_its_money() {
         } else {
             let paid = |h: &Hand| Hand { paid: true, local: false, ..h.clone() };
             // Without one of its own, the model of the planner judges.
-            t.engine(Crew { planner: paid(&c.planner), workers: vec![paid(&c.workers[0])], judge: None, money: Some(purse.clone()), ..c }).work().await.unwrap()
+            t.engine(Crew { planner: paid(&c.planner), workers: vec![paid(&c.workers[0])], judge: None, manager, money: Some(purse.clone()), ..c }).work().await.unwrap()
         };
         assert_eq!(r.task.state, TaskState::Done, "{r}");
-        let all: BTreeSet<_> = if alone { ["alone", "helper", "judge"].into() } else { ["planner", "worker", "helper", "judge"].into() };
+        let mut all: BTreeSet<_> = if alone { ["alone", "helper", "judge"].into() } else { ["planner", "worker", "helper", "judge"].into() };
+        if manager {
+            all.insert("manager");
+        }
         assert_eq!(*roles.lock().unwrap(), all);
         let used = &purse.now().models["m"];
         assert_eq!((used.requests, used.unknown), (model.count() as u64, 0), "{used:?}");
@@ -109,14 +112,14 @@ async fn whoever_works_for_a_goal_draws_from_its_money() {
 /// It ends as used up, says why, and passes the limit by nothing. With more money it goes on.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_goal_whose_money_is_gone_ends_and_goes_on_with_more() {
-    for alone in [false, true] {
+    for (alone, manager) in [(false, false), (false, true), (true, false)] {
         let t = T::new(&[("Make it", check("test -f made"))], Budget::default());
         let (model, _) = everybody(8_000);
         // Enough for a few requests at their highest price.
         let purse = Purse::new(&t, Dollars::cents(3));
         let c = t.crew(model.clone(), model.clone(), User::new(Answer::Yes));
         let paid = |h: &Hand| Hand { paid: true, local: false, ..h.clone() };
-        let c = Crew { planner: paid(&c.planner), workers: vec![paid(&c.workers[0])], judge: None, money: Some(purse.clone()), ..c };
+        let c = Crew { planner: paid(&c.planner), workers: vec![paid(&c.workers[0])], judge: None, manager, money: Some(purse.clone()), ..c };
         let work = async || {
             if alone {
                 let mode = t.goals.mode(t.goals.start_next(1).unwrap().unwrap()).unwrap().pays(purse.clone());
