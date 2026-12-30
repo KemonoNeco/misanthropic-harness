@@ -174,7 +174,8 @@ What it can't do:
 - **Secrets are found by the names beside them.** One without a name is saved, as is one in a column of a table, in base64 under a
   harmless name, in lines such as `ENV TOKEN x` or `| password | x |`, and in some pages a password without a digit. Sometimes more is hidden than
   needed.
-- **A proxy that your own variables name is not used** by commands while they are recorded: they reach the web directly, or not at all. You are told.
+- **Commands are not recorded if your own variables name a proxy.** They go on using that one, and you are told. A session with a gate for
+  requests doesn't start then, since the gate would see nothing.
 - **HTTP/1.1 only.** WebSockets pass without being read, and other upgrades, such as that of `docker attach`, fail. Servers that only know old
   kinds of TLS can't be reached while it records, and you are told.
 - **A host passes unread** if a program doesn't trust the proxy's certificate and the host's own is good. Somebody on the way who shows the good one

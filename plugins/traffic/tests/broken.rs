@@ -72,7 +72,7 @@ fn an_odd_host_header_is_told_to_the_gate() {
 async fn the_model_never_sees_the_password_of_the_proxy() {
     let dir = tempfile::tempdir().unwrap();
     let store = Store::open(&Database::open(testing::place(&dir.path().join("traffic"))).unwrap(), &dir.path().join("traffic")).unwrap();
-    let t = Traffic::new(&store).unwrap();
+    let t = Traffic::new(&store).unwrap().beside_proxy(false);
     let kit = Kit::new(move || Arc::new(t.clone()));
     let s = Server::plain(hello);
     let command = format!("printenv http_proxy > p.txt; curl -v http://127.0.0.1:{}/ 2>&1", s.port());

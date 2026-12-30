@@ -61,8 +61,18 @@ const ENDS: Duration = Duration::from_secs(10);
 const AUTHORITIES: [&str; 5] = ["SSL_CERT_FILE", "CURL_CA_BUNDLE", "REQUESTS_CA_BUNDLE", "NODE_EXTRA_CA_CERTS", "GIT_SSL_CAINFO"];
 /// Curl only knows the first one in small letters.
 const PROXIES: [&str; 4] = ["http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY"];
+/// Those that say that the user has a proxy already. Some programs take the last ones for all that has no other.
+const THEIRS: [&str; 6] = ["http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY", "all_proxy", "ALL_PROXY"];
 /// Hosts that the user reaches without a proxy are recorded too.
 const EXCEPT: [&str; 2] = ["no_proxy", "NO_PROXY"];
+
+/// What the user hears if they have a proxy.
+pub(crate) const BESIDE: &str = "The requests of commands are not recorded: your variables name a proxy, and commands go on using that one.";
+
+/// Whether the variables of this program name a proxy.
+pub(crate) fn has_proxy() -> bool {
+    THEIRS.iter().any(|n| std::env::var_os(n).is_some_and(|v| !v.is_empty()))
+}
 
 /// Records the requests of one session. Copies share it.
 #[derive(Clone)]
@@ -70,6 +80,8 @@ pub struct Traffic {
     recorder: Arc<Recorder>,
     gate: Option<Arc<dyn Gate>>,
     roots: Vec<CertificateDer<'static>>,
+    /// Whether the user has a proxy of their own.
+    beside: bool,
 }
 
 struct Recorder {
@@ -208,7 +220,7 @@ impl Traffic {
         let its = shared.clone();
         let thread = std::thread::Builder::new().name("traffic record".into()).spawn(move || works(&theirs, &jobs, &its))?;
         let recorder = Arc::new(Recorder { store: store.clone(), to: Some(to), thread: Some(thread), shared });
-        Ok(Traffic { recorder, gate: None, roots: vec![] })
+        Ok(Traffic { recorder, gate: None, roots: vec![], beside: has_proxy() })
     }
 
     /// Lets this decide about each request of a command before it goes out. See [`Gate`].
@@ -220,6 +232,13 @@ impl Traffic {
     /// Trusts these authorities for servers too, besides those that this computer trusts. Take them only from the user.
     pub fn trust(mut self, roots: Vec<CertificateDer<'static>>) -> Traffic {
         self.roots = roots;
+        self
+    }
+
+    /// Whether the user has a proxy of their own, whatever the variables of this program say. Only for tests.
+    #[doc(hidden)]
+    pub fn beside_proxy(mut self, is_there: bool) -> Traffic {
+        self.beside = is_there;
         self
     }
 
@@ -388,10 +407,13 @@ impl Plugin for Traffic {
         }
         lock(&self.recorder.shared.settings).push(to.settings().clone());
         *lock(&self.recorder.shared.events) = Some(to.events());
-        if PROXIES.iter().any(|n| std::env::var_os(n).is_some_and(|v| !v.is_empty())) {
-            let text = "The variables of this program name a proxy. While traffic is recorded, commands don't use that one but reach the web directly, \
-                        which may not work here.";
-            self.recorder.shared.tell(text, "proxy");
+        if self.beside {
+            // Going around it could mean no network, or be what a company forbids. Without its proxy, a gate would let everything through.
+            if self.gate.is_some() {
+                return Err(io::Error::other(format!("{BESIDE} So what they ask of the web can't be checked here either.")));
+            }
+            self.recorder.shared.tell(BESIDE, "proxy");
+            return Ok(());
         }
         let (recorder, session) = (self.recorder.clone(), to.session().to_string());
         let commands = Arc::new(Commands { recorder, session, refused: Mutex::default(), notes: Mutex::default() });

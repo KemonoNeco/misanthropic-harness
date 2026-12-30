@@ -342,8 +342,8 @@ Calls that were cut off with a reply that was too long are named too (`a_model_w
   model may have read the new description before the user is asked. A new tool of a known server is not a change. A server
   that puts something like the date into a description asks in each session.
 - The recording of web requests (`plugins/traffic`) is no protection. A program that ignores the proxy is not recorded, and nothing says so. Terminals,
-  the browser, containers, MCP and language servers don't get the proxy. Secrets without a name beside them are saved. Commands don't use a proxy that
-  the user's own variables name while they are recorded, which the user is told. [plugins.md](../docs/plugins.md#recorded-web-requests) has the
+  the browser, containers, MCP and language servers don't get the proxy. Secrets without a name beside them are saved. If the user's own
+  variables name a proxy, commands keep it and are not recorded, which the user is told (`commands_keep_a_proxy_that_the_user_has_and_the_user_hears_that_they_are_not_recorded`). [plugins.md](../docs/plugins.md#recorded-web-requests) has the
   rest.
 - `phrase-check` knows English phrases word for word. The same wish in other words gets through, and a text about such attacks is asked about.
 - The mark at the start of a UTF-8 or UTF-16 file is not shown to the model, and Edit, Write and NotebookEdit keep it.

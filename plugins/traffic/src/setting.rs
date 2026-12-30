@@ -137,6 +137,7 @@ impl Recording {
         let all = store.newest(None, SHOWN).map_err(e)?;
         let lines: Vec<_> = all.iter().map(|k| line(k, utc_offset)).collect();
         let how = if self.is_on { "" } else { "Nothing is recorded now. This is from before.\n" };
+        let how = if self.is_on && crate::has_proxy() { format!("{}\n", crate::BESIDE) } else { how.to_string() };
         let trouble = store.trouble().map(|t| format!("\n{t}")).unwrap_or_default();
         Ok(match lines.is_empty() {
             true => format!("{how}No web request is there yet.{trouble}"),

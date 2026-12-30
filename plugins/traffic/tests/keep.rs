@@ -175,7 +175,7 @@ fn records_until_it_is_killed() {
     let folder = PathBuf::from(folder);
     let store = Store::open(&Database::open(testing::place(&folder)).unwrap(), &folder).unwrap();
     // With a proxy, whose certificate is a file.
-    let t = Traffic::new(&store).unwrap();
+    let t = Traffic::new(&store).unwrap().beside_proxy(false);
     let dir = folder.with_file_name("project");
     std::fs::create_dir_all(&dir).unwrap();
     let run = tokio::runtime::Runtime::new().unwrap();

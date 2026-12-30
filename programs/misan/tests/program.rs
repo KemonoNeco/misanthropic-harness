@@ -78,6 +78,10 @@ fn web_requests_are_recorded_if_the_user_says_so() {
 fn misan(home: &Path, args: &[&str]) -> (Output, String, String) {
     std::fs::create_dir_all(home.join("project")).unwrap();
     let mut c = Command::new(env!("CARGO_BIN_EXE_misan"));
+    // Whoever runs the tests can have a proxy, and then no command is recorded.
+    for name in ["http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY", "all_proxy", "ALL_PROXY"] {
+        c.env_remove(name);
+    }
     let out = c.args(args).current_dir(home.join("project")).env("HOME", home).env("USERPROFILE", home).output().unwrap();
     let text = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
     let (said, told) = (text(&out.stdout), text(&out.stderr));

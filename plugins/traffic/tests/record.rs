@@ -71,7 +71,8 @@ impl Place {
 }
 
 fn kit(t: &Traffic) -> Kit {
-    let (one, two) = (t.clone(), t.wire());
+    // Whoever runs the tests can have a proxy.
+    let (one, two) = (t.clone().beside_proxy(false), t.wire());
     Kit::with(move || Arc::new(one.clone()), move |mut c| {
         c.wire = Some(two.clone());
         c
@@ -219,7 +220,7 @@ async fn what_is_not_read_or_refused_is_told_to_the_user_and_the_agent() {
     let p = place();
     let t = Traffic::new(&p.store).unwrap().trust(vec![trusted.root.clone()]);
     let heard = Arc::new(Hears::default());
-    let (one, two, hears) = (t.clone(), t.wire(), heard.clone());
+    let (one, two, hears) = (t.clone().beside_proxy(false), t.wire(), heard.clone());
     let kit = Kit::with(move || Arc::new(one.clone()), move |mut c| {
         let hears = hears.clone();
         c.wire = Some(two.clone());
@@ -262,6 +263,50 @@ async fn the_agent_can_not_reach_what_is_recorded() {
     assert!(misan_harness::session::start(c).await.is_err_and(|e| e.to_string().contains("must not lie in the project")));
 }
 
+/// To go around it could mean no network, or be what a company forbids.
+#[tokio::test(flavor = "multi_thread")]
+async fn commands_keep_a_proxy_that_the_user_has_and_the_user_hears_that_they_are_not_recorded() {
+    let p = place();
+    let t = Traffic::new(&p.store).unwrap().beside_proxy(true);
+    let server = Server::plain(hello);
+    let heard = Arc::new(Hears::default());
+    let (one, two, hears) = (t.clone(), t.wire(), heard.clone());
+    let kit = Kit::with(move || Arc::new(one.clone()), move |mut c| {
+        let hears = hears.clone();
+        c.wire = Some(two.clone());
+        c.options.events = Some(Listener::new(move |e: &Event| {
+            if let Event::Plugin { text, .. } = e {
+                hears.0.lock().unwrap().push(text.clone());
+            }
+        }));
+        c
+    });
+    let mine = std::env::var("HTTPS_PROXY").unwrap_or_default();
+    let url = format!("http://127.0.0.1:{}/page", server.port());
+    let calls = calls(&[
+        ("Bash", json!({"command": "printenv HTTPS_PROXY > theirs.txt; printenv SSL_CERT_FILE | grep -c traffic; true"})),
+        ("WebFetch", json!({"url": url, "prompt": "What is there?"})),
+    ]);
+    let run = kit.run([calls, misan_testkit::says("a page")], [Answer::Yes, Answer::Yes]).await;
+    assert!(run.results[0].text.trim().starts_with('0'), "{:?}", run.results);
+    let theirs = std::fs::read_to_string(kit.project().join("theirs.txt")).unwrap();
+    assert!(!theirs.contains("misan:") && (theirs.trim() == mine || theirs.is_empty()));
+    assert!(heard.0.lock().unwrap().iter().any(|t| t.contains("requests of commands are not recorded")), "{:?}", heard.0);
+    // What the harness asks itself still is.
+    assert_eq!(p.kept(&t, 1)[0].by, By::Page);
+
+    // Without its proxy a gate would let everything through, so no session starts.
+    struct Lets;
+    impl misan_plugin_traffic::proxy::Gate for Lets {
+        fn may<'a>(&'a self, _: &'a misan_plugin_traffic::proxy::Wanted) -> futures::future::BoxFuture<'a, Result<misan_plugin_traffic::proxy::To, String>> {
+            Box::pin(async { Err("no".into()) })
+        }
+    }
+    let mut c = misan_harness::session::Config::new(Arc::new(No), misan_harness::settings::Settings::new(&kit.project()).unwrap(), Arc::new(No));
+    Traffic::new(&p.store).unwrap().gate(Arc::new(Lets)).beside_proxy(true).offer(&mut c);
+    assert!(misan_harness::session::start(c).await.is_err_and(|e| e.to_string().contains("can't be checked")));
+}
+
 /// A company can have certificates of its own, which only the variables of the user name.
 #[tokio::test(flavor = "multi_thread")]
 async fn commands_go_on_trusting_what_the_user_named() {
@@ -297,7 +342,8 @@ async fn commands_go_on_trusting_what_the_user_named() {
 async fn a_request_with_the_key_of_the_user_is_recorded_without_it() {
     use misan_plugin_keyed_requests::{KeyedRequests, Service};
     const PATH_KEY: &str = "Zebra-77:stripes/and more";
-    let server = Server::plain(|r| answer("text/plain", "", &[b"A plain word\n", r].concat()));
+    // It says that it closes its line, or the second request can go to the old one.
+    let server = Server::plain(|r| answer("text/plain", "Connection: close\r\n", &[b"A plain word\n", r].concat()));
     let p = place();
     let t = Traffic::new(&p.store).unwrap();
     let base = format!("http://127.0.0.1:{}", server.port());
@@ -305,7 +351,7 @@ async fn a_request_with_the_key_of_the_user_is_recorded_without_it() {
     let services = vec![Service::in_path("bot", &base, "/bot{key}", "NONE").unwrap().key(PATH_KEY), Service::bearer("api", &base, "NONE").unwrap().key(PATH_KEY)];
     let kit = Kit::with(move || Arc::new(KeyedRequests::new(services.clone())), move |mut c| {
         c.wire = Some(wire.clone());
-        c.plugins.push(Arc::new(two.clone()));
+        c.plugins.push(Arc::new(two.clone().beside_proxy(false)));
         c
     });
     let ask = |service: &str| ("ApiRequest", json!({"service": service, "path": "/me"}));

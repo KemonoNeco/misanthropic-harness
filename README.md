@@ -185,6 +185,7 @@ all of it is deleted, except what a goal rests on. The agent can neither read wh
   nothing says so. Nor is what runs in a terminal of the agent, in its browser, in containers, in MCP servers or in language servers.
 - **Keys, cookies and passwords** are taken out before anything is saved, but only where a name beside them says what they are. A secret
   that stands alone in a text can be saved.
+- **If your variables name a proxy,** such as that of a company, commands go on using it and are not recorded. You are told.
 - **Of requests to models,** only the address, the sizes and the times are kept.
 
 [What it can't do](docs/plugins.md#recorded-web-requests) says more.
