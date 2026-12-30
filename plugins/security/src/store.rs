@@ -168,6 +168,12 @@ impl Records {
         Ok(self.db.look(|w| w.rows(&sql, &[&id]))?.first().map(finding))
     }
 
+    /// Of all tests.
+    pub fn all(&self) -> Result<Vec<Finding>, Error> {
+        let sql = format!("SELECT {FINDING} FROM security_findings ORDER BY place");
+        Ok(self.db.look(|w| w.rows(&sql, &[]))?.iter().map(finding).collect())
+    }
+
     /// Those that this test made or tried again.
     pub fn findings(&self, test: &str) -> Result<Vec<Finding>, Error> {
         let sql = format!(

@@ -43,9 +43,10 @@ use misan_harness::plugin::{Look, Plugin, Registry};
 use misan_harness::settings::Decision;
 use misan_harness::tools::Access;
 use misan_plugin_containers::{by_rules, Room};
+use std::collections::HashMap;
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 /// The tools of the base that a test has beside its own: for files, its task list, and questions to the user.
 const BESIDE: [&str; 11] =
@@ -132,15 +133,17 @@ impl Security {
         let (db, kept) = (self.db.clone(), list.clone());
         let noted = tokio::task::spawn_blocking(move || {
             let records = Records::open(db)?;
-            records.begin(&kept).map(|test| (records, test))
+            let known = records.all()?.iter().filter_map(|f| Some((f.id.clone(), tools::Again::of(f)?))).collect();
+            records.begin(&kept).map(|test| (records, test, known))
         });
-        let (records, test) = noted.await.map_err(|e| e.to_string())?.map_err(|e| format!("The test can't be noted in the database: {e}."))?;
+        let (records, test, known) = noted.await.map_err(|e| e.to_string())?.map_err(|e| format!("The test can't be noted in the database: {e}."))?;
         let gate = Gate::new(list.clone(), self.resolver.clone(), self.roots.clone(), self.most);
         Ok(Test {
             gate: Arc::new(gate),
             records,
             id: test,
             list,
+            known: Mutex::new(known),
             targets: self.targets.clone(),
             room: self.room.clone(),
             import: self.import.clone(),
@@ -155,6 +158,7 @@ pub struct Test {
     records: Records,
     id: String,
     list: Vec<Pinned>,
+    known: Mutex<HashMap<String, tools::Again>>,
     targets: Targets,
     room: Option<Room>,
     import: Option<Import>,
@@ -236,6 +240,7 @@ impl Plugin for Test {
             test: self.id.clone(),
             list: self.list.clone(),
             way,
+            known: Mutex::new(std::mem::take(&mut *self.known.lock().unwrap_or_else(PoisonError::into_inner))),
             import: self.import.as_ref().map(|i| (i.server.clone(), i.reads.clone())),
         });
         for tool in tools::all(&shared) {

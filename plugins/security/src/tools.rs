@@ -8,7 +8,7 @@ use crate::page::{self, Found};
 use crate::report;
 use crate::resolve::Kind;
 use crate::run::Way;
-use crate::store::Records;
+use crate::store::{Finding, Records};
 use crate::targets::{address, Pinned, Target};
 use futures::future::BoxFuture;
 use misan_harness::guard::Job;
@@ -16,10 +16,10 @@ use misan_harness::settings::Settings;
 use misan_harness::tools::{args, cut, Access, Output, Plan, Spec, Tool};
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use url::Url;
 
 pub const DNS: &str = "TargetDns";
@@ -47,11 +47,34 @@ pub(crate) struct Shared {
     pub list: Vec<Pinned>,
     /// The way for commands. None if no container is to be had, or why.
     pub way: Result<Way, String>,
+    /// The requests of all findings that can be tried again, so that the user sees what a retest sends.
+    pub known: Mutex<HashMap<String, Again>>,
     /// The server and the reading tools of it that the user named.
     pub import: Option<(String, Vec<String>)>,
 }
 
+/// The request of a finding, what it looks for, and whether it can change something.
+#[derive(Clone)]
+pub(crate) struct Again {
+    sending: Sending,
+    check: Check,
+    changes: bool,
+}
+
+impl Again {
+    /// None if it can't be read, as if there were no such finding.
+    pub fn of(f: &Finding) -> Option<Again> {
+        let sending = serde_json::from_str::<Saved>(&f.request).ok()?.again().ok()?;
+        Some(Again { sending, check: serde_json::from_str(&f.looks_for).ok()?, changes: f.changes })
+    }
+}
+
 impl Shared {
+    fn known(&self, id: &str) -> Result<Again, String> {
+        let known = self.known.lock().unwrap_or_else(PoisonError::into_inner);
+        known.get(id.trim()).cloned().ok_or_else(|| format!("There is no finding {id:?}."))
+    }
+
     /// Work with the database, on a thread for that.
     async fn records<T: Send + 'static>(
         self: &Arc<Self>,
@@ -371,8 +394,15 @@ impl Tool for TestTool {
             Which::Add => Ok(self.finding(input)?.3),
             Which::Retest => {
                 let a: RetestArgs = args(RETEST, input)?;
-                let says = a.changes.then(|| CHANGES.into());
-                Ok(Plan { always_ask: a.changes, says, ..Access::Outside.into() })
+                let again = self.shared.known(&a.finding)?;
+                if again.changes && !a.changes {
+                    return Err(format!("Nothing was sent: the request of {} can change something on the target. Set changes to true, and the user is asked.", a.finding));
+                }
+                // One of an earlier test can be about a target that is not on the list any more.
+                gate.check(&again.sending, a.changes)?;
+                let change = if a.changes { format!(" {CHANGES}") } else { String::new() };
+                let says = Some(format!("It sends the request of this finding again.{change}\n{} {}", again.sending.method, sends(&again.sending)));
+                Ok(Plan { always_ask: a.changes, says, sends: Some(sends(&again.sending)), ..Access::Web(again.sending.url.to_string()).into() })
             }
             Which::Report => {
                 args::<ReportArgs>(REPORT, input)?;
@@ -665,10 +695,11 @@ async fn add(shared: &Arc<Shared>, job: &Job, a: AddArgs, s: Sending, changes: b
     findings::repeatable(&settings, &s, &a.check)?;
     let tried = findings::judge(&settings, &s, &a.check, shared.gate.send(&s, changes).await);
     let (title, about) = (clean(&settings, &a.title), clean(&settings, &a.about));
-    let kept = tried.clone();
+    let (kept, again) = (tried.clone(), Again { sending: s.clone(), check: a.check.clone(), changes });
     let id = shared
         .records(move |shared| shared.records.propose(&shared.test, &title, &a.severity, &about, &Saved::of(&s), &a.check, changes, &kept))
         .await?;
+    shared.known.lock().unwrap_or_else(PoisonError::into_inner).insert(id.clone(), again);
     let text = verdict(&tried, &id);
     match tried.verdict {
         Verdict::There => Ok(format!("Confirmed. {text}")),
@@ -679,17 +710,13 @@ async fn add(shared: &Arc<Shared>, job: &Job, a: AddArgs, s: Sending, changes: b
 async fn retest(shared: &Arc<Shared>, job: &Job) -> Result<String, String> {
     let a: RetestArgs = args(RETEST, job.input())?;
     let id = a.finding.trim().to_string();
+    let Again { sending, check, changes } = shared.known(&id)?;
+    if changes && !a.changes {
+        return Err(format!("Nothing was sent: the request of {id} can change something on the target."));
+    }
     let of = id.clone();
     let f = shared.records(move |s| s.records.finding(&of)).await?.ok_or_else(|| format!("There is no finding {id:?}."))?;
-    if f.changes && !a.changes {
-        return Err(format!("Nothing was sent: the request of {id} can change something on the target. Set changes to true, and the user is asked."));
-    }
-    let damaged = |e: serde_json::Error| format!("The finding {id} can't be read: {e}.");
-    let s = serde_json::from_str::<Saved>(&f.request).map_err(damaged)?.again()?;
-    let check: Check = serde_json::from_str(&f.looks_for).map_err(damaged)?;
-    // One of an earlier test can be about a target that is not on the list any more.
-    shared.gate.check(&s, a.changes)?;
-    let tried = findings::judge(job.settings(), &s, &check, shared.gate.send(&s, a.changes).await);
+    let tried = findings::judge(job.settings(), &sending, &check, shared.gate.send(&sending, a.changes).await);
     let (kept, of) = (tried.clone(), id.clone());
     shared.records(move |s| s.records.retest(&s.test, &of, &kept)).await?;
     let was = if f.state == "proposed" { " It was never confirmed before." } else { "" };

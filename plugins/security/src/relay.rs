@@ -114,3 +114,39 @@ async fn pass(mut from: impl AsyncRead + Unpin, mut to: impl AsyncWrite + Unpin,
     };
     tokio::select! { r = write => r, r = read => r }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What comes from the container is not to be trusted, whatever program sends it.
+    #[tokio::test]
+    async fn each_line_gets_its_own_answer_and_nonsense_ends_it() {
+        let (ours, theirs) = tokio::io::duplex(1 << 20);
+        let (from, to) = tokio::io::split(theirs);
+        let (mut read, mut write) = tokio::io::split(ours);
+        let serve: Arc<Serve> = Arc::new(|mut line| {
+            Box::pin(async move {
+                let mut said = vec![];
+                let _ = line.read_to_end(&mut said).await;
+                said.reverse();
+                let _ = line.write_all(&said).await;
+            })
+        });
+        write.write_all(&frame(0, OPEN, &[])).await.unwrap();
+        let work = tokio::spawn(start(from, to, serve).await.unwrap());
+        for all in [frame(1, OPEN, &[]), frame(2, OPEN, &[]), frame(9, DATA, b"nobody"), frame(1, DATA, b"ab"), frame(2, DATA, b"xy"), frame(1, DATA, b"c"), frame(2, END, &[]), frame(1, END, &[])] {
+            write.write_all(&all).await.unwrap();
+        }
+        let mut got: HashMap<u32, Vec<u8>> = HashMap::new();
+        let mut ended = 0;
+        while ended < 2 {
+            let (number, kind, data) = next(&mut read).await.unwrap();
+            got.entry(number).or_default().extend(data);
+            ended += u32::from(kind == END);
+        }
+        assert_eq!((got[&1].as_slice(), got[&2].as_slice()), (&b"cba"[..], &b"yx"[..]));
+        write.write_all(&[0, 0, 0, 1, DATA, 0xff, 0xff, 0xff, 0xff]).await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), work).await.expect("a frame of 4 GB was waited for").unwrap();
+    }
+}

@@ -291,6 +291,24 @@ async fn each_check_finds_what_was_planted() {
     }
 }
 
+/// The certificate of a target is checked, and what is in it is told.
+#[tokio::test]
+async fn certificates_are_checked_and_told() {
+    let (good, authority) = Server::encrypted(&["shop.example"], |_| text("x"));
+    let (other, _) = Server::encrypted(&["shop.example"], |_| text("x"));
+    let (named, second) = Server::encrypted(&["another.example"], |_| text("x"));
+    let urls = [&good, &other, &named].map(|s| format!("https://shop.example:{}", s.port()));
+    let h = Home::new(&urls.each_ref().map(String::as_str));
+    h.names.lead("shop.example", &["127.0.0.1"]);
+    let trusts = move |s: misan_plugin_security::Security| s.trusts(authority.as_bytes()).unwrap().trusts(second.as_bytes()).unwrap();
+    let kit = h.kit(trusts, allowed(ALL));
+    let run = kit.run(urls.iter().map(|u| calls(&[("TargetSite", json!({ "target": u }))])), []).await;
+    let text = &run.results[0].text;
+    assert!(text.contains("Certificate: valid, by Practice authority, from 2026-01-01 until 2126-01-20, for shop.example"), "{text}");
+    assert!(run.results[1].error && run.results[2].error, "{:?}", run.results);
+    assert!((other.asked().len(), named.asked().len()) == (0, 0), "a request went to a server whose certificate is wrong");
+}
+
 /// What a server sends is asked for in the form that all resolvers use.
 #[tokio::test]
 async fn records_are_read_from_a_real_answer() {

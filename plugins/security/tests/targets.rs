@@ -297,7 +297,9 @@ async fn what_changes_something_always_asks() {
     let run = kit.run([calls(&[("FindingRetest", json!({ "finding": id }))])], []).await;
     assert!(run.results[0].error && run.results[0].text.contains("can change something"), "{}", run.results[0].text);
     let again = || [calls(&[("FindingRetest", json!({"finding": id, "changes": true}))])];
-    assert!(kit.run(again(), [Answer::No]).await.results[0].error);
+    let run = kit.run(again(), [Answer::No]).await;
+    let says = run.asked[0].says.clone().unwrap();
+    assert!(run.results[0].error && says.contains(&format!("POST {url}")) && says.ends_with("\nx"), "the user does not see what is sent: {says}");
     assert_eq!(site.connections(), before);
     assert!(kit.run(again(), [Answer::Yes]).await.results[0].text.contains("Still there"));
 }
@@ -322,19 +324,22 @@ async fn each_tool_that_acts_asks() {
     let url = format!("http://127.0.0.1:{}", site.port());
     let h = Home::new(&[&url, &format!("http://shop.example:{}", site.port())]);
     h.names.lead("shop.example", &["127.0.0.1"]);
-    let kit = h.kit(|s| s, |c| c);
     let finding = json!({"title": "t", "severity": "low", "request": {"url": url}, "check": {"status": 200}});
+    h.kit(|s| s, allowed(&["FindingAdd"])).run([calls(&[("FindingAdd", finding.clone())])], []).await;
+    let known = testing::ask(h.db.place(), "SELECT id FROM security_findings").remove(0);
+    let before = site.connections();
+    let kit = h.kit(|s| s, |c| c);
     for (tool, input) in [
         ("TargetDns", json!({"name": "shop.example"})),
         ("TargetSite", json!({ "target": url })),
         ("TargetApi", json!({ "target": url })),
         ("TargetRequest", json!({ "url": url })),
         ("FindingAdd", finding),
-        ("FindingRetest", json!({"finding": "F1"})),
+        ("FindingRetest", json!({ "finding": known })),
     ] {
         kit.asks_and_respects_no(tool, input).await;
     }
-    assert_eq!(site.connections(), 0);
+    assert_eq!(site.connections(), before);
     // The report is a file like any other, so a rule for those holds for it.
     let no_files = h.kit(|s| s, |mut c| {
         c.settings = c.settings.deny("Write").unwrap();
