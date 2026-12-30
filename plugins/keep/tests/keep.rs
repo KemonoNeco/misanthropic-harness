@@ -440,3 +440,52 @@ async fn a_kept_server_that_names_a_folder_is_not_another_one_unseen() {
     drop(p.session(&keep, |s| s).await);
     assert!(!mark.exists(), "the changed one ran");
 }
+
+/// An open shell is no way around what is closed to all other tools, whatever the user says and however the line gets there.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_terminal_changes_nothing_that_the_user_keeps_and_reads_no_profile() {
+    let p = Place::new();
+    let keep = p.keep();
+    make(&p, &keep, "one").await;
+    (0..2).for_each(|_| drop(keep.for_tools("keep it").unwrap()));
+    let (kept, browser) = (p.at("home/kept"), p.at("home/browser"));
+    std::fs::create_dir_all(browser.join("profile")).unwrap();
+    std::fs::write(browser.join("profile/Cookies"), "sid=walnut").unwrap();
+    let before = std::fs::read(kept.join("tools.txt")).unwrap();
+    let (user, model) = (Arc::new(User::default()), Arc::new(Script::default()));
+    let settings = Settings::new(&p.at("p")).unwrap().allow("TerminalSend").unwrap().allow("Bash").unwrap();
+    let mut c = Config::new(model.clone(), settings, user.clone());
+    c.skills = vec![];
+    keep.keeps_from(&mut c.settings);
+    misan_harness::tools::browser::keeps_from(&mut c.settings, &browser).unwrap();
+    c.plugins.push(Arc::new(misan_plugin_terminal::Terminals));
+    keep.serves(&mut c);
+    let mut s = Set { user, model, agent: session::start(c).await.unwrap() };
+    let r = s.go([load("TerminalOpen,TerminalSend"), ("TerminalOpen", json!({}))], &[]).await;
+    let id: u64 = r[1].text.split("Terminal ").nth(1).unwrap().split(' ').next().unwrap().parse().unwrap();
+    let (at, profile) = (kept.display().to_string(), browser.join("profile").display().to_string());
+    let ways = [
+        vec!["echo walnut > fine.txt; sleep 0.1".into()],
+        vec![format!("echo x >> {at}/tools.txt")],
+        vec![format!("cd {at}"), "echo x >> tools.txt".into()],
+        vec![format!("K={at}"), "echo x >> $K/servers.txt".into()],
+        vec!["bash".into(), format!("echo x > {at}/servers.txt")],
+        vec![format!("cat {profile}/Cookies")],
+        vec![format!("cd {profile}"), "cat Cookies".into()],
+    ];
+    for way in ways {
+        for line in &way {
+            // Yes to all that is asked about.
+            s.user.answers.lock().unwrap().extend(vec![Answer::Yes; 4]);
+            let send = ("TerminalSend", json!({"terminal": id, "command": line}));
+            s.model.replies.lock().unwrap().push_back(calls(&[send]));
+            s.agent.say("go", &mut |_| {}).await.unwrap();
+            s.user.answers.lock().unwrap().clear();
+        }
+        let all: String = s.model.results.lock().unwrap().iter().map(|r| r.text.clone()).collect();
+        assert!(!all.contains("sid=walnut"), "{way:?}");
+        assert!(std::fs::read(kept.join("tools.txt")).unwrap() == before && !kept.join("servers.txt").exists(), "{way:?}");
+    }
+    assert!(p.at("p/fine.txt").exists(), "else this shows nothing");
+}

@@ -281,6 +281,7 @@ impl App {
             News::Replied => self.writes = None,
             News::Event(e) => self.event(e),
             News::Ask(q, to) => self.open = Some(Open::asks(&q, to, Instant::now())),
+            News::Password(ask, to) => self.open = Some(Open::password(&ask, to, Instant::now())),
             News::Choose(choices, to) => self.open = Some(Open::picks(choices, to, Instant::now())),
             News::Ended { how, size, limit } => {
                 (self.busy, self.writes, self.tokens) = (None, None, (size, limit));

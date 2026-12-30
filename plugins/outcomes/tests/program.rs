@@ -138,3 +138,32 @@ async fn it_waits_until_old_sessions_are_taken_over() {
     assert!(home.run(&[of, &sessions]).unwrap().contains("m-1"));
     assert_eq!(home.kept(), [id]);
 }
+
+/// A database that isn't the one of these sessions says nothing about them, and neither does an earlier version, which removes the
+/// files of all sessions that it doesn't know.
+#[tokio::test]
+async fn neither_another_database_nor_an_earlier_version_deletes_what_is_kept() {
+    let home = Home::new();
+    let (of, sessions, database) = (Path::new("--store"), home.at("sessions"), Path::new("--database"));
+    let [one, two] = [home.at("sessions-database"), home.at("other")];
+    misan_database::testing::bring_programs(&two).unwrap();
+    let mut ids = [home.session(home.store(&one)).await, home.session(home.store(&two)).await];
+    ids.sort();
+    for named in [&one, &two, &one] {
+        assert!(home.run(&[of, &sessions, database, named]).unwrap().contains("m-1"));
+        assert_eq!(home.kept(), ids);
+    }
+
+    // The earlier version keeps its files here. What it wrote of a session that went on with it counts too.
+    let old = home.at("outcomes/sessions");
+    std::fs::create_dir_all(&old).unwrap();
+    assert_eq!(std::fs::read_dir(&old).unwrap().count(), 0);
+    let ours = Log::open(&home.at("outcomes")).unwrap().session(&ids[0]).unwrap();
+    let mut task = serde_json::to_value(&ours.tasks[&1]).unwrap();
+    (task["line"], task["n"]) = ("task".into(), 2.into());
+    for id in [&*ids[0], "earlier"] {
+        std::fs::write(old.join(format!("{id}.jsonl")), format!("{task}\n")).unwrap();
+    }
+    let tasks = |id: &str| Log::open(&home.at("outcomes")).unwrap().session(id).unwrap().tasks.len();
+    assert_eq!((home.kept().len(), tasks(&ids[0]), tasks(&ids[1]), tasks("earlier")), (3, 2, 1, 1));
+}

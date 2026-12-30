@@ -379,7 +379,7 @@ async fn a_service_sees_no_folder_that_was_not_cleared_and_not_what_was_learned_
     let c = Choices { cleared: vec![], ..far };
     std::fs::write(home.path().join("choices.json"), serde_json::to_vec(&c).unwrap()).unwrap();
     let mut again = Choices::read(home.path()).unwrap();
-    again.join(&base(home.path())).unwrap();
+    again.share(&base(home.path())).unwrap();
     assert!(again.cleared.contains(&private));
     let other = Choices { url: Some("https://other.example/v1".into()), ..c };
     assert!(other.cleared_before(&base(home.path())).unwrap().is_empty());
@@ -941,6 +941,7 @@ async fn working(off: Vec<Part>) -> Vec<Part> {
     let user = Arc::new(Agrees::default());
     let third = Assistant::open(&base(home.path()), c.clone(), None, works, None, how()).unwrap();
     let mut conversation = third.conversation(None).unwrap();
+    let has_terminal = conversation.plugins.iter().any(|p| p.name() == "terminal");
     conversation.approver = third.beside().user(user.clone());
     session::start(conversation).await.unwrap().say("go", &mut |_| {}).await.unwrap();
     let offered = *user.0.lock().unwrap() > 0;
@@ -958,6 +959,7 @@ async fn working(off: Vec<Part>) -> Vec<Part> {
         Part::Git => home.path().join("workspace/made/.git").is_dir(),
         Part::Tasks => has("LongTask"),
         Part::Tools => has("ToolScript"),
+        Part::Terminal => has_terminal,
         // Only a model that costs nothing does that.
         Part::Initiative => {
             let of = |url: &str| {

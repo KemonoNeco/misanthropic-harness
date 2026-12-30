@@ -17,6 +17,7 @@ misan-harness = { path = "../../crates/harness" }
 misan-import = { path = "../../crates/import" }
 misan-plugin-keep = { path = "../../plugins/keep" }
 misan-plugin-scripts = { path = "../../plugins/scripts" }
+misan-plugin-terminal = { path = "../../plugins/terminal" }
 misan-tui = { path = "../../crates/tui" }
 tokio = { version = "1.55.0", features = ["rt-multi-thread", "macros", "signal"] }
 
@@ -25,6 +26,9 @@ misan-database = { path = "../../crates/database", features = ["testing"] }
 misan-testkit = { path = "../../crates/testkit" }
 serde_json = "1.0.157"
 tempfile = "3.27.0"
+
+[target.'cfg(unix)'.dev-dependencies]
+portable-pty = "0.9.0"
 
 [lints.rust]
 unsafe_code = "forbid"

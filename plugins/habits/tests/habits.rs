@@ -1,5 +1,5 @@
 use futures::future::BoxFuture;
-use misan_harness::guard::{Answer, Approver, Choice, Question};
+use misan_harness::guard::{Answer, Approver, Choice, Question, Secret, SecretAsk};
 use misan_harness::model::Reply;
 use misan_plugin_habits::Habits;
 use misan_testkit::{calls, Kit, Run};
@@ -242,4 +242,25 @@ async fn a_yes_after_text_by_others_does_not_count() {
     assert_eq!(r.offers(), 0);
     r.run([bash("echo a")]).await;
     assert_eq!(r.offers(), 1);
+}
+
+/// Types a password when asked for one.
+struct Types;
+
+impl Approver for Types {
+    fn ask<'a>(&'a self, _: &'a Question) -> BoxFuture<'a, Answer> {
+        Box::pin(async { Answer::No })
+    }
+    fn secret<'a>(&'a self, ask: &'a SecretAsk) -> BoxFuture<'a, Option<Secret>> {
+        Box::pin(async { Some(Secret::new(format!("for {}", ask.program))) })
+    }
+}
+
+/// Else a terminal would say that nobody wanted to type it.
+#[tokio::test]
+async fn a_question_for_a_password_gets_to_the_user() {
+    let dir = tempfile::tempdir().unwrap();
+    let user = Habits::open(dir.path()).unwrap().asks(Arc::new(Types));
+    let ask = SecretAsk { what: "a test".into(), program: "sudo ls".into(), sent: vec![], agent_wrote: vec![], may_show: false, heard_others: false };
+    assert_eq!(user.secret(&ask).await.map(|s| s.reveal().to_string()).as_deref(), Some("for sudo ls"));
 }

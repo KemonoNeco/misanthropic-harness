@@ -947,3 +947,50 @@ async fn local_models_only_is_shown_and_goes_along_into_a_new_session() {
     // This model does not say where it is, so it got nothing in either.
     assert!(maker.model.sent.lock().unwrap().is_empty());
 }
+
+/// Has the window ask for a password, with a question of so many lines.
+fn asks_for_password(d: &mut Desk, lines: usize) -> tokio::sync::oneshot::Receiver<Option<misan_harness::guard::Secret>> {
+    let (to, typed) = tokio::sync::oneshot::channel();
+    let sent = (0..lines).map(|i| format!("line {i}")).collect();
+    let ask = misan_harness::guard::SecretAsk {
+        what: "a test".into(), program: "sudo ls".into(), sent, agent_wrote: vec![], may_show: false, heard_others: false,
+    };
+    d.app.hear(News::Password(Box::new(ask), to));
+    typed
+}
+
+#[tokio::test]
+async fn a_password_is_typed_unseen_and_only_once_the_question_was_read() {
+    let mut d = Desk::new(vec![]).await;
+    let mut typed = asks_for_password(&mut d, 60);
+    // Keys that were meant for a message go nowhere.
+    d.types("abc");
+    d.quiet().await;
+    assert!(d.look().contains("Read to the end first."));
+    d.types("def");
+    d.key(KeyCode::Enter, KeyModifiers::NONE);
+    assert!(typed.try_recv().is_err());
+    (0..9).for_each(|_| {
+        d.key(KeyCode::PageDown, KeyModifiers::NONE);
+        d.look();
+    });
+    assert!(d.look().contains("nothing typed yet"), "{}", d.look());
+    d.types("wrong");
+    d.key(KeyCode::Char('u'), KeyModifiers::CONTROL);
+    assert!(d.look().contains("nothing typed yet"));
+    d.app.press(Pressed { event: Input::Paste("Wal nut!\n".into()), pasted: true }, Instant::now());
+    d.types("yx");
+    d.key(KeyCode::Backspace, KeyModifiers::NONE);
+    let seen = d.look();
+    assert!(seen.contains("typed, and not shown") && !seen.contains("Wal"), "{seen}");
+    d.key(KeyCode::Enter, KeyModifiers::NONE);
+    assert_eq!(typed.try_recv().unwrap().unwrap().reveal(), "Wal nut!y");
+    assert!(!d.look().contains("password") && !d.look().contains("Wal"));
+
+    let mut typed = asks_for_password(&mut d, 1);
+    d.look();
+    d.quiet().await;
+    d.types("x");
+    d.key(KeyCode::Esc, KeyModifiers::NONE);
+    assert!(typed.try_recv().unwrap().is_none());
+}

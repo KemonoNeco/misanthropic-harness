@@ -190,6 +190,8 @@ fn bring(from: &Path, to: &Path) -> std::io::Result<()> {
         let to = to.join(e.file_name());
         if e.file_type()?.is_dir() {
             bring(&e.path(), &to)?;
+        } else if to.exists() {
+            // Brought before. A copy would empty the link and with it the file for all tests.
         } else if cfg!(windows) || std::fs::hard_link(e.path(), &to).is_err() {
             // A link takes no space. But Windows doesn't delete one of a program that runs, be it by another name.
             std::fs::copy(e.path(), to)?;
@@ -283,5 +285,22 @@ pub fn copy(from: &Place, to: &Place) {
                    AND pg_get_serial_sequence('misan.' || table_name, column_name) IS NOT NULL";
     for sql in get(&to, columns) {
         get(&to, &sql);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn program_files_that_were_brought_already_stay_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        let (from, to) = (dir.path().join("from"), dir.path().join("to"));
+        std::fs::create_dir_all(from.join("bin")).unwrap();
+        std::fs::write(from.join("bin/server"), "whole").unwrap();
+        for _ in 0..2 {
+            super::bring(&from, &to).unwrap();
+            for folder in [&from, &to] {
+                assert_eq!(std::fs::read_to_string(folder.join("bin/server")).unwrap(), "whole", "{}", folder.display());
+            }
+        }
     }
 }

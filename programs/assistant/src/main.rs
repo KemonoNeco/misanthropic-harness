@@ -68,8 +68,9 @@ It remembers these, so you give them once:
                     folders (asking for more), undo, scripts (in a fence), clearance (keeping folders from services),
                     rules (offering one for what you allowed several times), git (for folders that it makes itself,
                     with undo), tasks (long ones that it works on by itself), initiative (looking for something useful
-                    to do by itself, only with a model on this computer) or tools (writing its own and proposing MCP
-                    servers. You are asked about each. /tools and /mcp in the window show them and keep your yes)
+                    to do by itself, only with a model on this computer), tools (writing its own and proposing MCP
+                    servers. You are asked about each. /tools and /mcp in the window show them and keep your yes) or
+                    terminal (for programs that ask questions. You are asked about each line, and only you type passwords)
   --quiet FROM-TO   the hours in which it does not work by itself on those, such as 23-8, which is the default
   --on PART         the same back on
   --local-only WHAT on: only models on this computer are asked, for whatever it does, and no search service, MCP server or
@@ -85,6 +86,8 @@ It remembers these, so you give them once:
 
   --database DIR    where the database of the conversations lies, if it can't be started in the home. It is a PostgreSQL server of
                     this program, which the first start fetches once (about 30 MB)
+  --accept-database goes on with a database that is not the one that this home had, and only does that. Then all folders have to be
+                    cleared anew, also for what the assistant knows, and the costs of the month are counted on from what is there
 
 For this time:
   --home DIR        where the assistant keeps everything (default: .misan-assistant in your own folder)
@@ -112,6 +115,8 @@ enum What {
     Rules(Option<String>),
     Try(PathBuf),
     Finish(PathBuf),
+    /// The user wants to go on with this database.
+    Accept,
 }
 
 #[derive(Debug, Default)]
@@ -280,6 +285,8 @@ fn read(all: &[String]) -> Result<(Args, PathBuf, Changes), Failure> {
                 }
                 args.project = Some(folder);
             }
+            "--accept-database" if matches!(args.what, What::Talk | What::Accept) => args.what = What::Accept,
+            "--accept-database" => return Err("--accept-database only does that, so give it alone, or with --home and --database.".into()),
             "--command" => args.commands.push(value()?),
             "--continue" => args.newest = true,
             "-h" | "--help" => args.help = true,
@@ -353,7 +360,8 @@ fn is_same_but_cleared(a: &Choices, b: &Choices) -> bool {
 fn database(home: &Path, args: &Args) -> Result<Base, Failure> {
     let projects: Vec<_> = args.project.iter().map(PathBuf::as_path).collect();
     let tell = |t: &str| eprintln!("{}", misan_tui::clean(t));
-    Base::start(home, args.database.as_deref(), &projects, &tell).map_err(|e| {
+    let start = if args.what == What::Accept { Base::accept } else { Base::start };
+    start(home, args.database.as_deref(), &projects, &tell).map_err(|e| {
         // What is in the way there, such as rights or a name that PostgreSQL can't take, may not be so elsewhere.
         let more = if e.kind() == std::io::ErrorKind::Other { " (--database puts the database into another folder)" } else { "" };
         format!("{e}{more}").into()
@@ -510,7 +518,7 @@ fn needs_database(home: &Path, args: &Args, before: &Choices, chosen: &Choices, 
         false => Ok(was.is_some() && was != is && !before.cleared.is_empty()),
     };
     Ok(match args.what {
-        What::Talk | What::Due | What::Retry | What::Clear(Some(_)) => true,
+        What::Talk | What::Due | What::Retry | What::Clear(Some(_)) | What::Accept => true,
         // Only a service has to be cleared for what it gets.
         What::Try(_) => (is.is_some() && !chosen.off.contains(&Part::Clearance)) || lists()?,
         What::Report => Base::has_old(home) || Base::is_there(home, args.database.as_deref())? || lists()?,
@@ -550,8 +558,6 @@ fn start() -> Result<(), Failure> {
     }
     if !needs {
         choices = choose(&before, &changes, |_| Ok(vec![]))?;
-        // The file has the list as long as no database has one, also if that was there and is gone.
-        choices.shared &= has_lists(&home, &args)?;
         if choices != before {
             choices.save(&home)?;
         }
@@ -590,11 +596,13 @@ fn start() -> Result<(), Failure> {
 fn remember(base: &Base, changes: &Changes) -> Result<Choices, Failure> {
     let _alone = Choices::alone(base.home())?;
     let mut now = Choices::read(base.home())?;
-    now.join(base)?;
-    // Also what only the file had up to now, since that can be the list of another service next.
     now.share(base)?;
-    let mut chosen = choose(&now, changes, |c| c.cleared_before(base))?;
-    chosen.share(base)?;
+    let mut had = now.cleared.clone();
+    let chosen = choose(&now, changes, |c| {
+        had = c.cleared_before(base)?;
+        Ok(had.clone())
+    })?;
+    chosen.change(base, &had)?;
     chosen.save(base.home())?;
     Ok(chosen)
 }
@@ -648,6 +656,8 @@ fn without_database(args: &Args, home: &Path, choices: &Choices) -> Result<(), F
             println!("{}", if all.is_empty() { "You agreed to no rules.".into() } else { misan_tui::clean(&all.iter().map(|r| r.to_string()).collect::<Vec<_>>().join("\n")) });
         }
         What::Try(proof) => try_proof(proof, args.commands.clone(), choices, Keys::take(home, choices)?, home, None)?,
+        // The start of the database did it.
+        What::Accept => {}
         What::Talk | What::Due | What::Retry => return Err("This needs the database.".into()),
     }
     Ok(())

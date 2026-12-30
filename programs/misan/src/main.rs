@@ -17,6 +17,7 @@ use misan_harness::tools::browser;
 use misan_import::Opened;
 use misan_plugin_keep::Keep;
 use misan_plugin_scripts::Scripts;
+use misan_plugin_terminal::Terminals;
 use std::future::Future;
 use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
@@ -64,7 +65,8 @@ misan --model NAME [options]
   -h, --help        this text
 
 The agent can write tools for itself and propose MCP servers. You are asked about each. In the window, /tools and /mcp show
-them, remove them, and keep a yes of yours for later sessions. They lie in .misan in your own folder.";
+them, remove them, and keep a yes of yours for later sessions. They lie in .misan in your own folder.
+It can also open terminals, for programs that ask questions. You are asked about each line, and only you type passwords.";
 
 type Failed = Box<dyn std::error::Error + Send + Sync>;
 
@@ -321,6 +323,7 @@ impl Args {
             None => {}
         }
         config.plugins.push(Arc::new(Scripts));
+        config.plugins.push(Arc::new(Terminals));
         if let Some(keep) = self.keep.as_ref().filter(|_| !is_inside) {
             config.plugins.push(Arc::new(keep.tools()));
             keep.serves(&mut config);
@@ -656,10 +659,7 @@ mod tests {
     /// Before there is a session, the switch already holds, also the one that a saved session has.
     #[tokio::test]
     async fn local_models_only_holds_for_what_is_asked_before_the_session() {
-        let me = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
-        // Sends nothing, and only tells the address of this computer in its network, which counts as elsewhere.
-        me.connect("192.0.2.1:9").expect("this test needs a computer with a network");
-        let l = std::net::TcpListener::bind((me.local_addr().unwrap().ip(), 0)).unwrap();
+        let l = std::net::TcpListener::bind((misan_testkit::elsewhere(), 0)).unwrap();
         l.set_nonblocking(true).unwrap();
         let url = format!("http://{}", l.local_addr().unwrap());
         let dir = misan_testkit::home();

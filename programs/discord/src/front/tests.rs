@@ -1087,3 +1087,15 @@ async fn the_end_of_the_work_loses_nothing_that_is_on_its_way() {
     let drafts = lock(&fake.0.drafts).clone();
     assert!(drafts.len() == 2 && drafts[1] == "deleted 99", "{drafts:?}");
 }
+
+#[tokio::test]
+async fn nobody_types_a_password_over_discord_and_the_owner_is_told_why() {
+    let t = at_work();
+    let ask = misan_harness::guard::SecretAsk {
+        what: "sudo".into(), program: "sudo ls".into(), sent: vec![], agent_wrote: vec![], may_show: false, heard_others: false,
+    };
+    let owner = Owner { desk: t.desk.clone(), thread: THREAD, work: true };
+    assert!(misan_harness::guard::Approver::secret(&owner, &ask).await.is_none());
+    let posted = lock(&t.channel.posted);
+    assert!(posted.len() == 1 && posted[0].contains("never send me one here") && lock(&t.channel.asked).is_empty(), "{posted:?}");
+}

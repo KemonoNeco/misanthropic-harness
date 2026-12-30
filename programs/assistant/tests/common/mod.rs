@@ -6,6 +6,11 @@ use std::sync::{Arc, Mutex};
 /// A server for models on this computer, as `llama-server` is one. It says that its model is loaded, so nobody asks about the graphics card. In
 /// a review, the model calls one tool, and a round on a task it ends at once.
 pub fn serves() -> (String, Arc<Mutex<Vec<String>>>) {
+    serves_after(std::time::Duration::ZERO)
+}
+
+/// The same with a model that takes so long for each reply.
+pub fn serves_after(time: std::time::Duration) -> (String, Arc<Mutex<Vec<String>>>) {
     use std::io::{BufRead, BufReader, Read, Write};
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let (url, heard) = (format!("http://{}/v1", listener.local_addr().unwrap()), Arc::new(Mutex::new(vec![])));
@@ -36,6 +41,9 @@ pub fn serves() -> (String, Arc<Mutex<Vec<String>>>) {
                 ("404 Not Found", "{}".to_string())
             };
             all.lock().unwrap().push(format!("{} {body}", head.lines().next().unwrap_or_default()));
+            if head.starts_with("POST") {
+                std::thread::sleep(time);
+            }
             let _ = write!(c, "HTTP/1.1 {code}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{answer}", answer.len());
         }
     });
