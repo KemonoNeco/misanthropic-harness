@@ -649,6 +649,12 @@ impl Inner {
         Ok(())
     }
 
+    /// The state of the task after a request failed. A limit in money can have been why.
+    async fn saved_after(&self, e: &ModelError) -> Result<TaskState, Error> {
+        self.meter.hears(e);
+        self.meter.save().await
+    }
+
     /// What is left of the budget, for the agent.
     fn left(&self) -> String {
         let (used, b) = (self.meter.used(), self.meter.budget());
@@ -798,7 +804,7 @@ impl Inner {
                 self.answered("", "Your last reply reached the longest length for one reply, so work in smaller steps.\n", false)
             }
             Ok(Ended::StepLimit) => self.answered("", "", false),
-            Err(e) => match { self.meter.hears(&e); self.meter.save().await } {
+            Err(e) => match self.saved_after(&e).await {
                 Ok(TaskState::Running) | Err(Error::Away(_) | Error::Busy(_)) if e.may_pass() => {
                     let tries = {
                         let mut s = locked(&self.seen);

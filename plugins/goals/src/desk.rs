@@ -1073,7 +1073,7 @@ impl Desk {
         };
         let waiting = all.iter().filter(|t| matches!(t.state, TaskState::Paused | TaskState::Waiting));
         // Of many, nobody would read it all.
-        let lines: Vec<_> = waiting.enumerate().map(|(i, t)| line(t) + &Some(t).filter(|_| i < SHOWN).and_then(shows).unwrap_or_default()).collect();
+        let lines: Vec<_> = waiting.enumerate().map(|(i, t)| line(t) + &(i < SHOWN).then(|| shows(t)).flatten().unwrap_or_default()).collect();
         Ok((!lines.is_empty()).then(|| lines.join("\n")))
     }
 
