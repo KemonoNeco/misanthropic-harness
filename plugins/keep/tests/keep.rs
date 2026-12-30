@@ -17,11 +17,14 @@ use std::sync::{Arc, Mutex};
 struct User {
     answers: Mutex<VecDeque<Answer>>,
     asked: Mutex<Vec<String>>,
+    /// The whole questions.
+    read: Mutex<Vec<String>>,
 }
 
 impl Approver for User {
     fn ask<'a>(&'a self, q: &'a Question) -> BoxFuture<'a, Answer> {
         self.asked.lock().unwrap().push(q.tool.clone());
+        self.read.lock().unwrap().push(q.to_string());
         let answer = self.answers.lock().unwrap().pop_front().unwrap_or(Answer::No);
         Box::pin(async move { answer })
     }
@@ -67,13 +70,19 @@ impl Place {
     }
     /// A session as the programs make it.
     async fn session(&self, keep: &Keep, rules: impl FnOnce(Settings) -> Settings) -> Set {
+        self.joined(rules, |c| keep.joins(c), keep).await
+    }
+    /// One of a goal: a worker of this one, or with none its planner.
+    async fn worker(&self, keep: &Keep, goal: Option<i64>, rules: impl FnOnce(Settings) -> Settings) -> Set {
+        self.joined(rules, |c| keep.joins_goal(c, goal), keep).await
+    }
+    async fn joined(&self, rules: impl FnOnce(Settings) -> Settings, joins: impl FnOnce(&mut Config), keep: &Keep) -> Set {
         let (user, model) = (Arc::new(User::default()), Arc::new(Script::default()));
         let settings = rules(Settings::new(&self.at("p")).unwrap());
         let mut c = Config::new(model.clone(), settings, user.clone());
         c.skills = vec![];
         keep.keeps_from(&mut c.settings);
-        c.plugins.push(Arc::new(keep.tools()));
-        keep.serves(&mut c);
+        joins(&mut c);
         Set { user, model, agent: session::start(c).await.unwrap() }
     }
     /// A server that is a shell script, which notes each start and in which folder that was.
@@ -113,6 +122,9 @@ impl Set {
         self.agent.say("go", &mut |_| {}).await.unwrap();
         assert!(self.user.answers.lock().unwrap().is_empty(), "not all was asked");
         self.model.results.lock().unwrap().iter().rev().take(N).rev().cloned().collect()
+    }
+    fn read(&self) -> String {
+        std::mem::take(&mut *self.user.read.lock().unwrap()).join("\n\n")
     }
     fn asked(&self) -> Vec<String> {
         std::mem::take(&mut self.user.asked.lock().unwrap())
@@ -399,7 +411,7 @@ async fn a_rule_with_the_plain_name_of_a_program_stops_a_kept_server() {
 fn starting(p: &Place, keep: &Keep, rule: &str) -> Vec<String> {
     let settings = Settings::new(&p.at("p")).unwrap().deny(rule).unwrap();
     let mut c = Config::new(Arc::new(Script::default()), settings, Arc::new(User::default()));
-    keep.serves(&mut c);
+    keep.joins(&mut c);
     c.mcp.iter().map(|s| s.name.clone()).collect()
 }
 
@@ -460,7 +472,7 @@ async fn a_terminal_changes_nothing_that_the_user_keeps_and_reads_no_profile() {
     keep.keeps_from(&mut c.settings);
     misan_harness::tools::browser::keeps_from(&mut c.settings, &browser).unwrap();
     c.plugins.push(Arc::new(misan_plugin_terminal::Terminals));
-    keep.serves(&mut c);
+    keep.joins(&mut c);
     let mut s = Set { user, model, agent: session::start(c).await.unwrap() };
     let r = s.go([load("TerminalOpen,TerminalSend"), ("TerminalOpen", json!({}))], &[]).await;
     let id: u64 = r[1].text.split("Terminal ").nth(1).unwrap().split(' ').next().unwrap().parse().unwrap();
@@ -488,4 +500,186 @@ async fn a_terminal_changes_nothing_that_the_user_keeps_and_reads_no_profile() {
         assert!(std::fs::read(kept.join("tools.txt")).unwrap() == before && !kept.join("servers.txt").exists(), "{way:?}");
     }
     assert!(p.at("p/fine.txt").exists(), "else this shows nothing");
+}
+
+/// Has the agent of a session write a tool with this text, and the user agree to it.
+async fn makes(s: &mut Set, script: &str, calls: Value) {
+    let draft = json!({"name": "it", "about": "Gives a word.", "script": script, "calls": calls});
+    s.go([load("ToolDraft,ToolOffer"), ("ToolDraft", draft)], &[]).await;
+    let number = s.model.results.lock().unwrap().last().unwrap().text.split(' ').nth(1).unwrap().parse::<u64>().unwrap();
+    let got = s.go([("ToolOffer", json!({"draft": number}))], &[Answer::Yes]).await;
+    assert!(!got[0].error, "{}", got[0].text);
+}
+
+/// What the tool gives to this agent while the user says no to all, or nothing if it did not run.
+async fn has(s: &mut Set) -> Option<String> {
+    let got = s.go([load("own_it"), ("own_it", json!({}))], &[]).await.remove(1);
+    (!got.error).then_some(got.text)
+}
+
+const IT: (&str, &str) = ("own_it", "return 'one'");
+
+#[tokio::test]
+async fn a_yes_to_a_tool_holds_for_the_workers_of_a_goal_begun_there_until_it_ends() {
+    let p = Place::new();
+    let keep = p.keep();
+    let mut other = p.session(&keep, |s| s).await;
+    keep.begins(1);
+    let mut mine = p.session(&keep, |s| s).await;
+    makes(&mut mine, IT.1, json!([])).await;
+    keep.begins(2);
+
+    let mut worker = p.worker(&keep, Some(2), |s| s).await;
+    assert_eq!(has(&mut worker).await.as_deref(), Some("one"));
+    assert!(worker.asked().is_empty(), "there is no second question");
+    // Not a worker of a goal from another session, nor another agent of this goal, nor one after a new start of the program.
+    assert_eq!(has(&mut p.worker(&keep, Some(1), |s| s).await).await, None);
+    assert_eq!(has(&mut p.worker(&keep, None, |s| s).await).await, None);
+    assert_eq!(has(&mut p.worker(&p.keep(), Some(2), |s| s).await).await, None);
+    assert_eq!(has(&mut other).await, None);
+    let list = keep.for_tools("").unwrap();
+    assert!(list.contains("asks once in each session, but not for the workers of goal 2 until that ends"), "{list}");
+
+    // One changed byte asks, also in a worker that had it.
+    let file = p.at("home/tools/own_it/1.js");
+    std::fs::write(&file, "return 'one' ").unwrap();
+    assert_eq!(has(&mut worker).await, None);
+    assert_eq!(worker.asked(), ["own_it"]);
+    std::fs::write(&file, IT.1).unwrap();
+    // What the user declined stays declined for that agent, and another worker has it again.
+    let mut worker = p.worker(&keep, Some(2), |s| s).await;
+    assert_eq!(has(&mut worker).await.as_deref(), Some("one"));
+    // The session may be over, the goal isn't. That the user goes on with it elsewhere takes nothing away, and brings nothing of there along.
+    drop(mine);
+    let mut elsewhere = p.session(&keep, |s| s).await;
+    keep.begins(2);
+    elsewhere.go([load("ToolDraft,ToolOffer"), ("ToolDraft", json!({"name": "two", "about": "Two.", "script": "return 2"})), ("ToolOffer", json!({"draft": 1}))], &[Answer::Yes]).await;
+    let got = p.worker(&keep, Some(2), |s| s).await.go([load("own_two"), ("own_two", json!({}))], &[]).await;
+    assert!(got[1].error, "{got:?}");
+    assert_eq!(has(&mut p.worker(&keep, Some(2), |s| s).await).await.as_deref(), Some("one"));
+
+    keep.is_over(2);
+    assert_eq!(has(&mut worker).await, None);
+    let mut later = p.worker(&keep, Some(2), |s| s).await;
+    assert_eq!(has(&mut later).await, None, "it was begun again after its end");
+    assert!(!keep.for_tools("").unwrap().contains("goal"));
+}
+
+#[tokio::test]
+async fn a_yes_while_the_goal_runs_counts_from_then_on() {
+    let p = Place::new();
+    let keep = p.keep();
+    let mut mine = p.session(&keep, |s| s).await;
+    keep.begins(7);
+    // The question in the session says for whom it holds too.
+    makes(&mut mine, IT.1, json!([])).await;
+    assert!(mine.read().contains("A yes also holds for the workers of what you began here, until that ends: goal 7."));
+    let mut worker = p.worker(&keep, Some(7), |s| s).await;
+    assert_eq!(has(&mut worker).await.as_deref(), Some("one"));
+    // What the user takes back asks again, though the session itself still has it.
+    assert!(keep.for_tools("ask it").unwrap().contains("not for goals"));
+    assert_eq!((has(&mut worker).await, has(&mut mine).await.as_deref()), (None, Some("one")));
+    assert_eq!(worker.asked(), ["own_it"]);
+
+    // The answer to a worker is for all of them, and not for the session or another goal.
+    drop(mine);
+    let mut mine = p.session(&keep, |s| s).await;
+    keep.begins(8);
+    worker.read();
+    let got = worker.go([("own_it", json!({}))], &[Answer::Yes]).await;
+    assert_eq!(got[0].text, "one");
+    let read = worker.read();
+    assert!(read.contains("A worker of goal 7 asks. A yes also holds for all other workers of goal 7, until that goal ends."), "{read}");
+    assert_eq!(has(&mut p.worker(&keep, Some(7), |s| s).await).await.as_deref(), Some("one"));
+    assert_eq!((has(&mut p.worker(&keep, Some(8), |s| s).await).await, has(&mut mine).await), (None, None));
+    // The planner is no worker, so its yes is for itself.
+    let mut planner = p.worker(&keep, None, |s| s).await;
+    planner.go([load("own_it"), ("own_it", json!({}))], &[Answer::Yes]).await;
+    assert!(!planner.read().contains("goal 7"));
+    assert_eq!(has(&mut p.worker(&keep, None, |s| s).await).await, None);
+}
+
+#[tokio::test]
+async fn what_the_user_forbade_stays_forbidden_in_the_tool_of_a_worker() {
+    let p = Place::new();
+    let keep = p.keep();
+    let mut mine = p.session(&keep, |s| s).await;
+    let script = "return await call('Bash', {command: 'touch made', description: 'd'}).catch(e => 'no: ' + e)";
+    makes(&mut mine, script, json!(["Bash"])).await;
+    keep.begins(1);
+    let mut worker = p.worker(&keep, Some(1), |s| s.deny("Bash").unwrap()).await;
+    let got = has(&mut worker).await.unwrap();
+    assert!(got.contains("no: ") && worker.asked().is_empty() && !p.at("p/made").exists(), "{got}");
+    // What is not forbidden is asked about as always.
+    let mut worker = p.worker(&keep, Some(1), |s| s).await;
+    has(&mut worker).await;
+    assert!(worker.asked() == ["Bash"] && !p.at("p/made").exists());
+    // And a rule against the tool wins over the yes.
+    assert_eq!(has(&mut p.worker(&keep, Some(1), |s| s.deny("own_it").unwrap()).await).await, None);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_yes_to_a_server_holds_for_the_workers_of_a_goal_begun_there_until_it_ends() {
+    let p = Place::new();
+    let (keep, program) = (p.keep(), p.server("tools/server"));
+    let line = program.display().to_string();
+    let mut mine = p.session(&keep, |s| s).await;
+    keep.begins(3);
+    mine.go([load("McpAdd"), add(&program)], &[Answer::Yes]).await;
+    assert!(mine.read().contains("until that ends: goal 3."));
+    // Also once the session is over. Only its tools ask, each time.
+    drop(mine);
+    assert_eq!(p.starts().len(), 1);
+    let mut worker = p.worker(&keep, Some(3), |s| s).await;
+    assert_eq!(p.starts().len(), 2);
+    let got = worker.go([load(ECHO.0), (ECHO.0, json!({}))], &[Answer::Yes]).await;
+    assert!(got[1].text.contains("it works") && worker.asked() == [ECHO.0], "{got:?}");
+    let list = keep.for_servers("").unwrap();
+    assert!(list.contains(&format!("added-s, for the workers of goal 3 until that ends: {line}")), "{list}");
+    // Not for others, nor where a rule denies it, nor if the program is another one now.
+    let _other = p.session(&keep, |s| s).await;
+    keep.begins(4);
+    for goal in [Some(4), None] {
+        p.worker(&keep, goal, |s| s).await;
+    }
+    p.worker(&keep, Some(3), |s| s.deny("McpAdd").unwrap()).await;
+    let text = std::fs::read(&program).unwrap();
+    std::fs::write(&program, [&text[..], b" "].concat()).unwrap();
+    p.worker(&keep, Some(3), |s| s).await;
+    assert_eq!(p.starts().len(), 2);
+    std::fs::write(&program, &text).unwrap();
+    p.worker(&keep, Some(3), |s| s).await;
+    assert_eq!(p.starts().len(), 3);
+    keep.is_over(3);
+    p.worker(&keep, Some(3), |s| s).await;
+    assert_eq!(p.starts().len(), 3);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_server_that_a_worker_proposes_says_for_whom_the_yes_is() {
+    let p = Place::new();
+    let (keep, program, inside) = (p.keep(), p.server("tools/server"), p.server("p/server"));
+    let mut worker = p.worker(&keep, Some(5), |s| s).await;
+    worker.go([load("McpAdd"), add(&program)], &[Answer::Yes]).await;
+    assert!(worker.read().contains("A yes also holds for all other workers of goal 5, until that goal ends."));
+    // An agent can change what lies in the project, so another worker would start something else.
+    worker.go([("McpAdd", json!({"name": "i", "command": inside}))], &[Answer::Yes]).await;
+    let read = worker.read();
+    assert!(read.contains("A yes holds for this worker alone: "), "{read}");
+    assert_eq!(p.starts().len(), 2);
+    p.worker(&keep, Some(5), |s| s).await;
+    assert_eq!(p.starts().len(), 3);
+    // The user takes it away, also for the workers that come.
+    keep.for_servers("remove s").unwrap();
+    p.worker(&keep, Some(5), |s| s).await;
+    assert_eq!(p.starts().len(), 3);
+    // One that was taken away before a goal begins does not come with it.
+    let mut mine = p.session(&keep, |s| s).await;
+    mine.go([load("McpAdd"), add(&program)], &[Answer::Yes]).await;
+    keep.for_servers("remove s").unwrap();
+    keep.begins(6);
+    p.worker(&keep, Some(6), |s| s).await;
+    assert_eq!(p.starts().len(), 4);
 }

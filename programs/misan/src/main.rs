@@ -364,8 +364,7 @@ impl Args {
         config.plugins.push(Arc::new(Scripts));
         config.plugins.push(Arc::new(Terminals));
         if let Some(keep) = self.keep.as_ref().filter(|_| !is_inside) {
-            config.plugins.push(Arc::new(keep.tools()));
-            keep.serves(&mut config);
+            keep.joins(&mut config);
         }
         if let Some(folder) = &self.sessions {
             config.store = Some(self.store(folder, config.settings.project())?);
@@ -672,9 +671,9 @@ mod tests {
         let url = format!("http://{}", l.local_addr().unwrap());
         let served = std::thread::spawn(move || {
             use std::io::Read;
-            // It says no to everything, but only the second request is the chat.
+            // It says no to everything, but only the second request is the chat. It says that it closes, else that request can go to the old line.
             let mut chat = String::new();
-            for says in ["200 OK\r\ncontent-length: 2\r\n\r\n{}", "400 Bad\r\ncontent-length: 35\r\n\r\n{\"error\":\"m does not support that\"}"] {
+            for says in ["200 OK\r\nconnection: close\r\ncontent-length: 2\r\n\r\n{}", "400 Bad\r\nconnection: close\r\ncontent-length: 35\r\n\r\n{\"error\":\"m does not support that\"}"] {
                 let (mut s, _) = l.accept().unwrap();
                 s.set_read_timeout(Some(std::time::Duration::from_secs(20))).unwrap();
                 let (mut got, mut part) = (vec![], [0; 4096]);

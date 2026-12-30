@@ -100,6 +100,16 @@ echo "You typed $p."
 /// 5.5, through the program: a terminal is opened, a question answered, a password typed by the user, and the terminal closed.
 #[test]
 fn a_password_that_the_user_types_in_the_window_reaches_the_program_and_no_record() {
+    logs_in(false);
+}
+
+/// The same with a password from the clipboard, copied with its line break. A terminal sends that as \r.
+#[test]
+fn a_password_that_the_user_pastes_with_its_line_break_reaches_the_program_and_no_record() {
+    logs_in(true);
+}
+
+fn logs_in(pastes: bool) {
     let home = misan_testkit::home();
     let password = "x7Q!-walnut";
     let project = home.path().join("project");
@@ -139,6 +149,9 @@ fn a_password_that_the_user_types_in_the_window_reaches_the_program_and_no_recor
     // A question takes keys only after half a second without one. Typed one by one, or they would count as pasted.
     let mut press = |text: &str| {
         std::thread::sleep(Duration::from_millis(900));
+        if text.starts_with('\u{1b}') {
+            return keys.write_all(text.as_bytes()).unwrap();
+        }
         for c in text.chars() {
             keys.write_all(c.to_string().as_bytes()).unwrap();
             keys.flush().unwrap();
@@ -153,7 +166,7 @@ fn a_password_that_the_user_types_in_the_window_reaches_the_program_and_no_recor
     }
     seen.until("Type a password?");
     assert!(seen.text(0).contains("Whatruns:"), "{}", seen.text(0));
-    press(password);
+    press(&if pastes { format!("\u{1b}[200~{password}\r\u{1b}[201~") } else { password.to_string() });
     seen.until("typed, and not shown");
     press("\r");
     seen.until("all-finished");

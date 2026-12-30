@@ -1,6 +1,6 @@
 //! What the window knows, and what keys and news do to it. How it looks is in `view`.
 
-use crate::ask::{field, type_in, Open};
+use crate::ask::{field, type_in, Open, QUIET};
 use crate::command::{self, Command, Needs, Typed};
 use crate::link::{Call, News, Side, Wish};
 use crate::menu::{Menu, Of, Row, Then};
@@ -87,6 +87,8 @@ pub struct App {
     /// Which of them is in the input, counted from the newest.
     recalled: usize,
     pub open: Option<Open>,
+    /// A question for a password closed. The keys that still come are meant for that, until none came for a while.
+    hush: Option<Instant>,
     pub menu: Option<Menu>,
     /// The command under the cursor, of those that fit what is typed.
     pub hint: usize,
@@ -133,6 +135,7 @@ impl App {
             sent: vec![],
             recalled: 0,
             open: None,
+            hush: None,
             menu: None,
             hint: 0,
             wants: None,
@@ -199,6 +202,7 @@ impl App {
         (self.sent, self.full) = (sent, old.full);
         (self.effort, self.chosen) = (old.effort.take(), old.chosen.take());
         self.input = std::mem::replace(&mut old.input, field(""));
+        self.hush = if let Some(Open::Typing(_)) = old.open { Some(Instant::now() + QUIET) } else { old.hush };
     }
 
     /// Says that another session is here now. `before` tells of the last one whether it was saved, if anything was said in it.
@@ -234,7 +238,9 @@ impl App {
 
     /// Notices what ended by itself.
     pub fn tidy(&mut self) {
-        self.open.take_if(|o| o.over());
+        if let Some(Open::Typing(_)) = self.open.take_if(|o| o.over()) {
+            self.hush = Some(Instant::now() + QUIET);
+        }
         self.quits.take_if(|q| q.elapsed() > TWICE);
         if !self.waiting.is_empty() {
             let unread = self.steer.unread();
@@ -281,7 +287,7 @@ impl App {
             News::Replied => self.writes = None,
             News::Event(e) => self.event(e),
             News::Ask(q, to) => self.open = Some(Open::asks(&q, to, Instant::now())),
-            News::Password(ask, to) => self.open = Some(Open::password(&ask, to, Instant::now())),
+            News::Password(ask, to) => self.open = Some(Open::password(&ask, to, !self.input.is_empty(), Instant::now())),
             News::Choose(choices, to) => self.open = Some(Open::picks(choices, to, Instant::now())),
             News::Ended { how, size, limit } => {
                 (self.busy, self.writes, self.tokens) = (None, None, (size, limit));
@@ -368,6 +374,11 @@ impl App {
     }
 
     pub fn press(&mut self, Pressed { event, pasted }: Pressed, now: Instant) {
+        let stops = matches!(&event, Input::Key(k) if k.code == KeyCode::Char('c') && k.modifiers == KeyModifiers::CONTROL);
+        if self.open.is_none() && !stops && self.hush.take_if(|t| now >= *t).is_none() && self.hush.is_some() {
+            self.hush = Some(now + QUIET);
+            return;
+        }
         let key = match event {
             Input::Key(k) => k,
             Input::Paste(_) => {
@@ -513,7 +524,12 @@ impl App {
                 // Its no must still be heard, so the stop goes with it.
                 Some(Open::Asking(a)) => a.stop(self.steer.clone()),
                 // Before the question closes, or whoever asked could go on.
-                _open => self.steer.stop(),
+                open => {
+                    self.steer.stop();
+                    if let Some(Open::Typing(_)) = open {
+                        self.hush = Some(now + QUIET);
+                    }
+                }
             }
         } else if !self.input.is_empty() {
             self.write("");

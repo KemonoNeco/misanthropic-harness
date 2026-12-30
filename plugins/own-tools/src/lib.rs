@@ -15,7 +15,7 @@ mod tools;
 use files::Files;
 use misan_harness::plugin::{Look, Plugin, Registry, Shelf, State};
 use misan_harness::settings::{Decision, Settings, Subject};
-use misan_harness::tools::Spec;
+use misan_harness::tools::{Access, Plan, Spec};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::{HashMap, HashSet};
@@ -35,6 +35,17 @@ const DRAFTS: usize = 20;
 pub struct OwnTools {
     files: Files,
     kept: Arc<Keeps>,
+    others: Option<Arc<dyn Others>>,
+}
+
+/// Those for whom a yes of one session holds too, such as all workers of a goal. The program says who they are and when it ends.
+pub trait Others: Send + Sync {
+    /// Whether the user agreed to the text with this [fingerprint](Saved::fingerprint) where that holds here too. Asked at each use.
+    fn holds(&self, fingerprint: &str) -> bool;
+    /// The user agreed to this text here.
+    fn agreed(&self, fingerprint: &str);
+    /// What the user has to know of this before they agree to a text here. It stands above each question.
+    fn says(&self) -> Option<String>;
 }
 
 /// Whether the text with this fingerprint needs no yes in a new session.
@@ -43,7 +54,7 @@ type Keeps = dyn Fn(&str) -> bool + Send + Sync;
 impl OwnTools {
     /// Keeps the tools in this folder, which must not lie in the project. They can only read, until the program says otherwise.
     pub fn new(folder: impl Into<PathBuf>) -> OwnTools {
-        OwnTools { files: Files { folder: folder.into(), acts: false }, kept: Arc::new(|_| false) }
+        OwnTools { files: Files { folder: folder.into(), acts: false }, kept: Arc::new(|_| false), others: None }
     }
 
     /// Lets tools also call those that change files and run commands. Each such call is still asked about as if the agent made it.
@@ -62,6 +73,12 @@ impl OwnTools {
     /// The same, asked anew at each use of a tool, so that what the user takes back counts at once.
     pub fn keeping_by(mut self, keeps: impl Fn(&str) -> bool + Send + Sync + 'static) -> OwnTools {
         self.kept = Arc::new(keeps);
+        self
+    }
+
+    /// Lets a yes hold for others too, and theirs here.
+    pub fn along_with(mut self, others: Arc<dyn Others>) -> OwnTools {
+        self.others = Some(others);
         self
     }
 
@@ -161,6 +178,7 @@ struct Now {
 struct Shared {
     files: Files,
     kept: Arc<Keeps>,
+    others: Option<Arc<dyn Others>>,
     now: Mutex<Now>,
     /// Held while the drafts are saved, so that an older state never follows a newer one.
     saving: Mutex<()>,
@@ -176,11 +194,18 @@ impl Shared {
 
     fn has_yes(&self, text: &Text) -> bool {
         let print = text.fingerprint();
-        (self.kept)(&print) || self.now().agreed.contains(&print)
+        (self.kept)(&print) || self.others.as_ref().is_some_and(|o| o.holds(&print)) || self.now().agreed.contains(&print)
     }
 
     fn agree(&self, text: &Text) {
+        self.others.iter().for_each(|o| o.agreed(&text.fingerprint()));
         self.now().agreed.insert(text.fingerprint());
+    }
+
+    /// A call that the user is always asked about, with these words.
+    fn asked(&self, says: String) -> Plan {
+        let more = self.others.as_ref().and_then(|o| o.says());
+        Plan { always_ask: true, says: Some(more.map_or(says.clone(), |m| format!("{m}\n{says}"))), ..Access::Own.into() }
     }
 
     /// Keeps a draft and gives its number. The same text keeps its number, so that a no to it holds. Also gives the number of a
@@ -326,6 +351,7 @@ impl Plugin for OwnTools {
         let shared = Arc::new(Shared {
             files: self.files.clone(),
             kept: self.kept.clone(),
+            others: self.others.clone(),
             now: Mutex::new(Now { drafts, ..Now::default() }),
             saving: Mutex::default(),
             state,
