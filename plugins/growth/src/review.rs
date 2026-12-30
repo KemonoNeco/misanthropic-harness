@@ -21,6 +21,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
+/// Makes a place from the label of a conversation, and from whether other people wrote in it.
+pub type Places = Arc<dyn Fn(&str, bool) -> Place + Send + Sync>;
+
 /// How reviews and tidy-ups run.
 #[derive(Clone)]
 pub struct Reviews {
@@ -52,7 +55,7 @@ pub struct Reviews {
     pub record: Option<PathBuf>,
     /// Makes the place of a conversation from its label, and from whether other people wrote in it. What a review keeps is learned there, and in a
     /// place that others read, it only sees what was learned there. Without this, conversations with a label count as private.
-    pub place: Arc<dyn Fn(&str, bool) -> Place + Send + Sync>,
+    pub place: Places,
     /// Reviews until a tidy-up is due, and days, if there was a review meanwhile.
     pub tidy_after: u32,
     pub tidy_days: u64,
