@@ -165,7 +165,7 @@ async fn the_usual_tests_of_a_project_run_without_a_question() {
         ("npm test -- --run", "test.js", "const fs = require('fs');\nfs.rmSync('dist', {recursive: true, force: true});\nconsole.log('ok');\n"),
         ("python3 -m pytest -q", "test_a.py", "import subprocess, os\n\ndef test_a():\n    os.makedirs('d', exist_ok=True)\n    assert subprocess.run(['true']).returncode == 0\n"),
         ("pytest", "conftest.py", "import shutil\n\ndef pytest_configure(config):\n    shutil.rmtree('build', ignore_errors=True)\n"),
-        ("make test", "Makefile", "test:\n\trm -f build/a.o\n\tmkdir -p build\n\techo ok\n"),
+        ("make test", "Makefile", "test:\n\tmkdir -p build\n\techo ok\n"),
         ("make -j4 check", "Makefile", "check: build\n\t./run-tests\nbuild:\n\tcc -o run-tests tests.c\n"),
         ("go test ./...", "a_test.go", "package a\n\nimport \"testing\"\n\nfunc TestA(t *testing.T) {}\n"),
         ("./test.sh", "test.sh", "#!/bin/sh\nset -e\nmkdir -p out\necho ok > out/a\n"),
@@ -178,7 +178,7 @@ async fn the_usual_tests_of_a_project_run_without_a_question() {
         asks.extend(run.asked.iter().map(|q| format!("{command}: {q:?}")));
     }
     assert!(asks.is_empty(), "{}", asks.join("\n"));
-    // One that deletes whole folders is asked about, as that is everywhere, if an agent wrote it. The user may not have known.
+    // One that deletes files is asked about if an agent wrote it, as each such command is. The user may not have known of that.
     let p = Proving::new(&[check("make test")], &[], |_| {});
     p.goals.agree(p.id, &[check("make test")]).unwrap();
     let run = p.run([write("Makefile", "test:\n\trm -rf build\n"), says("done")], [Answer::No]).await;
