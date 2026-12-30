@@ -291,6 +291,26 @@ async fn each_check_finds_what_was_planted() {
     }
 }
 
+/// The import only passes the question on: the scanner is asked for its list by a call of its own, which the user can refuse.
+#[tokio::test]
+async fn an_import_asks_and_respects_a_no() {
+    let (scan, called) = scanner();
+    let url = format!("http://127.0.0.1:{}/mcp", scan.port());
+    let h = Home::new(&["http://127.0.0.1:9"]);
+    let import = |s: misan_plugin_security::Security| s.import(Import::new("scopesentry", ["list_assets"]).unwrap());
+    let kit = h.kit(import, move |mut c| {
+        c.mcp = vec![mcp::Server::url("scopesentry", &url)];
+        c
+    });
+    let call = || [calls(&[("AssetImport", json!({"tool": "list_assets", "arguments": {"page": 1}}))])];
+    let run = kit.run(call(), [Answer::No]).await;
+    assert!(run.results[0].error && run.asked.len() == 1 && run.asked[0].tool == "mcp__scopesentry__list_assets", "{:?}", run.results);
+    assert!(called.lock().unwrap().is_empty());
+    assert!(testing::ask(h.db.place(), "SELECT name FROM security_assets").is_empty());
+    let run = kit.run(call(), [Answer::Yes]).await;
+    assert!(!run.results[0].error && run.results[0].text.contains("api.shop.example: not a target"), "{}", run.results[0].text);
+}
+
 /// The certificate of a target is checked, and what is in it is told.
 #[tokio::test]
 async fn certificates_are_checked_and_told() {

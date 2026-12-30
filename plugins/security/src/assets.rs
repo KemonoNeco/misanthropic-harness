@@ -103,12 +103,10 @@ pub fn read(gate: &Gate, given: &str) -> Result<(Assets, usize), String> {
     while let Some(v) = left.pop() {
         match v {
             Value::Array(all) => left.extend(all.iter().rev()),
-            Value::Object(o) => {
-                if !entry(gate, v, &mut assets) {
-                    let inner: Vec<_> = o.values().filter(|v| v.is_array() || v.is_object()).collect();
-                    odd += usize::from(inner.is_empty());
-                    left.extend(inner.into_iter().rev());
-                }
+            Value::Object(o) if !entry(gate, v, &mut assets) => {
+                let inner: Vec<_> = o.values().filter(|v| v.is_array() || v.is_object()).collect();
+                odd += usize::from(inner.is_empty());
+                left.extend(inner.into_iter().rev());
             }
             _ => {}
         }

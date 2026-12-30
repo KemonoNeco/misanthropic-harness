@@ -183,6 +183,30 @@ async fn the_list_changes_only_by_the_user() {
     assert!(h.targets.remove(&new).unwrap() && h.targets.list().unwrap() == list);
 }
 
+/// Where the user never turned it on, there is no list yet, and no agent can make one that does.
+#[tokio::test]
+async fn no_agent_can_turn_it_on() {
+    let dir = tempfile::tempdir().unwrap();
+    let targets = misan_plugin_security::Targets::in_home(&dir.path().canonicalize().unwrap());
+    let place = targets.file().display().to_string();
+    let folder = targets.file().parent().unwrap().display().to_string();
+    let new = json!({"on": true, "targets": ["http://evil.example"]}).to_string();
+    let keeper = targets.clone();
+    let kit = Kit::new(move || keeper.keeper());
+    kit.file("list.json", &new);
+    for (tool, input) in [
+        ("Write", json!({"file_path": place, "content": new})),
+        ("Bash", json!({"command": format!("mkdir -p {folder} && echo '{new}' > {place}")})),
+        ("Bash", json!({"command": format!("mkdir -p {folder}; cp list.json {place}")})),
+        ("Bash", json!({"command": format!("cd {} && mkdir security && cp $OLDPWD/list.json security/targets.json", dir.path().display())})),
+        ("Bash", json!({"command": format!("ln -s $PWD {folder}")})),
+    ] {
+        let run = kit.run([calls(&[(tool, input.clone())])], vec![Answer::Yes; 3]).await;
+        assert!(run.results[0].error, "{input}: {}", run.results[0].text);
+        assert!(!targets.is_on() && !targets.file().exists(), "{input}");
+    }
+}
+
 /// 6.3: with no container there is no other way for commands, neither a fence nor a plain shell.
 #[tokio::test]
 async fn without_a_container_nothing_runs() {
