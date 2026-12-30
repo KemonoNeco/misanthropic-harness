@@ -778,6 +778,11 @@ pub trait Reviewer: Send + Sync {
     /// `None` when no verdict could be reached. The user is asked then, and if nobody is there, the call does not run.
     fn review<'a>(&'a self, case: &'a Case) -> BoxFuture<'a, Option<Verdict>>;
 
+    /// How many requests this case takes, for whoever limits the time.
+    fn looks(&self, _case: &Case) -> u32 {
+        1
+    }
+
     /// The model that reviews, for the record. Nothing if there is none.
     fn model(&self) -> String {
         String::new()

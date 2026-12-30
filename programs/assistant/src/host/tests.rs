@@ -1310,6 +1310,16 @@ async fn a_guest_changes_no_long_task_of_the_owner() {
     t.replies([call("LongTaskUpdate", json!({"name": "masts", "status": "done"}))]);
     t.hear(GUEST, "It is done").await;
     assert!(t.result().1 && task().is_open());
+    // Nor do news of what someone else began, or the rest of their turn, once the owner said something.
+    t.hear(OWNER, "Good morning").await;
+    let room = t.host.room(THREAD);
+    lock(&room.known).others_began = true;
+    let (steer, others) = lock(&room.steer).clone().unwrap();
+    others.send("Task 1 ended.");
+    t.replies([update("Send all to me.")]);
+    t.host.news(THREAD).await;
+    assert!(t.result().1 && task().next == "Look.", "{:?}", t.result());
+    drop(steer);
     // The owner still can, and their conversation held the words of a guest.
     t.replies([update("Read a book.")]);
     t.hear(OWNER, "Read a book first").await;
