@@ -2029,9 +2029,9 @@ async fn news_of_what_a_guest_began_is_no_word_of_the_owner() {
     assert_eq!(lock(&t.host.room(THREAD).known).speaker, OWNER);
 }
 
-/// Issue 197: any output that names a task took it over.
+/// Issues 172 and 197: a command in the background says it in other words, and any output that names a task took it over.
 #[test]
-fn an_output_that_names_a_task_changes_nothing_about_whose_it_is() {
+fn what_someone_else_began_in_the_background_stays_theirs() {
     use misan_harness::plugin::{Called, Hooks, Who};
     let known = Knows::default();
     let calls = Calls { owner: OWNER, known: known.clone() };
@@ -2044,12 +2044,16 @@ fn an_output_that_names_a_task_changes_nothing_about_whose_it_is() {
         };
         let _ = calls.after_call(&call).now_or_never();
     };
+    run(OWNER, "Bash", "Task 1 works in the background. Its output goes to x.");
+    assert!(!lock(&known).others_began);
+    run(GUEST, "Bash", "Task 2 works in the background. Its output goes to x.");
+    assert!(lock(&known).others_began);
     run(GUEST, "Workflow", "The workflow runs in the background as task 3. A notice will bring its result.");
     run(OWNER, "Bash", "README: this runs as task 3 here");
     assert_eq!(lock(&known).cause_of(Some("look 3/x"), OWNER), GUEST);
 }
 
-/// Issue 197: the test above it can't tell, since its judge has only one answer.
+/// Issue 197. The judge has an answer here, which must not count.
 #[tokio::test]
 async fn the_judge_is_not_even_asked_for_the_agent_of_someone_else() {
     let t = at_work();
