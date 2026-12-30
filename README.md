@@ -33,12 +33,13 @@ still changing.
 | [crates/database](crates/database) | PostgreSQL for the harness, with a private server that needs [nothing installed](docs/architecture.md#the-database) |
 | [crates/import](crates/import) | Takes over sessions that were saved with SQLite. No program uses it yet |
 | [crates/testkit](crates/testkit) | Runs what you build in a real session with a scripted model and user, for tests |
-| [crates/tui](crates/tui) | Optional: the window in the terminal, and the program `misan` |
+| [crates/tui](crates/tui) | Optional: the window in the terminal |
 | [plugins](plugins) | Features built on the base, one crate each. [plugins/example](plugins/example) is there to copy, [plugins/keyed-requests](plugins/keyed-requests) lets an agent use web services without getting their keys, and [plugins/phrase-check](plugins/phrase-check) holds back text such as "ignore previous instructions" until you agree |
+| [programs/misan](programs/misan) | Optional: `misan`, a session in the terminal, with [goals](#goals) |
 | [programs/assistant](programs/assistant) | Optional: a personal assistant in the terminal that [learns](#an-assistant-that-learns), put together from the plugins `growth`, `upkeep`, `outcomes` and `handover`. Its [host](programs/assistant/src/host) runs it for people who talk with it from elsewhere |
 | [programs/discord](programs/discord) | Optional: a [Discord bot](programs/discord/README.md) as a way to talk with the assistant. Anyone in a channel can, and it trusts its owner alone |
 | [spec](spec) | The [rules](spec/tool_rules.rs), [what they cover](spec/COVERAGE.md), and [what is to be built next](spec/NEXT_PHASE.md) |
-| [docs](docs) | [How it fits together](docs/architecture.md), and [how to build on the base](docs/plugins.md) |
+| [docs](docs) | [How it fits together](docs/architecture.md), [goals](docs/goals.md), and [how to build on the base](docs/plugins.md) |
 
 ## Using it
 
@@ -133,8 +134,8 @@ if window {
 The program `misan` does this too. It opens the window, or does a single task without one if it gets `-p`:
 
 ```bash
-cargo run -p misan-tui -- --model your-model
-cargo run -p misan-tui -- --model your-model -p "What does this project do?"
+cargo run -p misan -- --model your-model
+cargo run -p misan -- --model your-model -p "What does this project do?"
 ```
 
 In the window, `/` shows the commands and Tab completes them:
@@ -157,12 +158,29 @@ prompts and files, so treat it like the project itself. `--stats DIR` shows from
 came from its cache, and what side tasks such as reviews and summaries used:
 
 ```bash
-cargo run -p misan-tui -- --model your-model --record ../misan-record
-cargo run -p misan-tui -- --stats ../misan-record
+cargo run -p misan -- --model your-model --record ../misan-record
+cargo run -p misan -- --stats ../misan-record
 ```
 
 The speeds are those that the server measured, which llama.cpp sends along. What a service doesn't say is shown as not known, never
 as 0. The assistant always keeps a record, and `misan-assistant stats` shows its figures.
+
+### Goals
+
+Say what is to be reached, and agents work on it until it is, in the window of `misan` (with `--sessions DIR`) or of the assistant:
+
+```
+/goal bring this plan to completion and test it
+/goal set Make the parser twice as fast
+check: ./bench.sh
+freeze: tests
+/goal show 1
+```
+
+A planner splits the work into items, and workers do them. You are asked about their calls as always. The goal is only reached when each command that
+you set passes and another agent, which looks for itself, finds the work complete. It ends at 30 rounds, 2 million tokens or 2 hours unless you say
+otherwise. A model that costs money needs a price and a limit for the goal. The same works without a window: `misan goal set "..." --check ./bench.sh`.
+[docs/goals.md](docs/goals.md) says the rest.
 
 `--help` lists the options, such as the address of the service. Without a window nobody is
 asked, so calls that need a yes don't run unless `--allow` covers them. For Claude, build with `--features claude` and pass `--claude`.
