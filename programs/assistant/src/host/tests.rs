@@ -2089,3 +2089,20 @@ async fn what_a_stop_leaves_stays_in_its_conversation_with_what_came_before() {
     t.hear(OWNER, "Hi").await;
     assert!(!format!("{:?}", t.sent()).contains("secret plan"));
 }
+
+/// It went to the agent of the conversation that was being left, and was gone with it.
+#[tokio::test]
+async fn what_the_owner_writes_while_a_conversation_is_changed_is_not_lost() {
+    let t = at_work();
+    t.hear(OWNER, "Hello").await;
+    let before = lock(&t.host.book).threads[&THREAD].session.clone().unwrap();
+    for (command, rest) in [("branch", ""), ("resume", before.as_str())] {
+        let (said, reached) = tokio::join!(biased; t.host.command(THREAD, command, rest), t.steer(THREAD, "Mind the masts", ""));
+        // So it is heard like any other message.
+        assert!(!reached && !said.starts_with("That did not work"), "{command}: {said}");
+    }
+    // If nothing changes, the way to the agent is open again.
+    t.hear(OWNER, "Hi").await;
+    assert!(t.host.command(THREAD, "resume", "no-such").await.contains("no such"));
+    assert!(lock(&t.host.room(THREAD).steer).is_some());
+}

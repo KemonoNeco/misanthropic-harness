@@ -1146,8 +1146,11 @@ impl<F: Front> Host<F> {
         // These change what the agent works with.
         let Ok(mut live) = room.live.try_lock() else { return format!("I'm at work here. {} ends that.", self.front.command("stop")) };
         *lock(&room.used) = Instant::now();
+        // While the store is asked, nothing may reach the agent that is about to go. It waits, and begins a turn after this.
+        let mut shut = Shut(&room.steer, matches!(name, "branch" | "resume").then(|| lock(&room.steer).take()).flatten());
         let mut leave = |to: Option<String>| {
             *live = None;
+            shut.1 = None;
             *lock(&room.steer) = None;
             *lock(&room.known) = Known::default();
             lock(&room.unheard).clear();
@@ -1381,6 +1384,17 @@ impl<F: Front> Host<F> {
             (None, _) => Err(format!("There is no such conversation. {} shows them.", self.front.command("resume"))),
             _ => Err("More than one begins like that. Give more of the id.".into()),
         })
+    }
+}
+
+/// Keeps the way to an agent closed until this is dropped.
+struct Shut<'a>(&'a Mutex<Option<(Steer, Notices)>>, Option<(Steer, Notices)>);
+
+impl Drop for Shut<'_> {
+    fn drop(&mut self) {
+        if let Some(way) = self.1.take() {
+            *lock(self.0) = Some(way);
+        }
     }
 }
 
