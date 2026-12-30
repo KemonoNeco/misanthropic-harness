@@ -393,6 +393,7 @@ The parts are crates of their own, for use in other programs:
 | [plugins/handover](plugins/handover) | Hands a task to the installed Claude Code, in a copy of the project |
 | [plugins/folders](plugins/folders) | Lets the agent ask for more folders to work in |
 | [plugins/fence](plugins/fence) | Runs scripts where they reach one folder and no network. Only on Windows so far |
+| [plugins/terminal](plugins/terminal) | A shell that stays open, for programs that ask questions. No program uses it yet. Tried on Linux only |
 | [plugins/undo](plugins/undo) | Keeps files as they were before a change, and puts them back. Can give new folders Git |
 | [plugins/habits](plugins/habits) | Offers once to make a rule of what you allowed several times |
 | [plugins/clearance](plugins/clearance) | Keeps what is in a folder from services that you have not cleared for it |
