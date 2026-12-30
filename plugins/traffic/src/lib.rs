@@ -368,7 +368,8 @@ impl Hooks for Runs {
 fn named() -> (Vec<CertificateDer<'static>>, Vec<String>) {
     let (mut all, mut wrong) = (vec![], vec![]);
     for (name, file) in AUTHORITIES[1..].iter().filter_map(|n| Some((n, std::env::var_os(n).filter(|f| !f.is_empty())?))) {
-        if !std::fs::metadata(&file).is_ok_and(|m| m.is_file() && m.len() < 32 << 20) {
+        // Some files of the system call themselves empty and never end.
+        if !std::fs::metadata(&file).is_ok_and(|m| m.is_file() && (1..32 << 20).contains(&m.len())) {
             wrong.push(format!("{name} names no file that can be read as certificates, so commands don't trust what is there while traffic is recorded."));
             continue;
         }

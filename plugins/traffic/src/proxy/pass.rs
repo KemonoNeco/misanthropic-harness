@@ -184,7 +184,8 @@ impl Pass {
             this.clone().front(q, last.clone(), knows)
         });
         let serves = as_server(IDLE).serve_connection(stream, answer).with_upgrades();
-        tokio::select! { done = serves => self.ended(done, None), _ = stranger.is_over() => {} }
+        // What it said is read first, since that can be the password.
+        tokio::select! { biased; done = serves => self.ended(done, None), _ = stranger.is_over() => {} }
     }
 
     fn knows(&self, q: &Request<Incoming>) -> bool {
