@@ -10,6 +10,7 @@ use misan_harness::session::Config;
 use misan_harness::plugin::Plugin;
 use misan_plugin_budget::{Budget, Paid, Price};
 use misan_plugin_goals::{Crew, Desk, Goals, Hand, House, Limited, Make, Money, Order, Prepare, Prepared, TaskId, Wanted};
+use misan_plugin_keep::Keep;
 use misan_tui::{Apart, AtTerminal, Beside, Command, Program};
 use std::path::Path;
 use std::process::ExitCode;
@@ -162,6 +163,7 @@ impl Args {
             let db = Database::open(place)?;
             let goals = Goals::open(&db)?;
             let local = args.local_only()?;
+            args.keep.iter().for_each(Keep::has_goals);
             let project = args.project().to_path_buf();
             Ok::<_, Failed>(Desk::new(goals, &project, before, Some(Arc::new(Rooms { db, args, local, user, tell }))))
         });

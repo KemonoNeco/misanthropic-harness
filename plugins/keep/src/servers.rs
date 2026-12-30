@@ -3,15 +3,15 @@
 //! A kept one starts with each session, exactly as the user agreed to it, but in a folder of its own and not in the project. There an
 //! agent could put files that change what the same command does. Its tools still ask before each call, as any do.
 
-use crate::goals::{has, notes, Round, Whose, Yeses};
+use crate::goals::{notes, Round, What, Whose, Yeses};
 use crate::Keep;
 use futures::future::BoxFuture;
 use misan_harness::plugin::{Called, Hooks, Look, Plugin, Registry, Shelf, Then};
 use misan_harness::session::Config;
 use misan_harness::settings::{display, Decision, Paths, Settings, Subject};
-use misan_harness::tools::mcp::{At, Server};
+use misan_harness::tools::mcp::{Agreed, At, Server};
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::fs::File;
 use std::io::{self, Read};
@@ -59,15 +59,23 @@ enum Where {
 }
 
 impl Kept {
-    fn of(s: &Server, home: &Path) -> Result<Kept, String> {
+    /// Without looking into its files, which can take long. It only serves to tell where it could start.
+    fn unread(s: &Server, home: &Path) -> Kept {
         let at = match &s.at {
             At::Command { program, args, .. } => Where::Program(std::iter::once(program).chain(args).cloned().collect()),
             At::Url { url, .. } => Where::Url(url.clone()),
         };
         let mut kept = Kept { name: s.name.clone(), at, files: vec![] };
         for path in kept.names(home).into_iter().filter(|p| p.is_file()) {
-            let stamp = stamp(&path).map_err(|e| format!("{} can't be read: {e}", path.display()))?;
-            kept.files.push((path, stamp));
+            kept.files.push((path, String::new()));
+        }
+        kept
+    }
+
+    fn of(s: &Server, home: &Path) -> Result<Kept, String> {
+        let mut kept = Kept::unread(s, home);
+        for (path, was) in &mut kept.files {
+            *was = stamp(path).map_err(|e| format!("{} can't be read: {e}", path.display()))?;
         }
         Ok(kept)
     }
@@ -124,7 +132,14 @@ impl Kept {
     /// A path that only means something in this project. A kept server doesn't start there.
     fn only_there(&self, project: &Path) -> Option<&str> {
         let leads = |w: &&str| [".", ".."].contains(w) || ["./", "../", ".\\", "..\\"].iter().any(|s| w.starts_with(s));
-        self.words().filter(|w| !Path::new(w).is_absolute() && !w.is_empty()).find(|w| leads(w) || project.join(w).is_file())
+        // An interpreter also takes a folder, a module or a file without its ending, as in `python -m server` and `node server`.
+        let runs = self.server(Path::new("")).is_interpreted();
+        let is_module = |w: &str| {
+            let path = project.join(w.replace('.', "/"));
+            project.join(w).exists() || path.is_dir() || ["py", "js", "mjs", "cjs", "ts"].iter().any(|e| path.with_extension(e).is_file())
+        };
+        let is_there = |w: &&str| leads(w) || project.join(w).is_file() || runs && !w.starts_with('-') && is_module(w);
+        self.words().filter(|w| !Path::new(w).is_absolute() && !w.is_empty()).find(is_there)
     }
 
     /// Says why the user's yes to it can't hold in other sessions.
@@ -170,7 +185,7 @@ impl Kept {
         if let Some(folder) = paths.iter().find(|p| p.is_dir()).filter(|_| server.is_interpreted()) {
             return Some(format!("it runs what lies in the folder {}. Name the file there", display(folder)));
         }
-        let is_same = |(path, was): &&(PathBuf, String)| stamp(path).is_ok_and(|now| now == *was);
+        let is_same = |(path, was): &&(PathBuf, String)| was.is_empty() || stamp(path).is_ok_and(|now| now == *was);
         let other = self.files.iter().find(|f| !is_same(f));
         other.map(|(path, _)| format!("{} changed since you kept it. /mcp remove and a new proposal make it right", display(path)))
     }
@@ -210,16 +225,6 @@ impl Hooks for Notes {
     }
 }
 
-/// The server that this call proposes, with the program as the agent wrote it.
-fn proposed(input: &Value) -> Option<Server> {
-    let args = input["args"].as_array().into_iter().flatten().filter_map(Value::as_str);
-    match (input["command"].as_str(), input["url"].as_str()) {
-        (Some(program), _) => Some(Server::command("s", program, args)),
-        (_, Some(url)) => Some(Server::url("s", url)),
-        _ => None,
-    }
-}
-
 impl Plugin for Here {
     fn name(&self) -> &str {
         "keep"
@@ -237,9 +242,10 @@ impl Plugin for Here {
         let home = self.keep.home.clone();
         // It is asked about each time anyway. This only says what else the yes is for.
         to.asks(move |look: &Look| {
-            let server = Some(look).filter(|l| l.tool == "McpAdd").and_then(|l| proposed(l.input))?;
-            let why_not = Kept::of(&server, &home).map_or_else(Some, |k| k.stays_here(&home, &open.settings));
-            open.round.about(why_not)
+            let server = Some(look).filter(|l| l.tool == "McpAdd").and_then(|l| Server::proposed_by(l.input, l.project))?;
+            let kept = Kept::unread(&server, &home);
+            let other = open.round.has_other(&kept).then(|| "the goal has another server of that name".into());
+            open.round.about(other.or_else(|| kept.stays_here(&home, &open.settings)))
         });
         Ok(())
     }
@@ -261,20 +267,21 @@ impl Keep {
             }
             Err(e) => left_out.push(format!("The MCP servers that you keep did not start. {e}")),
         }
-        if let Whose::Worker(goal) = round.whose {
-            // From here on a yes to one of its workers counts.
-            drop(round.goals.own(goal));
+        if let Whose::Worker(goal, _) = round.whose {
             self.notes_servers();
             for given in round.goals.servers(goal) {
                 let server = given.server(&self.home);
-                let same = c.mcp.iter().find(|s| s.name == server.name);
+                let same = c.mcp.iter().chain(c.mcp_agreed.iter().map(|a| &a.server)).find(|s| s.name == server.name);
                 let why = match same {
                     Some(s) if s.exactly() == server.exactly() => continue,
                     Some(_) => Some("there is another one of that name".into()),
                     None => given.stays_here(&self.home, &c.settings),
                 };
                 match why {
-                    None => c.mcp.push(server),
+                    None => {
+                        let round = round.clone();
+                        c.mcp_agreed.push(Agreed { server, holds: Arc::new(move || round.has(&given)) });
+                    }
                     Some(why) => left_out.push(format!("The MCP server {} did not start for this worker of goal {goal}: {why}.", given.name)),
                 }
             }
@@ -289,16 +296,18 @@ impl Keep {
     /// The yeses of the session in which the user is.
     pub(crate) fn of_the_user(&self) -> Option<Yeses> {
         let of = |o: Open| if let Whose::User(yeses) = o.round.whose { Some(yeses) } else { None };
-        self.open().into_iter().filter(|o| !o.shelf.is_over()).filter_map(of).next_back()
+        self.open().into_iter().filter(|o| o.shelf.has_begun()).filter_map(of).next_back()
     }
 
     /// Notes the servers that were added in the open sessions, as their files are now. What can't be read is asked about again.
     fn notes_servers(&self) {
         for o in self.open() {
             let Some(yeses) = o.yeses() else { continue };
-            for s in o.shelf.servers().iter().filter(|s| !has(&yeses, &s.name, &s.exactly())) {
+            let is_new = |s: &Server| Some(Kept::unread(s, &self.home)).is_some_and(|k| !o.round.has(&k) && !(o.round.is_worker() && o.round.has_other(&k)));
+            for s in o.shelf.servers().iter().filter(|s| is_new(s)) {
                 if let Ok(kept) = Kept::of(s, &self.home) {
-                    notes(&yeses, kept);
+                    let is_there = || o.shelf.servers().iter().any(|now| now.name == s.name && now.exactly() == s.exactly());
+                    notes(&yeses, kept, is_there);
                 }
             }
         }
@@ -316,8 +325,10 @@ impl Keep {
         let is_kept = |s: &Server| kept.iter().any(|k| k.name == s.name && k.server(&self.home).exactly() == s.exactly());
         let line = |k: &Kept| format!("{}, starts with each session: {}", k.name, k.server(&self.home).exactly());
         let mut lines: Vec<_> = kept.iter().map(line).collect();
-        let added = self.added().into_iter().map(|(s, ..)| s).filter(|s| !is_kept(s));
-        lines.extend(added.map(|s| format!("{}, until this session ends: {}", s.name, s.exactly())));
+        // What a worker got by a yes for its goal is named with the goal.
+        let of = |o: &Open| o.shelf.servers().into_iter().filter(|s| !o.round.is_worker() || !o.round.has(&Kept::unread(s, &self.home))).collect::<Vec<_>>();
+        let added = self.open().iter().flat_map(of).filter(|s| !is_kept(s)).collect::<Vec<_>>();
+        lines.extend(added.iter().map(|s| format!("{}, until this session ends: {}", s.name, s.exactly())));
         for s in self.goals.all_servers() {
             let goals = self.goals.with(|g| g.has_server(&s)).unwrap_or_default();
             lines.push(format!("{}, for the workers of {goals} until that ends: {}", s.name, s.exactly()));
@@ -394,8 +405,9 @@ impl Keep {
     }
 
     fn remove_server(&self, name: &str) -> Result<String, String> {
+        // From the sessions first, see `notes`.
         let ended = self.added().into_iter().filter(|(_, shelf, _)| shelf.end_server(name)).count() > 0;
-        let in_goals = self.takes_back(&[], Some(name));
+        let in_goals = self.takes_back(What::Server(name));
         let mut had = false;
         self.servers.change(|all: &mut Vec<Kept>| {
             let before = all.len();

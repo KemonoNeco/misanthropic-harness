@@ -177,6 +177,7 @@ impl Assistant {
     /// The goals of this home, for a program in which the user can start them. `before` is what they type before a command, `user` answers what
     /// the work asks, and `tell` shows them what it says.
     pub async fn goals(&self, before: &str, user: Arc<dyn Approver>, tell: impl Fn(&str) + Send + Sync + 'static) -> Result<Desk, String> {
+        self.parts.keep.has_goals();
         self.desk(before, Some(Arc::new(Rooms { parts: self.parts.clone(), upkeep: self.upkeep.clone(), user, tell: Box::new(tell) }))).await
     }
 

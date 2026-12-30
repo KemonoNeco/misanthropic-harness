@@ -341,7 +341,6 @@ databases lies in the repository when the tests run as root in a clone there, `t
 - `browser.rs` names what the harness can't see of the browser: where links, forms, scripts of a page and redirects lead.
 - Two programs with the same home can't use the browser at the same time, since a profile belongs to one browser.
 - The tools of one home are there for all of its conversations, so a service gets to see their descriptions and texts wherever they were written.
-- A yes that the user takes back with `/tools ask` still holds in an open session in which they also said yes to the tool itself.
 
 ### doc_changes
 **README.md**, programs: `cargo run -p misan-tui -- ...` becomes `cargo run -p misan -- ...`. In the table of folders, `crates/tui` is only "the window in
@@ -419,7 +418,8 @@ the rules that hold in a session. In the assistant that is new, `misan` had it f
 **A yes that covers the workers of a goal**, as the developer decided. What the user agreed to in the session in which they began a goal, its workers have without a second question:
 - a self-made tool with exactly this text, and a proposed server with exactly this command or address. Its files must be as they were at the yes;
 - only the workers. The planner, which also judges, and all helpers ask or do without, as before;
-- from the yes on, also if it comes while the goal runs. A yes to a worker is for all workers of that goal, and the question names the goal and says so;
+- from the yes on, also if it comes while the goal runs. A yes to a worker is for all workers of that goal, and the question names the goal and says so. In a program with goals, the question in a
+  session says that a yes is for the workers of goals too;
 - until the goal ends, in whatever way. All of it is only in memory, so after a new start of the program the user is asked again, for tools and for servers.
 Each call that the tool or the server's tools make is asked about as always, and a deny rule wins. `/tools ask`, `/tools remove` and `/mcp remove` take it back for goals too, and `/tools` and `/mcp`
 say for which goals something holds.
@@ -434,7 +434,7 @@ say for which goals something holds.
 | Through the assistant, with a helper of the worker that writes a tool and draws from the goal's budget | `programs/assistant/tests/goals.rs` `a_worker_has_the_tools_that_the_user_agreed_to_where_they_began_the_goal` | passed |
 | What a self-made tool calls is in the counts of tools (N48) | `plugins/own-tools/tests/own_tools.rs` `what_a_tool_calls_is_in_the_counts_of_tools` | passed |
 
-**Choices that the developer may want to change**
+**Defaults that the developer hasn't confirmed** (they belong into the pull request too)
 - A worker starts a server in a folder of its own and not in the project, as a kept one, by the same rules. So a server that names something in the project, or that loads a program without a fixed
   version, is not passed on: an agent could have changed what it starts. The worker hears why, and the question says then that the yes is for this worker alone.
 - "Ends" is what the goals call an end: reached, blocked, stopped, out of budget, or waiting for the user. If the user goes on with such a goal, that is as if they began it then, in the session where
@@ -444,14 +444,20 @@ say for which goals something holds.
 **What is used of others, and what is not:** the yes hangs on `House::begins`, `House::is_over` and `House::crew` of `plugins/goals`, and on `Hand::prepare`. `keep` has a small lock around its files like
 the one of `habits`. Those two could be one, which is left for the end.
 
-**Limit:** if a goal ends and goes on in another program while it is paused here, a yes of here still holds here.
+**An agent that didn't write it attacked this** and found 14 faults, each shown by a failing test first. They are in `plugins/keep/tests/keep.rs` below "What an independent attack", and
+`a_goal_that_was_stopped_from_the_chat_brings_no_old_yes_along` in `programs/assistant/tests/goals.rs`. The gravest: what the user took back could come back or went on in a worker that ran; a goal that
+was stopped from a chat kept its yes; helpers of a worker had a server that they don't have in a session; and the question promised more or less than what then held. One more came up while they were
+repaired: a worker left over from a goal that had ended brought its server into the goal when it began again. A yes that is taken back now also ends in the session where it was given.
+
+**Limit:** if a goal that is paused here ends, goes on and is paused again in another program, a yes of here still holds once it goes on here.
 
 ### doc_changes
 **README.md**, below `/tools` and `/mcp`: "What you agree to in a session also holds for the workers of the goals that you begin there, until each ends. If a worker asks, your yes is for all workers of
 that goal."
 
 **docs/architecture.md**, after `keep`: "While a goal runs, `keep` also knows what the user agreed to in the session in which they began it (`Keep::begins`), and what they answered its workers. The
-session of a worker (`Keep::joins_goal`) takes a self-made tool with that fingerprint without a question, and starts those servers. The end of the goal (`Keep::is_over`) or of the program ends it."
+session of a worker (`Keep::joins_goal`) takes a self-made tool with that fingerprint without a question, and has those servers from its start (`Config::mcp_agreed`), as if its agent had just
+proposed them. The end of the goal (`Keep::is_over`) or of the program ends it."
 
 **spec/COVERAGE.md**, new lines:
 - R1, goals: a yes covers workers for exactly the same text or command, until the goal ends. Tests: the five of `plugins/keep/tests/keep.rs` above.

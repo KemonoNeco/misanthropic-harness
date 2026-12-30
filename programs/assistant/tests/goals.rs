@@ -240,3 +240,53 @@ async fn a_worker_has_the_tools_that_the_user_agreed_to_where_they_began_the_goa
     // Now that it is over, its yes is gone, and the conversation keeps its own.
     assert!(!a.keep().unwrap().for_tools("").unwrap().contains("goal 1"));
 }
+
+/// The goal is paused in the window, and the user stops it from the chat. Then its yes is over, also if they go on with it later from another
+/// conversation.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_goal_that_was_stopped_from_the_chat_brings_no_old_yes_along() {
+    let (home, user) = (tempfile::tempdir().unwrap(), Arc::new(Yes::default()));
+    let own = json!({"name": "it", "about": "Gives a word.", "calls": [], "script": "return 'walnut'"});
+    let model = Arc::new(Script {
+        talk: Mutex::new(vec![load("ToolDraft,ToolOffer"), one("ToolDraft", own), one("ToolOffer", json!({"draft": 1}))].into_iter()),
+        work: Mutex::new(vec![one("Bash", json!({"command": "sleep 3"})), load("own_it"), one("own_it", json!({})), one("GoalDone", json!({"text": "I made it"}))].into_iter()),
+        sub: Mutex::new(vec![].into_iter()),
+        of_sub: Mutex::default(),
+        results: Mutex::default(),
+    });
+    let base = Base::at(home.path(), misan_database::testing::place(&home.path().join("sessions"))).unwrap();
+    std::fs::create_dir_all(home.path().join("workspace")).unwrap();
+    let choices = Choices { url: Some("http://127.0.0.1:1/v1".into()), model: Some("friend".into()), off: vec![misan_assistant::Part::Reviews], ..Choices::default() };
+    let a = Assistant::open(&base, choices, None, model.clone(), None, Reviews::default()).unwrap();
+    let start = async || {
+        let mut c = a.conversation(None).unwrap();
+        c.approver = user.clone();
+        misan_harness::session::start(c).await.unwrap()
+    };
+    let mut talk = start().await;
+    talk.say("go on, friend", &mut |_| {}).await.unwrap();
+    let desk = a.goals("/goal ", user.clone(), |_| ()).await.unwrap();
+    desk.command("set Have a file\ncheck: true").await.unwrap();
+    // The worker is at its first call.
+    while !user.0.lock().unwrap().iter().any(|q| q.contains("sleep 3")) {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    desk.command("pause 1").await.unwrap();
+    tokio::time::timeout(Duration::from_secs(60), desk.rests()).await.unwrap();
+    let chat = a.goals_shown("").await.unwrap();
+    chat.command("stop 1").await.unwrap();
+    assert!(chat.command("show 1").await.unwrap().contains("stopped"));
+    let list = a.keep().unwrap().for_tools("").unwrap();
+
+    // Another conversation, in which the user agreed to nothing.
+    drop(talk);
+    let _talk = start().await;
+    user.0.lock().unwrap().clear();
+    desk.command("go 1").await.unwrap();
+    // The checks are shown first.
+    let _ = desk.command("go 1").await;
+    tokio::time::timeout(Duration::from_secs(60), desk.rests()).await.unwrap();
+    let (asked, results) = (user.0.lock().unwrap().clone(), model.results.lock().unwrap().join("\n---\n"));
+    assert!(results.contains("walnut"), "{results}");
+    assert!(asked.iter().any(|q| q.contains("return 'walnut'")), "the tool ran without a question. /tools said once the goal had ended: {list}\nasked: {asked:?}");
+}

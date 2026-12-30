@@ -42,8 +42,9 @@ pub struct OwnTools {
 pub trait Others: Send + Sync {
     /// Whether the user agreed to the text with this [fingerprint](Saved::fingerprint) where that holds here too. Asked at each use.
     fn holds(&self, fingerprint: &str) -> bool;
-    /// The user agreed to this text here.
-    fn agreed(&self, fingerprint: &str);
+    /// The user agreed to this text of the tool with this name here. From then on, only what [`Others::holds`] says counts, so that a yes can be
+    /// taken back.
+    fn agreed(&self, name: &str, fingerprint: &str);
     /// What the user has to know of this before they agree to a text here. It stands above each question.
     fn says(&self) -> Option<String>;
 }
@@ -194,12 +195,14 @@ impl Shared {
 
     fn has_yes(&self, text: &Text) -> bool {
         let print = text.fingerprint();
-        (self.kept)(&print) || self.others.as_ref().is_some_and(|o| o.holds(&print)) || self.now().agreed.contains(&print)
+        (self.kept)(&print) || self.others.as_ref().map_or_else(|| self.now().agreed.contains(&print), |o| o.holds(&print))
     }
 
     fn agree(&self, text: &Text) {
-        self.others.iter().for_each(|o| o.agreed(&text.fingerprint()));
-        self.now().agreed.insert(text.fingerprint());
+        match &self.others {
+            Some(o) => o.agreed(&text.about.name, &text.fingerprint()),
+            None => drop(self.now().agreed.insert(text.fingerprint())),
+        }
     }
 
     /// A call that the user is always asked about, with these words.
