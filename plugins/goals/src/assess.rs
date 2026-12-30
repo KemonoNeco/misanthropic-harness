@@ -41,6 +41,8 @@ const COMMAND: usize = 300;
 const FACTS: usize = 40;
 /// Runs of tests that are told.
 const TESTS: usize = 5;
+/// Leads that are named.
+const LEADS: usize = 20;
 
 const TASK: &str = "You check the work of another agent for a user. The user set goals, and the agent says that it is done or can't go on. Find out \
     whether each goal is really reached now.\n\
@@ -54,6 +56,7 @@ const TASK: &str = "You check the work of another agent for a user. The user set
     - If the user or that plan wants something tested, say yes only if the tests ran after the last change and passed, as the harness saw it. That is told below. \
     What an agent says of a test is no proof.\n\
     - The items show how the agents split the work. If one was dropped or came to no end, look whether the goal is really met without it.\n\
+    - Things that were found and that nobody looked at can be work that is missing. Look whether the goal needs them.\n\
     - Ask for nothing that the user did not want: no more polish, no other style, no wishes of your own. If all that they asked for is there, it is met.\n\
     - For what is not met, say in one to three sentences what is missing and where, so that the agent can go on with it.";
 
@@ -217,6 +220,10 @@ fn text(case: &Case, tools: &Tools, seen: &Seen, most: usize, form: &str, others
     if !items.is_empty() {
         out += &part(&mark, "The items of the work, and why some were dropped or came to no end, in the words of the agents", &hide(&items));
     }
+    let leads = leads(tools, &graph, others);
+    if !leads.is_empty() {
+        out += &part(&mark, "Found by the agents, and nobody looked at it or made an item of it", cut(&hide(&leads), most / 8));
+    }
     let ran = tests_that_ran(view, tools, most / 6, others)?;
     out += &part(&mark, "The last runs of tests by the agents, as the harness saw them", &hide(&ran));
     let tests = view.changed_tests()?;
@@ -281,6 +288,19 @@ fn items(tools: &Tools, graph: &crate::Graph, most: usize, others: &AtomicBool) 
         out += &format!("[{left} more are left out. GoalLook shows them.]");
     }
     out
+}
+
+/// How many things of the map nobody followed, and the first ones by name. Those that stand only where the judge may not look are only counted.
+fn leads(tools: &Tools, graph: &crate::Graph, others: &AtomicBool) -> String {
+    let all = graph.leads();
+    let sees = |id: &NodeId| graph.nodes.iter().any(|n| n.id == *id && tools.may_see(&n.folders));
+    let names: Vec<_> = all.iter().filter(|t| t.by.iter().any(|(id, _)| sees(id))).take(LEADS).map(|t| in_one_line(&format!("{} {}", t.what, cut(&t.name, COMMAND)))).collect();
+    // Names are from where they were found.
+    others.fetch_or(!names.is_empty(), Ordering::SeqCst);
+    match all.len() {
+        0 => String::new(),
+        n => format!("{n} in all, such as:\n{}", names.join("\n")),
+    }
 }
 
 /// Whether a command looks as if it ran tests. A guess, which only decides what is shown.
