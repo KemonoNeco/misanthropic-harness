@@ -45,6 +45,8 @@ pub struct Report {
     /// Commands that the agent started and that still run in its session, as of the end of [`Mode::work`](crate::Mode::work).
     /// Nobody else knows of them, so a report that is read from the database names none.
     pub runs: Vec<String>,
+    /// What facts rest on beside calls, a line for each with how it stands now.
+    pub brought: Vec<String>,
     /// What nobody may change while the task is worked on, and what an agent only suggests for that. The user can drop each, or let one
     /// hold that is only suggested ([`Task::drop_limit`](crate::Task::drop_limit), [`Task::hold_limit`](crate::Task::hold_limit)).
     pub limits: Vec<Limit>,
@@ -85,6 +87,12 @@ impl View {
         Ok(all.into_iter().map(of_one).collect())
     }
 
+    /// What was withdrawn rests on nothing.
+    fn brought(&self, graph: &Graph) -> Vec<String> {
+        let counts = |id: &NodeId| graph.nodes.iter().any(|n| n.id == *id && matches!(n.state, State::Reported | State::Counts));
+        graph.brought.iter().filter(|(id, _)| counts(id)).map(|(id, b)| in_one_line(&format!("fact {id}: {}", self.stands(b)))).collect()
+    }
+
     /// How the task stands. A program shows it when the user sets a goal, since it names the budget and how each goal is
     /// proven, and when the work has ended.
     pub fn report(&self) -> Result<Report, Error> {
@@ -111,6 +119,7 @@ impl View {
             said: last.remove("said").unwrap_or_default(),
             session: last.remove("session"),
             runs: vec![],
+            brought: self.brought(&graph),
             limits: self.limits()?.into_iter().filter(|l| l.state != LimitState::Dropped).collect(),
             broken: self.broken_limits()?.iter().map(|l| in_one_line(l)).collect(),
             tests: last.remove("tests").unwrap_or_default().lines().map(String::from).collect(),
@@ -211,6 +220,7 @@ impl fmt::Display for Report {
                 _ => writeln!(f, "Suggested: nobody may change {path}, \"{words}\". You can let this limit ({}) hold, or drop it.", l.id)?,
             }
         }
+        listed(f, "Kept with what was found:", &self.brought)?;
         listed(f, "Changed though nobody may change it. Nobody can tell who did it, so it may have been you:", &self.broken)?;
         listed(f, "Look at these. They look like tests, were not frozen, and are different since the goal was set:", &self.tests)?;
         // The reason says it if that was the money.

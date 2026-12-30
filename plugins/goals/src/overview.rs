@@ -268,7 +268,10 @@ pub(crate) fn overview(view: &View, most: usize, own: Option<NodeId>, sight: &mu
     p.section("Hints", &of(Kind::Hint, &[State::Open]), false, plain);
     let digest = |n: &Node| match short.contains_key(&n.id) {
         true => says(&graph, &short, n),
-        false => plain(n),
+        false => {
+            let with: Vec<_> = graph.brought.iter().filter(|(id, _)| *id == n.id).map(|(_, b)| format!("{} {}", b.what, b.id)).collect();
+            if with.is_empty() { plain(n) } else { format!("{} [with {}]", plain(n), within(&with.join(", "))) }
+        }
     };
     // One whose nodes all stand for themselves again says nothing more.
     let is_empty = |n: &Node| graph.links.iter().any(|l| l.from == n.id && l.what == What::Digests) && !short.contains_key(&n.id);
@@ -376,6 +379,10 @@ pub(crate) fn one(view: &View, id: NodeId, sight: &mut Sight) -> Result<Result<W
     let calls = view.evidence(id)?;
     if !calls.is_empty() {
         text += &format!("\nRests on the calls {}", calls.iter().map(i64::to_string).collect::<Vec<_>>().join(", "));
+    }
+    // What is told of it can be in the words of others.
+    for (_, b) in graph.brought.iter().filter(|(node, _)| whole && *node == id) {
+        text += &format!("\nRests on the {}", within(&view.stands(b)));
     }
     let about = graph.things.iter().filter(|_| whole).filter_map(|t| Some((t, &t.by.iter().find(|(node, _)| *node == id)?.1)));
     let (first, rest): (Vec<_>, Vec<_>) = about.enumerate().partition(|(i, _)| *i < ABOUT);

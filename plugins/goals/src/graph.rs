@@ -1,5 +1,6 @@
 //! Reads and changes the graph of one task.
 
+use crate::brought::{Brings, Brought};
 use crate::calls::changed;
 use crate::frozen::Sums;
 use crate::proof::LONGEST;
@@ -10,6 +11,7 @@ use crate::{claims, clean, measure, lock, lock_graph, mark, note, wrong};
 use misan_database::{Database, Error, Row, Work};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 /// Listen to this for changes ([`Database::listen`]). The word that comes is the number of the task.
@@ -313,11 +315,16 @@ fn changes(rows: Vec<Row>) -> Vec<Change> {
 pub struct View {
     db: Database,
     id: TaskId,
+    pub(crate) brings: Brings,
 }
 
 impl View {
     pub(crate) fn new(db: &Database, id: TaskId) -> View {
-        View { db: db.clone(), id }
+        View::with(db, id, Arc::new([]))
+    }
+
+    pub(crate) fn with(db: &Database, id: TaskId, brings: Brings) -> View {
+        View { db: db.clone(), id, brings }
     }
 
     pub fn info(&self) -> Result<TaskInfo, Error> {
@@ -350,7 +357,10 @@ impl View {
                     t.by.push((NodeId(r.get(3)), r.get(4)));
                 }
             }
-            Ok(Graph { nodes, links, things })
+            let sql = "SELECT node, what, id, sha256, line FROM goal_brought WHERE task = $1 ORDER BY node, what, id";
+            let one = |r: &Row| (NodeId(r.get(0)), Brought { what: r.get(1), id: r.get(2), sha256: r.get(3), line: r.get(4) });
+            let brought = w.rows(sql, &[&self.id.0])?.iter().map(one).collect();
+            Ok(Graph { nodes, links, things, brought })
         })
     }
 
@@ -479,7 +489,7 @@ impl Task {
     pub fn earlier(&self, id: TaskId) -> Result<Option<Earlier>, Error> {
         let is_named = self.view.info()?.reads.contains(&id);
         let is_there = is_named && !self.db().look(|w| infos(w, Some(id)))?.is_empty();
-        Ok(is_there.then(|| View::new(self.db(), id)))
+        Ok(is_there.then(|| View::with(self.db(), id, self.view.brings.clone())))
     }
 
     /// Adds an item, a fact or a hint.
@@ -967,6 +977,10 @@ impl Ready<'_> {
             is_new |= connect(w, task, node, *what, *to)?;
         }
         is_new |= rests_on(w, task, node, &self.new.calls)?;
+        for b in &self.new.brought {
+            let sql = "INSERT INTO goal_brought(task, node, what, id, sha256, line) VALUES($1, $2, $3, $4, $5, $6) ON CONFLICT DO NOTHING";
+            is_new |= w.run(sql, &[&task.0, &node.0, &clean(&b.what), &clean(&b.id), &b.sha256, &clean(&b.line)])? > 0;
+        }
         Ok(is_new)
     }
 }

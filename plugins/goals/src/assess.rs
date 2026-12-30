@@ -288,7 +288,10 @@ fn facts(view: &View, tools: &Tools, graph: &crate::Graph, most: usize, others: 
         let line = |r: &misan_database::Row| {
             format!("\n    call {}, {}: {} -> {}", r.get::<_, i64>(0), r.get::<_, &str>(1), in_one_line(r.get(2)), in_one_line(r.get(3)))
         };
-        let one = format!("Fact {}: {}{}\n", n.id, cut(n.text.trim(), 600), calls.iter().map(line).collect::<String>());
+        // Looked at anew, so that nobody believes what is different by now.
+        let brought = graph.brought.iter().filter(|(id, _)| *id == n.id).map(|(_, b)| format!("\n    {}", view.stands(b)));
+        let rests: String = calls.iter().map(line).chain(brought).collect();
+        let one = format!("Fact {}: {}{rests}\n", n.id, cut(n.text.trim(), 600));
         if out.len() + one.len() > most || !tools.may_see(&n.folders) {
             left += 1;
         } else {

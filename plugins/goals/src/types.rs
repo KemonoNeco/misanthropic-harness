@@ -1,5 +1,6 @@
 //! What tasks and their graphs consist of.
 
+use crate::Brought;
 use misan_database::Error;
 use misan_harness::model::Model;
 use misan_harness::plugin::Plugin;
@@ -410,12 +411,14 @@ pub struct NewNode {
     /// The saved tool calls that it rests on, by their numbers. Each has to be one of this task that ran without an error. The files
     /// that they looked at, with the checksums that the harness took, become things of this node.
     pub calls: Vec<i64>,
+    /// What else a fact rests on, beside its calls.
+    pub brought: Vec<Brought>,
 }
 
 impl NewNode {
     pub fn new(by: &str, kind: Kind, text: &str) -> NewNode {
         let (from_others, folders, session, links, things, calls) = (false, vec![], None, vec![], vec![], vec![]);
-        NewNode { by: by.into(), kind, text: text.into(), from_others, folders, session, links, things, calls }
+        NewNode { by: by.into(), kind, text: text.into(), from_others, folders, session, links, things, calls, brought: vec![] }
     }
 }
 
@@ -524,6 +527,8 @@ pub struct Graph {
     pub nodes: Vec<Node>,
     pub links: Vec<Link>,
     pub things: Vec<Thing>,
+    /// What facts rest on beside their calls, each with the fact.
+    pub brought: Vec<(NodeId, Brought)>,
 }
 
 impl Graph {
