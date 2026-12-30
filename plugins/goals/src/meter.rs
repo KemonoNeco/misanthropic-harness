@@ -10,6 +10,7 @@
 //! - **Time** runs while the agents work. It stands still while a question waits for the user and no agent does anything else.
 
 use crate::graph::seconds;
+use crate::pool::{placed, Here, Slot};
 use crate::types::*;
 use crate::{lock, mark, Error, Task};
 use misan_database::Work;
@@ -323,8 +324,7 @@ struct Now {
     counted: u64,
     /// What the sessions counted themselves. It has requests that don't come through here, such as those of a reviewer with a
     /// model of its own, but each a moment later.
-    /// With `false`, its main agent only repeats words and asks no model.
-    sessions: Vec<(Used, bool)>,
+    sessions: Vec<Used>,
     /// The most that the requests may take which are under way, and what is saved for them.
     under_way: u64,
     foreseen: u64,
@@ -338,11 +338,7 @@ struct Now {
 impl Now {
     /// What came through here.
     fn own(&self) -> u64 {
-        let of = |(used, asks): &(Used, bool)| match asks {
-            true => used.total(),
-            false => used.by_role().iter().filter(|(role, _)| *role != "talk").fold(0, |all: u64, (_, n)| all.saturating_add(*n)),
-        };
-        self.sessions.iter().fold(0, |all: u64, s| all.saturating_add(of(s))).max(self.counted)
+        self.sessions.iter().fold(0, |all: u64, u| all.saturating_add(u.total())).max(self.counted)
     }
 
     fn tokens(&self) -> u64 {
@@ -419,12 +415,7 @@ impl Meter {
 
     /// One more session works on the task. All of them share the budget.
     pub fn counts(&self, session: Used) {
-        locked(&self.now).sessions.push((session, true));
-    }
-
-    /// The same for one whose main agent asks no model, so that only its judge and its reviewer cost something.
-    pub fn counts_helpers(&self, session: Used) {
-        locked(&self.now).sessions.push((session, false));
+        locked(&self.now).sessions.push(session);
     }
 
     /// Requests go out from now on.
@@ -689,8 +680,9 @@ fn of(r: &Request) -> u64 {
     tokens(bytes) + pictures * PICTURE
 }
 
-/// A model whose requests count for a task.
-pub(crate) struct Metered(pub Arc<dyn Model>, pub Arc<Meter>);
+/// A model whose requests count for a task. A session of the engine has a slot too: none goes out while the user holds it, and one to a model on this
+/// computer needs a place there.
+pub(crate) struct Metered(pub Arc<dyn Model>, pub Arc<Meter>, pub Option<(Arc<Slot>, Here)>);
 
 impl Model for Metered {
     fn name(&self) -> &str {
@@ -709,11 +701,30 @@ impl Model for Metered {
         self.0.address()
     }
     fn reply<'a>(&'a self, r: Request<'a>, heard: &'a mut Heard<'a>) -> BoxFuture<'a, Result<Reply, ModelError>> {
-        if self.0.name() == crate::engine::NOBODY {
-            return self.0.reply(r, heard);
-        }
         Box::pin(async move {
-            let (mut place, max_output) = self.1.take(&r).await?;
+            let (here, mut place, max_output) = loop {
+                let Some((slot, is_here)) = &self.2 else {
+                    let (place, max_output) = self.1.take(&r).await?;
+                    break (None, place, max_output);
+                };
+                slot.passes(&self.1.clock).await;
+                // The place on the computer first, so that nothing of the budget is taken for a request that waits for one.
+                let is_here = *is_here == Here::Yes || (*is_here == Here::AsItSays && self.0.is_local());
+                let here = if is_here { Some(slot.uses().await) } else { None };
+                if slot.is_held() {
+                    continue;
+                }
+                tokio::select! {
+                    taken = self.1.take(&r) => {
+                        let (place, max_output) = taken?;
+                        // What was not sent takes nothing.
+                        if !slot.is_held() {
+                            break (here, place, max_output);
+                        }
+                    }
+                    () = slot.is_held_now() => {}
+                }
+            };
             // It goes out now.
             place.took = None;
             let bytes = &place.heard;
@@ -722,7 +733,8 @@ impl Model for Metered {
                 heard(t);
             };
             let _works = Requests::new(&self.1.clock);
-            let reply = self.0.reply(Request { max_output, ..r }, &mut hear).await;
+            let ask = self.0.reply(Request { max_output, ..r }, &mut hear);
+            let reply = if here.is_some() { placed(ask).await } else { ask.await };
             place.ends(&reply);
             reply
         })
@@ -881,7 +893,7 @@ mod tests {
     async fn asks(meter: &Arc<Meter>, takes: u64) -> Result<Reply, ModelError> {
         let messages = [Message::User("x".repeat(300))];
         let request = Request { system: "", tools: &[], messages: &messages, max_output: Some(9_000) };
-        Metered(Arc::new(Takes(takes)), meter.clone()).reply(request, &mut |_| {}).await
+        Metered(Arc::new(Takes(takes)), meter.clone(), None).reply(request, &mut |_| {}).await
     }
 
     fn used(goals: &crate::Goals, id: TaskId) -> Budget {

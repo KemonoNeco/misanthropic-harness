@@ -441,7 +441,7 @@ impl Mode {
 
     /// A model that counts for the budget, for [`Agent::set_model`]. Once the work is over, it answers nothing any more.
     pub fn counts(&self, model: Arc<dyn Model>) -> Arc<dyn Model> {
-        Arc::new(Metered(model, self.0.meter.clone()))
+        Arc::new(Metered(model, self.0.meter.clone(), None))
     }
 
     /// The user ends the work that goes on. In another program, [`Task::stop`] does it, which is noticed within seconds.

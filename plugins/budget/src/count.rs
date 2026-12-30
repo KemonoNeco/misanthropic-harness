@@ -358,6 +358,21 @@ impl Budget {
         purse.and_then(|t| Purse::read(&t)).map(|p| Some(p.show(purpose, &month))).map_err(cant)
     }
 
+    /// Counts for one purpose what was spent for another, such as for a goal what was asked before there was one. The other one can spend nothing
+    /// after that. Both have to be there. The month has it all the same, and what is still under way stays at its highest price. Twice is
+    /// the same as once. It waits for the database.
+    pub fn moves(&self, from: &str, to: &str) -> Result<(), String> {
+        let (first, other) = (text_name(from)?, text_name(to)?);
+        let none = || Err(Error::Other(format!("Nothing is counted for {from}.")));
+        let step = |before: &str, its: Option<&str>| {
+            let missing = || Error::Other(format!("No limit is set for {to}."));
+            let (mut old, mut new) = (Purse::read(before)?, Purse::read(its.ok_or_else(missing)?)?);
+            new.takes(&mut old);
+            Ok((Some(old.text()?), Some(new.text()?), String::new()))
+        };
+        self.0.db.shared(&first, none).and_then(|c| c.change_two(&other, step)).map(|_| ()).map_err(cant)
+    }
+
     /// Takes the highest price of a request. It goes back if the request does not go out after all. Also gives a text for the user
     /// if most of the limit is used up by what went before.
     pub(crate) fn reserve(&self, model: &str, at: &str, price: Money) -> (Option<String>, Result<Reserved, No>) {
@@ -450,6 +465,19 @@ fn add(used: &mut Used, usage: Usage, cost: Money) {
     }
     used.usage.output = used.usage.output.saturating_add(usage.output);
     used.cost = used.cost.plus(cost);
+}
+
+/// Adds all that another count has.
+pub(crate) fn add_all(used: &mut Used, more: &Used) {
+    used.requests = used.requests.saturating_add(more.requests);
+    used.usage.input = used.usage.input.saturating_add(more.usage.input);
+    used.usage.output = used.usage.output.saturating_add(more.usage.output);
+    if let Some(cached) = more.usage.cached {
+        used.usage.cached = Some(used.usage.cached.unwrap_or(0).saturating_add(cached));
+    }
+    used.cache_told |= more.cache_told;
+    used.unknown = used.unknown.saturating_add(more.unknown);
+    (used.cost, used.at_most) = (used.cost.plus(more.cost), used.at_most.plus(more.at_most));
 }
 
 /// The highest price of one request, taken from the budget. If this goes before the request was sent, the price goes back.

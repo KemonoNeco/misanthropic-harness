@@ -21,7 +21,8 @@ use crate::calls::{changed_by_check, shorter, Saved, Seen, Sees};
 use crate::frozen::{self, in_one_line};
 use crate::measure::{known, Before};
 use crate::graph::{change, nodes, Said};
-use crate::assess::{self, Judge, Judged};
+use crate::assess::{self, Judge, Judged, No};
+use crate::manager::{HandedIn, Verdict};
 use crate::{clean, lock_graph, mark, note, wrong, Error, Goals, Kind, Looked, Looks, Node, NodeId, Proof, Proves, Shows, State, Task};
 use crate::{TaskId, TaskState, Try, View, Words};
 use futures::future::BoxFuture;
@@ -59,6 +60,8 @@ pub struct Proofs {
     shows: Option<Shows>,
     wanted: Option<Arc<Mutex<Wanted>>>,
     tells: Option<Tells>,
+    /// The tool that runs the checks elsewhere, such as in a container.
+    runs_in: Option<String>,
 }
 
 /// Looks for the proofs of the goals when a turn ends. Copies are the same.
@@ -70,6 +73,7 @@ pub struct Prover {
     /// For what is up to the user and not to the agent.
     events: Events,
     tells: Option<Tells>,
+    runs_in: Option<String>,
     /// What they were told already.
     told: Arc<Mutex<HashSet<String>>>,
     wanted: Arc<Mutex<Wanted>>,
@@ -344,7 +348,7 @@ impl Goals {
     /// Looks after the proofs of this task in one session.
     pub fn proofs(&self, task: TaskId) -> Result<Proofs, Error> {
         let Some(task) = self.task(task, "harness")? else { return wrong(format!("There is no task {task}.")) };
-        Ok(Proofs { goals: self.clone(), task, shows: None, wanted: None, tells: None })
+        Ok(Proofs { goals: self.clone(), task, shows: None, wanted: None, tells: None, runs_in: None })
     }
 }
 
@@ -352,6 +356,11 @@ impl Proofs {
     /// Who decides which folders the agent that judges may hear of, see [`Tools::shows`](crate::Tools::shows).
     pub fn shows(self, shows: Shows) -> Proofs {
         Proofs { shows: Some(shows), ..self }
+    }
+
+    /// Runs the checks with this tool instead, which takes the text in `command` and the time in `seconds`.
+    pub(crate) fn runs_in(self, tool: Option<String>) -> Proofs {
+        Proofs { runs_in: tool, ..self }
     }
 
     /// The way to the user, if nobody listens to the events of this session.
@@ -393,7 +402,7 @@ impl Proofs {
             })
         });
         let (jobs, events) = (to.jobs(), to.events());
-        Ok(Prover { seen, project, jobs, events, tells: self.tells.clone(), told: Arc::default(), wanted, known, goals: self.goals.clone(), judge })
+        Ok(Prover { seen, project, jobs, events, tells: self.tells.clone(), runs_in: self.runs_in.clone(), told: Arc::default(), wanted, known, goals: self.goals.clone(), judge })
     }
 }
 
@@ -600,6 +609,16 @@ impl Prover {
             Ok(if bad.is_empty() { Ok(()) } else { Err(Kept::Back(touched("before it could be looked at", &bad))) })
         })
         .await
+    }
+
+    /// The folders that this session and who judges had to do with.
+    pub(crate) fn read(&self) -> Vec<PathBuf> {
+        self.heard(false).1.into_iter().map(PathBuf::from).collect()
+    }
+
+    /// Whether what a worker handed in is right.
+    pub(crate) async fn checks(&self, handed: HandedIn) -> Result<Verdict, No> {
+        self.judge.asks_item(handed, self.seen.clone()).await
     }
 
     /// Closes it if nothing is missing. Else it says what is.
@@ -833,11 +852,20 @@ impl Prover {
         }
         let Some(caller) = &turn.caller else { return Ok(Came::NotRun("No call can be made here, so the check did not run.".into())) };
         let input = input(goal, &command, time);
-        self.seen.expects(turn.agent.id, &tool, &input);
+        // It is saved as the check that the user set, wherever it ran.
+        let (by, made) = match &self.runs_in {
+            None => (tool.clone(), input.clone()),
+            Some(_) if tool != "Bash" => {
+                let why = format!("Its check is for {tool}, and the work runs in a container, which has the shell of a Linux. Set the goal with a check for that.");
+                return Ok(Came::NotRun(why));
+            }
+            Some(run) => (run.clone(), json!({"command": command, "seconds": time.min(LONGEST).as_secs().max(1)})),
+        };
+        self.seen.expects(turn.agent.id, &by, &made);
         let mut waits = Waits(&self.seen, turn.agent.id, false);
         let came = match self.agreed(&tool, &command) {
-            Some(agreed) => caller.call_agreed(&tool, input.clone(), agreed).await,
-            None => caller.call(&tool, input.clone()).await,
+            Some(agreed) => caller.call_agreed(&by, made, Agreed { tool: by.clone(), ..agreed }).await,
+            None => caller.call(&by, made).await,
         };
         waits.2 = true;
         let (ran, in_plan_mode) = (came.ran, came.in_plan_mode);

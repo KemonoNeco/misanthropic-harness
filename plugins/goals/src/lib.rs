@@ -27,6 +27,7 @@ mod engine;
 mod forbids;
 mod frozen;
 mod graph;
+mod manager;
 mod measure;
 mod meter;
 mod mode;

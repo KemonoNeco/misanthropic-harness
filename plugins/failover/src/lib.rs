@@ -25,7 +25,7 @@
 //! is skipped, and one that the budget holds back stops it there, since those behind it may cost more.
 //!
 //! If none is left, the error is one that may pass, so the work waits and nothing is lost. Those that failed are asked again then,
-//! each in its turn. Which service failed is only kept in memory. An order of one model leaves its errors as they are.
+//! each in its turn. Which service failed is only kept in memory, and orders for several sessions can share it ([`Known`]). An order of one model leaves its errors as they are.
 
 use futures::future::BoxFuture;
 use misan_harness::local::LocalOnly;
@@ -77,13 +77,55 @@ pub struct Order(Arc<Inner>);
 
 type May = dyn Fn(&str) -> bool + Send + Sync;
 
+/// How the services of an order are, for several orders of the same models, such as those of sessions that work beside each other. What one of them
+/// found out, the others need not find out again.
+#[derive(Clone, Default)]
+pub struct Known(Arc<Mutex<(Vec<Health>, u64)>>);
+
+/// Tells the user something, with data for the program.
+type Tells = dyn Fn(&str, serde_json::Value) + Send + Sync;
+
+/// The state of an order with what is known by all that share it. While this is there, nobody else changes that.
+struct Look<'a> {
+    state: MutexGuard<'a, State>,
+    known: MutexGuard<'a, (Vec<Health>, u64)>,
+}
+
+impl Look<'_> {
+    fn swap(&mut self) {
+        std::mem::swap(&mut self.state.health, &mut self.known.0);
+        std::mem::swap(&mut self.state.count, &mut self.known.1);
+    }
+}
+
+impl Drop for Look<'_> {
+    fn drop(&mut self) {
+        self.swap();
+    }
+}
+
+impl std::ops::Deref for Look<'_> {
+    type Target = State;
+    fn deref(&self) -> &State {
+        &self.state
+    }
+}
+
+impl std::ops::DerefMut for Look<'_> {
+    fn deref_mut(&mut self) -> &mut State {
+        &mut self.state
+    }
+}
+
 struct Inner {
     /// Different for each order.
     id: u64,
     all: Vec<Next>,
     may: Arc<May>,
     state: Mutex<State>,
+    known: Known,
     events: Mutex<Option<Events>>,
+    tells: Option<Arc<Tells>>,
 }
 
 struct State {
@@ -256,8 +298,11 @@ fn held_back(e: &ModelError) -> Option<Why> {
 }
 
 impl Inner {
-    fn state(&self) -> MutexGuard<'_, State> {
-        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    fn state(&self) -> Look<'_> {
+        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut look = Look { state, known: self.known.0.lock().unwrap_or_else(PoisonError::into_inner) };
+        look.swap();
+        look
     }
 
     /// The model that had the last request, of this task if that is known. The first at the beginning.
@@ -327,8 +372,11 @@ impl Inner {
         if at != before {
             let text = format!("Requests now go to {}, not to {}. {why}.", self.name(at), self.name(before));
             let to = self.events.lock().unwrap_or_else(PoisonError::into_inner).clone();
-            if let Some(to) = to {
-                to.tell(&text, json!({"from": self.name(before), "to": self.name(at), "why": why}));
+            let data = json!({"from": self.name(before), "to": self.name(at), "why": why});
+            match (&self.tells, to) {
+                (Some(tells), _) => tells(&text, data),
+                (None, Some(to)) => to.tell(&text, data),
+                _ => {}
             }
         }
         Ok(at)
@@ -429,9 +477,32 @@ impl Order {
             let name = n.model.behind();
             return Err(format!("{name} does not say that it runs on this computer, so the order needs the name of its service."));
         }
-        let state = State { health: vec![Health::default(); all.len()], active: 0, last: 0, count: 0 };
+        let state = State { health: vec![], active: 0, last: 0, count: 0 };
+        let known = Known(Arc::new(Mutex::new((vec![Health::default(); all.len()], 0))));
         let id = NUMBER.fetch_add(1, Ordering::Relaxed);
-        Ok(Order(Arc::new(Inner { id, all, may: Arc::new(may), state: Mutex::new(state), events: Mutex::default() })))
+        Ok(Order(Arc::new(Inner { id, all, may: Arc::new(may), state: Mutex::new(state), known, events: Mutex::default(), tells: None })))
+    }
+
+    /// Shares what is known of the services with others. Only for orders of the same models in the same order.
+    pub fn shares(self, known: &Known) -> Order {
+        {
+            let mut all = known.0.lock().unwrap_or_else(PoisonError::into_inner);
+            all.0.resize_with(self.0.all.len(), Health::default);
+        }
+        self.with(|i| i.known = known.clone())
+    }
+
+    /// Tells the user of each switch in this way, for a program that doesn't listen to the events of the session.
+    pub fn tells(self, tells: impl Fn(&str, serde_json::Value) + Send + Sync + 'static) -> Order {
+        self.with(|i| i.tells = Some(Arc::new(tells)))
+    }
+
+    /// Before the first copy of it is made.
+    fn with(mut self, change: impl FnOnce(&mut Inner)) -> Order {
+        if let Some(inner) = Arc::get_mut(&mut self.0) {
+            change(inner);
+        }
+        self
     }
 }
 

@@ -64,10 +64,14 @@ fn open(home: &Path, url: &str, model: &Arc<Friend>) -> Assistant {
 }
 
 fn open_with(home: &Path, url: &str, model: &Arc<Friend>, price: Option<Price>) -> Assistant {
+    open_by(home, model, Choices { url: Some(url.into()), price, ..Choices::default() })
+}
+
+fn open_by(home: &Path, model: &Arc<Friend>, choices: Choices) -> Assistant {
     let base = Base::at(home, misan_database::testing::place(&home.join("sessions"))).unwrap();
     std::fs::create_dir_all(home.join("workspace")).unwrap();
     let cleared = vec![home.join("workspace").canonicalize().unwrap()];
-    let choices = Choices { url: Some(url.into()), model: Some("friend".into()), cleared, price, ..Choices::default() };
+    let choices = Choices { model: Some("friend".into()), cleared, ..choices };
     Assistant::open(&base, choices, None, model.clone(), None, Reviews { rest: Duration::ZERO, ..Reviews::default() }).unwrap()
 }
 
@@ -289,4 +293,55 @@ async fn a_goal_that_was_stopped_from_the_chat_brings_no_old_yes_along() {
     let (asked, results) = (user.0.lock().unwrap().clone(), model.results.lock().unwrap().join("\n---\n"));
     assert!(results.contains("walnut"), "{results}");
     assert!(asked.iter().any(|q| q.contains("return 'walnut'")), "the tool ran without a question. /tools said once the goal had ended: {list}\nasked: {asked:?}");
+}
+
+/// The limit of the month is one for all: goals and the model in `cloud.json`. The user can set it with an option, without a second model.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_limit_of_the_month_holds_for_goals_too_and_the_costs_show_them() {
+    let (home, model) = (tempfile::tempdir().unwrap(), Arc::new(Friend::default()));
+    let at = home.path();
+    let paid = |most| Choices { url: Some("https://models.example/v1".into()), price: Some(Price::dollars("1,2").unwrap()), dollars_a_month: most, ..Choices::default() };
+    let costs = |choices: &Choices| {
+        let base = Base::at(at, misan_database::testing::place(&at.join("sessions"))).unwrap();
+        misan_assistant::cloud::costs(at, Some(&base), choices, 0)
+    };
+    assert!(costs(&Choices::default()).unwrap_err().contains("no model that costs money"));
+    let desk = open_by(at, &model, paid(Some(0))).goals("/goal ", Arc::new(Yes::default()), |_| ()).await.unwrap();
+    desk.command("set Have a file\ncheck: test -f made\nmoney: 2").await.unwrap();
+    desk.command("start").await.unwrap();
+    tokio::time::timeout(Duration::from_secs(60), desk.rests()).await.unwrap();
+    let report = desk.command("show 1").await.unwrap();
+    assert!(model.0.lock().unwrap().is_empty() && !report.contains("is done.") && report.contains("are left of the $0.00 for 20"), "{report}");
+    drop(desk);
+    // What `cloud.json` says holds for goals as well, and never does an option allow more than it.
+    let cloud = |most: serde_json::Value| {
+        let mut set = json!({"model": "f", "url": "https://far.example/v1", "window": 100000, "dollars": {"input": 3, "output": 15}});
+        if !most.is_null() {
+            set["dollars_a_month"] = most;
+        }
+        std::fs::write(at.join("cloud.json"), set.to_string()).unwrap();
+        misan_assistant::cloud::Cloud::read(at, |_| unreachable!()).unwrap().unwrap()
+    };
+    let limit = |choices: &Choices| costs(choices).unwrap().lines().next().unwrap().split(" of ").nth(1).unwrap().to_string();
+    for (option, file, is) in [(None, json!(null), "$50.00"), (Some(70), json!(null), "$70.00"), (None, json!(60), "$60.00"), (Some(70), json!(5), "$5.00"), (Some(4), json!(5), "$4.00")] {
+        cloud(file);
+        assert_eq!(limit(&paid(option)), is);
+    }
+    let a = open_by(at, &model, paid(Some(100))).with_cloud(cloud(json!(0)));
+    let desk = a.goals("/goal ", Arc::new(Yes::default()), |_| ()).await.unwrap();
+    // It shows first who gets what.
+    let _ = (desk.command("go 1").await, desk.command("go 1").await);
+    tokio::time::timeout(Duration::from_secs(60), desk.rests()).await.unwrap();
+    assert!(model.0.lock().unwrap().is_empty(), "{}", desk.command("show 1").await.unwrap());
+    drop((desk, a));
+    // With room for it, the goal is reached, and what it took is in the count of the month.
+    std::fs::remove_file(at.join("cloud.json")).unwrap();
+    let desk = open_by(at, &model, paid(Some(100))).goals("/goal ", Arc::new(Yes::default()), |_| ()).await.unwrap();
+    let said = (desk.command("go 1").await, desk.command("go 1").await);
+    tokio::time::timeout(Duration::from_secs(60), desk.rests()).await.unwrap();
+    assert!(desk.command("show 1").await.unwrap().contains("is done."), "{said:?}");
+    let all = costs(&paid(Some(100))).unwrap();
+    assert!(all.contains("of $100.00") && all.contains("friend (models.example)"), "{all}");
+    // Also once the user took another model, which costs nothing.
+    assert!(costs(&Choices::default()).unwrap().contains("friend (models.example)"));
 }

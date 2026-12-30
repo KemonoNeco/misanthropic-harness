@@ -137,6 +137,16 @@ impl Purse {
         crate::count::used(&mut self.models, &o.model, &o.at)
     }
 
+    /// All that another one has, which is closed by that.
+    pub fn takes(&mut self, other: &mut Purse) {
+        other.close_old(u64::MAX);
+        for (model, more) in std::mem::take(&mut other.models) {
+            crate::count::add_all(crate::count::used(&mut self.models, &model, &more.at), &more);
+        }
+        self.last = self.last.max(other.last);
+        other.set(Some(Money::default()));
+    }
+
     /// Those that are open since before this count at their highest price for good.
     pub fn close_old(&mut self, before: u64) {
         let old: Vec<_> = self.open.iter().filter(|(_, o)| o.since < before).map(|(id, _)| *id).collect();

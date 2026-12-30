@@ -53,6 +53,14 @@ pub trait House: Send + Sync {
     fn allows_money(&self, _goal: TaskId, _most: Limited) -> Result<(), String> {
         self.may_pay()
     }
+    /// The same for a request of the planner before there is a goal, such as for a suggestion. The name is for [`House::moves_money`].
+    fn holds_money(&self, _project: &Path, _most: Limited) -> Result<(String, Arc<dyn Money>), String> {
+        Err("So it suggests nothing before there is a goal.".into())
+    }
+    /// What was held under this name counts for this goal now, which has its own limit already. Twice is the same as once.
+    fn moves_money(&self, _held: &str, _goal: TaskId) -> Result<(), String> {
+        Ok(())
+    }
     /// How the money of this goal stands, for the user. Nothing if it has none.
     fn money(&self, _goal: TaskId) -> Option<String> {
         None
@@ -467,6 +475,8 @@ struct Draft {
     wanted: Wanted,
     /// How many of its criteria, counted from the end, a model suggested.
     suggested: usize,
+    /// What the suggestion cost, as [`House::holds_money`] calls it.
+    held: Option<String>,
 }
 
 /// Processes that stopped a check of this goal, as [`Task::let_run`] takes them.
@@ -566,7 +576,7 @@ impl Desk {
         let me = self.clone();
         *locked(&self.0.asks) = None;
         match order {
-            Order::Set(wanted) => self.sets(wanted, 0).await,
+            Order::Set(wanted) => self.sets(wanted, 0, None).await,
             Order::Suggest(wanted) => self.suggests(wanted).await,
             Order::Start(which) => self.starts(which).await,
             Order::Go(id, more, said) => self.goes(id, more, said).await,
@@ -753,7 +763,7 @@ impl Desk {
         }
         let can = match r.task.state {
             _ if self.0.house.is_none() => String::new(),
-            TaskState::OutOfBudget if r.task.why.contains(NO_MONEY) => format!("{before}go {id} money: 10 goes on with that much in all."),
+            TaskState::OutOfBudget if r.task.why.contains(NO_MONEY) => format!("{before}go {id} money: 10 goes on with that much in all, as far as the limit of the month allows."),
             TaskState::Waiting | TaskState::Paused if !self.0.mine.borrow().contains(&id) => format!("{before}go {id} goes on with it."),
             TaskState::OutOfBudget => format!("{before}go {id} rounds: {} goes on with more. tokens: and time: go the same way.", r.task.budget.rounds.saturating_mul(2)),
             TaskState::NeedsUser => format!("{before}go {id} goes on, with your answer behind it if you were asked something. {before}yes {id} says that you looked and it is reached."),
@@ -804,7 +814,7 @@ impl Desk {
     }
 
     /// Adds the goal at once, if nothing in it has to be shown before.
-    async fn sets(&self, wanted: Wanted, suggested: usize) -> Result<String, String> {
+    async fn sets(&self, wanted: Wanted, suggested: usize, held: Option<String>) -> Result<String, String> {
         if wanted.aims().iter().any(|a| a.goal.is_empty()) {
             return Err(format!("Say what the goal is: {}set TEXT", self.0.before));
         }
@@ -812,11 +822,11 @@ impl Desk {
         let services = services(&crew);
         if suggested == 0 && services.is_empty() {
             *locked(&self.0.draft) = None;
-            return self.adds(wanted, crew).await;
+            return self.adds(wanted, crew, None).await;
         }
         let text = self.draft(&wanted, suggested, &services);
         *locked(&self.0.asks) = Some(Asks::Start);
-        *locked(&self.0.draft) = Some(Draft { wanted, suggested });
+        *locked(&self.0.draft) = Some(Draft { wanted, suggested, held });
         Ok(text)
     }
 
@@ -855,19 +865,21 @@ impl Desk {
             return Err(format!("A model suggests something for one goal at a time. {}set TEXT begins with several.", self.0.before));
         }
         let crew = self.crew_for(wanted.budget.money).await?;
-        if let Some(name) = crew.pays() {
-            // The limit belongs to a goal, and there is none yet.
-            return Err(format!("{name} costs money, so it suggests nothing before there is a goal. {}set TEXT begins one.", self.0.before));
-        }
         let services = services(&Crew { workers: vec![], judge: None, ..crew.clone() });
         if !services.is_empty() && locked(&self.0.sent).insert((wanted.goal.clone(), services.clone())) {
             *locked(&self.0.asks) = Some(Asks::Again);
             return Ok(format!("For a suggestion, the goal and the names of the files in the project go there. {services}\nSay it once more to have that."));
         }
+        // The limit belongs to a goal, and there is none yet. What it costs until then is held, and counts for the goal once it begins.
+        let (house, project, limit) = (self.0.house.clone(), PathBuf::from(&self.0.project), wanted.budget.money.filter(|_| crew.planner.paid));
+        let held = tokio::task::spawn_blocking(move || limit.zip(house).map(|(most, h)| h.holds_money(&project, most)).transpose()).await;
+        let held = held.unwrap_or_else(|e| Err(e.to_string())).map_err(|why| format!("{} costs money. {why} {}set TEXT begins one.", crew.planner.name, self.0.before))?;
+        let (name, money) = held.unzip();
+        let limits = money.clone();
         let goal = wanted.goal.clone();
         let made = tokio::task::spawn_blocking(move || {
             let hand = &crew.planner;
-            Ok::<_, String>((hand.prepare)((crew.make)(hand.model.clone())?, &[])?.config)
+            Ok::<_, String>((hand.prepare)((crew.make)(limits.map_or(hand.model.clone(), |m| m.around(hand.model.clone()).0))?, &[])?.config)
         });
         let config = made.await.unwrap_or_else(|_| Err("The model could not be made ready.".into()))?;
         // As in a session, which this isn't: what the user said about models elsewhere holds, and the request is kept if they want that.
@@ -880,17 +892,18 @@ impl Desk {
         if n == 0 {
             return Err(format!("The model suggested nothing that works. {}\n{}set TEXT begins without that.", notes.join(" "), self.0.before));
         }
-        let text = self.sets(wanted, n).await?;
-        Ok(if notes.is_empty() { text } else { format!("{}\n{text}", notes.join("\n")) })
+        let text = self.sets(wanted, n, name).await?;
+        let cost = tokio::task::spawn_blocking(move || money.map(|m| format!("This took money that counts for the goal once it begins. {}", m.say()))).await;
+        Ok(notes.into_iter().chain(cost.ok().flatten()).chain([text]).collect::<Vec<_>>().join("\n"))
     }
 
     async fn starts(&self, which: Option<Vec<usize>>) -> Result<String, String> {
-        let Draft { mut wanted, suggested } = locked(&self.0.draft).take().ok_or(format!("There is nothing to start. {}set TEXT begins a goal.", self.0.before))?;
+        let Draft { mut wanted, suggested, held } = locked(&self.0.draft).take().ok_or(format!("There is nothing to start. {}set TEXT begins a goal.", self.0.before))?;
         if let Some(which) = which {
             let own = wanted.criteria.len() - suggested;
             if let Some(n) = which.iter().find(|n| **n > suggested) {
                 let text = format!("Nothing was suggested with the number {n}.");
-                *locked(&self.0.draft) = Some(Draft { wanted, suggested });
+                *locked(&self.0.draft) = Some(Draft { wanted, suggested, held });
                 return Err(text);
             }
             let mut at = 0;
@@ -900,10 +913,10 @@ impl Desk {
             });
         }
         let crew = self.crew_for(wanted.budget.money).await?;
-        self.adds(wanted, crew).await
+        self.adds(wanted, crew, held).await
     }
 
-    async fn adds(&self, wanted: Wanted, crew: Crew) -> Result<String, String> {
+    async fn adds(&self, wanted: Wanted, crew: Crew, held: Option<String>) -> Result<String, String> {
         let (me, money) = (self.clone(), wanted.budget.money);
         let added = aside(move || {
             let new = wanted.task(&me.0.project)?;
@@ -912,7 +925,10 @@ impl Desk {
         });
         let (id, waits) = added.await.map_err(failed)?;
         if let (Some(most), Some(house)) = (money, self.0.house.clone()) {
-            if let Err(why) = tokio::task::spawn_blocking(move || house.allows_money(id, most)).await.unwrap_or_else(|e| Err(e.to_string())) {
+            if let Err(why) = tokio::task::spawn_blocking(move || {
+                house.allows_money(id, most)?;
+                held.map_or(Ok(()), |h| house.moves_money(&h, id))
+            }).await.unwrap_or_else(|e| Err(e.to_string())) {
                 // Else it would stand there and could never begin.
                 let me = self.clone();
                 let _ = aside(move || Ok(me.quick(Order::Stop(Some(id))))).await;
@@ -1394,7 +1410,7 @@ fn how(p: &Proof) -> String {
 
 /// Which services on other computers get what the goal needs. Nothing if there are none.
 fn services(crew: &Crew) -> String {
-    let all: BTreeSet<String> = [&crew.planner].into_iter().chain(&crew.workers).chain(&crew.judge).filter_map(|h| Some(format!("{} at {}", h.name, h.service.as_ref()?))).collect();
+    let all: BTreeSet<String> = crew.models().filter_map(|h| Some(format!("{} at {}", h.name, h.service.as_ref()?))).collect();
     if all.is_empty() {
         return String::new();
     }

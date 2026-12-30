@@ -2239,6 +2239,7 @@ version = "0.1.0"
 dependencies = [
  "anthropic",
  "futures",
+ "jiff",
  "misan-database",
  "misan-harness",
  "misan-import",
@@ -2551,6 +2552,8 @@ dependencies = [
  "misan-database",
  "misan-harness",
  "misan-plugin-budget",
+ "misan-plugin-containers",
+ "misan-plugin-failover",
  "misan-testkit",
  "serde",
  "serde_json",

@@ -86,6 +86,9 @@ pub struct Choices {
     /// What the model costs, which goals need if it is one that costs money.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub price: Option<misan_plugin_budget::Price>,
+    /// The most in dollars that all goals and the model in `cloud.json` can cost together in a month. It holds for whatever model.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dollars_a_month: Option<u64>,
     /// Folders that a model on another computer may see, with the conversations in them. The user can clear more for its service in a
     /// conversation, which are in the database: see [`Choices::share`].
     pub cleared: Vec<PathBuf>,
@@ -716,7 +719,7 @@ impl Assistant {
         }
         if let Some(cloud) = p.cloud.get() {
             // It is at another service than the rest.
-            let paid = Arc::new(cloud.paid(&p.shared, &p.home, now().utc_offset).map_err(|e| e.to_string())?);
+            let paid = Arc::new(cloud.paid(p.budget()?));
             c.plugins.push(paid.clone());
             let model = match &session {
                 Some(s) => s.model(paid, Some(&cloud.service)),
@@ -799,6 +802,12 @@ impl Assistant {
 }
 
 impl Parts {
+    /// Where all that costs money is counted, with the limit of the month: goals and the model in `cloud.json` alike.
+    fn budget(&self) -> Result<misan_plugin_budget::Budget, String> {
+        let limit = cloud::limit(self.choices.dollars_a_month, self.cloud.get().and_then(|c| c.limit));
+        misan_plugin_budget::Budget::open(&self.shared, &self.home.join("budget"), limit, now().utc_offset).map_err(|e| e.to_string())
+    }
+
     /// What a conversation and a review of it have in common.
     fn config(&self, project: &Path) -> Result<Config, String> {
         let settings = Settings::new(project).map_err(|e| format!("{}: {e}", project.display()))?;

@@ -10,7 +10,7 @@ use crate::local::{self, LocalOnly, Reach};
 use crate::loops::{self, Limits, LoopGuard};
 use crate::memory::{self, Memory};
 use crate::plugin::{Base, Onlooker, Plugin, Registry, States, Unasked, JUDGE, LOOKS, RESERVED, STATE};
-use crate::record::{About, Asked, Counts, Recorder};
+use crate::record::{About, Asked, Counts, CountsAs, Recorder};
 use crate::requests::Requests;
 use crate::retry::{self, Retries, Tries, Try};
 use crate::review::{ModelReviewer, Review};
@@ -40,6 +40,9 @@ pub struct Config {
     /// Decides on calls that no rule covers. Without one, the user is asked.
     pub reviewer: Option<Arc<dyn Reviewer>>,
     pub record: Recorder,
+    /// What the main agent counts as in the record and in what the session took, such as `planner`, where a program has several. Its sub-agents,
+    /// summaries and side tasks keep their own names. Default: the one that the user talks with.
+    pub counts_as: CountsAs,
     /// Keeps the requests to models as they went out, with the replies, if it is on. The agent can't read them nor change
     /// anything about it, also not what an earlier session left there. Only the program can set this, for its user. Default: none.
     pub requests: Option<Requests>,
@@ -152,6 +155,7 @@ impl Config {
             approver,
             reviewer: None,
             record: Recorder::off(),
+            counts_as: CountsAs::Talk,
             requests: None,
             options: Options::default(),
             hold_back: HELD.iter().map(|s| s.to_string()).collect(),
@@ -522,7 +526,7 @@ pub async fn start(mut c: Config) -> io::Result<Agent> {
     let user: Arc<dyn Approver> = questions.clone();
     let id = over.as_ref().map(|(_, _, id)| id.clone());
     let id = id.unwrap_or_else(|| saver.as_ref().map_or_else(new_id, |s| s.session().into()));
-    let record = Arc::new(c.record);
+    let record = Arc::new(c.record.of(c.counts_as));
     let shared = Shared::of(id, saver.as_ref().map(|s| s.outputs()).unwrap_or_default());
     let shared = shared.keeping(c.requests, Counts::of(&record, "reviewer")).only_local(local.clone()).heard_by(c.wire);
     let shared = Arc::new(if over.is_some() { shared.asking_as(new_id()) } else { shared });
