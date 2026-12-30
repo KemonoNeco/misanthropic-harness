@@ -72,7 +72,7 @@ fn an_odd_host_header_is_told_to_the_gate() {
 async fn the_model_never_sees_the_password_of_the_proxy() {
     let dir = tempfile::tempdir().unwrap();
     let store = Store::open(&Database::open(testing::place(&dir.path().join("traffic"))).unwrap(), &dir.path().join("traffic")).unwrap();
-    let t = Traffic::new(&store).unwrap();
+    let t = Traffic::new(&store).unwrap().beside_proxy(false);
     let kit = Kit::new(move || Arc::new(t.clone()));
     let s = Server::plain(hello);
     let command = format!("printenv http_proxy > p.txt; curl -v http://127.0.0.1:{}/ 2>&1", s.port());
@@ -136,7 +136,7 @@ fn these_secrets_go_too() {
 #[test]
 fn cleaning_takes_no_longer_than_the_text_is() {
     let settings = misan_harness::settings::Settings::new(&std::env::temp_dir()).unwrap();
-    for (name, piece) in [("key", "key "), ("tag", "<key/>"), ("block", "PRIVATE KEY-----"), ("open tag", "<a "), ("brace", "token={"), ("escaped", "%3Dkey"), ("quote", "<input name=password a=\""), ("code", "code=1&"), ("close", "</")] {
+    for (name, piece) in [("key", "key "), ("tag", "<key/>"), ("block", "PRIVATE KEY-----"), ("open tag", "<a "), ("brace", "token={"), ("escaped", "%3Dkey"), ("quote", "<input name=password a=\""), ("code", "code=1&"), ("close", "</"), ("comment", "<!-- a<b -->"), ("open comment", "<!--"), ("escaped tag", "&lt;/key&gt;"), ("open field", "<input "), ("open quote", "<input a=\"b"), ("same", "<key><a>")] {
         let form = &[("content-type", "application/x-www-form-urlencoded")][..];
         let time = |n: usize| {
             let (p, start) = (half(if name == "code" { form } else { &[] }, &(piece.repeat(n / piece.len()) + ">")), Instant::now());

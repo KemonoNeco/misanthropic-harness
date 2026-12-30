@@ -135,6 +135,19 @@ fn like_a_secret(word: &str) -> bool {
     word.len() >= 8 && word.contains(|c: char| c.is_ascii_digit()) && word.contains(|c: char| c.is_alphabetic())
 }
 
+/// Whether it is no name with a version, no date and no word that somebody writes.
+fn made_up(word: &str) -> bool {
+    let has = |f: fn(char) -> bool| word.contains(f);
+    word.len() >= 16 && !word.contains([':', '/', '.']) && has(|c| c.is_ascii_digit()) && has(|c| c.is_alphabetic())
+        && (word.len() >= 24 || has(|c| c.is_lowercase()) && has(|c| c.is_uppercase()) || !has(|c| !c.is_ascii_hexdigit()))
+}
+
+/// Headings such as `Authentication` and `API keys`, which are about secrets and name none.
+fn is_topic(name: &str) -> bool {
+    let name = name.trim().to_lowercase();
+    name.ends_with('s') && !name.ends_with("ss") || ["auth", "session", "cookie", "signature"].iter().any(|t| name.contains(t))
+}
+
 fn decoded(text: &str) -> Cow<'_, str> {
     percent_decode_str(text).decode_utf8_lossy()
 }
@@ -226,9 +239,10 @@ impl Cleaner {
                 end(text);
             }
         }
+        let known: HashSet<String> = self.before.iter().cloned().collect();
         for new in found.0 {
             // Those of before are only known if they can't be a part of other text, or a server could blank words with a cookie.
-            if (like_a_secret(&new) || new.len() >= 20) && !self.before.contains(&new) {
+            if (like_a_secret(&new) || new.len() >= 20) && !known.contains(&new) {
                 self.before.push_back(new);
             }
         }
@@ -444,7 +458,7 @@ fn text(t: &str, found: &mut Found, depth: usize) -> String {
         return format!("{}{}{}", &t[..from], form(short, found, depth, false), &t[from + short.len()..]);
     }
     // Each line can be JSON by itself, also with a word before it.
-    let scanned = scan(&tags(t, found), found, depth);
+    let scanned = scan(&tags(t, found, 0), found, depth);
     let line = |line: &str, found: &mut Found| {
         let at = line.find(['{', '[']).filter(|at| is_json(&line[*at..]))?;
         Some(format!("{}{}", &line[..at], json(&line[at..], found, depth)))
@@ -570,7 +584,7 @@ fn look(t: &str, n: &Node, found: &mut Found, depth: usize, cuts: &mut Cuts) {
                 if matches!(v.kind, Kind::Number) && k.to_lowercase().ends_with("tokens") {
                     continue;
                 }
-                if (names_a_secret(k) && !(is_secret && is_name(k) && v.text().is_some_and(names_a_secret))) || (is_secret && is_value) || (k == "code" && (is_sign_in || (may_be && v.text().is_some_and(|t| t.len() >= 8)))) {
+                if (names_a_secret(k) && !(is_secret && is_name(k) && v.text().is_some_and(names_a_secret))) || (is_secret && is_value) || (k == "code" && (is_sign_in || (may_be && v.text().is_some_and(is_once)))) {
                     hide(t, v, found, cuts);
                 } else {
                     look(t, v, found, depth, cuts);
@@ -579,6 +593,11 @@ fn look(t: &str, n: &Node, found: &mut Found, depth: usize, cuts: &mut Cuts) {
         }
         _ => {}
     }
+}
+
+/// Whether it can be the code of a sign-in, and no error or country.
+fn is_once(code: &str) -> bool {
+    code.len() >= 8 || (code.len() >= 5 && code.contains(|c: char| c.is_ascii_digit()))
 }
 
 /// All that is in it.
@@ -656,6 +675,8 @@ fn address(t: &str, found: &mut Found, depth: usize) -> String {
 /// `a=1&b=2`, as in an address or a form.
 fn form(t: &str, found: &mut Found, depth: usize, is_address: bool) -> String {
     let is_sign_in = t.contains("grant_type=");
+    // A name can stand in a field of its own.
+    let beside = t.split('&').any(|p| p.split_once('=').is_some_and(|(n, v)| ["name", "key", "field", "header", "param"].iter().any(|w| n.eq_ignore_ascii_case(w)) && names_a_secret(v)));
     let value = |v: &str| decoded(&v.replace('+', " ")).into_owned();
     let one = |pair: &str, found: &mut Found| {
         let split = pair.split_once('=').filter(|(n, _)| !n.contains(['?', '"', '\'', '{', '<', ':', '\n']));
@@ -666,7 +687,10 @@ fn form(t: &str, found: &mut Found, depth: usize, is_address: bool) -> String {
         let plain = value(v);
         // What a sign-in sends back in the address opens the account once.
         let once = ["code", "ticket"].iter().any(|n| name.eq_ignore_ascii_case(n)) && (is_address || is_sign_in || name != "code");
-        if !v.is_empty() && (names_a_secret(&name.replace('+', " ")) || once) {
+        let is_its_value = beside && ["value", "val", "content", "data"].iter().any(|n| name.eq_ignore_ascii_case(n));
+        // Then this is the name of the other one.
+        let is_name = beside && name.eq_ignore_ascii_case("key") && names_a_secret(v);
+        if !v.is_empty() && !is_name && (names_a_secret(&name.replace('+', " ")) || once || is_its_value) {
             found.add(&plain);
             found.add(v);
             found.add_header("", &plain);
@@ -684,8 +708,14 @@ const PROSE: [&str; 20] = [
 ];
 
 /// Goes through a page or XML from tag to tag. What a tag or an element with the name of a secret holds goes.
-fn tags(t: &str, found: &mut Found) -> String {
+fn tags(t: &str, found: &mut Found, depth: usize) -> String {
     const LONG_TAG: usize = 4_000;
+    // Fields can hold far more, but to look for the end of each again and again must not take long.
+    let mut room = t.len().saturating_mul(4);
+    // XML in XML. What is found there goes from the whole exchange at the end.
+    if depth == 0 && t.contains("&lt;/") {
+        tags(&t.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&amp;", "&"), found, 1);
+    }
     let Some(end_of_all) = t.rfind('>') else { return t.into() };
     let closes = |(at, _): (usize, &str)| t[at + 2..t.floor_char_boundary(at + 200)].split(|c: char| c == '>' || c.is_whitespace()).next();
     let closed: HashSet<&str> = t.match_indices("</").filter_map(closes).collect();
@@ -693,11 +723,14 @@ fn tags(t: &str, found: &mut Found) -> String {
     // The last tag that opened something.
     let mut opened = "";
     let (mut at, mut last) = (0, 0);
+    // Whether there can still be a comment that ends.
+    let mut comments = true;
     // The element that is a secret, and whether the last text was the name of one.
-    let (mut inside, mut follows): (Option<String>, bool) = (None, false);
-    // Whether the next text only goes if it looks like a secret.
-    let mut perhaps = false;
-    let words = |from: usize, to: usize, inside: &Option<String>, follows: &mut bool, perhaps: &mut bool, opened: &str, found: &mut Found, cuts: &mut Cuts| {
+    // With how many of the same name are open in it.
+    let (mut inside, mut follows): (Option<(String, usize)>, bool) = (None, false);
+    // How many of the next texts go if they look like a secret, and whether they have to look much like one.
+    let mut perhaps = (0_u8, false);
+    let words = |from: usize, to: usize, inside: &Option<(String, usize)>, follows: &mut bool, perhaps: &mut (u8, bool), opened: &str, found: &mut Found, cuts: &mut Cuts| {
         let whole = &t[from..to];
         let short = whole.trim();
         if short.is_empty() {
@@ -705,14 +738,18 @@ fn tags(t: &str, found: &mut Found) -> String {
         }
         let from = from + whole.len() - whole.trim_start().len();
         let is_name = short.len() < 60 && names_a_secret(short);
-        let looks = std::mem::take(perhaps) && !short.contains(char::is_whitespace) && like_a_secret(short);
-        if *follows || looks || (inside.is_some() && !is_name) {
+        let looks = perhaps.0 > 0 && !short.contains(char::is_whitespace) && if perhaps.1 { made_up(short) } else { like_a_secret(short) };
+        perhaps.0 = if looks { 0 } else { perhaps.0.saturating_sub(1) };
+        // A password can look like the name of one.
+        if *follows || looks || (inside.is_some() && (!is_name || like_a_secret(short))) {
             found.add(short);
             cuts.push((from, from + short.len(), HIDDEN.into()));
         }
         // A heading is no name of what is below it.
         let is_prose = PROSE.iter().any(|p| opened.eq_ignore_ascii_case(p));
-        *perhaps = is_name && !*follows && is_prose;
+        if is_name && !*follows && is_prose {
+            *perhaps = (1, is_topic(short));
+        }
         *follows = is_name && !*follows && !is_prose;
     };
     while let Some(start) = t[at..].find('<').map(|n| at + n) {
@@ -721,10 +758,33 @@ fn tags(t: &str, found: &mut Found) -> String {
         }
         let tag = &t[start + 1..];
         if let Some(text) = tag.strip_prefix("![CDATA[") {
+            if at <= start && last < start && inside.is_some() {
+                words(last, start, &inside, &mut follows, &mut perhaps, opened, found, &mut cuts);
+            }
             let from = t.len() - text.len();
             let end = text.find("]]>").map_or(t.len(), |n| from + n);
             words(from, end, &inside, &mut follows, &mut perhaps, opened, found, &mut cuts);
             (at, last) = ((end + 3).min(t.len()), (end + 3).min(t.len()));
+            continue;
+        }
+        // Comments can have a quote alone in them, and what was once in use.
+        if tag.starts_with("!--") {
+            if at <= start && last < start && (last > 0 || inside.is_some()) {
+                words(last, start, &inside, &mut follows, &mut perhaps, opened, found, &mut cuts);
+            }
+            let from = start + 4;
+            let end = if comments { t[from..].find("-->").map(|n| from + n) } else { None };
+            comments = end.is_some();
+            if let Some(end) = end {
+                let (old, is_all) = (&t[from..end], inside.is_some());
+                let new = if is_all && !old.trim().is_empty() { HIDDEN.into() } else if old.contains('<') { tags(old, found, depth.max(1)) } else { old.into() };
+                if new != old {
+                    cuts.push((from, end, new));
+                }
+                (at, last) = (end + 3, end + 3);
+            } else {
+                (at, last) = (from, from);
+            }
             continue;
         }
         if !tag.starts_with(|c: char| c.is_ascii_alphabetic() || matches!(c, '/' | '!' | '?')) {
@@ -732,7 +792,9 @@ fn tags(t: &str, found: &mut Found) -> String {
             continue;
         }
         let mut quote = None;
-        let end = tag.bytes().take(LONG_TAG).position(|b| {
+        let is_field = |n: &str| ["input", "textarea", "select", "meta", "output"].iter().any(|f| n.eq_ignore_ascii_case(f));
+        let most = if is_field(&tag[..tag.find(|c: char| !c.is_ascii_alphabetic()).unwrap_or(tag.len())]) { LONG_TAG.max(room) } else { LONG_TAG };
+        let end = tag.bytes().take(most).position(|b| {
             match quote {
                 Some(q) if b == q => quote = None,
                 None if matches!(b, b'"' | b'\'') => quote = Some(b),
@@ -740,6 +802,9 @@ fn tags(t: &str, found: &mut Found) -> String {
             }
             b == b'>' && quote.is_none()
         });
+        if most > LONG_TAG {
+            room = room.saturating_sub(end.unwrap_or(most.min(tag.len())).saturating_sub(LONG_TAG));
+        }
         let Some(end) = end.map(|n| start + 1 + n) else {
             at = start + 1;
             continue;
@@ -751,30 +816,45 @@ fn tags(t: &str, found: &mut Found) -> String {
         let name = tag.trim_start_matches('/');
         let name = &name[..name.find(|c: char| c.is_whitespace() || c == '/').unwrap_or(name.len())];
         if tag.starts_with('/') {
-            if inside.as_deref() == Some(name) {
-                inside = None;
+            if let Some((_, open)) = inside.as_mut().filter(|(n, _)| n == name) {
+                *open -= 1;
             }
+            inside.take_if(|(_, open)| *open == 0);
         } else {
             opened = name;
             let all = attributes(tag);
             let of = ["name", "type", "property", "key", "autocomplete", "itemprop"];
             // Whole parts of a page have an id such as `session`.
-            let is_field = ["input", "textarea", "select", "meta", "output"].iter().any(|f| name.eq_ignore_ascii_case(f));
-            let is_secret = all.iter().any(|(n, v)| (of.contains(&n.to_lowercase().as_str()) || (is_field && n.eq_ignore_ascii_case("id"))) && names_a_secret(&tag[v.clone()]));
+            let is_field = is_field(name);
+            let is_secret = all.iter().any(|(n, v)| (of.contains(&n.to_lowercase().as_str()) || (is_field && ["id", "aria-label"].iter().any(|w| n.eq_ignore_ascii_case(w)))) && names_a_secret(&tag[v.clone()]));
             let has_id = all.iter().any(|(n, v)| n.eq_ignore_ascii_case("id") && names_a_secret(&tag[v.clone()]));
-            for (_, v) in all.iter().filter(|(n, v)| (is_secret || has_id) && !v.is_empty() && ["value", "content"].iter().any(|w| n.eq_ignore_ascii_case(w))) {
+            // The text before a field can be its name. What a button says is none.
+            let is_button = all.iter().any(|(n, v)| n.eq_ignore_ascii_case("type") && ["submit", "button", "reset", "checkbox", "radio", "image"].iter().any(|b| tag[v.clone()].eq_ignore_ascii_case(b)));
+            let is_named = is_field && !is_button && (follows || perhaps.0 > 0);
+            if is_named {
+                (follows, perhaps) = (false, (0, false));
+            }
+            for (_, v) in all.iter().filter(|(n, v)| (is_secret || has_id || is_named) && !v.is_empty() && ["value", "content"].iter().any(|w| n.eq_ignore_ascii_case(w))) {
                 found.add(&tag[v.clone()]);
                 cuts.push((start + 1 + v.start, start + 1 + v.end, HIDDEN.into()));
             }
             let empty = tag.ends_with('/') || ["input", "meta", "link", "br", "img", "hr"].iter().any(|v| name.eq_ignore_ascii_case(v));
+            if let Some((_, open)) = inside.as_mut().filter(|(n, _)| !empty && n == name) {
+                *open += 1;
+            }
             // `Vec<Key>` in code is never closed.
             if !empty && inside.is_none() && (is_secret || has_id || names_a_secret(name.rsplit(':').next().unwrap_or(name))) {
-                if closed.contains(name) && (is_secret || !has_id) { inside = Some(name.into()) } else { perhaps = true }
+                if closed.contains(name) && (is_secret || !has_id) {
+                    inside = Some((name.into(), 1));
+                } else {
+                    // What it holds can begin with words about it.
+                    perhaps = (if has_id { 3 } else { 1 }, has_id && all.iter().any(|(n, v)| n.eq_ignore_ascii_case("id") && is_topic(&tag[v.clone()])));
+                }
             }
         }
         (at, last) = (end + 1, end + 1);
     }
-    if last > 0 && (inside.is_some() || perhaps) {
+    if last > 0 && (inside.is_some() || perhaps.0 > 0) {
         words(last, t.len(), &inside, &mut follows, &mut perhaps, opened, found, &mut cuts);
     }
     cut_out(t, cuts)

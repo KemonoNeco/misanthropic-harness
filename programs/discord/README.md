@@ -101,6 +101,7 @@ They have the names of the [window in the terminal](../../README.md#in-the-termi
 | `!channels [all or this]` | where it talks: in the whole server, or only in this channel |
 | `!auto [on or off]` | auto mode: you are only asked about what the model takes for dangerous and you did not allow. If you told it that it may do something, that holds until you take it back. Shutting down or wiping a drive needs your plain word, and for money and weakened protection you are always asked. All else runs, also deleting, sending and installing things. For what someone else's message led to, you are still asked if the harness wants a yes. The model can be wrong, and it is the same model that does the work. Off at first |
 | `!learned`, `!undo-learned NUMBER` | what it learned lately, and taking one of these back |
+| `!traffic [id]` | the newest web requests, or one of them, if you [recorded](../../README.md#what-was-sent-to-the-web) them. For the owner, in direct messages |
 | `!off`, `!on` | unload the model and load it again. Needs `--switch` |
 | `!help` | all of them |
 

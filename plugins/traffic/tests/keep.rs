@@ -175,7 +175,7 @@ fn records_until_it_is_killed() {
     let folder = PathBuf::from(folder);
     let store = Store::open(&Database::open(testing::place(&folder)).unwrap(), &folder).unwrap();
     // With a proxy, whose certificate is a file.
-    let t = Traffic::new(&store).unwrap();
+    let t = Traffic::new(&store).unwrap().beside_proxy(false);
     let dir = folder.with_file_name("project");
     std::fs::create_dir_all(&dir).unwrap();
     let run = tokio::runtime::Runtime::new().unwrap();
@@ -274,6 +274,31 @@ fn time_and_sizes_can_be_set() {
     assert_eq!(sizes, [101]);
     h.clock.goes_on(HOUR + HOUR);
     assert_eq!(store.tidy().unwrap(), Some(Tidied { requests: 3, files: 1 }));
+}
+
+/// As goals see it, which know nothing of requests.
+#[test]
+fn a_request_is_evidence_by_the_trait_of_the_base() {
+    let h = Home::new();
+    let store = h.open();
+    let (id, _) = (page(&store, &h.clock, "one", "short"), page(&store, &h.clock, "two", "short"));
+    let e: Arc<dyn misan_harness::evidence::Evidence> = Arc::new(store.clone());
+    let newest = e.newest("s", 9).unwrap();
+    assert!(newest.len() == 2 && newest.iter().any(|(i, line)| *i == id && line.contains("https://a.example/one -> 200")), "{newest:?}");
+    assert!(e.newest("other", 9).unwrap().is_empty());
+    // The start of an id is enough.
+    let sum = e.keep(&id[..12], "task 1").unwrap();
+    assert_eq!(store.of_goal("task 1").unwrap(), [(id.clone(), sum.clone())]);
+    let shown = e.check(&id[..12], "task 1").unwrap();
+    // A page is what others wrote, and nobody knows what its session had read when it asked for it.
+    assert!(shown.id == id && shown.sha256 == sum && shown.from_others && shown.folders.is_empty() && shown.line.contains("a.example/one"), "{shown:?}");
+    assert!(e.check(&id, "task 2").is_err() && e.keep("zz", "task 1").is_err() && e.keep("", "task 1").is_err());
+    h.clock.goes_on(KEEP + HOUR);
+    store.tidy().unwrap();
+    assert_eq!(e.newest("s", 9).unwrap().iter().map(|(i, _)| i).collect::<Vec<_>>(), [&id]);
+    e.release("task 1").unwrap();
+    store.tidy().unwrap();
+    assert!(e.newest("s", 9).unwrap().is_empty() && e.check(&id, "task 1").is_err());
 }
 
 /// Another program with a shorter time, or another database for the same folder, takes nothing away.

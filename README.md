@@ -100,6 +100,7 @@ A few things that a program can set in its `Config`:
 | `reach`, `requests` | Whether only models on this computer may be used, and where requests to models are kept |
 | `shapes_self` | Lets the agent change what it wrote about itself without asking, through a plugin such as `growth`. Off by default |
 | `utc_offset` | The user's time zone in minutes, so that "today" and "tomorrow" are right |
+| `wire` | Hears of each web request that the session makes itself, raw, with its keys. The plugin `traffic` uses it and takes those out |
 | `options.events` | Hears when a reply starts over, a conversation was summed up, or saving failed |
 
 For a service with an OpenAI-style API, say with `Http::window` how much the model can hold. llama.cpp says it itself: `Sizes`
@@ -201,6 +202,28 @@ asked, so calls that need a yes don't run unless `--allow` covers them. For Clau
 - **Keeping requests to models** as they went out, to look at: `misan --requests DAYS`, or `misan-assistant requests on DAYS`. Off by default.
   Keys are left out, but all else is in there. The agent can't reach them, and they go when their time is over.
 - **What was used:** `misan --stats DIR` and `misan-assistant stats` show the tokens of each role, and how often each tool ran and failed.
+
+### What was sent to the web
+
+The plugin [traffic](plugins/traffic) records web requests, so that you can see later what was sent and what came back: those of the harness,
+and those of the agent's commands. It is off until you turn it on, for as many days as you want to keep them:
+
+```sh
+misan --model NAME --sessions DIR --traffic 7
+misan-assistant traffic on 7     # and later: misan-assistant traffic off
+```
+
+`/traffic` lists the newest, and `/traffic ID` shows one. The Discord bot shows them to its owner alone, in direct messages. After the set time
+all of it is deleted, except what a goal rests on. The agent can neither read what is recorded nor turn it on or off.
+
+- **It is no protection.** Commands get a proxy on this computer through their environment. A program that ignores that is not recorded, and
+  nothing says so. Nor is what runs in a terminal of the agent, in its browser, in containers, in MCP servers or in language servers.
+- **Keys, cookies and passwords** are taken out before anything is saved, but only where a name beside them says what they are. A secret
+  that stands alone in a text can be saved.
+- **If your variables name a proxy,** such as that of a company, commands go on using it and are not recorded. You are told.
+- **Of requests to models,** only the address, the sizes and the times are kept.
+
+[What it can't do](docs/plugins.md#recorded-web-requests) says more.
 
 ### Make a local model faster
 

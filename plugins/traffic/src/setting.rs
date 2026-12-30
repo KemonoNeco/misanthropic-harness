@@ -2,8 +2,10 @@
 
 use crate::clean::{Body, Side};
 use crate::proxy::Outcome;
+use crate::store::sum;
 use crate::{Kept, Limits, Store, Traffic};
 use misan_database::Database;
+use misan_harness::evidence::{Evidence, Shown};
 use misan_harness::layers::clock;
 use misan_harness::session::Config;
 use misan_harness::settings::display;
@@ -22,7 +24,7 @@ const BODY: usize = 4000;
 const SWITCHES: [&str; 4] = ["misan *--traffic*", "misan.exe *--traffic*", "misan-assistant traffic *", "misan-assistant.exe traffic *"];
 
 /// A password that the user types in a terminal must be in no record, and a browser can be signed in to their accounts.
-const MISSING: &str = "Not recorded is what runs in a terminal of the agent, in its browser and in MCP servers. This is no protection: a \
+const MISSING: &str = "Not recorded is what runs in a terminal of the agent, in its browser, in containers and in MCP servers. This is no protection: a \
     program that ignores the proxy is not recorded either, and nothing says so.";
 
 #[derive(Deserialize, Serialize)]
@@ -135,6 +137,7 @@ impl Recording {
         let all = store.newest(None, SHOWN).map_err(e)?;
         let lines: Vec<_> = all.iter().map(|k| line(k, utc_offset)).collect();
         let how = if self.is_on { "" } else { "Nothing is recorded now. This is from before.\n" };
+        let how = if self.is_on && crate::has_proxy() { format!("{}\n", crate::BESIDE) } else { how.to_string() };
         let trouble = store.trouble().map(|t| format!("\n{t}")).unwrap_or_default();
         Ok(match lines.is_empty() {
             true => format!("{how}No web request is there yet.{trouble}"),
@@ -163,6 +166,33 @@ pub fn line(k: &Kept, utc_offset: i32) -> String {
     let at = clock(k.at, utc_offset).replace('T', " ") + if utc_offset == 0 { " UTC" } else { "" };
     let address = if k.what.address.len() > 120 { format!("{}...", cut(&k.what.address, 120)) } else { k.what.address.clone() };
     format!("{}  {at}  {}: {} {address} -> {}, {} bytes", cut(&k.id, 8), k.by, k.what.method, became(k), k.what.got.size)
+}
+
+impl Evidence for Store {
+    fn what(&self) -> &str {
+        "request"
+    }
+
+    fn newest(&self, session: &str, most: usize) -> Result<Vec<(String, String)>, String> {
+        let all = Store::newest(self, Some(session), u32::try_from(most).unwrap_or(u32::MAX));
+        Ok(all.map_err(|e| e.to_string())?.iter().map(|k| (k.id.clone(), line(k, 0))).collect())
+    }
+
+    fn keep(&self, id: &str, goal: &str) -> Result<String, String> {
+        let whole = self.find(id).map_err(|e| e.to_string())?.id;
+        Store::keep(self, &whole, goal).map_err(|e| e.to_string())
+    }
+
+    fn check(&self, id: &str, goal: &str) -> Result<Shown, String> {
+        let whole = self.find(id).map_err(|e| e.to_string())?.id;
+        let k = self.evidence(&whole, goal).map_err(|e| e.to_string())?;
+        // Which folders its session had read before is not known here.
+        Ok(Shown { line: line(&k, 0), sha256: sum(&k), from_others: true, folders: vec![], id: k.id })
+    }
+
+    fn release(&self, goal: &str) -> Result<(), String> {
+        Store::release(self, goal).map(drop).map_err(|e| e.to_string())
+    }
 }
 
 fn whole(k: &Kept, utc_offset: i32) -> String {

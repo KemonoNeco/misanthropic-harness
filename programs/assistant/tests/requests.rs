@@ -192,6 +192,16 @@ async fn runs_of_a_proof_are_kept_too() {
 #[tokio::test(flavor = "multi_thread")]
 async fn web_requests_are_only_recorded_while_the_user_wants_it() {
     use misan_plugin_traffic::setting;
+    // Whoever runs the tests can have a proxy, and then no command is recorded. So this runs once more in a program without it.
+    let theirs: Vec<_> = std::env::vars_os().map(|(n, _)| n).filter(|n| ["http_proxy", "https_proxy", "all_proxy"].contains(&&*n.to_string_lossy().to_lowercase())).collect();
+    if !theirs.is_empty() {
+        let mut again = std::process::Command::new(std::env::current_exe().unwrap());
+        theirs.iter().for_each(|n| drop(again.env_remove(n)));
+        let done = again.args(["web_requests_are_only_recorded_while_the_user_wants_it", "--exact"]).output().unwrap();
+        let said = String::from_utf8_lossy(&done.stdout).into_owned();
+        assert!(done.status.success() && said.contains("1 passed"), "{said}");
+        return;
+    }
     let (home, s) = (tempfile::tempdir().unwrap(), service());
     let home = &home.path().canonicalize().unwrap();
     let folder = home.join(misan_assistant::TRAFFIC);
