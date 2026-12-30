@@ -160,6 +160,11 @@ pub struct Events {
 }
 
 impl Events {
+    /// Whether the program listens. For what is told only once: else nobody would ever hear it.
+    pub fn is_heard(&self) -> bool {
+        self.to.is_some()
+    }
+
     /// `data` is for programs that know the plugin.
     pub fn tell(&self, text: &str, data: Value) {
         if let Some(l) = &self.to {

@@ -6,13 +6,50 @@ use misan_harness::guard::Approver;
 use misan_harness::plugin::Plugin;
 use misan_harness::settings::display;
 use misan_harness::tools::browser;
-use misan_plugin_goals::{Crew, Desk, Goals, Hand, House, Make, Prepare, Prepared, TaskId};
+use misan_harness::model::Model;
+use misan_plugin_budget::{Budget, Paid, Price};
+use misan_plugin_goals::{Crew, Desk, Goals, Hand, House, Limited, Make, Money, Prepare, Prepared, TaskId};
 use misan_plugin_habits::Habits;
 use misan_plugin_scripts::Scripts;
 use misan_plugin_terminal::Terminals;
 use misan_plugin_upkeep::Upkeep;
 use std::path::Path;
 use std::sync::Arc;
+
+/// The limit in money of one goal, kept by the plugin for that in the database that all programs here share.
+struct Purse {
+    budget: Budget,
+    goal: String,
+    name: String,
+    service: String,
+    price: Price,
+}
+
+/// What the limit of this goal is called there.
+fn purpose(goal: TaskId) -> String {
+    format!("goal {goal}")
+}
+
+impl Money for Purse {
+    fn around(&self, model: Arc<dyn Model>) -> (Arc<dyn Model>, Option<Arc<dyn Plugin>>) {
+        let paid = Arc::new(Paid::new(&self.name, &self.service, model, self.budget.clone(), self.price).for_purpose(&self.goal));
+        (paid.clone(), Some(paid))
+    }
+    fn is_used_up(&self) -> bool {
+        // If it can't be read, no request goes out either, and each says why.
+        self.budget.purpose(&self.goal).ok().flatten().is_some_and(|p| p.ran_out)
+    }
+    fn say(&self) -> String {
+        self.budget.purpose(&self.goal).map_or_else(|e| e, |p| p.map_or("no limit was set".into(), |p| p.to_string()))
+    }
+}
+
+fn most(limit: Limited) -> Option<misan_plugin_budget::Money> {
+    match limit {
+        Limited::To(micros) => Some(misan_plugin_budget::Money::micros(micros)),
+        Limited::ByTheMonth => None,
+    }
+}
 
 /// All agents of a goal use the model of the assistant, one at a time. They get nothing that was learned in conversations, and change nothing about
 /// who the assistant is.
@@ -23,7 +60,32 @@ struct Rooms {
     tell: Box<dyn Fn(&str) + Send + Sync>,
 }
 
+impl Rooms {
+    /// Where costs are counted, with the price of the model. The limit of the month is the same as for tasks that it sends elsewhere.
+    fn budget(&self) -> Result<(Budget, Price), String> {
+        let p = &self.parts;
+        let price = p.choices.price.ok_or("Say with --price what a million of its tokens cost in dollars, such as --price 0.28,0.03,0.42.")?;
+        // Claude's own API charges a quarter more for what goes into its cache, and a reply doesn't tell that apart here.
+        let price = if p.choices.url.is_none() { Price { input: price.input.saturating_add(price.input.div_ceil(4)), ..price } } else { price };
+        let month = p.cloud.get().map_or(Budget::DEFAULT, |c| c.limit);
+        let budget = Budget::open(&p.shared, &p.home.join("budget"), month, crate::now().utc_offset).map_err(|e| e.to_string())?;
+        Ok((budget, price))
+    }
+}
+
 impl House for Rooms {
+    fn may_pay(&self) -> Result<(), String> {
+        self.budget().map(drop)
+    }
+
+    fn allows_money(&self, goal: TaskId, limit: Limited) -> Result<(), String> {
+        self.budget()?.0.limit_for(&purpose(goal), most(limit))
+    }
+
+    fn money(&self, goal: TaskId) -> Option<String> {
+        self.budget().ok()?.0.purpose(&purpose(goal)).ok()?.map(|p| p.to_string())
+    }
+
     fn crew(&self, project: &Path, goal: Option<TaskId>) -> Result<Crew, String> {
         let p = &self.parts;
         let service = p.choices.service();
@@ -79,10 +141,23 @@ impl House for Rooms {
         let name = p.model.name().to_string();
         let is_local = p.choices.is_local();
         // Nobody knows what a service asks for a request. One that the user counts as their own computer costs nothing.
-        let hand = Hand { local: is_local, service, paid: !is_local && p.choices.local_only().is_none(), ..Hand::local(&name, p.model.clone()) };
+        let paid = !is_local && p.choices.local_only().is_none();
+        let money = match goal.filter(|_| paid) {
+            Some(goal) => match self.budget() {
+                // Without a limit of its own, nothing goes out, and the user hears how to set one.
+                Ok((budget, price)) if budget.purpose(&purpose(goal))?.is_some() => {
+                    let service = service.clone().unwrap_or_default();
+                    Some(Arc::new(Purse { budget, goal: purpose(goal), name: name.clone(), service, price }) as Arc<dyn Money>)
+                }
+                Ok(_) => None,
+                Err(why) => return Err(format!("{name} costs money. {why}")),
+            },
+            None => None,
+        };
+        let hand = Hand { local: is_local, service, paid, ..Hand::local(&name, p.model.clone()) };
         let planner = Hand { name: format!("{name} as the planner"), prepare: prepare(None), ..hand.clone() };
         let worker = Hand { name: format!("{name} as the worker"), prepare: prepare(goal.map(|g| g.0)), ..hand };
-        Ok(Crew::new(make, planner, vec![worker]))
+        Ok(Crew { money, ..Crew::new(make, planner, vec![worker]) })
     }
 
     fn begins(&self, goal: TaskId) {

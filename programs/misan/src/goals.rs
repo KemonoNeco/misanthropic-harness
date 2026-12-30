@@ -7,7 +7,9 @@ use misan_harness::guard::Approver;
 use misan_harness::local::{LocalOnly, Reach};
 use misan_harness::model::Model;
 use misan_harness::session::Config;
-use misan_plugin_goals::{Crew, Desk, Goals, Hand, House, Make, Order, Prepare, Prepared, TaskId, Wanted};
+use misan_harness::plugin::Plugin;
+use misan_plugin_budget::{Budget, Paid, Price};
+use misan_plugin_goals::{Crew, Desk, Goals, Hand, House, Limited, Make, Money, Order, Prepare, Prepared, TaskId, Wanted};
 use misan_tui::{Apart, AtTerminal, Beside, Command, Program};
 use std::path::Path;
 use std::process::ExitCode;
@@ -27,8 +29,44 @@ pub fn part(name: &str) -> Option<&'static str> {
     Wanted::PARTS.iter().find(|(n, _, _)| *n == name).map(|(n, _, _)| *n)
 }
 
+/// The limit in money of one goal, kept by the plugin for that in the database that all programs here share.
+struct Purse {
+    budget: Budget,
+    goal: String,
+    name: String,
+    service: String,
+    price: Price,
+}
+
+/// What the limit of this goal is called there.
+fn purpose(goal: TaskId) -> String {
+    format!("goal {goal}")
+}
+
+impl Money for Purse {
+    fn around(&self, model: Arc<dyn Model>) -> (Arc<dyn Model>, Option<Arc<dyn Plugin>>) {
+        let paid = Arc::new(Paid::new(&self.name, &self.service, model, self.budget.clone(), self.price).for_purpose(&self.goal));
+        (paid.clone(), Some(paid))
+    }
+    fn is_used_up(&self) -> bool {
+        // If it can't be read, no request goes out either, and each says why.
+        self.budget.purpose(&self.goal).ok().flatten().is_some_and(|p| p.ran_out)
+    }
+    fn say(&self) -> String {
+        self.budget.purpose(&self.goal).map_or_else(|e| e, |p| p.map_or("no limit was set".into(), |p| p.to_string()))
+    }
+}
+
+fn most(limit: Limited) -> Option<misan_plugin_budget::Money> {
+    match limit {
+        Limited::To(micros) => Some(misan_plugin_budget::Money::micros(micros)),
+        Limited::ByTheMonth => None,
+    }
+}
+
 /// All agents of a goal use the model of this program, one at a time.
 struct Rooms {
+    db: Database,
     args: Arc<Args>,
     /// The switch for local models only, also one that the first session was saved with.
     local: Option<LocalOnly>,
@@ -36,7 +74,32 @@ struct Rooms {
     tell: Box<dyn Fn(&str) + Send + Sync>,
 }
 
+impl Rooms {
+    /// Where costs are counted, with the price of the model.
+    fn budget(&self) -> Result<(Budget, Price), String> {
+        let price = self.args.price.ok_or("Say with --price what a million of its tokens cost in dollars, such as --price 0.28,0.03,0.42.")?;
+        // Claude's own API charges a quarter more for what goes into its cache, and a reply doesn't tell that apart here.
+        let price = if self.args.claude { Price { input: price.input.saturating_add(price.input.div_ceil(4)), ..price } } else { price };
+        // No earlier version counted anything here.
+        let old = self.args.sessions.as_deref().unwrap_or(Path::new(".")).join("budget");
+        let month = self.args.month.map_or(Budget::DEFAULT, misan_plugin_budget::Money::dollars);
+        Ok((Budget::open(&self.db, &old, month, 0).map_err(|e| e.to_string())?, price))
+    }
+}
+
 impl House for Rooms {
+    fn may_pay(&self) -> Result<(), String> {
+        self.budget().map(drop)
+    }
+
+    fn allows_money(&self, goal: TaskId, limit: Limited) -> Result<(), String> {
+        self.budget()?.0.limit_for(&purpose(goal), most(limit))
+    }
+
+    fn money(&self, goal: TaskId) -> Option<String> {
+        self.budget().ok()?.0.purpose(&purpose(goal)).ok()?.map(|p| p.to_string())
+    }
+
     fn crew(&self, project: &Path, goal: Option<TaskId>) -> Result<Crew, String> {
         let name = self.args.model.as_deref().ok_or("Say with --model which model works on goals.")?;
         let model = self.args.model(name, self.args.effort.as_deref()).map_err(|e| e.to_string())?;
@@ -58,10 +121,22 @@ impl House for Rooms {
                 Ok(Prepared { config, shows: None })
             })
         };
+        let money = match goal.filter(|_| paid) {
+            Some(goal) => match self.budget() {
+                // Without a limit of its own, nothing goes out, and the user hears how to set one.
+                Ok((budget, price)) if budget.purpose(&purpose(goal))?.is_some() => {
+                    let service = service.clone().unwrap_or_default();
+                    Some(Arc::new(Purse { budget, goal: purpose(goal), name: name.into(), service, price }) as Arc<dyn Money>)
+                }
+                Ok(_) => None,
+                Err(why) => return Err(format!("{name} costs money. {why}")),
+            },
+            None => None,
+        };
         let hand = Hand { local: is_local, service, paid, ..Hand::local(name, model) };
         let planner = Hand { name: format!("{name} as the planner"), prepare: prepare(None), ..hand.clone() };
         let worker = Hand { name: format!("{name} as the worker"), prepare: prepare(goal.map(|g| g.0)), ..hand };
-        Ok(Crew::new(make, planner, vec![worker]))
+        Ok(Crew { money, ..Crew::new(make, planner, vec![worker]) })
     }
 
     fn begins(&self, goal: TaskId) {
@@ -84,10 +159,11 @@ impl Args {
             let folder = args.sessions.as_deref().ok_or("Goals need --sessions.")?;
             args.store(folder, args.project())?;
             let place = args.opened.get().ok_or("The sessions are not open.")?.place.clone();
-            let goals = Goals::open(&Database::open(place)?)?;
+            let db = Database::open(place)?;
+            let goals = Goals::open(&db)?;
             let local = args.local_only()?;
             let project = args.project().to_path_buf();
-            Ok::<_, Failed>(Desk::new(goals, &project, before, Some(Arc::new(Rooms { args, local, user, tell }))))
+            Ok::<_, Failed>(Desk::new(goals, &project, before, Some(Arc::new(Rooms { db, args, local, user, tell }))))
         });
         made.await?
     }
@@ -238,7 +314,8 @@ mod tests {
         let crew = |url: &str, more: &[&str]| {
             let args = read(&[&["--model", "m", "--url", url][..], more].concat()).unwrap();
             let local = args.local_only().unwrap();
-            Rooms { args: Arc::new(args), local, user: Arc::new(Nobody), tell: Box::new(|_| ()) }.crew(dir.path(), None).unwrap()
+            let db = Database::open(misan_database::testing::place(&dir.path().join("db"))).unwrap();
+            Rooms { db, args: Arc::new(args), local, user: Arc::new(Nobody), tell: Box::new(|_| ()) }.crew(dir.path(), None).unwrap()
         };
         let c = crew("http://127.0.0.1:1/v1", &[]);
         assert!(!c.planner.paid && c.planner.service.is_none() && c.planner.local);

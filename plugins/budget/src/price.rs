@@ -61,6 +61,22 @@ pub struct Price {
 }
 
 impl Price {
+    /// Reads it as the user writes it, in dollars for a million tokens: `0.28,0.42` for input and output, or `0.28,0.03,0.42` with those from the
+    /// cache between them. Rounded up, so that nothing costs more than it was thought to.
+    pub fn dollars(text: &str) -> Result<Price, String> {
+        let bad = || format!("{text:?} is no price. Say what a million tokens cost in dollars, such as 0.28,0.03,0.42 for input, from the cache, and output.");
+        let all: Vec<f64> = text.split(',').map(|t| t.trim().trim_start_matches('$').parse()).collect::<Result<_, _>>().map_err(|_| bad())?;
+        if all.iter().any(|d| !(0.0..10_000.0).contains(d)) {
+            return Err(bad());
+        }
+        let one = |d: f64| (d * 1e6).ceil() as u64;
+        match all[..] {
+            [input, output] => Ok(Price { input: one(input), cached: one(input), output: one(output) }),
+            [input, cached, output] => Ok(Price { input: one(input), cached: one(cached), output: one(output) }),
+            _ => Err(bad()),
+        }
+    }
+
     /// What this costs. If it is not known how much came from the cache, none did, so that it never looks like less.
     pub fn of(&self, u: Usage) -> Money {
         let cached = u.cached.unwrap_or(0).min(u.input);

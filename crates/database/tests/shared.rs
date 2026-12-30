@@ -4,7 +4,7 @@ mod common;
 
 use common::{Between, COMMIT};
 use misan_database::testing::{self, ask, beside, Own};
-use misan_database::{Database, Error, Place, Server, Shared, Work};
+use misan_database::{Database, Error, Place, Server, Shared, Two, Work};
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -539,4 +539,69 @@ fn a_folder_with_the_program_files_needs_no_network() {
     let server = Server::start(&own.folder, &|t| told.lock().unwrap().push(t.into())).unwrap();
     Database::open(Place::own(server.into())).unwrap();
     assert_eq!(*told.lock().unwrap(), ["Setting up the database"]);
+}
+
+/// Counts both one more, but the second one only up to 40.
+fn add_two(one: &str, two: Option<&str>) -> Result<Two, Error> {
+    let Some(two) = two else { return Ok((None, None, "there is one".into())) };
+    let (one, (two, _)) = (add(one)?, add(two)?);
+    Ok((one.0, two.filter(|n| n != "41"), one.1))
+}
+
+#[test]
+fn two_texts_change_together_or_not_at_all() {
+    let (own, between, one, two) = broken("shared-two");
+    let (mine, theirs) = (one.shared("count", zero).unwrap(), two.shared("count", zero).unwrap());
+    // One that isn't there isn't made.
+    assert_eq!(mine.change_two("its", add_two).unwrap(), "there is one");
+    assert!(mine.change_two("its", |_, _| Ok((Some("5".into()), Some("5".into()), String::new()))).is_err());
+    assert_eq!((mine.read().unwrap().as_str(), one.shared("its", zero).unwrap().read().unwrap().as_str()), ("0", "0"));
+    let its = two.shared("its", zero).unwrap();
+    // A letter that PostgreSQL has no room for, in either of the two.
+    for (a, b) in [("a\0", "1"), ("1", "a\0")] {
+        assert!(mine.change_two("its", |_, _| Ok((Some(a.into()), Some(b.into()), String::new()))).is_err());
+        assert_eq!((mine.read().unwrap().as_str(), its.read().unwrap().as_str()), ("0", "0"));
+    }
+    // It broke before and after it was saved.
+    for (n, what) in [COMMIT, "UPDATE shared"].into_iter().enumerate() {
+        between.swallow(what);
+        assert_eq!(mine.change_two("its", add_two).unwrap(), format!("now {}", n + 1));
+        assert!(between.swallow.lock().unwrap().is_none());
+    }
+    // Only the other one changes, and its answer gets lost.
+    between.swallow(COMMIT);
+    let only = |_: &str, two: Option<&str>| add(two.unwrap()).map(|(two, said)| (None, two, said));
+    assert_eq!(mine.change_two("its", only).unwrap(), "now 3");
+    assert_eq!((theirs.read().unwrap().as_str(), its.read().unwrap().as_str()), ("2", "3"));
+    // Several at once.
+    std::thread::scope(|s| {
+        for _ in 0..4 {
+            let shared = Database::open(own.place()).unwrap().shared("count", zero).unwrap();
+            s.spawn(move || (0..10).for_each(|_| assert!(shared.change_two("its", add_two).is_ok())));
+        }
+    });
+    assert_eq!((theirs.read().unwrap().as_str(), its.read().unwrap().as_str()), ("42", "40"));
+}
+
+#[test]
+fn whoever_changes_the_second_of_two_texts_alone_waits_for_the_others() {
+    let (_dir, place) = place();
+    let db = Database::open(place.clone()).unwrap();
+    db.shared("count", zero).unwrap();
+    let its = db.shared("its", zero).unwrap();
+    std::thread::scope(|s| {
+        for n in 0..4 {
+            let db = Database::open(place.clone()).unwrap();
+            s.spawn(move || {
+                let (count, its) = (db.shared("count", zero).unwrap(), db.shared("its", zero).unwrap());
+                for _ in 0..40 {
+                    let both = |_: &str, its: Option<&str>| add(its.unwrap()).map(|(new, said)| (None, new, said));
+                    if n % 2 == 0 { count.change_two("its", both).unwrap() } else { its.change(add).unwrap() };
+                }
+            });
+        }
+    });
+    assert_eq!(its.read().unwrap(), "160");
+    // It can't be both of the two.
+    assert!(its.change_two("its", add_two).is_err());
 }
