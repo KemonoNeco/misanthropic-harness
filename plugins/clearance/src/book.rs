@@ -8,7 +8,7 @@
 //! noted, and once the file is gone, all of the home counts as read.
 
 use misan_database::{Database, Error, Shared};
-use misan_harness::settings::display;
+use misan_harness::settings::{display, is_elsewhere};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -67,16 +67,21 @@ fn within(path: &Path, folder: &Path) -> bool {
     }
 }
 
+/// Whether whoever may see all that is in the folder may see this too. A link in it that leads to another computer is none of that.
+fn holds(folder: &Path, path: &Path) -> bool {
+    within(path, folder) && (!is_elsewhere(path) || is_elsewhere(folder))
+}
+
 impl Book {
     /// Those of the folders that the service may not see.
     pub(crate) fn not_cleared(&self, service: &str, folders: &BTreeSet<PathBuf>) -> Vec<PathBuf> {
         let cleared = self.cleared.get(service);
-        folders.iter().filter(|f| !cleared.is_some_and(|all| all.iter().any(|c| within(f, c)))).cloned().collect()
+        folders.iter().filter(|f| !cleared.is_some_and(|all| all.iter().any(|c| holds(c, f)))).cloned().collect()
     }
 
     /// The folders that no service at all may see.
     pub(crate) fn private(&self, folders: &BTreeSet<PathBuf>) -> Vec<PathBuf> {
-        folders.iter().filter(|f| !self.cleared.values().flatten().any(|c| within(f, c))).cloned().collect()
+        folders.iter().filter(|f| !self.cleared.values().flatten().any(|c| holds(c, f))).cloned().collect()
     }
 
     /// With what an earlier version did since this was last done.

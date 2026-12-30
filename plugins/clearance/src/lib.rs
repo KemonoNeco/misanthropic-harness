@@ -213,7 +213,11 @@ impl Session {
         let others: Vec<_> = found.iter().filter(|f| !self.learned && self.clearance.is_own(f) && !f.iter().any(|n| n == id.as_str())).cloned().collect();
         // A worktree holds what the project holds.
         found.retain(|f| {
-            !f.starts_with(look.project) && !settings.in_project(f) && !known.iter().any(|k| f.starts_with(k)) && !self.clearance.is_own(f)
+            // A link in it to another computer is none of what it holds.
+            let is_here = f.starts_with(look.project) || settings.in_project(f);
+            let is_away = LazyCell::new(|| is_elsewhere(f));
+            let holds = |k: &Path| !*is_away || is_elsewhere(k);
+            !(is_here && holds(look.project)) && !known.iter().any(|k| f.starts_with(k) && holds(k)) && !self.clearance.is_own(f)
         });
         if !others.is_empty() {
             let all = book().map_or(others, |b| b.read.iter().cloned().collect());
@@ -354,21 +358,31 @@ struct Guess {
 fn named(command: &str, project: &Path, settings: &Settings) -> Vec<PathBuf> {
     let home = std::env::home_dir().unwrap_or_default();
     let unknown = LazyCell::new(|| misan_harness::named::unknown(command, project));
+    // This looks at what is really there, so it also finds names that go on after a space or a quote.
+    let mut there = misan_harness::named::folders(command, project);
+    let (raw, command) = (command, &misan_harness::named::joined(command));
     let words = || command.split(|c: char| c.is_whitespace() || "\"'`;|&<>(){},=".contains(c)).filter(|w| !w.is_empty());
     let is_slash = |w: &str| WITH_SLASHES.iter().any(|p| w.to_ascii_lowercase().trim_end_matches(".exe") == *p);
     let has_slashes = words().any(is_slash);
     // The words as the guard reads them hold names with spaces whole. The others are cut wherever a name could begin.
-    let whole = effects::files(command);
+    let mut whole = effects::files(raw);
+    // They also hold what only looks like a path, such as the end of `$(dirname "$0")/..`. So one counts if something is there. The look at
+    // the disk above knows where the others lead, and those without a space are among the words below.
+    let is_there = |w: &str| {
+        let path = project.join(w);
+        w.contains('/') && w.contains(char::is_whitespace) && (is_elsewhere(&path) || path.exists())
+    };
+    whole.retain(|w| w.starts_with('~') || share(&w.replace('\\', "/"), cfg!(windows)).is_some() || is_there(w));
     let has_home = whole.iter().any(|w| w.starts_with('~'));
     let mut seen = BTreeSet::new();
     let plain: Vec<_> = whole.iter().map(String::as_str).chain(words()).flat_map(paths_in).filter(|w| seen.insert(w.clone())).collect();
     // A name with `..` can start from wherever the command goes.
-    let went = settings.starts_from(&effects::goes_to(command), false).0;
+    let went = settings.starts_from(&effects::goes_to(raw), false).0;
     let went = went.get(1..).unwrap_or_default();
     let as_word = |plain: &str| plain.trim_end_matches('/').replace(char::is_whitespace, "_");
     let mut found = vec![];
     // What `echo` only prints still counts, but for the home folder by itself, as in `echo $HOME`: that says where it is and not what is in it.
-    let read = LazyCell::new(|| misan_harness::named::without_words(command));
+    let read = LazyCell::new(|| misan_harness::named::without_words(raw));
     let is_home = |w: &str| w.trim_end_matches('/') == "~" || is_of_home(w) && !w.contains('/');
     let is_read_home = LazyCell::new(|| effects::files(&read).iter().flat_map(|w| paths_in(w)).any(|w| is_home(&w)));
     let is_all = LazyCell::new(|| misan_harness::named::names_all(command));
@@ -425,11 +439,19 @@ fn named(command: &str, project: &Path, settings: &Settings) -> Vec<PathBuf> {
                 continue;
             }
             // What is not there yet can't be read, but the folder that it will be in can.
-            let Some((there, real)) = path.ancestors().find_map(|p| Some((p, p.canonicalize().ok()?))) else { continue };
-            let (folder, is_there) = (folder_of(&real), there == path);
+            let Some((up, real)) = path.ancestors().find_map(|p| Some((p, p.canonicalize().ok()?))) else { continue };
+            let (folder, is_there) = (folder_of(&real), up == path);
+            let rest = path.strip_prefix(up).unwrap_or(Path::new(""));
+            // A pattern right in this folder.
+            let is_pattern = rest.iter().next().is_some_and(|n| n.to_string_lossy().contains(['*', '?', '[']));
+            // It was only cut at a space or a pattern, and the look above knows where it leads.
+            let start = display(&real.join(rest)).trim_end_matches('/').to_string();
+            let leads_on = |f: &PathBuf| *f != folder && if is_pattern { f.starts_with(&folder) } else { display(f).starts_with(&start) };
+            if !is_there && there.iter().any(leads_on) {
+                continue;
+            }
             // Much looks like a path and is none, such as an option. Then only the root of the drive is there, which was not meant.
-            let is_meant = is_there || plain.contains(['*', '?', '[']);
-            if folder.parent().is_some() || is_meant {
+            if folder.parent().is_some() || is_there || is_pattern {
                 found.push(Guess { word: as_word(&plain), folder, is_there });
             }
         }
@@ -444,11 +466,10 @@ fn named(command: &str, project: &Path, settings: &Settings) -> Vec<PathBuf> {
     // Also as the disk has the names, which finds those that go on after a bracket or a comma.
     // What is on another computer and named already isn't asked about twice.
     let is_new = |f: &PathBuf| !is_elsewhere(f) || !folders.iter().any(|o| o.starts_with(f));
-    let mut more = misan_harness::named::by_name(command, project);
-    if let Some(home) = home.canonicalize().ok().filter(|h| more.contains(h) && !misan_harness::named::by_name(&read, project).contains(h)) {
-        more.remove(&home);
+    if let Some(home) = home.canonicalize().ok().filter(|h| there.contains(h) && !misan_harness::named::folders(&read, project).contains(h)) {
+        there.remove(&home);
     }
-    let more: Vec<_> = more.into_iter().filter(is_new).collect();
+    let more: Vec<_> = there.into_iter().filter(is_new).collect();
     folders.extend(more);
     folders
 }
@@ -512,9 +533,18 @@ impl Hooks for Notes {
             (now.service.clone(), at.map(|i| now.asked.remove(i).1).unwrap_or_default())
         };
         let done = move || -> io::Result<()> {
+            let mut folders = folders;
             if let Some(service) = service {
                 // The call runs, so the user said yes to these.
                 asked.iter().try_for_each(|f| session.clearance.allow(&service, f))?;
+                // Only now can a link to another computer be opened. It is cleared by where it leads, so it also counts by that.
+                for f in folders.iter_mut().filter(|f| is_elsewhere(f)) {
+                    let Ok(there) = real(f).map(|r| folder_of(&r)) else { continue };
+                    let mut now = session.now();
+                    now.called.remove(f);
+                    now.called.insert(there.clone());
+                    *f = there;
+                }
                 let folders = folders.iter().cloned().collect::<BTreeSet<_>>();
                 let new = if folders.is_empty() { vec![] } else { session.clearance.not_cleared(&service, &folders)? };
                 if let Some(f) = new.first() {

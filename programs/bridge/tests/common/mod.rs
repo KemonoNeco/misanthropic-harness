@@ -28,8 +28,13 @@ pub struct World {
 
 /// The program itself, which uses the home beside the bridge.
 pub fn world() -> World {
+    world_of("sessions")
+}
+
+/// With another name for the folder of the sessions, as `misan` takes it.
+pub fn world_of(sessions: &str) -> World {
     let (home, around) = (misan_testkit::home(), tempfile::tempdir().unwrap());
-    let server = Server::start(&home.path().join("sessions-database"), &|_| {}).unwrap();
+    let server = Server::start(&home.path().join(format!("{sessions}-database")), &|_| {}).unwrap();
     let place = Place::own(Arc::new(server));
     let db = Database::open(place.clone()).unwrap();
     let goals = Goals::open(&db).unwrap();

@@ -3,7 +3,7 @@
 //! It lets go of the database soon after the last call. Clients end their servers within half a second, and one that is killed can't stop the
 //! server of the database, which would then be left behind if nobody else uses it.
 
-use crate::home::{Base, Home, REFUSED};
+use crate::home::{Base, Home};
 use crate::look::{Answers, Done, No};
 use crate::tools::Ask;
 use misan_harness::local::Reach;
@@ -76,7 +76,7 @@ fn answer(home: &Home, base: &mut Option<Base>, ask: &Ask) -> Result<Done, No> {
     let reach = match home.reach() {
         Ok(Some(Reach::LocalOnly(_))) => {
             let text = "The user set the harness to local models only, so nothing is shown or changed from here.";
-            return Err(No(text.into(), text.into()));
+            return Err(No(format!("{text} Only the user can lift that, {}", home.lifts()), text.into()));
         }
         Ok(reach) => reach,
         Err(e) => {
@@ -86,7 +86,7 @@ fn answer(home: &Home, base: &mut Option<Base>, ask: &Ask) -> Result<Done, No> {
     };
     // Before the database is started for it.
     if ask.changes() && !home.may_change() {
-        return Err(No(REFUSED.into(), REFUSED.into()));
+        return Err(No(home.refused(), home.refused()));
     }
     if base.is_none() {
         IS_AT_SERVER.store(true, Ordering::SeqCst);
