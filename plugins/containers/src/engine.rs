@@ -452,6 +452,10 @@ impl Engine {
             more(&["--add-host", "host.docker.internal:127.0.0.1", "--add-host", "gateway.docker.internal:127.0.0.1"]);
         }
         more(&["--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--read-only"]);
+        if way.network {
+            // For scans that make their own packets. It only counts where the tools run as root, which is where the task folder is root's.
+            more(&["--cap-add", "NET_RAW"]);
+        }
         more(&["--tmpfs", &format!("/tmp:rw,nosuid,nodev,exec,mode=1777,size={}m", l.temporary_mb)]);
         let memory = format!("{}m", l.memory_mb);
         more(&["--memory", &memory, "--memory-swap", &memory, "--cpus", &l.processors.min(self.processors).to_string()]);

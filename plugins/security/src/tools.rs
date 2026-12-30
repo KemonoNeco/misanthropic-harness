@@ -9,7 +9,7 @@ use crate::report;
 use crate::resolve::Kind;
 use crate::run::Way;
 use crate::store::{Finding, Records};
-use crate::targets::{address, Frozen, Ports, Target};
+use crate::targets::{address, is_name, Frozen, Ports, Target};
 use futures::future::BoxFuture;
 use misan_harness::guard::Job;
 use misan_harness::settings::Settings;
@@ -32,6 +32,7 @@ pub const RETEST: &str = "FindingRetest";
 pub const LIST: &str = "FindingList";
 pub const REPORT: &str = "SecurityReport";
 pub const IMPORT: &str = "AssetImport";
+pub const ASSET_ADD: &str = "AssetAdd";
 
 /// What the model gets of a body, a header and a list.
 const BODY: usize = 20_000;
@@ -48,6 +49,8 @@ pub(crate) struct Shared {
     pub records: Records,
     pub test: String,
     pub list: Frozen,
+    /// Open mode: the list is seeds to start from, the container has a network, and any host may be reached and recorded.
+    pub open: bool,
     /// The way for commands. None if no container is to be had, or why.
     pub way: Result<Way, String>,
     /// The requests of all findings that can be tried again, so that the user sees what a retest sends.
@@ -96,11 +99,12 @@ impl Shared {
             let some: Vec<_> = others.iter().take(20).map(|n| n.as_str()).collect();
             let more = others.len() - some.len();
             let more = if more > 0 { format!(" and {more} more, which are in the report") } else { String::new() };
-            let text = format!(
-                "The test found names that are not on your list of targets: {}{more}. They are not contacted. If you may test one, add it in the \
-                 window for a new test.",
-                some.join(", ")
-            );
+            let then = if self.open {
+                "The test may follow them. Stop it if one of them is not yours to test."
+            } else {
+                "They are not contacted. If you may test one, add it in the window for a new test."
+            };
+            let text = format!("The test found names that are not on your list of targets: {}{more}. {then}", some.join(", "));
             self.gate.tell(&text, "new names");
         }
         Ok(new.len())
@@ -123,6 +127,7 @@ enum Which {
     Retest,
     Report,
     Import,
+    Asset,
 }
 
 pub(crate) struct TestTool {
@@ -214,6 +219,15 @@ struct ImportArgs {
     arguments: Map<String, Value>,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AssetAddArgs {
+    asset: String,
+    method: Option<String>,
+    from: Option<String>,
+    note: Option<String>,
+}
+
 impl RequestArgs {
     fn sending(self) -> Result<(Sending, bool), String> {
         let method = self.method.unwrap_or("GET".into()).to_uppercase();
@@ -235,9 +249,15 @@ impl TestTool {
         let targets: Vec<_> = shared.list.targets.iter().map(|p| p.target.to_string()).collect();
         let text = |about: &str| json!({"type": "string", "description": about});
         let changes = json!({"type": "boolean", "description": "Set this if it can change something on the target. The user is then always asked"});
+        // In open mode a target may be a seed or a host discovered while following a lead; closed mode holds to the frozen list.
+        let target_field = if shared.open {
+            text("The full URL, with http:// or https://, of a seed or of a host that you found")
+        } else {
+            json!({"type": "string", "enum": targets})
+        };
         let request = json!({
             "method": {"type": "string", "enum": ["GET", "HEAD", "OPTIONS", "POST", "PUT", "PATCH", "DELETE"], "description": "Default: GET"},
-            "url": text("The full address, on a target"),
+            "url": text(if shared.open { "The full address" } else { "The full address, on a target" }),
             "headers": {"type": "object", "additionalProperties": {"type": "string"}},
             "body": {"type": "string"},
             "changes": changes
@@ -245,20 +265,20 @@ impl TestTool {
         let spec = match which {
             Which::Dns => Spec::new(
                 DNS,
-                "Shows what the DNS says about the name of a target: A, AAAA, CNAME, MX, TXT, NS and CAA records, from the user's own resolver.",
-                schema(json!({"name": text("The name of a target, such as example.com")}), &["name"]),
+                "Shows what the DNS says about a name: A, AAAA, CNAME, MX, TXT, NS and CAA records, from the user's own resolver.",
+                schema(json!({"name": text(if shared.open { "A name, such as example.com" } else { "The name of a target, such as example.com" })}), &["name"]),
             ),
             Which::Site => Spec::new(
                 SITE,
                 "Looks at the website of a target: status, title, headers, certificate, and whether robots.txt, sitemap.xml and security.txt are there. \
                  Takes 4 requests.",
-                schema(json!({"target": {"type": "string", "enum": targets}}), &["target"]),
+                schema(json!({"target": target_field}), &["target"]),
             ),
             Which::Api => Spec::new(
                 API,
                 format!("Finds the endpoints that a target names itself: in links, forms and scripts of its start page, robots.txt, sitemap.xml, and \
                          descriptions in the form of OpenAPI that one of them leads to. It guesses nothing and calls none of the endpoints. Loads up to {FILES} files."),
-                schema(json!({"target": {"type": "string", "enum": targets}, "pages": {"type": "array", "items": {"type": "string"}, "maxItems": 20,
+                schema(json!({"target": target_field, "pages": {"type": "array", "items": {"type": "string"}, "maxItems": 20,
                     "description": "Paths of more pages, scripts or OpenAPI files to look through, such as /docs"}}), &["target"]),
             ),
             Which::Request => Spec::new(
@@ -267,16 +287,31 @@ impl TestTool {
                  All others need changes set to true.",
                 schema(request, &["url"]),
             ),
-            Which::Run => Spec::new(
-                RUN,
-                "Runs a command with the shell in a container that has the project folder as /work and reaches only the targets, by HTTP and HTTPS \
-                 through a proxy that is set in the environment. Without changes, only GET, HEAD and OPTIONS without a body get through. With raw, \
-                 CONNECT of that proxy leads to the listed tcp:// ports in any way. Programs that know no proxy need proxychains for it, such as \
-                 proxychains4 -q nmap -sT -Pn -n --unprivileged. SYN scans, ping, UDP and DNS never work. Nothing runs if there is no container.",
-                schema(json!({"command": {"type": "string"}, "changes": changes, "raw": {"type": "boolean",
-                    "description": "Set this to connect to tcp:// ports, for scans and programs that don't speak HTTP. The user is then always asked"}, "seconds": {"type": "integer",
-                    "description": format!("How long it may take, {} at most. {} if not given", Way::SECONDS.1, Way::SECONDS.0)}}), &["command"]),
-            ),
+            Which::Run => {
+                let secs = format!("How long it may take, {} at most. {} if not given", Way::SECONDS.1, Way::SECONDS.0);
+                if shared.open {
+                    // Open mode: the container has a real network, so tools reach hosts directly; raw has no meaning and is dropped.
+                    Spec::new(
+                        RUN,
+                        "Runs a command with the shell in a container that has the project folder as /work and a network, so tools reach hosts directly \
+                         (curl, nmap, and anything you install). pip can add tools, whose programs are then in /tmp/.local/bin until the session \
+                         ends. Set changes for anything that can change something on a host; the user is then asked. Record what you find with \
+                         AssetAdd. Go only where the user's permission for this test reaches. Nothing runs if there is no container.",
+                        schema(json!({"command": {"type": "string"}, "changes": changes, "seconds": {"type": "integer", "description": secs}}), &["command"]),
+                    )
+                } else {
+                    Spec::new(
+                        RUN,
+                        "Runs a command with the shell in a container that has the project folder as /work and reaches only the targets, by HTTP and HTTPS \
+                         through a proxy that is set in the environment. Without changes, only GET, HEAD and OPTIONS without a body get through. With raw, \
+                         CONNECT of that proxy leads to the listed tcp:// ports in any way. Programs that know no proxy need proxychains for it, such as \
+                         proxychains4 -q nmap -sT -Pn -n --unprivileged. SYN scans, ping, UDP and DNS never work. Nothing runs if there is no container.",
+                        schema(json!({"command": {"type": "string"}, "changes": changes, "raw": {"type": "boolean",
+                            "description": "Set this to connect to tcp:// ports, for scans and programs that don't speak HTTP. The user is then always asked"}, "seconds": {"type": "integer",
+                            "description": secs}}), &["command"]),
+                    )
+                }
+            }
             Which::Add => Spec::new(
                 ADD,
                 "Proposes a finding: a request, and a check that shows the weakness in its answer. The harness sends the request itself, and the finding \
@@ -315,11 +350,21 @@ impl TestTool {
                 let (server, reads) = shared.import.clone().unwrap_or_default();
                 Spec::new(
                     IMPORT,
-                    format!("Takes over the assets that a reading tool of the scanner {server} lists. What is not on the list of targets is noted as such and \
-                             never contacted."),
+                    format!("Takes over the assets that a reading tool of the scanner {server} lists. What is not on the list of targets is noted as \
+                             such, and this contacts none of them."),
                     schema(json!({"tool": {"type": "string", "enum": reads}, "arguments": {"type": "object", "description": "For that tool"}}), &["tool"]),
                 )
             }
+            Which::Asset => Spec::new(
+                ASSET_ADD,
+                "Records a host, a service or an endpoint that you found, for example with a command, so that leads are tracked. It contacts nothing.",
+                schema(json!({
+                    "asset": text("Such as https://api.example.com, tcp://192.0.2.7:22, or a plain name or address"),
+                    "method": text("Only for an endpoint: its method, such as GET"),
+                    "from": text("The name or address of the host that led there"),
+                    "note": text("What it is, and how you found it")
+                }), &["asset"]),
+            ),
         };
         TestTool { which, spec, shared: shared.clone() }
     }
@@ -361,6 +406,8 @@ impl TestTool {
 pub(crate) fn all(shared: &Arc<Shared>) -> Vec<TestTool> {
     let mut all = vec![Which::Dns, Which::Site, Which::Api, Which::Request, Which::Run, Which::Add, Which::List, Which::Retest, Which::Report];
     all.extend(shared.import.is_some().then_some(Which::Import));
+    // Open mode follows leads, so it gets a tool to record what commands find into the graph.
+    all.extend(shared.open.then_some(Which::Asset));
     all.into_iter().map(|w| TestTool::new(w, shared)).collect()
 }
 
@@ -374,7 +421,11 @@ impl Tool for TestTool {
         match self.which {
             Which::Dns => {
                 let a: DnsArgs = args(DNS, input)?;
-                if !gate.is_name_of_target(&a.name) {
+                if self.shared.open {
+                    if !is_name(&a.name) {
+                        return Err(format!("{:?} is not a name. Write it like example.com.", a.name));
+                    }
+                } else if !gate.is_name_of_target(&a.name) {
                     let all: Vec<_> = gate.targets().filter_map(Target::name).collect();
                     return Err(format!("{:?} is not the name of a target. Names on the list: {}.", a.name, if all.is_empty() { "none".into() } else { all.join(", ") }));
                 }
@@ -394,7 +445,9 @@ impl Tool for TestTool {
             Which::Run => {
                 let a: RunArgs = args(RUN, input)?;
                 if let Err(why) = &self.shared.way {
-                    return Err(format!("Nothing was run: commands of a test only run in a container that reaches nothing but the targets, and there is none. {why}"));
+                    // The claim about reach differs by mode, but either way nothing runs without a container.
+                    let scope = if self.shared.open { "a container" } else { "a container that reaches nothing but the targets" };
+                    return Err(format!("Nothing was run: commands of a test only run in {scope}, and there is none. {why}"));
                 }
                 if a.command.trim().is_empty() || a.command.contains('\0') {
                     return Err("command is empty, or holds a character with the number 0.".into());
@@ -402,6 +455,14 @@ impl Tool for TestTool {
                 let seconds = a.seconds.unwrap_or(Way::SECONDS.0);
                 if !(1..=Way::SECONDS.1).contains(&seconds) {
                     return Err(format!("A command gets between 1 and {} seconds.", Way::SECONDS.1));
+                }
+                if self.shared.open {
+                    // The container has a real network; raw has no meaning, and only a changing command is always asked about.
+                    let mut says = "It runs in a container that has a network and reaches hosts directly.".to_string();
+                    if a.changes {
+                        says = format!("{says} {CHANGES}");
+                    }
+                    return Ok(Plan { sends: Some(a.command), always_ask: a.changes, timeout_ms: Some(seconds * 1000), says: Some(says), ..Access::Outside.into() });
                 }
                 let mut says = "It runs in a container that reaches nothing but the targets of this test.".to_string();
                 if a.changes {
@@ -450,6 +511,11 @@ impl Tool for TestTool {
                 // The same: the other tool is called through the guard.
                 Ok(Access::Own.into())
             }
+            Which::Asset => {
+                args::<AssetAddArgs>(ASSET_ADD, input)?;
+                // It only writes to the test's own records and reaches nothing.
+                Ok(Access::Own.into())
+            }
         }
     }
 
@@ -474,6 +540,7 @@ impl Tool for TestTool {
                 (Which::Retest, _) => retest(&shared, &job).await,
                 (Which::Report, _) => report(&shared, &job).await,
                 (Which::Import, _) => import(&shared, &job).await,
+                (Which::Asset, _) => asset_add(&shared, &job).await,
             };
             done.into()
         })
@@ -812,7 +879,7 @@ async fn retest(shared: &Arc<Shared>, job: &Job) -> Result<String, String> {
 async fn report(shared: &Arc<Shared>, job: &Job) -> Result<String, String> {
     let a: ReportArgs = args(REPORT, job.input())?;
     let caller = job.caller().ok_or("This can't be called by another tool.")?;
-    let text = shared.records(|s| report::write(&s.records, &s.test, &s.list, &s.gate.coverage())).await?;
+    let text = shared.records(|s| report::write(&s.records, &s.test, &s.list, &s.gate.coverage(), s.open)).await?;
     let project = job.settings().project().to_path_buf();
     let file = match a.file_path {
         Some(f) => f,
@@ -824,6 +891,24 @@ async fn report(shared: &Arc<Shared>, job: &Job) -> Result<String, String> {
     };
     let wrote = caller.call("Write", json!({"file_path": file, "content": text})).await;
     if wrote.error { Err(format!("The report was not written: {}", wrote.text)) } else { Ok(format!("The report is in {file}.")) }
+}
+
+/// Notes what the agent found with a command. It reaches nothing itself.
+async fn asset_add(shared: &Arc<Shared>, job: &Job) -> Result<String, String> {
+    let a: AssetAddArgs = args(ASSET_ADD, job.input())?;
+    if a.asset.len() > 1_000 || a.note.as_ref().is_some_and(|n| n.len() > 2_000) {
+        return Err("asset has room for 1000 bytes, and note for 2000.".into());
+    }
+    // A key can stand in an address, and then nothing of it is kept.
+    if job.settings().for_saving(&a.asset) != a.asset {
+        return Err("The address holds a key or password. Leave that out.".into());
+    }
+    let note = clean(job.settings(), &a.note.unwrap_or_default());
+    let method = a.method.map(|m| m.to_uppercase());
+    let mut assets = Assets::default();
+    assets.found(&shared.gate, a.asset.trim(), method.as_deref(), a.from.as_deref(), &note)?;
+    let new = shared.keep(assets.all, ASSET_ADD).await?;
+    Ok(if new == 0 { "It was known already.".into() } else { format!("Recorded, {new} new with what it belongs to.") })
 }
 
 async fn import(shared: &Arc<Shared>, job: &Job) -> Result<String, String> {
@@ -853,7 +938,7 @@ async fn import(shared: &Arc<Shared>, job: &Job) -> Result<String, String> {
     // Only what can be nothing but a name or an address, since the words are by others.
     let list: Vec<_> = all.iter().filter(|a| a.kind != assets::ENDPOINT).take(LINES).map(|a| (a.name.clone(), a.is_target)).collect();
     let new = shared.keep(all, IMPORT).await?;
-    let mut out = format!("{count} assets, {new} of them new. {targets} belong to targets of this test. The others are noted and not contacted.\n");
+    let mut out = format!("{count} assets, {new} of them new. {targets} belong to targets of this test. The others are only noted.\n");
     for (name, is_target) in &list {
         let _ = writeln!(out, "{name}: {}", if *is_target { "target" } else { "not a target" });
     }

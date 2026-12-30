@@ -1,6 +1,10 @@
-//! The only way out of a test. Whatever a tool or a command in the container wants to reach comes by here as a request of HTTP, and is
-//! sent from here if it goes to a target of the frozen list. The gate looks up names itself and connects only to the addresses that the
-//! user saw, so nothing that a name leads to later is reached.
+//! The way out of a test for the tools that the harness itself runs. A request comes here as HTTP and is sent from here.
+//!
+//! The gate has two modes, set once per test. Closed: it sends only to a target of the frozen list, looks up names itself and connects
+//! only to the addresses that the user saw, so nothing that a name leads to later is reached. Open: the frozen list is the set of seeds
+//! that the user started from, not a fence; any host the agent names is resolved fresh and reached, and what is touched is recorded in
+//! the graph so that leads can be followed. Both modes keep the rate limits, ask before a request that changes something, and strip the
+//! headers that say where a request goes.
 
 use crate::resolve::Resolver;
 use crate::targets::{Frozen, Host, Pinned, PinnedPorts, Ports, Target};
@@ -97,6 +101,8 @@ impl std::fmt::Display for No {
 }
 
 pub struct Gate {
+    /// Chooses between the two modes of the module doc: closed holds to the frozen list, open treats it as seeds and reaches any host.
+    open: bool,
     list: Vec<Pinned>,
     ports: Vec<PinnedPorts>,
     /// Between two connections of commands, and when the next one may begin.
@@ -121,13 +127,13 @@ pub struct Gate {
 
 impl Gate {
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn new(list: Frozen, scan: Option<u32>, resolver: Arc<dyn Resolver>, roots: Vec<Certificate>, most: Option<u32>, pace: Option<u32>) -> Gate {
+    pub(crate) fn new(list: Frozen, scan: Option<u32>, resolver: Arc<dyn Resolver>, roots: Vec<Certificate>, most: Option<u32>, pace: Option<u32>, open: bool) -> Gate {
         // A little more than the even part, since what goes out evenly need not arrive so.
         let apart = pace.map_or(Duration::ZERO, |n| Duration::from_secs(1).mul_f64(1.05) / n.max(1));
         let (used, next, busy) = (Mutex::new(0), Default::default(), Semaphore::new(AT_ONCE));
         let between = scan.map_or(Duration::ZERO, |n| Duration::from_secs(1) / n.max(1));
         let (list, ports, connecting) = (list.targets, list.ports, Semaphore::new(CONNECTING));
-        Gate { list, ports, between, begins: Default::default(), connecting, resolver, roots, most, apart, answered: Mutex::default(), used, next, busy, events: Mutex::default(), told: Mutex::default() }
+        Gate { open, list, ports, between, begins: Default::default(), connecting, resolver, roots, most, apart, answered: Mutex::default(), used, next, busy, events: Mutex::default(), told: Mutex::default() }
     }
 
     pub(crate) fn tells(&self, events: Events) {
@@ -148,10 +154,11 @@ impl Gate {
         self.list.iter().map(|p| &p.target)
     }
 
-    /// The targets with how many requests each of them answered.
+    /// The targets with how many requests each of them answered, and in the open mode also the others that did.
     pub fn coverage(&self) -> Vec<(String, u32)> {
         let answered = self.answered.lock().unwrap_or_else(PoisonError::into_inner);
-        self.targets().map(|t| (t.to_string(), answered.get(t).copied().unwrap_or(0))).collect()
+        let others = answered.iter().filter(|(t, _)| !self.targets().any(|l| l == *t)).map(|(t, n)| (t.to_string(), *n));
+        self.targets().map(|t| (t.to_string(), answered.get(t).copied().unwrap_or(0))).chain(others).collect()
     }
 
     /// Whether this address leads to a target. Asks nobody.
@@ -164,18 +171,19 @@ impl Gate {
         self.targets().any(|t| t.name() == Some(name)) || self.ports().any(|p| matches!(&p.host, Host::Name(n) if n == name))
     }
 
-    /// The target that this leads to, or why it is refused. `changes` says that the call was announced to change something, which the user
-    /// then agreed to.
-    pub fn check(&self, s: &Sending, changes: bool) -> Result<&Pinned, String> {
+    /// Whether this request may be sent, or why it is refused. `changes` says that the call was announced to change something, which the
+    /// user then agreed to. In closed mode the address has to be a target of the frozen list; in open mode any host that parses is let by.
+    pub fn check(&self, s: &Sending, changes: bool) -> Result<(), String> {
         let target = Target::of(&s.url).map_err(|e| format!("Nothing was sent: {e}."))?;
-        let Some(pinned) = self.list.iter().find(|p| p.target == target) else {
+        // The list is a fence only when closed. Open, it is the seeds the user began with, and leads off it are reached too.
+        if !self.open && !self.list.iter().any(|p| p.target == target) {
             let all: Vec<_> = self.targets().map(Target::to_string).collect();
             return Err(format!(
                 "Nothing was sent: {target} is not on the user's list of targets for this test. On it are {}. Only the user can change the list, \
                  for a new test. If this one should be tested, tell them.",
                 all.join(", ")
             ));
-        };
+        }
         if s.url.as_str().len() > URL_BYTES {
             return Err(format!("Nothing was sent: the address is longer than {URL_BYTES} bytes."));
         }
@@ -192,7 +200,7 @@ impl Gate {
         if let Some((name, _)) = s.headers.iter().find(|(n, _)| is_among(n, OURS)) {
             return Err(format!("Nothing was sent: the header {name} is set by the harness, since it says where a request goes or how it is sent."));
         }
-        Ok(pinned)
+        Ok(())
     }
 
     /// Takes one from what the test may send.
@@ -224,20 +232,35 @@ impl Gate {
         self.ports.iter().map(|p| &p.ports)
     }
 
-    /// Connects to a port of the list for a command whose user agreed to that. The host has to stand there letter by letter.
+    /// Connects to a host and port for a command whose user agreed to that. Closed, the port has to be on the list, letter by letter; open,
+    /// any host and port is reached, the host resolved fresh.
     pub async fn connect(&self, host: &str, port: u16) -> Result<TcpStream, No> {
         let plain = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')).unwrap_or(host);
-        let is = |h: &Host| match h {
-            Host::Name(n) => plain.eq_ignore_ascii_case(n),
-            Host::Address(a) => plain.parse() == Ok(*a),
-        };
-        let found = self.ports.iter().find(|p| is(&p.ports.host) && (p.ports.from..=p.ports.to).contains(&port));
-        let Some(found) = found else {
-            let all: Vec<_> = self.ports().map(Ports::to_string).collect();
-            return Err(No::Refused(format!("Nothing was sent: port {port} of {host} is not on the user's list. On it are {}.", all.join(", "))));
+        // Closed mode refuses an unlisted port before it takes a slot or waits.
+        let found = if self.open {
+            None
+        } else {
+            let is = |h: &Host| match h {
+                Host::Name(n) => plain.eq_ignore_ascii_case(n),
+                Host::Address(a) => plain.parse() == Ok(*a),
+            };
+            match self.ports.iter().find(|p| is(&p.ports.host) && (p.ports.from..=p.ports.to).contains(&port)) {
+                Some(found) => Some(found),
+                None => {
+                    let all: Vec<_> = self.ports().map(Ports::to_string).collect();
+                    return Err(No::Refused(format!("Nothing was sent: port {port} of {host} is not on the user's list. On it are {}.", all.join(", "))));
+                }
+            }
         };
         let _busy = self.connecting.acquire().await.map_err(|e| No::Refused(e.to_string()))?;
-        let addresses = self.addresses(&found.ports.host, &found.addresses).await?;
+        let addresses = match found {
+            Some(found) => self.addresses(&found.ports.host, &found.addresses).await?,
+            // Open: the host may stand there as an address or as a name to look up now.
+            None => {
+                let h = if let Ok(a) = plain.parse::<IpAddr>() { Host::Address(a) } else { Host::Name(plain.to_string()) };
+                self.addresses(&h, &[]).await?
+            }
+        };
         Self::turn_of(&self.begins, self.between).await;
         let mut why = String::new();
         for a in addresses {
@@ -250,9 +273,9 @@ impl Gate {
         Err(No::Failed(format!("Port {port} of {host} can't be reached: {why}.")))
     }
 
-    /// Asks for records of a name on the list.
+    /// Asks for records of a name. Closed, it has to be a target; open, any name is looked up, so records can follow a lead.
     pub(crate) async fn records(&self, name: &str, kind: crate::resolve::Kind) -> Result<Vec<String>, String> {
-        if !self.is_name_of_target(name) {
+        if !self.open && !self.is_name_of_target(name) {
             return Err(format!("{name} is not the name of a target"));
         }
         self.count()?;
@@ -260,10 +283,18 @@ impl Gate {
         self.resolver.records(name, kind).await
     }
 
-    /// The addresses of the target that count now. One that the user did not see is never among them.
+    /// The addresses to reach now. Open, these are what the name leads to this moment. Closed, only those the user saw, so one that a name
+    /// leads to later is never among them.
     async fn addresses(&self, host: &Host, pinned: &[IpAddr]) -> Result<Vec<IpAddr>, No> {
-        let Host::Name(name) = host else { return Ok(pinned.to_vec()) };
+        let name = match host {
+            Host::Address(a) => return Ok(vec![*a]),
+            Host::Name(name) => name,
+        };
         let now = self.resolver.addresses(name).await.map_err(|e| No::Failed(format!("The name {name} can't be looked up now: {e}.")))?;
+        if self.open {
+            // There is nothing pinned to hold a name to; the graph grows from where it leads now.
+            return if now.is_empty() { Err(No::Failed(format!("The name {name} leads to no address now."))) } else { Ok(now) };
+        }
         let same: Vec<IpAddr> = pinned.iter().filter(|a| now.contains(a)).copied().collect();
         if same.is_empty() {
             let list = |all: &[IpAddr]| all.iter().map(IpAddr::to_string).collect::<Vec<_>>().join(", ");
@@ -281,7 +312,10 @@ impl Gate {
 
     /// Sends this if it may go out. Redirects are not followed: where they lead is for a new request, with the same checks.
     pub async fn send(&self, s: &Sending, changes: bool) -> Result<Got, No> {
-        let pinned = self.check(s, changes).map_err(No::Refused)?;
+        self.check(s, changes).map_err(No::Refused)?;
+        let target = Target::of(&s.url).map_err(|e| No::Refused(format!("Nothing was sent: {e}.")))?;
+        // Open mode resolves the name fresh; closed mode holds it to the addresses the user saw.
+        let pinned: Vec<IpAddr> = if self.open { vec![] } else { self.list.iter().find(|p| p.target == target).map(|p| p.addresses.clone()).unwrap_or_default() };
         let mut headers = HeaderMap::new();
         for (name, value) in &s.headers {
             let wrong = |_| No::Refused(format!("Nothing was sent: {name:?} is no valid header."));
@@ -291,11 +325,11 @@ impl Gate {
         self.count().map_err(No::Refused)?;
         let _busy = self.busy.acquire().await.map_err(|e| No::Refused(e.to_string()))?;
         // First, since a server of names can take its time, and then several would go out together.
-        let addresses = self.addresses(&pinned.target.host, &pinned.addresses).await?;
+        let addresses = self.addresses(&target.host, &pinned).await?;
         self.turn().await;
-        let failed = |e: reqwest::Error| No::Failed(format!("{} can't be reached: {}.", pinned.target, why(e)));
+        let failed = |e: reqwest::Error| No::Failed(format!("{} can't be reached: {}.", target, why(e)));
         // A new one each time, so that no connection outlives the check of its address.
-        let places: Vec<_> = addresses.iter().map(|a| SocketAddr::new(*a, pinned.target.port)).collect();
+        let places: Vec<_> = addresses.iter().map(|a| SocketAddr::new(*a, target.port)).collect();
         let mut client = Client::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
@@ -308,7 +342,7 @@ impl Gate {
             .connect_timeout(CONNECT)
             .timeout(WHOLE)
             .user_agent("misan-security-test");
-        if let Host::Name(name) = &pinned.target.host {
+        if let Host::Name(name) = &target.host {
             client = client.resolve_to_addrs(name, &places);
         }
         if !self.roots.is_empty() {
@@ -322,7 +356,7 @@ impl Gate {
             request = request.body(s.body.clone());
         }
         let mut r = request.send().await.map_err(failed)?;
-        *self.answered.lock().unwrap_or_else(PoisonError::into_inner).entry(pinned.target.clone()).or_default() += 1;
+        *self.answered.lock().unwrap_or_else(PoisonError::into_inner).entry(target.clone()).or_default() += 1;
         let mut got = Got {
             status: r.status().as_u16(),
             headers: r.headers().iter().map(|(n, v)| (n.to_string(), String::from_utf8_lossy(v.as_bytes()).into_owned())).collect(),
@@ -330,7 +364,7 @@ impl Gate {
             cut: false,
             certificate: r.extensions().get::<TlsInfo>().and_then(|t| t.peer_certificate()).map(<[u8]>::to_vec),
         };
-        while let Some(part) = r.chunk().await.map_err(|e| No::Failed(format!("{} broke off its answer: {}.", pinned.target, why(e))))? {
+        while let Some(part) = r.chunk().await.map_err(|e| No::Failed(format!("{} broke off its answer: {}.", target, why(e))))? {
             let room = BODY - got.body.len();
             got.body.extend_from_slice(&part[..part.len().min(room)]);
             if part.len() > room {

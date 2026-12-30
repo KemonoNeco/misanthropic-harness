@@ -83,17 +83,25 @@ fn about_it(text: &str) -> String {
 }
 
 /// Blocks, since it reads from the database.
-pub fn write(records: &Records, test: &str, list: &Frozen, coverage: &[(String, u32)]) -> Result<String, Error> {
-    let mut out = format!("# Security test {test}\n\nOnly these targets were tested. The user agreed to them, at these addresses:\n\n");
+pub fn write(records: &Records, test: &str, list: &Frozen, coverage: &[(String, u32)], open: bool) -> Result<String, Error> {
+    let scope = if open {
+        "The test began with these targets, which the user agreed to, and could follow what it found to other hosts. Their addresses at the start:"
+    } else {
+        "Only these targets were tested. The user agreed to them, at these addresses:"
+    };
+    let mut out = format!("# Security test {test}\n\n{scope}\n\n");
     list.lines(|a| a.to_string()).iter().for_each(|l| out += &format!("{l}\n"));
     out += "\n## What was looked at\n\n";
+    if open {
+        out += "Only requests of the harness itself are counted. What commands reached is not known here.\n\n";
+    }
     for (target, n) in coverage {
         let _ = writeln!(out, "- {target}: {}", if *n == 0 { "**not looked at**".into() } else { format!("answered {n} requests") });
     }
     let mut findings = records.findings(test)?;
     let rank = |f: &Finding| ["critical", "high", "medium", "low", "info"].iter().position(|s| *s == f.severity);
     findings.sort_by_key(rank);
-    let (proven, open): (Vec<_>, Vec<_>) = findings.into_iter().partition(|f| f.state != "proposed");
+    let (proven, unproven): (Vec<_>, Vec<_>) = findings.into_iter().partition(|f| f.state != "proposed");
     out += "\n## Findings\n";
     if proven.is_empty() {
         out += "\nNone was confirmed. That does not show that there is none.\n";
@@ -101,16 +109,17 @@ pub fn write(records: &Records, test: &str, list: &Frozen, coverage: &[(String, 
     for f in &proven {
         finding(&mut out, f, &records.tries(&f.id)?);
     }
-    if !open.is_empty() {
+    if !unproven.is_empty() {
         out += "\n## Not confirmed\n\nThe agent proposed these, but the harness could not see them itself:\n\n";
-        for f in &open {
+        for f in &unproven {
             let why = records.tries(&f.id)?.last().map(|t| format!("{}: {}", t.verdict, t.why)).unwrap_or_default();
             let _ = writeln!(out, "- {} ({}): {}", line(&f.title), f.id, line(&why));
         }
     }
     let assets = records.all_assets(test)?;
     if !assets.is_empty() {
-        out += "\n## What was found to exist\n\nWhat is not a target was only named somewhere, and never contacted. The names are by the target or another program.\n\n";
+        let others = if open { "What is not a target was found on the way, and may have been contacted." } else { "What is not a target was only named somewhere, and never contacted." };
+        let _ = write!(out, "\n## What was found to exist\n\n{others} The names are by the target or another program.\n\n");
         for (name, kind, parent, is_target, by, about) in &assets {
             let parent = parent.as_ref().map(|p| format!(", part of {}", line(p))).unwrap_or_default();
             let _ = writeln!(out, "- {kind} {}{parent}, from {}: {}{}", line(name), line(by), if *is_target { "target" } else { "not a target" }, about_it(about));

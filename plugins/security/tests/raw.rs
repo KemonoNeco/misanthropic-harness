@@ -60,9 +60,10 @@ import socket, sys
 def to(place):
     s = socket.create_connection(("127.0.0.1", 3128), 10); s.settimeout(10)
     s.sendall(f"CONNECT {place} HTTP/1.1\r\nHost: {place}\r\n\r\n".encode())
-    first = s.recv(4096).decode().split("\r\n")
-    if " 200" not in first[0]: return first[0]
-    got = "\n".join(first[4:]) or s.recv(4096).decode()
+    # What the service says first can come together with the answer of the proxy, or after it.
+    first, got = s.recv(4096).decode().split("\r\n\r\n", 1)
+    if " 200" not in first: return first.split("\r\n")[0]
+    got = got or s.recv(4096).decode()
     s.sendall(b"EHLO me\r\n")
     return got.strip() + " | " + s.recv(4096).decode().strip()
 good, other = sys.argv[1:3]

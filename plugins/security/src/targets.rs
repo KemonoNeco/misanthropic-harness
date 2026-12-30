@@ -425,7 +425,7 @@ fn place(address: IpAddr) -> &'static str {
 }
 
 /// Looks up where the names lead now, and asks the user whether these may be tested. Only their yes gives a list.
-pub(crate) async fn freeze(targets: &Targets, resolver: &dyn Resolver, most: Option<u32>, user: &dyn Approver) -> Result<Frozen, String> {
+pub(crate) async fn freeze(targets: &Targets, resolver: &dyn Resolver, most: Option<u32>, open: bool, user: &dyn Approver) -> Result<Frozen, String> {
     let (targets, ports) = (targets.list()?, targets.list_ports()?);
     if targets.is_empty() && ports.is_empty() {
         return Err("There are no targets on the list, so there is nothing to test. The user adds them in the window.".into());
@@ -439,13 +439,22 @@ pub(crate) async fn freeze(targets: &Targets, resolver: &dyn Resolver, most: Opt
         let addresses = pinned(&ports.host, &ports, resolver).await?;
         list.ports.push(PinnedPorts { ports, addresses });
     }
-    let raw = if list.ports.is_empty() { "" } else { " To those with tcp://, commands can send anything. Each such command asks you first." };
-    let says = format!(
-        "A security test of these targets begins. Only they can be reached, at these addresses, with {}.{raw} Say yes only if all of them are yours \
-         to test, or their owner allowed it. The yes ends with this session.\n{}",
-        most.map_or("no limit on the number of requests".into(), |n| format!("at most {n} requests")),
-        list.lines(|a| format!("{a}{}", place(a))).join("\n")
-    );
+    let limit = most.map_or("no limit on the number of requests".into(), |n| format!("at most {n} requests"));
+    let shown = list.lines(|a| format!("{a}{}", place(a))).join("\n");
+    // Open mode reaches past this list, so the question must not promise that only these are reached.
+    let says = if open {
+        format!(
+            "A security test begins from these starting points, at these addresses. It can also reach and record other hosts that it finds from them, \
+             so the test is not held to this list. The limit ({limit}) and the rate limit are on the harness's own requests, not on commands run in \
+             the container. Say yes only if these are yours to test, or their owner allowed it. The yes ends with this session.\n{shown}"
+        )
+    } else {
+        let raw = if list.ports.is_empty() { "" } else { " To those with tcp://, commands can send anything. Each such command asks you first." };
+        format!(
+            "A security test of these targets begins. Only they can be reached, at these addresses, with {limit}.{raw} Say yes only if all of them are \
+             yours to test, or their owner allowed it. The yes ends with this session.\n{shown}"
+        )
+    };
     let question = Question {
         tool: "SecurityTest".into(),
         input: json!(list),

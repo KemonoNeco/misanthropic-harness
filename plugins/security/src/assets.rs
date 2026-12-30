@@ -2,7 +2,7 @@
 //! it allows nothing.
 
 use crate::gate::Gate;
-use crate::targets::{is_name, Target};
+use crate::targets::{address, is_name, Host, Ports, Target};
 use serde_json::Value;
 use std::net::IpAddr;
 use url::Url;
@@ -62,6 +62,41 @@ impl Assets {
             let host = self.host(gate, &target.address_or_name(), None, "");
             self.add(SERVICE, target.to_string(), host, gate.is_target(url), about);
         }
+    }
+
+    /// What the agent found by itself, such as with a command: an address on the web, a port as `tcp://host:22`, or a host. `from` is the
+    /// host that led there, so that the way to each lead can be seen later.
+    pub fn found(&mut self, gate: &Gate, what: &str, method: Option<&str>, from: Option<&str>, about: &str) -> Result<(), String> {
+        let wrong = || format!("{what:?} can't be recorded. Write it as https://example.com, tcp://example.com:22, or a plain name or address.");
+        let above = match from {
+            Some(f) => Some(self.host(gate, &f.trim().to_lowercase(), None, "").ok_or("from is the name or the address of a host.")?),
+            None => None,
+        };
+        if what.starts_with("http://") || what.starts_with("https://") {
+            let url = address(what)?;
+            let target = Target::of(&url)?;
+            if method.is_none() {
+                let host = self.host(gate, &target.address_or_name(), above, "").ok_or_else(wrong)?;
+                self.add(SERVICE, target.to_string(), Some(host), gate.is_target(&url), about);
+                return Ok(());
+            }
+            return if self.url(gate, &url, method, above, about) { Ok(()) } else { Err(wrong()) };
+        }
+        if what.starts_with("tcp://") {
+            let port: Ports = what.parse()?;
+            if port.from != port.to {
+                return Err("Record each open port by itself.".into());
+            }
+            let host = match &port.host {
+                Host::Name(n) => n.clone(),
+                Host::Address(a) => a.to_string(),
+            };
+            let host = self.host(gate, &host, above, "").ok_or_else(wrong)?;
+            let is_target = gate.ports().any(|p| p.host == port.host && (p.from..=p.to).contains(&port.from));
+            self.add(SERVICE, port.to_string(), Some(host), is_target, about);
+            return Ok(());
+        }
+        self.host(gate, &what.to_lowercase(), above, about).map(|_| ()).ok_or_else(wrong)
     }
 
     /// An address on the web, with its service and its host. `method` is given for an endpoint.

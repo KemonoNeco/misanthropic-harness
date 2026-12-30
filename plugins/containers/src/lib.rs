@@ -135,12 +135,13 @@ impl Room {
         Ok(())
     }
 
-    /// A container for a plugin that has a tool of its own for commands, and brings what they may talk to. It has no network, whatever
-    /// this room says. `shown` are files of this computer that can be read inside, with their place there, and `env` variables for all in it.
-    /// Such a plugin calls this in its `register`, for the session that is about to start.
-    pub fn runner(&self, to: &mut Registry, shown: Vec<(PathBuf, String)>, env: Vec<(String, String)>) -> io::Result<Runner> {
+    /// A container for a plugin that has a tool of its own for commands, and brings what they may talk to. The caller chooses with
+    /// `network` whether it reaches a network at all; with it on, the container also gets CAP NET_RAW for raw-socket scans. `shown` are
+    /// files of this computer that can be read inside, with their place there, and `env` variables for all in it. Such a plugin calls
+    /// this in its `register`, for the session that is about to start.
+    pub fn runner(&self, to: &mut Registry, shown: Vec<(PathBuf, String)>, env: Vec<(String, String)>, network: bool) -> io::Result<Runner> {
         self.joins(to)?;
-        let way = Way { network: false, shown, env, ..self.way.clone() };
+        let way = Way { network, shown, env, ..self.way.clone() };
         Ok(Runner(room::Inner::new(self.engine.clone(), way)))
     }
 }
@@ -152,10 +153,11 @@ impl Runner {
     /// How long a command may run if nobody says so, and at most, in seconds.
     pub const SECONDS: (u64, u64) = tools::SECONDS;
 
-    /// Runs a command with the shell of the image. The guard must have let it through already.
-    pub async fn command(&self, settings: &Arc<Settings>, command: &str, seconds: u64, beside: Beside<'_>) -> Output {
+    /// Runs a command with the shell of the image. The guard must have let it through already. With no `beside`, the command runs on its
+    /// own, which a networked runner uses since it needs no relay.
+    pub async fn command(&self, settings: &Arc<Settings>, command: &str, seconds: u64, beside: Option<Beside<'_>>) -> Output {
         let most = Duration::from_secs(seconds.clamp(1, tools::SECONDS.1));
-        let done = self.0.command(settings, command, most, tools::SAID, Some(beside)).await;
+        let done = self.0.command(settings, command, most, tools::SAID, beside).await;
         done.map_or_else(Output::error, |done| tools::shown(done, most.as_secs()))
     }
 }

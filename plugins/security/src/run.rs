@@ -1,4 +1,5 @@
-//! Commands of a test: in a container without a network, whose only way out is the gate.
+//! Commands of a test. In the closed mode they run in a container without a network, whose only way out is the gate, reached by a relay
+//! that runs beside the command. In the open mode the container has its own network and reaches hosts itself, so the command runs alone.
 
 use crate::gate::{Gate, Got, No, Sending};
 use crate::relay;
@@ -27,15 +28,21 @@ const OLD: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
 pub(crate) struct Way {
     runner: Runner,
-    front: Arc<Front>,
-    certificate: PathBuf,
+    /// Both are set together in the closed mode, and both None in the open one, where there is no relay and no injected authority.
+    front: Option<Arc<Front>>,
+    certificate: Option<PathBuf>,
 }
 
 impl Way {
     pub const SECONDS: (u64, u64) = Runner::SECONDS;
 
-    /// `folder` is closed to all agents.
-    pub fn new(room: &Room, folder: &Path, test: &str, to: &mut Registry) -> io::Result<Way> {
+    /// `folder` is closed to all agents. With `network`, the container reaches hosts on its own and the gate does not fence its commands.
+    pub fn new(room: &Room, folder: &Path, test: &str, to: &mut Registry, network: bool) -> io::Result<Way> {
+        if network {
+            // Nothing of this computer is shown and no authority is injected: the container talks to real hosts with their own certificates.
+            let runner = room.runner(to, vec![], vec![], true)?;
+            return Ok(Way { runner, front: None, certificate: None });
+        }
         let front = Arc::new(Front::new(SENDS)?);
         let place = folder.join("authorities");
         std::fs::create_dir_all(&place)?;
@@ -51,18 +58,24 @@ impl Way {
         for name in ["HTTP_PROXY", "HTTPS_PROXY"] {
             env.extend([(name.to_string(), proxy.clone()), (name.to_lowercase(), proxy.clone())]);
         }
-        let runner = room.runner(to, vec![(certificate.clone(), INSIDE.into())], env)?;
-        Ok(Way { runner, front, certificate })
+        let runner = room.runner(to, vec![(certificate.clone(), INSIDE.into())], env, false)?;
+        Ok(Way { runner, front: Some(front), certificate: Some(certificate) })
     }
 
-    /// Runs a command. Nothing that it sends gets out but by this gate, with what the call said about changes.
+    /// Runs a command. In the closed mode nothing that it sends gets out but by this gate, with what the call said about changes. In the
+    /// open mode the container reaches hosts itself, so `gate`, `changes` and `raw` have nothing to hold here.
     pub async fn command(&self, gate: &Arc<Gate>, settings: &Arc<Settings>, command: &str, seconds: u64, changes: bool, raw: bool) -> Output {
+        let (Some(front), Some(certificate)) = (&self.front, &self.certificate) else {
+            // Open: the container has its own network, so there is no relay to serve beside the command.
+            return self.runner.command(settings, command, seconds, None).await;
+        };
         let answers: Arc<dyn Answers> = Arc::new(Commands { gate: gate.clone(), changes, raw });
-        let front = self.front.clone();
+        let authority = front.authority();
+        let front = front.clone();
         let serve: Arc<relay::Serve> = Arc::new(move |line| Box::pin(front.clone().serve(line, answers.clone())));
         // Another program can have taken it for one that was left, if this session is old.
-        if !self.certificate.exists() {
-            if let Err(e) = std::fs::write(&self.certificate, self.front.authority()) {
+        if !certificate.exists() {
+            if let Err(e) = std::fs::write(certificate, authority) {
                 return Output::error(format!("Nothing was run, since the certificate for the container can't be written: {e}."));
             }
         }
@@ -70,13 +83,15 @@ impl Way {
         // Isolated, so that nothing in the project folder is taken for a part of Python.
         let program = ["python3", "-I", "-c", relay::PROGRAM, &port];
         let beside = Beside { program: &program, talk: Box::new(move |from, to| Box::pin(relay::start(from, to, serve))) };
-        self.runner.command(settings, command, seconds, beside).await
+        self.runner.command(settings, command, seconds, Some(beside)).await
     }
 }
 
 impl Drop for Way {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.certificate);
+        if let Some(certificate) = &self.certificate {
+            let _ = std::fs::remove_file(certificate);
+        }
     }
 }
 
