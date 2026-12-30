@@ -2,11 +2,15 @@
 
 use crate::engine::{Engine, Live, Ran, Turn, Way};
 use crate::folder::{Begun, Look};
+use futures::future::BoxFuture;
 use misan_harness::settings::{display, Settings};
+use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
+use tokio::io::AsyncReadExt;
+use tokio::process::{ChildStdin, ChildStdout};
 use tokio::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 /// How long a tool for files gets.
@@ -94,7 +98,7 @@ impl Inner {
         if live.is_none() {
             self.engine.sweep().await;
         }
-        let turn = self.engine.turn(settings.project()).await?;
+        let turn = self.engine.turn(settings.project(), &self.way.limits).await?;
         let look = look_at(settings).await?;
         if !live.as_ref().is_some_and(|l| l.look.covers(&look)) {
             *live = None;
@@ -118,8 +122,16 @@ impl Inner {
         Ok(Holds { engine: &self.engine, live: Either::Alone(live) })
     }
 
-    /// Runs a command, and ends all that it started.
-    pub async fn command(&self, settings: &Arc<Settings>, command: &str, most: Duration, room: (usize, usize)) -> Result<Done, String> {
+    /// Runs a command, and ends all that it started. With `beside`, a program of the caller runs in there meanwhile, and the command only
+    /// starts once that is ready.
+    pub async fn command(
+        &self,
+        settings: &Arc<Settings>,
+        command: &str,
+        most: Duration,
+        room: (usize, usize),
+        beside: Option<Beside<'_>>,
+    ) -> Result<Done, String> {
         let (mut place, Some((look, turn))) = self.alone(settings, Need::Command).await? else { return Err("The folder is not free.".into()) };
         let mut more = String::new();
         if self.anew.swap(false, Ordering::Relaxed) {
@@ -135,7 +147,12 @@ impl Inner {
         let shell = if self.engine.has_bash.load(Ordering::Relaxed) { "bash" } else { "sh" };
         const TAKE: &str =
             "exec \"$1\" -c 'MISAN_COMMAND=$(cat); exec </dev/null; eval \"unset MISAN_COMMAND; $MISAN_COMMAND\"' \"$1\"";
-        let ran = live.run(&self.engine, TAKE, &[shell], command.as_bytes(), most, room).await;
+        let args = [shell];
+        let run = live.run(&self.engine, TAKE, &args, command.as_bytes(), most, room);
+        let ran = match beside {
+            None => run.await,
+            Some(b) => with(b, live, &self.engine, run).await,
+        };
         let runs = live.runs();
         let cleared = match &ran {
             Ok(Ran { code: Some(_), .. }) if runs => live.clear(&self.engine).await,
@@ -171,6 +188,49 @@ impl Inner {
             Err(e) => Err(e + &more),
         }
     }
+}
+
+/// A program that runs in the container beside a command, and what talks to it from out here.
+pub struct Beside<'a> {
+    pub program: &'a [&'a str],
+    pub talk: Box<Talk>,
+}
+
+/// Gets the output and the input of the program, and waits until it is ready. What it returns then runs as long as the command. Once that
+/// is over it is dropped, and with it the input, at whose end the program has to stop by itself.
+pub type Talk = dyn FnOnce(ChildStdout, ChildStdin) -> BoxFuture<'static, Result<BoxFuture<'static, ()>, String>> + Send;
+
+async fn with(beside: Beside<'_>, live: &Live, engine: &Engine, run: impl Future<Output = Result<Ran, String>>) -> Result<Ran, String> {
+    let (mut program, from, to) = live.beside(engine, beside.program)?;
+    let ready = tokio::time::timeout(PATIENCE, (beside.talk)(from, to)).await;
+    let talk = match ready.unwrap_or_else(|_| Err("it took too long".into())) {
+        Ok(talk) => talk,
+        Err(e) => {
+            let mut why = String::new();
+            if let Some(err) = program.stderr.take() {
+                let _ = tokio::time::timeout(Duration::from_secs(2), err.take(2_000).read_to_string(&mut why)).await;
+            }
+            return Err(format!("Nothing was run, since what has to run beside it in the container did not start: {e}. {}", why.trim()));
+        }
+    };
+    let mut errors = program.stderr.take();
+    let ran = {
+        // What it writes there must not fill up, or it would stand still.
+        let read = async {
+            if let Some(err) = &mut errors {
+                let _ = tokio::io::copy(err, &mut tokio::io::sink()).await;
+            }
+        };
+        // The command goes on without it. It then finds nobody to talk to.
+        let aside = async {
+            tokio::join!(talk, read);
+            std::future::pending::<()>().await
+        };
+        tokio::select! { ran = run => ran, () = aside => unreachable!() }
+    };
+    // Else it would count as something that the command left running.
+    let _ = tokio::time::timeout(Duration::from_secs(5), program.wait()).await;
+    ran
 }
 
 /// What a call needs of the container.

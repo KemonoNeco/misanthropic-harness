@@ -31,6 +31,7 @@ mod meter;
 mod mode;
 mod overview;
 mod planner;
+mod pool;
 mod proof;
 mod queue;
 mod reading;
@@ -53,6 +54,7 @@ pub use graph::{Earlier, Task, View, CHANNEL};
 pub use misan_database::Error;
 pub use meter::{wrap_up_most, wrap_up_tokens};
 pub use mode::{Looked, Mode, Proves};
+pub use pool::{WorkerInfo, WorkerState};
 pub use queue::Running;
 pub use reading::folders_in;
 pub use report::Report;
@@ -75,6 +77,8 @@ pub struct Goals {
     db: Database,
     /// The checks that the user agreed to in this program. Kept nowhere else, so that nobody can write a yes for them.
     agreed: Arc<Mutex<HashMap<TaskId, Agreed>>>,
+    /// The workers that the user paused or stopped in this program.
+    held: pool::HeldWorkers,
 }
 
 /// What the user agreed to for a task: each a tool with a command. It holds as long as the task has not ended since.
@@ -89,7 +93,7 @@ impl Goals {
     /// says so.
     pub fn open(db: &Database) -> Result<Goals, Error> {
         db.migrate("goals", tables::STEPS)?;
-        let goals = Goals { db: db.clone(), agreed: Arc::default() };
+        let goals = Goals { db: db.clone(), agreed: Arc::default(), held: Arc::default() };
         goals.pause_left_behind()?;
         Ok(goals)
     }

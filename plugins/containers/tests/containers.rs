@@ -61,7 +61,7 @@ impl Rig {
     async fn with(network: bool, room: impl Fn(Room) -> Room, change: impl Fn(Config) -> Config + 'static) -> Rig {
         let dir = tempfile::tempdir().unwrap();
         let own = dir.path().canonicalize().unwrap().join("own");
-        let containers = Containers::find(&own, &IMAGE).await.unwrap();
+        let containers = Containers::find_in(&own, &IMAGE).await.unwrap();
         let room = room(containers.room("task-1", network));
         Rig { kit: Kit::with(move || Arc::new(room.clone()), change), dir, own }
     }
@@ -392,7 +392,7 @@ async fn after_a_crash_no_container_is_left() {
     none_left(&own);
     // The next start looks at what the command left, and the next worker in that folder hears of it.
     assert!(project.join(".git/hooks").exists());
-    let containers_again = Containers::find(&own, &IMAGE).await.unwrap();
+    let containers_again = Containers::find_in(&own, &IMAGE).await.unwrap();
     assert!(!project.join(".git").exists() && project.join("from-container-1-.git.aside/hooks").exists());
     std::fs::remove_file(project.join("runs")).unwrap();
     assert_eq!(std::fs::read_dir(own.join("programs")).unwrap().count(), 1);
@@ -415,7 +415,7 @@ async fn after_a_crash_no_container_is_left() {
     let other = docker(&["run", "-d", "--rm", "--label", "misan.place=/elsewhere", "--label", &of[1], &IMAGE, "sleep", "1000"]);
     let mut second = start();
     let while_it_runs = containers(&own);
-    let _again = Containers::find(&own, &IMAGE).await.unwrap();
+    let _again = Containers::find_in(&own, &IMAGE).await.unwrap();
     assert!(!containers(&own).is_empty() && while_it_runs.iter().any(|c| containers(&own).contains(c)));
     assert!(second.0.try_wait().unwrap().is_none());
     drop(second);
@@ -439,7 +439,7 @@ async fn what_the_user_makes_after_a_crash_stays() {
     std::fs::create_dir(project.join("sub")).unwrap();
     // One by the command stays suspicious, whatever the user does beside it.
     std::fs::rename(dir.path().join("seen"), project.join("sub/.git")).unwrap();
-    let told = Containers::find(&own, &IMAGE).await.unwrap().told();
+    let told = Containers::find_in(&own, &IMAGE).await.unwrap().told();
     assert!(project.join(".git/HEAD").exists() && !project.join("sub/.git").exists(), "{told:?}");
     assert!(told.len() == 1 && told[0].1.contains("sub/from-container-1-.git.aside"), "{told:?}");
 }
@@ -449,7 +449,7 @@ async fn what_the_user_makes_after_a_crash_stays() {
 #[ignore = "a part of another test"]
 async fn helper_that_is_killed() {
     let Some(dir) = std::env::var_os("MISAN_CRASH").map(PathBuf::from) else { return };
-    let containers = Containers::find(&dir.join("own"), &IMAGE).await.unwrap();
+    let containers = Containers::find_in(&dir.join("own"), &IMAGE).await.unwrap();
     let project = dir.join("task");
     let kit = Kit::with(
         move || Arc::new(containers.room("t", false)),
@@ -639,7 +639,7 @@ async fn what_can_not_work_is_told_before_a_worker_starts() {
     let e = find(vec![away], &IMAGE).await;
     assert!(!e.is_empty(), "it took a container without the folder");
     // Folders that nobody should hand over.
-    let containers = Containers::find(&dir.path().join("own"), &IMAGE).await.unwrap();
+    let containers = Containers::find_in(&dir.path().join("own"), &IMAGE).await.unwrap();
     for folder in [PathBuf::from("/"), dir.path().into(), std::env::home_dir().unwrap()] {
         let mut c = Config::new(Arc::new(Nothing), misan_harness::settings::Settings::new(&folder).unwrap(), Arc::new(Absent));
         c.skills.clear();
@@ -846,7 +846,7 @@ async fn only_a_worker_in_the_same_folder_hears_what_a_stopped_command_left() {
     needs_docker!("only_a_worker_in_the_same_folder_hears_what_a_stopped_command_left");
     let dir = tempfile::tempdir().unwrap();
     let own = dir.path().canonicalize().unwrap().join("own");
-    let containers = Containers::find(&own, &IMAGE).await.unwrap();
+    let containers = Containers::find_in(&own, &IMAGE).await.unwrap();
     let kit = || {
         let room = containers.room("t", false);
         Kit::with(move || Arc::new(room.clone()), only_tools)
@@ -974,7 +974,7 @@ async fn one_processor_is_enough() {
     // Only what is used lies in its folder.
     let mut all: Vec<_> = std::fs::read_dir(&own).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
     all.sort();
-    assert_eq!(all, ["begun", "busy", "empty", "lock", "nothing", "programs", "sweep", "told", "try"]);
+    assert_eq!(all, ["begun", "busy", "empty", "live", "lock", "nothing", "programs", "sweep", "told", "try"]);
     // The real one, with a limit that no computer reaches.
     let many = misan_plugin_containers::Limits { processors: 5000.0, ..Default::default() };
     let r = Rig::with(false, move |r| r.limits(many.clone()), only_tools).await;
@@ -1023,7 +1023,7 @@ async fn commands_in_one_folder_run_one_after_another() {
     std::fs::create_dir_all(top.join("sub")).unwrap();
     std::fs::create_dir_all(dir.path().join("other")).unwrap();
     // The second stands for another program.
-    let containers = [Containers::find(&own, &IMAGE).await.unwrap(), Containers::find(&own, &IMAGE).await.unwrap()];
+    let containers = [Containers::find_in(&own, &IMAGE).await.unwrap(), Containers::find_in(&own, &IMAGE).await.unwrap()];
     let kit = |of: usize, at: PathBuf| {
         let room = containers[of].room("t", false);
         Kit::with(move || Arc::new(room.clone()), move |mut c| {
@@ -1047,4 +1047,44 @@ async fn commands_in_one_folder_run_one_after_another() {
     assert!(seen.contains("done") && !seen.contains("busy") && !seen.lines().any(|l| l == ".git") && !seen.contains("another name"), "{seen}");
     assert!(apart, "another folder had to wait");
     none_left(&own);
+}
+
+/// Two programs that know nothing of each other but the user: each has a home of its own, and both work in one folder.
+#[tokio::test]
+async fn programs_with_different_homes_take_turns_in_one_folder() {
+    needs_docker!("programs_with_different_homes_take_turns_in_one_folder");
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path().canonicalize().unwrap();
+    std::fs::create_dir(dir.join("task")).unwrap();
+    let start = |home: &str| {
+        std::fs::create_dir(dir.join(home)).unwrap();
+        let mut c = Command::new(std::env::current_exe().unwrap());
+        c.args(["--exact", "helper_that_works_beside_another", "--ignored", "--nocapture"]).env("HOME", &dir).env("MISAN_BESIDE", &dir);
+        Killed(c.current_dir(dir.join(home)).stdout(std::process::Stdio::null()).spawn().unwrap())
+    };
+    let mut all = [start("one"), start("two")];
+    for c in &mut all {
+        assert!(c.0.wait().unwrap().success());
+    }
+    let log = std::fs::read_to_string(dir.join("task/log")).unwrap();
+    assert_eq!(log, "begins\nends\n".repeat(4));
+    none_left(&dir.join(".misan/containers"));
+}
+
+/// Not a test. Another one starts this twice.
+#[tokio::test]
+#[ignore = "a part of another test"]
+async fn helper_that_works_beside_another() {
+    let Some(dir) = std::env::var_os("MISAN_BESIDE").map(PathBuf::from) else { return };
+    let containers = Containers::find(&IMAGE).await.unwrap();
+    let kit = Kit::with(
+        move || Arc::new(containers.room("t", false)),
+        move |mut c| {
+            c.settings = misan_harness::settings::Settings::new(&dir.join("task")).unwrap();
+            only_tools(c)
+        },
+    );
+    let call = || calls(&[("ContainerRun", json!({"command": "echo begins >> log; sleep 1; echo ends >> log"}))]);
+    let run = kit.run([call(), call()], []).await;
+    assert!(run.results.iter().all(|r| !r.error), "{:?}", run.results);
 }
