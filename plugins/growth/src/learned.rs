@@ -72,6 +72,21 @@ pub struct Why {
 pub struct Learned {
     folder: PathBuf,
     utc_offset: i32,
+    may: May,
+}
+
+/// Which files outside of the agent's folder may be changed, where the user has a link to one.
+#[derive(Clone, Debug)]
+enum May {
+    /// Those that the user agreed to.
+    These(Vec<PathBuf>),
+    All,
+}
+
+/// The path of a file with links followed, also if it is gone.
+pub fn real(path: &Path) -> PathBuf {
+    let whole = path.ancestors().find_map(|a| Some((a, a.canonicalize().ok()?)));
+    whole.and_then(|(a, real)| Some(real.join(path.strip_prefix(a).ok()?))).unwrap_or_else(|| path.into())
 }
 
 pub fn seconds(at: SystemTime) -> u64 {
@@ -119,7 +134,46 @@ fn outside(by: By, why: &Why) -> Why {
 
 impl Learned {
     pub fn new(agent: &Path, utc_offset: i32) -> Learned {
-        Learned { folder: agent.into(), utc_offset }
+        Learned { folder: agent.into(), utc_offset, may: May::These(vec![]) }
+    }
+
+    /// The same after a yes of the user to changes of these files, wherever they lie.
+    pub fn with_yes(&self, files: &[PathBuf]) -> Learned {
+        Learned { may: May::These(files.to_vec()), ..self.clone() }
+    }
+
+    /// The same for what the user does without the agent.
+    pub fn by_the_user(&self) -> Learned {
+        Learned { may: May::All, ..self.clone() }
+    }
+
+    /// Where the text of a file is really written. The user can keep it elsewhere, with a link here.
+    fn target(&self, file: &str) -> PathBuf {
+        let path = self.path(file);
+        let leads = || Some(real(&path.parent()?.join(std::fs::read_link(&path).ok()?)));
+        path.canonicalize().ok().or_else(leads).unwrap_or_else(|| real(&path))
+    }
+
+    /// What is removed with a file: a link itself, and not what it leads to.
+    fn removed(&self, file: &str) -> PathBuf {
+        let path = self.path(file);
+        path.parent().zip(path.file_name()).map_or(path.clone(), |(folder, name)| real(folder).join(name))
+    }
+
+    /// Those that a change of these files can change outside of the agent's folder.
+    pub fn outside(&self, files: &[String]) -> Vec<PathBuf> {
+        let mut all: Vec<_> = files.iter().flat_map(|f| [self.target(f), self.removed(f)]).filter(|p| !p.starts_with(real(&self.folder))).collect();
+        all.sort();
+        all.dedup();
+        all
+    }
+
+    /// Without a yes, an agent changes nothing outside of its folder.
+    fn may_change(&self, file: &str, after: Option<&str>) -> Result<(), String> {
+        let at = if after.is_some() { self.target(file) } else { self.removed(file) };
+        let is_fine = at.starts_with(real(&self.folder)) || match &self.may { May::All => true, May::These(all) => all.contains(&at) };
+        let why = || format!("{file} leads to {}, outside of the agent's folder, and the user did not agree to a change there. It stays as it is.", at.display());
+        if is_fine { Ok(()) } else { Err(why()) }
     }
 
     pub fn path(&self, file: &str) -> PathBuf {
@@ -175,10 +229,8 @@ impl Learned {
 
     /// Writes a file so that it is either whole or as it was.
     pub fn write(&self, file: &str, text: &str) -> Result<(), String> {
-        let path = self.path(file);
-        // The user can keep it elsewhere, with a link here. The link stays, and so does who may read the file.
-        let leads = || Some(path.parent()?.join(std::fs::read_link(&path).ok()?));
-        let path = path.canonicalize().ok().or_else(leads).unwrap_or(path);
+        // A link stays, and so does who may read the file.
+        let path = self.target(file);
         let write = || {
             let folder = path.parent().unwrap_or(Path::new("."));
             std::fs::create_dir_all(folder)?;
@@ -284,6 +336,7 @@ impl Learned {
         let now = SystemTime::now();
         let mut id = journal.last().map_or(0, |c| c.id);
         let new: Vec<_> = new.into_iter().map(|(file, after)| (self.read(&file), file, after)).filter(|(now, _, after)| now != after).collect();
+        new.iter().try_for_each(|(_, file, after)| self.may_change(file, after.as_deref()))?;
         let mut entry = |file: &str, after: Option<String>, why: &Why, undoes| {
             id += 1;
             self.entry(id, now, file, after, why, undoes)
@@ -430,9 +483,35 @@ mod tests {
         std::fs::write(&real, "one").unwrap();
         std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o644)).unwrap();
         std::os::unix::fs::symlink(&real, l.path(SELF)).unwrap();
-        l.change(vec![(SELF.into(), Some("two".into()))], &why(By::Talk, None)).unwrap();
+        let two = || vec![(SELF.to_string(), Some("two".to_string()))];
+        // Only with a yes to that file.
+        let refused = l.with_yes(&[elsewhere.path().join("other.md")]).change(two(), &why(By::Talk, None)).unwrap_err();
+        assert!(refused.contains("did not agree") && l.journal().is_empty() && std::fs::read_to_string(&real).unwrap() == "one", "{refused}");
+        assert_eq!(l.outside(&[SELF.into(), "learned/notes/a.md".into()]), [real.canonicalize().unwrap()]);
+        l.with_yes(&l.outside(&[SELF.into()])).change(two(), &why(By::Talk, None)).unwrap();
         assert!(l.path(SELF).is_symlink() && std::fs::read_to_string(&real).unwrap() == "two");
         assert_eq!(std::fs::metadata(&real).unwrap().permissions().mode() & 0o777, 0o644);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn nothing_is_made_or_removed_behind_a_link_without_a_yes() {
+        let (dir, elsewhere) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (l, there) = (Learned::new(dir.path(), 0), elsewhere.path().canonicalize().unwrap());
+        std::fs::create_dir(dir.path().join("learned")).unwrap();
+        std::fs::write(there.join("a.md"), "theirs").unwrap();
+        // A folder that leads elsewhere, and a link to what is not there.
+        std::os::unix::fs::symlink(&there, l.path("learned/notes")).unwrap();
+        std::os::unix::fs::symlink(there.join("new.md"), l.path("learned/together.md")).unwrap();
+        let set = |file: &str, text: Option<&str>| l.change(vec![(file.into(), text.map(String::from))], &why(By::Talk, None));
+        assert!(set("learned/notes/a.md", None).is_err() && set("learned/notes/b.md", Some("b")).is_err());
+        assert!(set("learned/together.md", Some("x")).is_err());
+        assert!(l.is_the_users("learned/notes/a.md") && std::fs::read_dir(&there).unwrap().count() == 1);
+        // The link itself is the agent's.
+        std::fs::remove_file(l.path("learned/together.md")).unwrap();
+        std::os::unix::fs::symlink(there.join("a.md"), l.path("learned/together.md")).unwrap();
+        set("learned/together.md", None).unwrap();
+        assert!(!l.path("learned/together.md").is_symlink() && there.join("a.md").exists());
     }
 
     #[test]

@@ -178,7 +178,13 @@ pub fn is_the_users(here: &Here, input: &Value) -> bool {
     is_theirs(&a.name) || a.joins.iter().any(is_theirs)
 }
 
-pub fn plan(here: &Here, input: &Value) -> Result<Plan, String> {
+/// The files that a call can change.
+pub fn changes(input: &Value) -> Vec<String> {
+    let names = |a: Args| a.joins.into_iter().chain([a.name]).filter(|n| is_name(n)).map(|n| file(&n)).collect();
+    args::<Args>(NAME, input).map(names).unwrap_or_default()
+}
+
+pub fn plan(here: &Here, input: &Value) -> Result<(Plan, Vec<String>), String> {
     let a: Args = args(NAME, input)?;
     if !a.joins.iter().chain([&a.name]).all(|n| is_name(n)) {
         return Err("A skill has a short name of small letters, digits and hyphens.".into());
@@ -190,7 +196,7 @@ pub fn plan(here: &Here, input: &Value) -> Result<Plan, String> {
     let texts = [&a.name, &a.description, &a.when, &a.steps, &a.corrected, &a.check, &a.reason];
     plan.shapes_self = Some(texts.map(String::as_str).join("\n"));
     plan.always_ask = is_the_users(here, input);
-    Ok(plan)
+    Ok((plan, changes(input)))
 }
 
 pub fn run(here: &Here, job: &Job) -> Result<String, String> {

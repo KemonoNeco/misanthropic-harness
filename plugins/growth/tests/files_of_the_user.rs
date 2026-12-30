@@ -79,3 +79,35 @@ async fn the_four_old_files_stay_the_same_to_the_byte() {
     agent.say("Hi", &mut |_| {}).await.unwrap();
     same("without the plugin");
 }
+
+/// Such a link is the user's, and what it leads to as well. Their rules hold there, and nothing changes without a yes.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_text_behind_a_link_to_a_file_of_the_user_is_only_changed_with_a_yes() {
+    let note = |text: &str| change("note", json!({"name": "yard", "text": text}));
+    for (rule, yes) in [(true, true), (false, false), (false, true)] {
+        let w = World::new();
+        let real = w.dir.path().join("project/private/yard.md");
+        std::fs::create_dir_all(real.parent().unwrap()).unwrap();
+        std::fs::write(&real, "Mine.").unwrap();
+        w.put("learned/notes/other.md", "Other.");
+        std::os::unix::fs::symlink(&real, w.ada().join("learned/notes/yard.md")).unwrap();
+        if yes {
+            w.user.answers.lock().unwrap().push_back(Answer::Yes);
+        }
+        let t = w.talk_with(&[("Note it", vec![note("The yard is wet.")])], |c| {
+            if rule {
+                c.settings = c.settings.clone().deny("Edit(private/**)").unwrap();
+            }
+        }).await;
+        let asked: Vec<_> = w.user.asked.lock().unwrap().iter().map(|q| format!("{q:?}")).collect();
+        let now = std::fs::read_to_string(&real).unwrap();
+        if rule {
+            assert!(asked.is_empty() && t.results[0].text.contains("settings let no agent change"), "{asked:?} {:?}", t.results);
+        } else {
+            assert!(asked.len() == 1 && asked[0].contains("private/yard.md"), "{asked:?}");
+        }
+        assert_eq!(now, if yes && !rule { "The yard is wet.\n" } else { "Mine." });
+        assert_eq!(t.results[0].error, !yes || rule);
+    }
+}

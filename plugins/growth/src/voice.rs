@@ -181,7 +181,19 @@ pub fn spec(here: &Here) -> Spec {
     Spec::new(NAME, text, schema)
 }
 
-pub fn plan(here: &Here, input: &Value) -> Result<Plan, String> {
+/// The files that a change can change.
+fn changes(a: &Args) -> Vec<String> {
+    match a.what {
+        What::Myself => [SELF, KEEP].map(String::from).into_iter().chain(a.topics.iter().filter(|t| is_name(t)).map(|t| topics::file(t))).collect(),
+        What::Keep => vec![KEEP.into()],
+        What::Note if is_name(&a.name) => vec![note_file(&a.name)],
+        What::Observation if is_name(&a.name) => vec![topics::file(&a.name)],
+        What::Together => vec![topics::TOGETHER.into()],
+        _ => vec![],
+    }
+}
+
+pub fn plan(here: &Here, input: &Value) -> Result<(Plan, Vec<String>), String> {
     let a: Args = args(NAME, input)?;
     let part = match a.what {
         What::Myself | What::Keep | What::Observation | What::Together => here.character,
@@ -201,16 +213,17 @@ pub fn plan(here: &Here, input: &Value) -> Result<Plan, String> {
         return Err("Say why in `reason`.".into());
     }
     let mut text = [&a.new, &a.name, &a.text, &a.reason].map(String::as_str).join("\n");
-    let mut plan = Plan::from(Access::Own);
+    let (mut plan, mut files) = (Plan::from(Access::Own), changes(&a));
     if a.what == What::Draft {
         let id = a.draft.ok_or("Which draft? Give its number in `draft`.")?;
         let d = drafts::get(here, id)?;
         text = format!("{text}\n{}", d.words());
         // Whether the user wrote the skill counts for a draft too.
         plan.always_ask = d.skill && skills::is_the_users(here, &d.input);
+        files = if d.skill { skills::changes(&d.input) } else { args(NAME, &d.input).map(|a| changes(&a)).unwrap_or_default() };
     }
     plan.shapes_self = Some(text);
-    Ok(plan)
+    Ok((plan, files))
 }
 
 /// Where the user wrote these words in this conversation, and the same as evidence. In a review, only what is new counts.
@@ -530,20 +543,21 @@ pub fn undo_spec() -> Spec {
     Spec::new(UNDO, text, schema)
 }
 
-pub fn plan_undo(here: &Here, input: &Value) -> Result<Plan, String> {
+pub fn plan_undo(here: &Here, input: &Value) -> Result<(Plan, Vec<String>), String> {
     let a: UndoArgs = args(UNDO, input)?;
     let mut plan = Plan::from(Access::Own);
     let (id, keep) = match (a.undo, a.back_to, a.drop_draft) {
-        (None, None, None) => return Ok(plan),
-        (None, None, Some(id)) => return drafts::get(here, id).map(|_| plan),
+        (None, None, None) => return Ok((plan, vec![])),
+        (None, None, Some(id)) => return drafts::get(here, id).map(|_| (plan, vec![])),
         (Some(i), None, None) => (i, false),
         (None, Some(i), None) => (i, true),
         _ => return Err("Give either undo, back_to or drop_draft.".into()),
     };
     let back = here.learned.back(id, keep)?;
     plan.always_ask = back.keys().any(|f| f.starts_with("learned/skills/") && here.learned.is_the_users(f));
+    let files = back.keys().cloned().collect();
     plan.shapes_self = Some(back.into_values().flatten().chain([a.reason]).collect::<Vec<_>>().join("\n"));
-    Ok(plan)
+    Ok((plan, files))
 }
 
 /// Takes a change back, or with `keep` makes its files as they were right after it. Gives what changed, and the later changes that went
