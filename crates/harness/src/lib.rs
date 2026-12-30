@@ -34,6 +34,7 @@ pub mod steer;
 pub mod store;
 pub mod talk;
 pub mod tools;
+pub mod wire;
 
 /// Compiles the example in the README.
 #[cfg(doctest)]

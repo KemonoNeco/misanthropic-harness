@@ -1,0 +1,150 @@
+//! The authority of one proxy, the certificates that it makes for programs, and the check of those of real servers.
+
+use base64::prelude::{Engine, BASE64_STANDARD};
+use rcgen::{BasicConstraints, CertificateParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair, KeyUsagePurpose, SerialNumber};
+use rustls::crypto::{aws_lc_rs, CryptoProvider};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName};
+use rustls::{CertificateError, ClientConfig, ServerConfig};
+use rustls_platform_verifier::Verifier;
+use std::collections::HashMap;
+use std::io;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant, SystemTime};
+use tokio_rustls::TlsConnector;
+
+const DAY: Duration = Duration::from_secs(24 * 60 * 60);
+/// How long one that was made for a program is used. It is valid for longer.
+const FRESH: Duration = DAY;
+/// How many of them are kept.
+const KEPT: usize = 500;
+const HTTP1: &[u8] = b"http/1.1";
+
+pub struct Certificates {
+    authority: String,
+    issuer: Issuer<'static, KeyPair>,
+    /// One for all names, since making one takes time and it never leaves the memory.
+    key: KeyPair,
+    made: Mutex<HashMap<String, (Instant, Arc<ServerConfig>)>>,
+    provider: Arc<CryptoProvider>,
+    to_servers: TlsConnector,
+}
+
+/// A certificate as text, as programs read it from a file.
+pub fn pem(certificate: &CertificateDer) -> String {
+    let text = BASE64_STANDARD.encode(certificate);
+    let lines: Vec<_> = text.as_bytes().chunks(64).map(String::from_utf8_lossy).collect();
+    format!("-----BEGIN CERTIFICATE-----\n{}\n-----END CERTIFICATE-----\n", lines.join("\n"))
+}
+
+/// Valid from yesterday, for clocks that differ, for so many days.
+fn valid(p: &mut CertificateParams, days: u32) {
+    let date = |at: SystemTime| {
+        let day = misan_harness::layers::day(at, 0);
+        let mut parts = day.split('-').map(|n| n.parse::<u16>().unwrap_or(1));
+        let mut next = || parts.next().unwrap_or(1);
+        rcgen::date_time_ymd(next().into(), next() as u8, next() as u8)
+    };
+    let now = SystemTime::now();
+    (p.not_before, p.not_after) = (date(now - DAY), date(now + DAY * days));
+}
+
+fn named(p: &mut CertificateParams, name: &str) -> Result<(), String> {
+    p.distinguished_name = DistinguishedName::new();
+    p.distinguished_name.push(DnType::CommonName, name);
+    let mut number = [0; 16];
+    getrandom::fill(&mut number).map_err(|e| format!("no random numbers: {e}"))?;
+    // A positive number, whatever the first bit was.
+    number[0] = number[0] & 0x7f | 0x40;
+    p.serial_number = Some(SerialNumber::from_slice(&number));
+    Ok(())
+}
+
+impl Certificates {
+    /// `roots` are trusted for servers, besides what this computer trusts.
+    pub fn new(roots: Vec<CertificateDer<'static>>) -> Result<Certificates, String> {
+        let wrong = |e: rcgen::Error| format!("The certificates for recording can't be made: {e}");
+        let provider = Arc::new(aws_lc_rs::default_provider());
+        let mut p = CertificateParams::new(vec![]).map_err(wrong)?;
+        named(&mut p, &format!("misan traffic {}", misan_database::random()))?;
+        p.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
+        p.key_usages = vec![KeyUsagePurpose::DigitalSignature, KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+        valid(&mut p, 397);
+        let key = KeyPair::generate().map_err(wrong)?;
+        let authority = pem(p.self_signed(&key).map_err(wrong)?.der());
+        let checks = Verifier::new_with_extra_roots(roots, provider.clone()).map_err(|e| format!("The certificates of servers can't be checked: {e}"))?;
+        let versions = ClientConfig::builder_with_provider(provider.clone()).with_safe_default_protocol_versions().map_err(|e| e.to_string())?;
+        // Not "dangerous": this is the check that the system has.
+        let mut config = versions.dangerous().with_custom_certificate_verifier(Arc::new(checks)).with_no_client_auth();
+        config.alpn_protocols = vec![HTTP1.into()];
+        let (issuer, own) = (Issuer::new(p, key), KeyPair::generate().map_err(wrong)?);
+        Ok(Certificates { authority, issuer, key: own, made: Mutex::default(), provider, to_servers: Arc::new(config).into() })
+    }
+
+    pub fn authority(&self) -> &str {
+        &self.authority
+    }
+
+    /// How to be the server of this name for a program that trusts our authority. Only for a name whose real server was checked.
+    pub fn of(&self, name: &str) -> Result<Arc<ServerConfig>, String> {
+        let mut made = self.made.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((_, config)) = made.get(name).filter(|(since, _)| since.elapsed() < FRESH) {
+            return Ok(config.clone());
+        }
+        let wrong = |e: rcgen::Error| format!("no certificate can be made for {name}: {e}");
+        let mut p = CertificateParams::new(vec![name.to_string()]).map_err(wrong)?;
+        // The name itself can be too long for this field, and nothing reads it there any more.
+        self::named(&mut p, "misan traffic")?;
+        p.use_authority_key_identifier_extension = true;
+        p.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+        p.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+        valid(&mut p, 30);
+        let certificate = p.signed_by(&self.key, &self.issuer).map_err(wrong)?;
+        let key = PrivateKeyDer::from(PrivatePkcs8KeyDer::from(self.key.serialize_der()));
+        let config = ServerConfig::builder_with_provider(self.provider.clone()).with_safe_default_protocol_versions();
+        let config = config.and_then(|c| c.with_no_client_auth().with_single_cert(vec![certificate.der().clone()], key));
+        let mut config = config.map_err(|e| e.to_string())?;
+        config.alpn_protocols = vec![HTTP1.into()];
+        let config = Arc::new(config);
+        if made.len() >= KEPT {
+            made.clear();
+        }
+        made.insert(name.into(), (Instant::now(), config.clone()));
+        Ok(config)
+    }
+
+    /// Starts to encrypt towards a real server, once its certificate was found to be good for this name.
+    pub async fn connect<S>(&self, name: &str, stream: S) -> Result<tokio_rustls::client::TlsStream<S>, Fault>
+    where
+        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    {
+        let server = ServerName::try_from(name.to_string()).map_err(|_| Fault::Other("its name can't stand in a certificate".into()))?;
+        self.to_servers.connect(server, stream).await.map_err(|e| fault(&e))
+    }
+}
+
+/// Why there is no encrypted connection to a server.
+pub enum Fault {
+    Certificate(String),
+    Other(String),
+}
+
+/// In our own words, since the server can write what it likes into its certificate.
+fn fault(e: &io::Error) -> Fault {
+    use CertificateError::*;
+    let why = match e.get_ref().and_then(|e| e.downcast_ref::<rustls::Error>()) {
+        Some(rustls::Error::InvalidCertificate(e)) => e,
+        Some(rustls::Error::NoCertificatesPresented) => return Fault::Certificate("it has none".into()),
+        Some(rustls::Error::AlertReceived(_)) => return Fault::Other("the server ended the start of the encryption".into()),
+        Some(_) => return Fault::Other("the encryption could not start".into()),
+        None => return Fault::Other(format!("the connection broke off while the encryption started ({:?})", e.kind())),
+    };
+    Fault::Certificate(match why {
+        Expired | ExpiredContext { .. } => "it has expired".into(),
+        NotValidYet | NotValidYetContext { .. } => "it is not valid yet".into(),
+        NotValidForName | NotValidForNameContext { .. } => "it is for another name".into(),
+        // The second: someone else gave themselves the name of one that is trusted.
+        UnknownIssuer | BadSignature => "it comes from nobody that this computer trusts".into(),
+        Revoked => "it was called back".into(),
+        _ => "it is not valid".into(),
+    })
+}

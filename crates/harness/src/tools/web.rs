@@ -7,6 +7,7 @@ use super::output::Keeper;
 use super::*;
 use crate::local::LocalOnly;
 use crate::model::{stopped, Message, Model, Request, Stop};
+use crate::wire;
 use encoding_rs::{Encoding, UTF_8, WINDOWS_1252};
 use reqwest::header;
 use serde::Deserialize;
@@ -104,7 +105,8 @@ fn why(e: reqwest::Error) -> String {
 
 async fn load(client: reqwest::Client, mut at: Url) -> Result<Loaded, String> {
     for _ in 0..=HOPS {
-        let r = client.get(at.clone()).send().await.map_err(|e| format!("Can't load {at}: {}.", why(e)))?;
+        let r = async { wire::send(wire::Part::Page, &client, client.get(at.clone()).build()?).await };
+        let r = r.await.map_err(|e| format!("Can't load {at}: {}.", why(e)))?;
         let moved = matches!(r.status().as_u16(), 301..=303 | 307 | 308);
         if let Some(to) = r.headers().get(header::LOCATION).filter(|_| moved) {
             let next = at.join(&String::from_utf8_lossy(to.as_bytes())).map_err(|e| e.to_string()).and_then(check);
@@ -137,7 +139,7 @@ fn named(value: &str) -> Option<&str> {
     plain.then_some(value)
 }
 
-async fn read(mut r: reqwest::Response, at: Url) -> Result<Page, String> {
+async fn read(mut r: wire::Answer, at: Url) -> Result<Page, String> {
     let text = |v: &header::HeaderValue| String::from_utf8_lossy(v.as_bytes()).to_lowercase();
     let get = |name| r.headers().get(name).map(text).unwrap_or_default();
     let packed = get(header::CONTENT_ENCODING);

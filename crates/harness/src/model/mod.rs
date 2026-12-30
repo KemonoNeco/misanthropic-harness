@@ -9,6 +9,7 @@ use crate::local::LocalOnly;
 use crate::record::Counts;
 use crate::requests::Requests;
 use crate::tools::{Image, Spec};
+use crate::wire::Wire;
 use futures::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -248,6 +249,8 @@ pub struct Asker {
     pub counts: Option<Counts>,
     /// What the user said about models elsewhere, which holds for all that is asked here.
     pub local: Option<LocalOnly>,
+    /// Who hears of the web requests that are made here.
+    pub wire: Option<Arc<dyn Wire>>,
 }
 
 impl Asker {
@@ -259,6 +262,7 @@ impl Asker {
             self.urgent |= outer.urgent;
             self.requests = self.requests.or(outer.requests);
             self.counts = self.counts.or(outer.counts);
+            self.wire = self.wire.or(outer.wire);
             self.local = match (outer.local, self.local) {
                 (Some(a), Some(b)) => Some(a.and(&b)),
                 (a, b) => a.or(b),
@@ -271,7 +275,7 @@ impl Asker {
     /// are kept where those of this work are, and count under this name. It is held to the same switch for local models only.
     pub fn beside(role: &str) -> Asker {
         let now = Asker::now().unwrap_or_default();
-        Asker { requests: now.requests, counts: now.counts.map(|c| c.named(role)), local: now.local, ..Asker::default() }
+        Asker { requests: now.requests, counts: now.counts.map(|c| c.named(role)), local: now.local, wire: now.wire, ..Asker::default() }
     }
 
     pub fn now() -> Option<Asker> {
