@@ -6,11 +6,11 @@
 
 use crate::care::aside;
 use crate::claims::Claim;
-use crate::engine::{Fault, Hall, Kept, Place};
+use crate::engine::{Fault, Hall, Kept, Place, Ready};
 use crate::frozen::in_one_line;
 use crate::overview;
 use crate::planner::fault;
-use crate::pool::{Post, Slot};
+use crate::pool::Post;
 use crate::proof::without_middle;
 use crate::types::*;
 use crate::{Error, Tools};
@@ -37,7 +37,7 @@ const TASK: &str = "You are a worker on a task of a user. The user set the goals
     - If the user forbids something, say so with GoalSuggest. You can't change the goals, their proofs or the budget.";
 
 pub(crate) enum Took {
-    One { post: Arc<Post>, hand: Hand, claim: Arc<Claim>, ready: Box<Prepared>, slot: Arc<Slot> },
+    One { post: Arc<Post>, hand: Hand, claim: Arc<Claim>, ready: Box<Ready> },
     None,
 }
 
@@ -61,17 +61,14 @@ pub(crate) async fn takes(hall: &Arc<Hall>, free: Vec<Arc<Post>>, busy: &[NodeId
                 let not: Vec<_> = all.iter().filter(|(_, k)| k.contains_key(&post.hand)).map(|(i, _)| *i).chain(busy.iter().copied()).collect();
                 let Some(claim) = worker.take(LEASE, &not)? else { break };
                 let folders = h.task().view().node(claim.item())?.map(|n| n.folders).unwrap_or_default();
-                let tools = h.goals.tools(h.task().id(), Role::Worker(claim.item()), hand.model.clone())?;
                 let may = || {
-                    let ready = h.made(hand, &folders)?;
-                    let tools = ready.shows.clone().into_iter().fold(tools, Tools::shows);
+                    let ready = h.made(hand, &folders, Some(post.clone()))?;
+                    let tools = h.goals.tools(h.task().id(), Role::Worker(claim.item()), ready.model.clone()).map_err(|e| e.to_string())?;
+                    let tools = ready.prepared.shows.clone().into_iter().fold(tools, Tools::shows);
                     if tools.may_see(&folders) { Ok(ready) } else { Err("its text rests on folders that this model may not see".to_string()) }
                 };
                 let why = match may() {
-                    Ok(ready) => {
-                        let slot = Slot::new(&h.pool, Some(post.clone()));
-                        return Ok((Took::One { post, hand: hand.clone(), claim: Arc::new(claim), ready: Box::new(ready), slot }, all));
-                    }
+                    Ok(ready) => return Ok((Took::One { post, hand: hand.clone(), claim: Arc::new(claim), ready: Box::new(ready) }, all)),
                     Err(why) => why,
                 };
                 all.entry(claim.item()).or_default().insert(post.hand, why);
@@ -160,9 +157,9 @@ async fn keeps(claim: Arc<Claim>) {
 }
 
 /// Does the item to its end. A fault gives it back, so that it can be tried again.
-pub(crate) async fn works(hall: &Arc<Hall>, post: &Arc<Post>, hand: &Hand, claim: Arc<Claim>, ready: Prepared, slot: Arc<Slot>) -> Result<Worked, Fault> {
+pub(crate) async fn works(hall: &Arc<Hall>, post: &Arc<Post>, hand: &Hand, claim: Arc<Claim>, ready: Ready) -> Result<Worked, Fault> {
     let done = {
-        let work = does(hall, post, hand, &claim, ready, slot);
+        let work = does(hall, post, hand, &claim, ready);
         tokio::pin!(work);
         tokio::select! {
             done = &mut work => Some(done),
@@ -208,17 +205,17 @@ async fn counts(hall: &Arc<Hall>, item: NodeId) -> Result<bool, Fault> {
     aside(set).await.map_err(fault)
 }
 
-async fn does(hall: &Arc<Hall>, post: &Post, hand: &Hand, claim: &Arc<Claim>, ready: Prepared, slot: Arc<Slot>) -> Result<Worked, Fault> {
-    slot.passes(&hall.meter.clock).await;
-    if hand.local {
-        slot.has_place().await;
+async fn does(hall: &Arc<Hall>, post: &Post, hand: &Hand, claim: &Arc<Claim>, ready: Ready) -> Result<Worked, Fault> {
+    ready.slot.passes(&hall.meter.clock).await;
+    if ready.is_here {
+        ready.slot.has_place().await;
     }
     let item = claim.item();
     let h = hall.clone();
     let folders = aside(move || Ok(h.task().view().node(item)?.map(|n| n.folders).unwrap_or_default())).await.map_err(fault)?;
-    let (h, c, model, shows) = (hall.clone(), claim.clone(), hand.model.clone(), ready.shows.clone());
+    let (h, c, model, shows) = (hall.clone(), claim.clone(), ready.model.clone(), ready.prepared.shows.clone());
     let before = claim.session().map(String::from);
-    let most = overview::room(hand.model.window()) * 2;
+    let most = overview::room(ready.model.window()) * 2;
     let look = move || {
         let tools = h.goals.tools(h.task().id(), Role::Worker(item), model)?;
         let tools = shows.into_iter().fold(tools, Tools::shows).holds(c);
@@ -234,8 +231,12 @@ async fn does(hall: &Arc<Hall>, post: &Post, hand: &Hand, claim: &Arc<Claim>, re
         Ok((tools, told, resume, is_down))
     };
     let (tools, told, resume, is_down) = aside(look).await.map_err(fault)?;
+    let _ = ready.slot.reads.set({
+        let tools = tools.clone();
+        Box::new(move || tools.read())
+    });
     // Without a store nobody can go on in a session.
-    let resume = resume.filter(|_| ready.config.store.is_some());
+    let resume = resume.filter(|_| ready.prepared.config.store.is_some());
     let goes_on = resume.is_some();
     let place = Place {
         who: format!("{} (item {item})", hand.name),
@@ -244,8 +245,6 @@ async fn does(hall: &Arc<Hall>, post: &Post, hand: &Hand, claim: &Arc<Claim>, re
         looks: None,
         change: Box::new(|c| (c.options.max_steps, c.options.wrap_up) = (STEPS.min(c.options.max_steps), WRAP_UP)),
         ready,
-        is_here: hand.local,
-        slot,
     };
     let mut seat = hall.seat(place).await?;
     post.sits(seat.agent.steer());

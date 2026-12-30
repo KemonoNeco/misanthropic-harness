@@ -276,6 +276,18 @@ pub struct Prepared {
     pub config: Config,
     /// Who decides which folders it may hear of. Without that, a model that is not on this computer only gets texts from the project.
     pub shows: Option<Shows>,
+    /// For the models that can take over, see [`Hand::then`].
+    pub others: Option<Others>,
+}
+
+/// What the program has to say about models that take over in a session.
+#[derive(Clone)]
+pub struct Others {
+    /// Puts around such a model what the program put around the first one, with its service.
+    #[allow(clippy::type_complexity)]
+    pub around: Arc<dyn Fn(Arc<dyn Model>, Option<&str>) -> Arc<dyn Model> + Send + Sync>,
+    /// Whether this service may see all that the session has read by now.
+    pub may_see: Arc<dyn Fn(&str) -> bool + Send + Sync>,
 }
 
 /// Adds the guards of the program to a session that is to get text from these folders. An error keeps the work from this model.
@@ -293,13 +305,20 @@ pub struct Hand {
     pub paid: bool,
     pub model: Arc<dyn Model>,
     pub prepare: Prepare,
+    /// The limit in money for this model, if it has another price than the others. Without it, that of the [crew](Crew::money) goes around it. Both
+    /// have to count for the same goal.
+    pub money: Option<Arc<dyn Money>>,
+    /// Who takes over when this model can't be asked, one after another, in the order of the user. Only their names, models, services and limits in
+    /// money count. One whose service may not see what the session read is skipped: without a word of the program ([`Prepared::others`]), that is
+    /// each one elsewhere once the session read outside of the project.
+    pub then: Vec<Hand>,
 }
 
 impl Hand {
     /// One on this computer, with nothing that the program adds.
     pub fn local(name: &str, model: Arc<dyn Model>) -> Hand {
-        let prepare: Prepare = Arc::new(|config, _| Ok(Prepared { config, shows: None }));
-        Hand { name: name.into(), local: true, service: None, paid: false, model, prepare }
+        let prepare: Prepare = Arc::new(|config, _| Ok(Prepared { config, shows: None, others: None }));
+        Hand { name: name.into(), local: true, service: None, paid: false, model, prepare, money: None, then: vec![] }
     }
 }
 
@@ -354,7 +373,12 @@ impl Crew {
 
     /// The name of one that costs money, if there is one.
     pub fn pays(&self) -> Option<&str> {
-        [&self.planner].into_iter().chain(&self.workers).chain(&self.judge).find(|h| h.paid).map(|h| h.name.as_str())
+        self.models().find(|h| h.paid).map(|h| h.name.as_str())
+    }
+
+    /// All models that can be asked, also those that only take over.
+    pub fn models(&self) -> impl Iterator<Item = &Hand> {
+        [&self.planner].into_iter().chain(&self.workers).chain(&self.judge).flat_map(|h| [h].into_iter().chain(&h.then))
     }
 
     /// Whether it can work at all. Without a limit in money, none that costs any may.

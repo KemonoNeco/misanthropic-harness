@@ -14,7 +14,8 @@ use misan_harness::model::{Heard, Model, ModelError, Reply, Request};
 use misan_harness::steer::Steer;
 use std::collections::{BTreeSet, HashMap};
 use std::future::Future;
-use std::sync::{Arc, Mutex};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
 use tokio::sync::Notify;
 use tokio::time::Instant;
@@ -397,6 +398,9 @@ impl Pool {
     }
 }
 
+/// The folders that a session had to do with so far.
+pub(crate) type Reads = Box<dyn Fn() -> Vec<PathBuf> + Send + Sync>;
+
 /// What a session has of this: its place on this computer, and whether the user holds it.
 pub(crate) struct Slot {
     pool: Arc<Pool>,
@@ -404,6 +408,8 @@ pub(crate) struct Slot {
     is_first: bool,
     place: tokio::sync::Mutex<Option<Taken>>,
     post: Option<Arc<Post>>,
+    /// Where the session read, once it has its tools.
+    pub reads: OnceLock<Reads>,
     /// The agents of the session of which a call runs.
     busy: Mutex<BTreeSet<u64>>,
 }
@@ -419,7 +425,7 @@ impl Drop for Asking<'_> {
 
 impl Slot {
     pub fn new(pool: &Arc<Pool>, post: Option<Arc<Post>>) -> Arc<Slot> {
-        Arc::new(Slot { pool: pool.clone(), is_first: post.is_none(), place: tokio::sync::Mutex::default(), post, busy: Mutex::default() })
+        Arc::new(Slot { pool: pool.clone(), is_first: post.is_none(), place: tokio::sync::Mutex::default(), post, reads: OnceLock::new(), busy: Mutex::default() })
     }
 
     /// A call of this agent runs, or none any more.
@@ -488,6 +494,38 @@ impl Slot {
         let _waits = Waits::new(clock, false);
         self.gives_place();
         post.once(|n| n.held != Some(Held::Paused)).await;
+    }
+}
+
+/// A model of an order, of which only those that are here need a place. While another one is asked, the place is free. What the session has holds the
+/// order too, so this must not keep the place itself.
+pub(crate) struct Taking(pub Arc<dyn Model>, pub bool, pub Weak<Slot>);
+
+impl Model for Taking {
+    fn name(&self) -> &str {
+        self.0.name()
+    }
+    fn behind(&self) -> String {
+        self.0.behind()
+    }
+    fn window(&self) -> Option<u64> {
+        self.0.window()
+    }
+    fn is_local(&self) -> bool {
+        self.0.is_local()
+    }
+    fn address(&self) -> Option<String> {
+        self.0.address()
+    }
+    fn reply<'a>(&'a self, r: Request<'a>, heard: &'a mut Heard<'a>) -> BoxFuture<'a, Result<Reply, ModelError>> {
+        Box::pin(async move {
+            match self.2.upgrade() {
+                Some(slot) if self.1 => slot.has_place().await,
+                Some(slot) => slot.gives_place(),
+                None => {}
+            }
+            self.0.reply(r, heard).await
+        })
     }
 }
 

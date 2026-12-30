@@ -17,7 +17,7 @@ use crate::meter::{is_no_room, locked, questions, short, wrap_up_most, Asks, Met
 use crate::assess::No;
 use crate::manager::{HandedIn, Verdict};
 use crate::planner::{Planned, Round};
-use crate::pool::{Held, Placed, Pool, Post, Slot, WorkerInfo};
+use crate::pool::{Held, Taking, Placed, Pool, Post, Slot, WorkerInfo};
 use crate::proof::Wanted;
 use crate::types::*;
 use crate::worker::Worked;
@@ -26,7 +26,9 @@ use futures::future::BoxFuture;
 use futures::stream::{FuturesUnordered, StreamExt};
 use misan_database::Woken;
 use misan_harness::agent::{Agent, Ended};
+use misan_plugin_failover::{Known, Next, Order};
 use misan_harness::features::Feature;
+use misan_harness::local::Reach;
 use misan_harness::guard::{Answer, Approver, Choice, Question, Refusals};
 use misan_harness::model::{ErrorKind, Heard, Model, ModelError, Reply, Request};
 use misan_harness::plugin::{Called, Ending, Hooks, Look, Plugin, Registry, Then};
@@ -35,7 +37,7 @@ use misan_harness::session::{self, Config};
 use misan_harness::steer::{Address, Steer};
 use misan_harness::tools::jobs::Notices;
 use misan_harness::tools::Access;
-use serde_json::json;
+use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io;
 use std::path::PathBuf;
@@ -107,6 +109,8 @@ pub(crate) struct Hall {
     wanted: Arc<Mutex<Wanted>>,
     /// What the looks at the proofs told the user.
     told: Mutex<HashSet<String>>,
+    /// How the services of each order of models are.
+    known: Mutex<HashMap<String, Known>>,
     refused: Mutex<Refusals>,
     /// One question at a time, whoever asks.
     turn: Arc<tokio::sync::Mutex<()>>,
@@ -147,6 +151,16 @@ impl Drop for Seat {
     }
 }
 
+/// A session as the program made it, with what the engine has to know of its model.
+pub(crate) struct Ready {
+    pub prepared: Prepared,
+    /// The one that is asked, with those that can take over.
+    pub model: Arc<dyn Model>,
+    /// Whether it runs on this computer, as far as that can be told now.
+    pub is_here: bool,
+    pub slot: Arc<Slot>,
+}
+
 /// Who sits there, and with what.
 pub(crate) struct Place<'a> {
     /// For the user, and for the model `Hand::name` stands behind it.
@@ -156,10 +170,7 @@ pub(crate) struct Place<'a> {
     /// Looks for the proofs when its turn ends.
     pub looks: Option<Arc<AtLook>>,
     pub change: Box<dyn FnOnce(&mut Config) + Send + 'a>,
-    pub ready: Prepared,
-    /// Whether the model of the session runs on this computer.
-    pub is_here: bool,
-    pub slot: Arc<Slot>,
+    pub ready: Ready,
 }
 
 impl Hall {
@@ -168,20 +179,60 @@ impl Hall {
     }
 
     /// What the program makes of a session for this model, before anything of the task is in it. It may wait for the database.
-    pub fn made(&self, hand: &Hand, folders: &[PathBuf]) -> Result<Prepared, String> {
-        let (model, plugin) = match &self.crew.money {
-            Some(money) if hand.paid => money.around(hand.model.clone()),
-            _ => (hand.model.clone(), None),
+    pub fn made(self: &Arc<Self>, hand: &Hand, folders: &[PathBuf], post: Option<Arc<Post>>) -> Result<Ready, String> {
+        let slot = Slot::new(&self.pool, post);
+        let mut plugins = vec![];
+        let mut limited = |h: &Hand| match h.money.as_ref().or(self.crew.money.as_ref()) {
+            Some(money) if h.paid => {
+                let (model, plugin) = money.around(h.model.clone());
+                plugins.extend(plugin);
+                model
+            }
+            _ => h.model.clone(),
         };
-        let mut ready = (hand.prepare)((self.crew.make)(model)?, folders)?;
-        ready.config.plugins.extend(plugin);
-        Ok(ready)
+        if hand.then.is_empty() {
+            let mut prepared = (hand.prepare)((self.crew.make)(limited(hand))?, folders)?;
+            prepared.config.plugins.extend(plugins);
+            return Ok(Ready { prepared, model: hand.model.clone(), is_here: hand.local, slot });
+        }
+        // What goes around each model belongs inside of the order, so that it has the last word about that one.
+        let mut placed = |h: &Hand| Arc::new(Taking(limited(h), h.local, Arc::downgrade(&slot))) as Arc<dyn Model>;
+        let mut prepared = (hand.prepare)((self.crew.make)(placed(hand))?, folders)?;
+        let others = prepared.others.clone();
+        let mut all = vec![Next { model: prepared.config.model.clone(), service: hand.service.clone() }];
+        for h in &hand.then {
+            let model = placed(h);
+            let model = others.as_ref().map_or(model.clone(), |o| (o.around)(model, h.service.as_deref()));
+            all.push(Next { model, service: h.service.clone() });
+        }
+        let (of, project) = (Arc::downgrade(&slot), self.care.project().to_path_buf());
+        let may = move |service: &str| match &others {
+            Some(o) => (o.may_see)(service),
+            None => of.upgrade().and_then(|s| Some(s.reads.get()?().iter().all(|f| f.starts_with(&project)))).unwrap_or(false),
+        };
+        // What one session found out about a service, the next need not find out again.
+        let names: Vec<_> = [hand].into_iter().chain(&hand.then).map(|h| h.name.as_str()).collect();
+        let known = locked(&self.known).entry(names.join("\n")).or_default().clone();
+        let me = Arc::downgrade(self);
+        let tells = move |text: &str, data| if let Some(hall) = me.upgrade() {
+            hall.tells_once(text, data);
+        };
+        let order: Arc<dyn Model> = Arc::new(Order::new(all, may)?.shares(&known).tells(tells));
+        prepared.config.model = order.clone();
+        prepared.config.plugins.extend(plugins);
+        Ok(Ready { prepared, is_here: order.is_local(), model: order, slot })
+    }
+
+    fn tells_once(&self, text: &str, data: Value) {
+        if locked(&self.told).insert(text.to_string()) {
+            self.care.tell(text, data);
+        }
     }
 
     /// The same from async code.
-    pub async fn ready(self: &Arc<Self>, hand: &Hand) -> Result<Prepared, Fault> {
+    pub async fn ready(self: &Arc<Self>, hand: &Hand) -> Result<Ready, Fault> {
         let (me, hand) = (self.clone(), hand.clone());
-        let made = tokio::task::spawn_blocking(move || me.made(&hand, &[]));
+        let made = tokio::task::spawn_blocking(move || me.made(&hand, &[], None));
         made.await.unwrap_or_else(|_| Err("Making the session stopped unexpectedly.".into())).map_err(Fault::Kept)
     }
 
@@ -190,18 +241,19 @@ impl Hall {
         if self.is_over() {
             return Err(Fault::Stopped);
         }
-        let mut c = p.ready.config;
+        let Ready { prepared, is_here, slot, .. } = p.ready;
+        let mut c = prepared.config;
         c.refused = both(&c.refused, &locked(&self.refused));
         // The next one can run what another wrote, such as the check.
         let me = self.clone();
         let written = aside(move || me.task().written(me.care.project())).await;
         c.written.extend(written.map_err(crate::planner::fault)?);
-        c.approver = Arc::new(Named { user: c.approver, who: p.who.clone(), turn: self.turn.clone(), slot: p.slot.clone() });
+        c.approver = Arc::new(Named { user: c.approver, who: p.who.clone(), turn: self.turn.clone(), slot: slot.clone() });
         (p.change)(&mut c);
         c.resume = p.resume;
-        let mut c = metered(c, &self.meter, &self.missed, &p.slot, p.is_here);
+        let mut c = metered(c, &self.meter, &self.missed, &slot, is_here);
         let given = Arc::new(Mutex::new(None));
-        c.plugins.push(Arc::new(Sits { hall: self.clone(), tools: p.tools.clone(), looks: p.looks, given: given.clone(), slot: p.slot.clone() }));
+        c.plugins.push(Arc::new(Sits { hall: self.clone(), tools: p.tools.clone(), looks: p.looks, given: given.clone(), slot: slot.clone() }));
         let agent = session::start(c).await.map_err(|e| Fault::Kept(format!("The session could not start: {e}")))?;
         let (notices, settings) = locked(&given).take().ok_or_else(|| Fault::Kept("The session began without its part.".into()))?;
         let id = self.next.fetch_add(1, Ordering::Relaxed);
@@ -210,7 +262,7 @@ impl Hall {
         if self.is_over() {
             agent.steer().stop();
         }
-        Ok(Seat { agent, notices, settings, tools: p.tools, hall: self.clone(), id, slot: p.slot })
+        Ok(Seat { agent, notices, settings, tools: p.tools, hall: self.clone(), id, slot })
     }
 
     /// One turn of a session. The answer, or what the user should know if it has none.
@@ -334,6 +386,10 @@ impl Plugin for Sits {
             proofs = looks.shows.clone().into_iter().fold(proofs, Proofs::shows);
         }
         let prover = proofs.watch(to)?;
+        if self.looks.is_some() {
+            let prover = prover.clone();
+            let _ = self.slot.reads.set(Box::new(move || prover.read()));
+        }
         if let Some(tools) = &self.tools {
             tools.register(to)?;
         }
@@ -455,6 +511,14 @@ impl Goals {
     /// Lets this crew work on a task that this program runs. `tells` is the way to the user for what no session says.
     pub fn engine(&self, run: Running, crew: Crew, tells: Tells) -> Result<Engine, Error> {
         crew.is_allowed()?;
+        // Said now, and not by each worker when its turn comes. One that takes over is skipped by itself.
+        let made = (crew.make)(crew.planner.model.clone()).map_err(Error::Other)?;
+        if let Some(Reach::LocalOnly(local)) = made.reach {
+            let is_out = |h: &&Hand| [*h].into_iter().chain(&h.then).all(|h| local.may_ask(h.model.as_ref()).is_err());
+            if let Some(h) = [&crew.planner].into_iter().chain(&crew.workers).chain(&crew.judge).find(is_out) {
+                return crate::wrong(format!("{} is not on this computer, and you allow only models that are.", h.name));
+            }
+        }
         let (project, run) = (PathBuf::from(run.task().view().info()?.project), Arc::new(run));
         let project = project.canonicalize().unwrap_or(project);
         let has = run.clone();
@@ -471,6 +535,7 @@ impl Goals {
         Ok(Engine(Arc::new(Hall {
             wanted,
             told: Mutex::default(),
+            known: Mutex::default(),
             care: Care::new(run.task().clone(), project, tells),
             refused: Mutex::new(run.task().refused()?),
             pool: Pool::new(&crew, run.task().id(), self.held.clone()),
@@ -784,14 +849,14 @@ impl Engine {
                 let free: Vec<_> = hall.pool.free().into_iter().filter(|p| at.open.iter().any(|i| may_do(p, i))).collect();
                 if !plans && !is_last && is_planned && !free.is_empty() {
                     match crate::worker::takes(hall, free, &items, &mut now.kept).await? {
-                        crate::worker::Took::One { post, hand, claim, ready, slot } => {
+                        crate::worker::Took::One { post, hand, claim, ready } => {
                             if hall.meter.begins_round().await? {
                                 items.push(claim.item());
                                 hall.pool.takes(&post, claim.item());
                                 now.quiet_since = time;
                                 let (hall, item) = (hall.clone(), claim.item());
                                 work.push(Box::pin(async move {
-                                    let done = crate::worker::works(&hall, &post, &hand, claim, *ready, slot).await;
+                                    let done = crate::worker::works(&hall, &post, &hand, claim, *ready).await;
                                     Came::Worked(post, item, done)
                                 }));
                             } else {
@@ -1157,12 +1222,11 @@ async fn give_back(claim: Arc<Claim>) -> Result<(), Error> {
 /// planner said last.
 async fn looks(hall: &Arc<Hall>, said: &Words) -> Looked {
     let judge = hall.crew.judge.as_ref().unwrap_or(&hall.crew.planner);
-    let slot = Slot::new(&hall.pool, None);
     let ready = match hall.ready(judge).await {
         Ok(ready) => ready,
         Err(fault) => return Looked::Unknown(format!("Who judges can't begin: {fault:?}")),
     };
-    let (h, model, shows, folders) = (hall.clone(), judge.model.clone(), ready.shows.clone(), said.folders.clone());
+    let (h, model, shows, folders) = (hall.clone(), ready.model.clone(), ready.prepared.shows.clone(), said.folders.clone());
     let sees = aside(move || {
         let tools = h.goals.tools(h.task().id(), Role::Checks, model)?;
         Ok(shows.into_iter().fold(tools, Tools::shows).may_see(&folders))
@@ -1175,8 +1239,8 @@ async fn looks(hall: &Arc<Hall>, said: &Words) -> Looked {
         Err(e) => return Looked::Unknown(e.to_string()),
     };
     let said = said.as_str();
-    let looks = Arc::new(AtLook { needs: mode::needs(said).map(String::from), ..AtLook::new(ready.shows.clone()) });
-    if let Err(fault) = sits(hall, judge, ready, slot, "The look at the goals".into(), said, &looks).await {
+    let looks = Arc::new(AtLook { needs: mode::needs(said).map(String::from), ..AtLook::new(ready.prepared.shows.clone()) });
+    if let Err(fault) = sits(hall, ready, "The look at the goals".into(), said, &looks).await {
         return Looked::Unknown(format!("The look came to no end: {fault:?}"));
     }
     let found = locked(&looks.found).take();
@@ -1185,11 +1249,11 @@ async fn looks(hall: &Arc<Hall>, said: &Words) -> Looked {
 
 /// Has the manager look at an item that was handed in, in a session of its own.
 pub(crate) async fn looks_at(hall: &Arc<Hall>, item: HandedIn) -> Result<Verdict, Fault> {
-    let (hand, slot) = (&hall.crew.planner, Slot::new(&hall.pool, None));
+    let hand = &hall.crew.planner;
     let ready = hall.ready(hand).await?;
     let who = format!("The manager ({}, about item {})", hand.name, item.item.id);
-    let looks = Arc::new(AtLook { item: Some(item), ..AtLook::new(ready.shows.clone()) });
-    sits(hall, hand, ready, slot, who, "It was handed in.", &looks).await?;
+    let looks = Arc::new(AtLook { item: Some(item), ..AtLook::new(ready.prepared.shows.clone()) });
+    sits(hall, ready, who, "It was handed in.", &looks).await?;
     let verdict = locked(&looks.verdict).take();
     match verdict {
         Some(Ok(verdict)) => Ok(verdict),
@@ -1201,9 +1265,9 @@ pub(crate) async fn looks_at(hall: &Arc<Hall>, item: HandedIn) -> Result<Verdict
 }
 
 /// A session that asks no model but the one that judges, and repeats what was `said`.
-async fn sits(hall: &Arc<Hall>, judge: &Hand, ready: Prepared, slot: Arc<Slot>, who: String, said: &str, looks: &Arc<AtLook>) -> Result<(), Fault> {
-    if judge.local {
-        slot.has_place().await;
+async fn sits(hall: &Arc<Hall>, ready: Ready, who: String, said: &str, looks: &Arc<AtLook>) -> Result<(), Fault> {
+    if ready.is_here {
+        ready.slot.has_place().await;
     }
     let said = said.to_string();
     let place = Place {
@@ -1222,10 +1286,8 @@ async fn sits(hall: &Arc<Hall>, judge: &Hand, ready: Prepared, slot: Arc<Slot>, 
             (c.store, c.memory, c.summaries) = (None, None, None);
             c.off.push(Feature::Memory);
         }),
-        ready,
         // It only repeats what was said. The place is for the model that judges.
-        is_here: false,
-        slot,
+        ready: Ready { is_here: false, ..ready },
     };
     let mut seat = hall.seat(place).await?;
     seat.notices.send("Say what was said.");

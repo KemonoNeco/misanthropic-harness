@@ -586,6 +586,11 @@ impl Prover {
         .await
     }
 
+    /// The folders that this session and who judges had to do with.
+    pub(crate) fn read(&self) -> Vec<PathBuf> {
+        self.heard().1.into_iter().map(PathBuf::from).collect()
+    }
+
     /// Whether what a worker handed in is right.
     pub(crate) async fn checks(&self, handed: HandedIn) -> Result<Verdict, No> {
         self.judge.asks_item(handed, self.seen.clone()).await
