@@ -524,7 +524,7 @@ impl Program for Window {
         if self.0.keep().is_some() {
             all.extend([misan_tui::own::TOOLS, misan_tui::own::SERVERS]);
         }
-        all.push(misan_tui::Command::new("traffic", "[id]", "the newest web requests, if they are recorded, or one of them"));
+        all.push(misan_tui::Command::new("traffic", "[which]", "the newest web requests, if they are recorded, or one of them"));
         if self.0.grows() {
             all.push(misan_tui::Command::new("learned", "", "what the assistant learned lately"));
             all.push(misan_tui::Command::new("undo-learned", "number", "take back something that it learned"));

@@ -34,7 +34,7 @@ impl Requests {
     fn new() -> Arc<Requests> {
         let new = Requests::default();
         for (id, line) in [("1a2b3c", "GET https://a.example/ 200"), ("1a2f00", "GET https://b.example/ 404"), ("77aa00", "POST https://c.example/ 500")] {
-            new.all.lock().unwrap().push(Shown { id: id.into(), line: line.into(), sha256: format!("sum of {id}"), from_others: false, folders: vec![] });
+            new.all.lock().unwrap().push(Shown { id: id.into(), line: line.into(), sha256: format!("sum of {id}"), from_others: false, folders: vec![], session: None });
         }
         Arc::new(new)
     }
@@ -185,6 +185,34 @@ async fn what_others_wrote_in_a_request_stays_theirs_and_its_folders_stay_closed
     w.requests.change("77aa00", |s| s.from_others = true);
     assert!(!w.note(&[call], &["request 77"]).await.1);
     assert!(w.fact().folders.contains(&PathBuf::from("/")), "{:?}", w.fact().folders);
+}
+
+/// A page can repeat what was sent to it, and so what its session had read before.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_of_a_session_of_the_task_is_from_the_folders_which_that_had_seen() {
+    let w = Work::new();
+    let call = w.saved();
+    let project = w.all.project().to_path_buf();
+    let of = |session: &str, folders: &str| beside(&w.place, &format!(
+        "INSERT INTO goal_calls(task, by, session, tool, input, output, ran, folders) VALUES({}, '{session}', '{session}', 'Bash', 'x', 'x', TRUE, '{{{folders}}}')", w.id));
+    of("worker", "/read");
+    of("quiet", "");
+    beside(&w.place, &format!("INSERT INTO goal_heard(task, session, folder) VALUES({}, 'worker', '/told'), ({}, 'hears', '/told')", w.id, w.id));
+    // One of another task says nothing here.
+    let other = w.goals.add(&new("Another")).unwrap();
+    beside(&w.place, &format!("INSERT INTO goal_heard(task, session, folder) VALUES({other}, 'elsewhere', '/other')"));
+    for (session, more, is_known) in [
+        (Some("worker"), &["/read", "/told"][..], true), (Some("hears"), &["/told"], true), (Some("quiet"), &[], true),
+        (Some("elsewhere"), &["/"], false), (Some("nobody"), &["/"], false), (None, &["/"], false),
+    ] {
+        w.requests.change("77aa00", |s| (s.from_others, s.session) = (true, session.map(String::from)));
+        assert!(!w.note(&[call], &["request 77"]).await.1);
+        let fact = w.fact();
+        assert!(fact.from_others && more.iter().all(|f| fact.folders.contains(&f.into())), "{session:?}: {:?}", fact.folders);
+        assert_eq!(!fact.folders.contains(&PathBuf::from("/")), is_known, "{session:?}: {:?}", fact.folders);
+        assert!(!is_known || fact.folders.iter().any(|f| f.ends_with(project.file_name().unwrap())), "{session:?}: {:?}", fact.folders);
+        assert!(!fact.folders.contains(&PathBuf::from("/other")));
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

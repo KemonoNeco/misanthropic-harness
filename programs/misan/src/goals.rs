@@ -159,7 +159,7 @@ impl Args {
             args.store(folder, args.project())?;
             let place = args.opened.get().ok_or("The sessions are not open.")?.place.clone();
             let db = Database::open(place)?;
-            let goals = Goals::open(&db)?;
+            let goals = Goals::open(&db)?.brings(args.recording()?.evidence());
             let local = args.local_only()?;
             args.keep.iter().for_each(Keep::has_goals);
             let project = args.project().to_path_buf();
@@ -222,7 +222,7 @@ impl Program for Window {
         let mut all = self.args.commands();
         if self.desk.is_some() {
             all.push(Command::new(GOAL, "[what]", "goals that agents work on until they are reached. /goal help shows all"));
-            all.push(Command::new(TRAFFIC, "[id]", "the newest web requests, if they are recorded, or one of them"));
+            all.push(Command::new(TRAFFIC, "[which]", "the newest web requests, if they are recorded, or one of them"));
         }
         all
     }

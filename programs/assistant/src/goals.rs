@@ -187,7 +187,8 @@ impl Assistant {
 
     async fn desk(&self, before: &str, house: Option<Arc<dyn House>>) -> Result<Desk, String> {
         let (db, project, before) = (self.parts.shared.clone(), self.project.clone(), before.to_string());
-        let made = tokio::task::spawn_blocking(move || Ok(Desk::new(Goals::open(&db).map_err(|e| e.to_string())?, &project, &before, house)));
+        let brings = self.traffic().evidence();
+        let made = tokio::task::spawn_blocking(move || Ok(Desk::new(Goals::open(&db).map_err(|e| e.to_string())?.brings(brings), &project, &before, house)));
         made.await.unwrap_or_else(|_| Err("The goals could not be opened.".into()))
     }
 }

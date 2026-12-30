@@ -266,11 +266,11 @@ fn a_goal_is_set_on_the_command_line_and_worked_on_until_it_is_reached() {
     assert!(out.status.success() && said.contains("misan goal set TEXT") && said.contains("--freeze PATH"), "{said}");
 }
 
-/// What is asked of the web for a goal can be found by its sessions, whether a worker asked or a helper of it. What the goal rests on is there
-/// after the set time, and the rest is gone.
+/// A worker and a helper of it each ask the web by a command. The worker names the request of its helper as evidence, and the goal closes. That
+/// request is there after the set time, and the other one is gone. With the goal, it goes too.
 #[test]
 #[cfg(unix)]
-fn requests_of_a_worker_and_its_helper_are_found_by_their_goal() {
+fn a_goal_rests_on_a_recorded_request_which_outlives_its_time() {
     use misan_harness::evidence::Evidence;
     use std::time::{Duration, SystemTime};
     let home = home();
@@ -285,12 +285,21 @@ fn requests_of_a_worker_and_its_helper_are_found_by_their_goal() {
             let f = serde_json::json!({"name": name, "arguments": input.to_string()});
             serde_json::json!({"tool_calls": [{"index": 0, "id": format!("c{}", all.len()), "type": "function", "function": f}]})
         };
+        // What stands behind the last of these words, up to a space or a colon.
+        let after = |words: &str| all.rsplit_once(words).map(|(_, t)| t.split([' ', ':']).next().unwrap().to_string());
+        let done = |calls: &[i64], brought: &[&str]| call("GoalDone", serde_json::json!({"text": "I made it", "calls": calls, "brought": brought}));
+        let numbers = after("Your last calls are:\n").map(|n| n.parse().unwrap());
         let delta = match all.contains("You are a worker on a task") {
             true if !all.contains("asked from-worker") => call("Bash", ask("worker")),
             true if !all.contains("Ask the web as well") => call("Agent", serde_json::json!({"description": "Ask too", "prompt": "Ask the web as well."})),
+            // It learns the numbers from what a wrong one gets, as a model does.
+            true if numbers.is_none() => done(&[], &["request 0"]),
+            true if !all.contains("The newest of yours are:") => done(&[numbers.unwrap()], &["request 0"]),
+            true if !all.contains("is handed in") => done(&[numbers.unwrap()], &[&format!("request {}", &after("The newest of yours are:\nrequest ").unwrap()[..8])]),
+            true => serde_json::json!({"content": "Handed in."}),
             false if all.contains("Ask the web as well") && !all.contains("asked from-helper") => call("Bash", ask("helper")),
             false if all.contains("Ask the web as well") => serde_json::json!({"content": "I asked."}),
-            _ => answer(&body.replace("touch made", "").replace("sh ask.sh worker", "touch made")),
+            _ => answer(body),
         };
         let end = if delta["tool_calls"].is_null() { "stop" } else { "tool_calls" };
         format!("data: {}\n\ndata: [DONE]\n\n", serde_json::json!({"choices": [{"delta": delta, "finish_reason": end}]}))
@@ -314,12 +323,23 @@ fn requests_of_a_worker_and_its_helper_are_found_by_their_goal() {
     let of_goal = misan_database::testing::ask(&place, "SELECT DISTINCT session FROM misan.goal_calls WHERE task = 1");
     let found: Vec<_> = of_goal.iter().flat_map(|s| Evidence::newest(&now, s, 100).unwrap()).filter(|(_, line)| line.contains("  command: POST ")).collect();
     assert_eq!(found.len(), 2, "{found:?} in {of_goal:?}");
-    let id = &found[1].0;
-    Evidence::keep(&now, id, "task 1").unwrap();
+    // The one of the helper is the newest.
+    let kept = now.of_goal("goal 1").unwrap();
+    let all: Vec<_> = now.newest(None, 100).unwrap().iter().map(|k| format!("{} {:?} {} {}", k.id, k.session, k.by, k.what.address)).collect();
+    assert!(kept.len() == 1 && kept[0].0 == found[0].0, "{kept:?} {found:?} {all:#?} {of_goal:?}");
+    let id = &kept[0].0;
     drop(now);
 
     let later = store(Duration::from_secs(25 * 60 * 60));
     later.tidy().unwrap();
     assert_eq!(later.newest(None, 100).unwrap().iter().map(|k| &k.id).collect::<Vec<_>>(), [id]);
-    assert!(Evidence::check(&later, id, "task 1").unwrap().line.contains("command: POST"));
+    // The user sees it with the goal, also from a program that records nothing.
+    let (out, said, told) = misan(home.path(), &["goal", "show", "1", "--sessions", sessions.to_str().unwrap()]);
+    assert!(out.status.success() && said.contains(&format!("request {id}")) && !said.contains("shows nothing"), "{said} {told}");
+
+    let goals = misan_plugin_goals::Goals::open(&db).unwrap().brings(vec![std::sync::Arc::new(later.clone())]);
+    let task = goals.tasks().unwrap()[0].id;
+    goals.delete(task).unwrap();
+    later.tidy().unwrap();
+    assert!(later.newest(None, 100).unwrap().is_empty());
 }

@@ -208,11 +208,11 @@ impl Args {
         if a.sessions.is_none() && (a.database.is_some() || a.password_env.is_some()) {
             return Err("--database is for saved sessions, so say with --sessions where they are.".into());
         }
-        if a.sessions.is_none() && a.traffic.is_some() {
-            return Err("Web requests are recorded in the database of the sessions, so say with --sessions where they are.".into());
-        }
         let helps = a.help || a.goal.as_ref().is_some_and(|(text, _)| text == "help");
         a.help = helps;
+        if a.sessions.is_none() && a.traffic.is_some() && !helps {
+            return Err("Web requests are recorded in the database of the sessions, so say with --sessions where they are.".into());
+        }
         if a.goal.is_some() && !helps && a.sessions.is_none() {
             return Err("Goals are kept with the sessions, so say with --sessions where they are.".into());
         }
