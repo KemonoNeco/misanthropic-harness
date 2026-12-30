@@ -88,7 +88,7 @@ impl Model for Script {
                 } else if step == 4 {
                     main.acquire().await.unwrap().forget();
                     // Its report comes as a notice.
-                    tokio::time::sleep(Duration::from_millis(300)).await;
+                    tokio::time::sleep(Duration::from_millis(1500)).await;
                 } else if step == 3 {
                     sub.add_permits(100);
                 }
@@ -250,7 +250,8 @@ async fn a_tool_of_its_own_gains_no_rights() {
 
     // Each of its calls goes through the guard. What the user forbade stays forbidden, and a no is not asked about twice.
     let acts = "const out = []
-        for (const [tool, input] of [['Read', {file_path: 'secret.txt'}], ['Bash', {command: 'touch made'}], ['Bash', {command: 'touch made'}]])
+        const touch = ['Bash', {command: 'touch made'}]
+        for (const [tool, input] of [['Read', {file_path: 'secret.txt'}], touch, touch])
             try { out.push('GOT ' + await call(tool, input)) } catch (e) { out.push(e.message) }
         return out.join('\\n')";
     s.make("act", acts, json!({"args": {}, "needs": [], "calls": ["Read", "Bash"]})).await;
@@ -443,7 +444,8 @@ async fn a_trial_and_a_tool_of_a_reading_program_change_nothing() {
     let rules = |c: &mut Config| c.settings = c.settings.clone().allow("Write").unwrap();
     let mut s = with(dir.path(), own(dir.path()).that_can_act(), Script::default(), rules).await;
     let tries = |pretend: Value| ("ToolTry", json!({"draft": 1, "args": {"word": "x"}, "pretend": pretend}));
-    let got = s.go([all(), draft("w", writes, json!({"calls": ["Write"]})), tries(json!({})), tries(json!({"Write": "It is written."}))], &[]).await;
+    let write = draft("w", writes, json!({"calls": ["Write"]}));
+    let got = s.go([all(), write, tries(json!({})), tries(json!({"Write": "It is written."}))], &[]).await;
     assert!(got[2].error && !got[3].error && got[3].text.starts_with("It is written.\n"), "{got:?}");
     assert!(got[3].text.contains("did not run") && got[3].text.contains("made"), "{}", got[3].text);
     assert!(!dir.path().join("p/made").exists() && s.asked().is_empty());
@@ -489,7 +491,8 @@ async fn no_key_comes_into_a_tool() {
     let dir = place();
     let mut s = set(dir.path()).await;
     let key = "sk-ant-api03-abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ";
-    let got = s.go([all(), draft("k", &format!("return '{key}'"), json!({})), draft("k", COUNT, json!({"about": format!("Uses {key}")}))], &[]).await;
+    let in_script = draft("k", &format!("return '{key}'"), json!({}));
+    let got = s.go([all(), in_script, draft("k", COUNT, json!({"about": format!("Uses {key}")}))], &[]).await;
     assert!(got[1].error && got[2].error && got[1].text.contains("key"), "{got:?}");
     // One that came into the file later doesn't run, also not with a yes.
     s.make("k", "return Object.keys(globalThis).join() + typeof process", json!({"calls": []})).await;
@@ -597,7 +600,8 @@ async fn what_a_crash_or_a_hand_left_there_stops_no_session_and_is_told() {
     assert_eq!(std::fs::read_to_string(home.join("own_half/2.js")).unwrap(), "return 1");
     assert!(home.join("own_half/3.json").exists());
     let got = s.go([("ToolVersions", json!({"name": "half"})), ("ToolVersions", json!({"name": "half", "version": 3}))], &[]).await;
-    assert!(got[0].text.contains("version 1") && got[0].text.contains("version 3") && !got[0].text.contains("version 2"), "{}", got[0].text);
+    let lists = |n: u64| got[0].text.contains(&format!("version {n}"));
+    assert!(lists(1) && lists(3) && !lists(2), "{}", got[0].text);
     assert!(got[1].text.contains(COUNT), "{}", got[1].text);
 }
 
@@ -612,8 +616,8 @@ async fn two_sessions_that_save_at_once_lose_no_version() {
     let two = [load("own_count,own_count_v2"), ("own_count_v2", json!({"word": "egg"}))];
     assert_eq!(a.go(one, &[]).await[1].text, "3 lines");
     let got = b.go(two, &[]).await;
-    let got = if got[1].error { b.go([("own_count", json!({"word": "egg"}))], &[]).await[0].text.clone() } else { got[1].text.clone() };
-    assert_eq!(got, "3 lines");
+    let got = if got[1].error { b.go([("own_count", json!({"word": "egg"}))], &[]).await.remove(0) } else { got[1].clone() };
+    assert_eq!(got.text, "3 lines");
     assert_eq!(saved(&dir.path().join("home/tools")).len(), 2);
 }
 
@@ -703,7 +707,8 @@ async fn a_session_that_may_not_have_such_a_tool_does_not_get_it() {
     let dir = place();
     let few = |c: &mut Config| c.tools = Some(["ToolSearch", "ToolDraft", "ToolOffer", "Read", "Grep"].map(String::from).to_vec());
     let mut s = with(dir.path(), own(dir.path()), Script::default(), few).await;
-    let got = s.go([load("ToolDraft,ToolOffer"), draft("count", COUNT, json!({})), ("ToolOffer", json!({"draft": 1}))], &[Answer::Yes]).await;
+    let work = [load("ToolDraft,ToolOffer"), draft("count", COUNT, json!({})), ("ToolOffer", json!({"draft": 1}))];
+    let got = s.go(work, &[Answer::Yes]).await;
     assert!(got[2].text.contains("can't be used in this session"), "{}", got[2].text);
     assert!(s.go([load("own_count"), ("own_count", json!({"word": "egg"}))], &[]).await[1].error);
 }

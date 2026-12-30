@@ -40,7 +40,8 @@ fn has_key(job: &Job, text: &Text) -> bool {
     job.holds_key(&text.meta) || job.holds_key(&text.script)
 }
 
-const CHANGED: &str = "The text changed while the user was asked, so it did not run. Call it again to have them asked about the new one.";
+const CHANGED: &str =
+    "The text changed while the user was asked, so it did not run. Call it again to have them asked about the new one.";
 
 /// Writes a draft.
 pub struct Draft(Spec, Arc<Shared>);
@@ -74,7 +75,8 @@ impl Draft {
                 "name": {"type": "string", "description": "Small letters, digits and _, without own_ before it"},
                 "about": {"type": "string", "description": "One line on what it does and when to use it"},
                 "script": {"type": "string", "description": format!("At most {SCRIPT} bytes, since the user reads all of it")},
-                "args": {"type": "object", "description": "Each argument with its schema: {\"word\": {\"type\": \"string\", \"description\": \"...\"}}"},
+                "args": {"type": "object", "description": 
+                    "Each argument with its schema: {\"word\": {\"type\": \"string\", \"description\": \"...\"}}"},
                 "needs": {"type": "array", "items": {"type": "string"}, "description": "The arguments that must be given"},
                 "calls": {"type": "array", "items": {"type": "string"}, "description":
                     format!("The tools that it calls. It can call no others. Of these: {}{acts}", [LOOK, WEB].concat().join(", "))}
@@ -111,7 +113,9 @@ impl Tool for Draft {
     }
     fn run(&self, job: Job) -> BoxFuture<'static, Output> {
         let text = match self.text(job.input(), job.heard_others()) {
-            Ok(t) if has_key(&job, &t) => return Box::pin(async { Output::error("This holds a key or password, which no tool gets. Leave it out.") }),
+            Ok(t) if has_key(&job, &t) => {
+                return Box::pin(async { Output::error("This holds a key or password, which no tool gets. Leave it out.") });
+            }
             Ok(t) => t,
             Err(e) => return Box::pin(async { Output::error(e) }),
         };
@@ -240,7 +244,8 @@ impl Tool for Offer {
         }
         let names = s.files.names();
         if names.len() >= TOOLS && !names.contains(base) {
-            return Err(format!("There are {} tools already, and the most is {TOOLS}. Make a new version of one, or tell the user.", names.len()));
+            let text = "Make a new version of one, or tell the user.";
+            return Err(format!("There are {} tools already, and the most is {TOOLS}. {text}", names.len()));
         }
         head.push(match s.now().tried.get(&draft) {
             None => "It was never tried in this session.".into(),
@@ -274,7 +279,9 @@ fn there(shared: &Arc<Shared>, text: &Text, version: u64) -> String {
             "The user agreed. Version {version} of {PREFIX}{base} is there now as {name}. Load it with ToolSearch before you call it, if \
              you have not loaded {name} yet."
         ),
-        Err(e) => format!("The user agreed, and version {version} of {PREFIX}{base} is saved. But it can't be used in this session: {e}"),
+        Err(e) => format!(
+            "The user agreed, and version {version} of {PREFIX}{base} is saved. But it can't be used in this session: {e}"
+        ),
     }
 }
 
@@ -361,7 +368,8 @@ struct BackArgs {
 
 impl Back {
     pub fn new(shared: Arc<Shared>) -> Back {
-        let text = "Brings an earlier version of a tool that an agent wrote back, as its newest one. The user is asked, with its whole text.";
+        let text = "Brings back an earlier version of a tool that an agent wrote, as its newest one. The user is asked, with its \
+                    whole text.";
         let schema = object(json!({"name": {"type": "string"}, "version": {"type": "integer"}}), &["name", "version"]);
         Back(Spec::new(BACK, text, schema), shared)
     }

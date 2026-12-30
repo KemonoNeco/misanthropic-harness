@@ -2,8 +2,8 @@
 //!
 //! A tool is a script that can do nothing but call other tools, as in `misan-plugin-scripts`, and the guard decides about each of
 //! its calls as if the agent had made it. Any agent can write a draft and try it, such as a sub-agent in the background, and that asks
-//! nothing by itself, since a trial only reads. The main agent then offers the draft, and the user agrees to its exact text. The tool is
-//! there at once, through ToolSearch, so the start of the prompt stays as it is.
+//! nothing by itself, since a trial only reads. The main agent then offers the draft, and the user agrees to its exact text. The tool
+//! is there at once, through ToolSearch, so the start of the prompt stays as it is.
 //!
 //! The yes is for the text and not for the name. The files are read again before each use, and one changed byte asks again. A yes ends
 //! with the session, unless the program passes on that its user keeps it, see [`OwnTools::keeping`]. Each version is kept.
@@ -98,8 +98,8 @@ struct Drafts {
 struct Live {
     /// Without the prefix.
     base: String,
-    /// Under which the model knows it. A later version with another description has a name of its own, since what the model loaded must
-    /// not change.
+    /// Under which the model knows it. A later version with another description has a name of its own, since what the model loaded
+    /// must not change.
     name: String,
     spec: Spec,
     /// The version that runs, or 0 once another name stands for the tool.

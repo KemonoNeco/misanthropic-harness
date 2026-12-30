@@ -24,8 +24,8 @@ const DEPTH: u32 = 5;
 const KINDS: &[&str] = &["string", "integer", "number", "boolean", "array", "object"];
 
 /// Each question about a tool begins with this.
-const START: &str = "An agent wrote this tool. It runs only with your yes to exactly this text. The yes holds until the session ends, and after \
-                     any change you are asked again.";
+const START: &str = "An agent wrote this tool. It runs only with your yes to exactly this text. The yes holds until the session ends, and \
+                     after any change you are asked again.";
 
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -68,6 +68,10 @@ fn all_plain(v: &Value) -> bool {
 
 fn is_name_of_arg(name: &str) -> bool {
     (1..=64).contains(&name.len()) && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+fn or(all: &[String], none: &str) -> String {
+    if all.is_empty() { none.into() } else { all.join(", ") }
 }
 
 /// Checks the schemas of some arguments. Only what every service takes: one that refuses a tool refuses each request with it.
@@ -204,9 +208,9 @@ impl Text {
     /// Whether these arguments are ones that the tool has.
     pub fn takes(&self, input: &Value) -> Result<(), String> {
         let given = input.as_object().ok_or("The arguments must be a JSON object.")?;
-        let list = || if self.about.args.is_empty() { "none".into() } else { self.about.args.keys().cloned().collect::<Vec<_>>().join(", ") };
         if let Some(name) = given.keys().find(|n| !self.about.args.contains_key(*n)) {
-            return Err(format!("There is no argument {:?}. The tool takes: {}.", cut(name, 100), list()));
+            let all: Vec<_> = self.about.args.keys().cloned().collect();
+            return Err(format!("There is no argument {:?}. The tool takes: {}.", cut(name, 100), or(&all, "none")));
         }
         match self.about.needs.iter().find(|n| given.get(*n).is_none_or(Value::is_null)) {
             Some(n) => Err(format!("The argument {n} is missing.")),
@@ -214,13 +218,15 @@ impl Text {
         }
     }
 
-    /// The question to the user, with all of the text. The script stands last, so that nothing in it can pass for words of the harness.
+    /// The question to the user, with all of the text. The script stands last, so that nothing in it can pass for words of the
+    /// harness.
     pub fn question(&self, head: &[String]) -> String {
         let a = &self.about;
         let mut says = START.to_string();
         head.iter().for_each(|h| says += &format!("\n{h}"));
         if a.heard_others {
-            says += "\nThere was text by others in the session before the agent wrote it, such as a web page. That may have shaped it.";
+            says += "\nThere was text by others in the session before the agent wrote it, such as a web page. That may have \
+                     shaped it.";
         }
         says + "\n" + &self.shown()
     }
@@ -228,16 +234,19 @@ impl Text {
     /// All of the text for a reader.
     pub fn shown(&self) -> String {
         let a = &self.about;
-        let calls = if a.calls.is_empty() { "nothing".into() } else { a.calls.join(", ") };
-        let acts: Vec<_> = a.calls.iter().map(String::as_str).filter(|t| ACT.contains(t)).collect();
-        let acts = if acts.is_empty() { "None of these changes anything.".into() } else { format!("It can change things with {}.", acts.join(", ")) };
+        let acts: Vec<_> = a.calls.iter().filter(|t| ACT.contains(&t.as_str())).cloned().collect();
+        let acts = match acts.is_empty() {
+            true => "None of these changes anything.".into(),
+            false => format!("It can change things with {}.", acts.join(", ")),
+        };
         let args = serde_json::to_string_pretty(&a.args).unwrap_or_default();
-        let needs = if a.needs.is_empty() { "none".into() } else { a.needs.join(", ") };
         format!(
-            "Name: {PREFIX}{}\nWhat the agent says it does: {}\nIt can call: {calls}. {acts} Each call is checked as one of the agent's own.\n\
-             Arguments: {args}\nNeeded ones: {needs}\nThe script, {} bytes, is all that follows:\n{}",
+            "Name: {PREFIX}{}\nWhat the agent says it does: {}\nIt can call: {}. {acts} Each call is checked as one of the \
+             agent's own.\nArguments: {args}\nNeeded ones: {}\nThe script, {} bytes, is all that follows:\n{}",
             a.name,
             a.about,
+            or(&a.calls, "nothing"),
+            or(&a.needs, "none"),
             self.script.len(),
             self.script
         )
@@ -254,7 +263,8 @@ mod tests {
     use super::*;
 
     fn text(script: &str) -> Text {
-        let about = About { name: "a".into(), about: "Does it.".into(), args: Map::new(), needs: vec![], calls: vec![], heard_others: false };
+        let (needs, calls) = (vec![], vec![]);
+        let about = About { name: "a".into(), about: "Does it.".into(), args: Map::new(), needs, calls, heard_others: false };
         Text::new(about, script.into(), false).unwrap()
     }
 
