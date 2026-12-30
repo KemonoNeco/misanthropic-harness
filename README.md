@@ -151,8 +151,23 @@ In the window, `/` shows the commands and Tab completes them:
 | `/model [name]`, `/effort [level]` | another model, or how much it thinks. Without a name, there is a list to choose from |
 | `/resume [id]`, `/branch`, `/rename name` | go on with a saved session, go on in a copy, name this one |
 | `/folders [folder]` | in an app that tells which folders were granted: shows them, and takes one back, also while the agent works |
+| `/tools`, `/tools show NAME [VERSION]` | the tools that agents wrote, and the whole text of one |
+| `/tools keep NAME [VERSION]`, `/tools ask NAME`, `/tools remove NAME` | lets this exact text run without a question in later sessions, takes every yes to it back, takes the tool away |
+| `/mcp`, `/mcp show NAME`, `/mcp keep NAME`, `/mcp remove NAME` | the MCP servers that an agent proposed. A kept one starts with each session, and its tools still ask |
 | `/status`, `/copy` | the state of the session, and the last answer to the clipboard |
 | `/continue`, `/undo`, `/help`, `/quit` | go on after an error, take a message back, all commands and keys, the end |
+
+**Tools that an agent writes, and MCP servers that it proposes**, need your yes to their exact text, command or address. It holds for the session, and for the workers of the goals
+that you begin there, until each ends. If a worker asks, your yes is for all workers of that goal, and the question says so. A server that names something in the project, or that loads its
+program without a fixed version, is not passed on. What a tool or the tools of a server do is asked about as always. To keep something for later sessions, type its command twice: the first
+time shows all of it.
+
+**A browser**: `--browser on` gives the agent one with a profile of its own, through the MCP server of Playwright. It needs Node.js and Chrome. You are asked about each step that does
+something, and not about looks at the page that is open. If you sign in there, the agent can use that, so a rule that allows its tools covers your accounts there too. Each agent of a goal has an
+empty profile for that time, without your sign-ins. Two conversations can't use the browser at once.
+
+**Terminals**: the agent can open a shell that stays open, for programs that ask questions. You are asked about each line. Only you type passwords, in a prompt that shows nothing, and no model
+gets them. `misan goal` and `misan-assistant goal` ask for one in the terminal too, but not on Windows. The agent never gets one over Discord.
 
 Sessions are only saved with `--sessions DIR`. The first start with it fetches PostgreSQL once (about 30 MB) and sets it up in
 `DIR-database`. After that it needs no network. `--database DIR` puts it elsewhere, for example if the program runs as root or if

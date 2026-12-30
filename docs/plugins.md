@@ -52,6 +52,7 @@ project.
 | `deny(rule)` | Calls that are refused, written as the user's own rules: `Bash(some-program *)` |
 | `command_env(name, value)` | A variable for each command of an agent, in place of the user's own. MCP and language servers don't get it. A password in it is hidden from the model |
 | `lock_away(folder)` | A folder that no tool of an agent reads, whatever the user allows, and that it changes only after asking, such as for a password |
+| `shelf()` | A handle for tools that come and go while the session runs: `put` and `take`. The agent hears of each change by a notice, and loads the tool with ToolSearch. `Shelf::servers` and `Shelf::end_server` are for a program that shows its user the MCP servers that an agent added |
 | `state()` | A JSON value that is saved with the session and there again when it goes on |
 | `judge()` | The model that the user chose for judging whether something is done |
 | `address()` | Where other sessions can write to this one |
@@ -163,6 +164,12 @@ let found = caller.call("Grep", json!({"pattern": "TODO"})).await;
 - It can call what the agent itself has, but tools that are called this way can't call others.
 - Files that are read this way don't count as read by the model, so it can't edit them before it has looked itself.
 - Dropping the call stops it. The number of calls and the time they take are for the plugin to limit.
+- Once the user sends a message for now, calls that have not started come back as an error that says so.
+
+[plugins/scripts](../plugins/scripts/src/lib.rs) does this. `Job::holds_key` tells whether a text holds a key or password.
+
+A tool that types into an open shell sets `Plan::typed`, with all that the shell remembers in the text of `Access::Shell`. A program that can show a hidden prompt implements
+`Approver::secret`. It must not record what is typed, and no model and no chat service may answer it. Whoever stands between the agent and the user passes it on.
 
 ## Recorded web requests
 

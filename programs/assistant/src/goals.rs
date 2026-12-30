@@ -124,7 +124,8 @@ impl House for Rooms {
                     c = clearance.session(false).guards(c, |_| at.clone());
                 }
                 if parts.choices.browser {
-                    browser::add(&mut c, &parts.home.join(BROWSER))?;
+                    // The conversation can have the one with the user's sign-ins open.
+                    browser::add_passing(&mut c, &parts.home.join(BROWSER))?;
                 }
                 if parts.choices.has(Part::Terminal) {
                     c.plugins.push(Arc::new(Terminals));

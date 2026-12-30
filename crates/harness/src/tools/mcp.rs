@@ -299,6 +299,8 @@ struct Process {
     child: Box<dyn ChildWrapper>,
     /// The end of what it wrote to its error output. The sender is gone once that is closed.
     words: watch::Receiver<Vec<u8>>,
+    /// Goes after the program that uses it.
+    profile: Option<browser::Passing>,
 }
 
 impl Drop for Process {
@@ -338,7 +340,7 @@ impl Process {
         let mut child = wrap.spawn().map_err(|e| format!("{program:?} could not start: {e}"))?;
         let (to, words) = watch::channel(vec![]);
         let pipes = (child.stdout().take(), child.stdin().take(), child.stderr().take());
-        let process = Process { child, words };
+        let process = Process { child, words, profile: None };
         let (Some(out), Some(into), Some(mut err)) = pipes else { return Err("it has no input or output".into()) };
         tokio::spawn(async move {
             let mut buf = vec![0; 4096];
@@ -492,12 +494,14 @@ async fn greet(
                     browser::make(&project).map_err(|e| format!("its folder {} can't be made: {e}", project.display()))?;
                 }
                 let Some(folder) = browser else { return Process::start(&program, &args, &env, &project, (&inherited, &[])) };
-                let folder = browser::prepare(&folder)?;
+                let (folder, profile) = browser::prepare(&folder)?;
                 let own = env.iter().find(|(k, _)| k == "PATH").map(|(_, v)| v.into()).or_else(|| std::env::var_os("PATH"));
                 if which::which_in(&program, own, &folder).is_err() {
                     return Err(format!("it {}", browser::needs()));
                 }
-                Process::start(&program, &args, &env, &folder, (&inherited, &browser::left_behind()))
+                let (mut process, pipes) = Process::start(&program, &args, &env, &folder, (&inherited, &browser::left_behind()))?;
+                process.profile = profile;
+                Ok((process, pipes))
             };
             let started = tokio::task::spawn_blocking(start).await.map_err(|e| e.to_string())?;
             let (process, pipes) = started?;
@@ -1002,8 +1006,8 @@ impl Tool for McpTool {
         let changed = self.changed.as_ref().filter(|c| c.open.load(Ordering::SeqCst));
         let says = changed.map(|c| c.says(&self.server.name));
         let opens = if self.server.browser { browser::opens(input)? } else { None };
-        let server = self.server.exactly.clone();
-        Ok(Plan { always_ask: says.is_some(), lasts: says.is_some(), says, opens, server, ..outside(input) })
+        let (server, only_looks) = (self.server.exactly.clone(), self.server.browser && browser::only_looks(&self.real, input));
+        Ok(Plan { always_ask: says.is_some(), lasts: says.is_some(), says, opens, server, only_looks, ..outside(input) })
     }
     fn deferred(&self) -> bool {
         self.deferred
