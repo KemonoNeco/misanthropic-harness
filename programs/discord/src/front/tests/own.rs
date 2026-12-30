@@ -257,7 +257,9 @@ async fn a_background_turn_that_someone_writes_to_goes_first() {
         assert!(!news.is_finished() && model.asked().len() == before, "it stands in the line");
         let of = rooms.clone();
         let waits = tokio::spawn(async move {
-            if by != OWNER || !of.steer(THREAD, "the user waits", "") {
+            let place = of.line_up(THREAD, by);
+            if by != OWNER || !of.steer(THREAD, "the user waits", "", &place).await {
+                drop(place);
                 of.hear(THREAD, said(by, "the user waits")).await;
             }
         });
