@@ -8,10 +8,10 @@
 //! Nothing is kept of the values of columns with text (`SET STATISTICS 0`), since it would stay when they are deleted.
 
 /// All tables that hold text of a task, and so are written anew after one was deleted.
-pub(crate) const TEXTS: [&str; 16] = [
+pub(crate) const TEXTS: [&str; 17] = [
     "goal_tasks", "goal_nodes", "goal_links", "goal_proofs", "goal_calls", "goal_evidence", "goal_results", "goal_things",
     "goal_about", "goal_frozen", "goal_limits", "goal_claims", "goal_events", "goal_seen", "goal_workers",
-    "goal_limit_files",
+    "goal_limit_files", "goal_ties",
 ];
 
 pub(crate) const STEPS: &[&str] = &["
@@ -236,4 +236,19 @@ pub(crate) const STEPS: &[&str] = &["
             EXECUTE format('ALTER TABLE %I ALTER %I SET STATISTICS 0', t, c);
         END LOOP;
     END $$;
+", "
+    -- What of the map nobody may go to yet, since it lies outside of what the user allowed. It waits there for them.
+    ALTER TABLE goal_things ADD COLUMN outside BOOLEAN NOT NULL DEFAULT FALSE;
+    -- From a thing to the one that it belongs to, or that led to it.
+    CREATE TABLE goal_ties(
+        task BIGINT NOT NULL REFERENCES goal_tasks ON DELETE CASCADE, thing BIGINT NOT NULL,
+        what TEXT NOT NULL CHECK (what IN ('part_of', 'found_by')), other BIGINT NOT NULL,
+        PRIMARY KEY(task, thing, what, other), CHECK (thing <> other),
+        FOREIGN KEY(task, thing) REFERENCES goal_things(task, id) ON DELETE CASCADE,
+        FOREIGN KEY(task, other) REFERENCES goal_things(task, id) ON DELETE CASCADE
+    );
+    CREATE INDEX goal_ties_other ON goal_ties(task, other);
+    ALTER TABLE goal_ties ALTER what SET STATISTICS 0;
+    CREATE TRIGGER goal_stays BEFORE INSERT OR UPDATE OR DELETE ON goal_ties FOR EACH ROW EXECUTE FUNCTION goal_graph_stays();
+    CREATE TRIGGER goal_stays_whole BEFORE TRUNCATE ON goal_ties FOR EACH STATEMENT EXECUTE FUNCTION goal_graph_stays();
 "];

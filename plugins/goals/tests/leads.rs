@@ -1,0 +1,108 @@
+//! What work finds goes into the map of its task, with how it was found, and the planner follows it from there until nothing is left.
+#![cfg(unix)]
+
+mod common;
+#[path = "common/crew.rs"]
+mod crew;
+#[path = "common/working.rs"]
+mod working;
+use common::*;
+use crew::*;
+use misan_plugin_goals::*;
+use misan_testkit::says;
+use serde_json::json;
+use working::*;
+
+fn find(name: &str, from: Option<&str>, outside: bool) -> Find {
+    let ties = from.map(|f| (Tie::FoundBy, "page".to_string(), f.to_string())).into_iter().collect();
+    Find { thing: Pointer { what: "page".into(), name: name.into(), sum: None }, ties, outside }
+}
+
+fn names(g: &Graph) -> Vec<String> {
+    g.leads().iter().map(|t| t.name.clone()).collect()
+}
+
+#[test]
+fn a_lead_stays_one_until_somebody_follows_it() {
+    let t = T::new(&[("x", Proof::Judged)], Budget::default());
+    let task = t.task();
+    let found = task.add(&node("found", Kind::Fact, "found")).unwrap();
+    assert_eq!(task.finds(found, &[find("a", None, false), find("b", Some("a"), false), find("c", Some("b"), true)]).unwrap(), [0, 1, 2]);
+    // Said again, nothing is new, and nobody is woken for it.
+    let changes = task.view().events(0).unwrap().len();
+    assert!(task.finds(found, &[find("b", Some("a"), false)]).unwrap().is_empty());
+    assert_eq!(task.view().events(0).unwrap().len(), changes);
+    let graph = || task.view().graph().unwrap();
+    assert_eq!(names(&graph()), ["a", "b"]);
+    assert_eq!(graph().things[1].ties, [(Tie::FoundBy, "page".into(), "a".into())]);
+    assert!(graph().things[2].outside);
+
+    // One is looked at. For the other there is an item, which only counts as long as it isn't dropped.
+    let looked = Pointer { sum: Some("ab".repeat(32)), ..find("a", None, false).thing };
+    task.about(found, &[looked]).unwrap();
+    let item = task.add(&NewNode { things: vec![find("b", None, false).thing], ..node("i", Kind::Item, "look at b") }).unwrap();
+    assert!(names(&graph()).is_empty());
+    let covered = |looked, planned, all| vec![Covered { what: "page".into(), looked, planned, all }];
+    assert_eq!(graph().coverage(), covered(1, 1, 2));
+    task.set(item, State::Dropped, "no").unwrap();
+    assert_eq!(names(&graph()), ["b"]);
+    // The user lets it go there.
+    task.finds(found, &[find("c", None, false)]).unwrap();
+    assert_eq!(names(&graph()), ["b", "c"]);
+    assert_eq!((graph().coverage(), t.report().outside), (covered(1, 0, 3), 0));
+
+    // A tie to something that isn't there, or to itself, saves nothing of it, and one task never leads to another.
+    assert!(task.finds(found, &[find("d", None, false), find("e", Some("nowhere"), false)]).is_err());
+    assert!(task.finds(found, &[find("a", Some("a"), false)]).is_err());
+    assert_eq!(graph().things.len(), 3);
+    let other = t.goals.add(&NewTask { by: "other".into(), ..new("other") }).unwrap();
+    assert!(try_sql(&t.place, &format!("INSERT INTO goal_ties SELECT {other}, id, 'part_of', id + 1 FROM goal_things WHERE name = 'a'")).is_err());
+    // One that has ended stays as it is.
+    task.stop().unwrap();
+    assert!(task.finds(found, &[find("z", None, false)]).is_err() && try_sql(&t.place, "DELETE FROM goal_ties").is_err());
+    t.goals.delete(t.id).unwrap();
+    assert_eq!(count(&t.place, "SELECT count(*) FROM goal_ties"), 0);
+}
+
+/// Each page leads to the next. Nobody told the planner of any but the first.
+#[tokio::test(flavor = "multi_thread")]
+async fn work_grows_with_what_it_finds() {
+    let t = T::new(&[("See all pages", check("test -f p4"))], Budget::default());
+    let task = t.task();
+    let found = task.add(&NewNode { from_others: true, ..node("found", Kind::Fact, "The pages") }).unwrap();
+    task.finds(found, &[find("p1", None, false), find("secret", Some("p1"), true)]).unwrap();
+    let planner = Does::new(|r, _| {
+        let told = all(r);
+        let lead = told.rsplit_once("no item is about:\n- page ").map(|(_, t)| t.split([' ', '\n']).next().unwrap().to_string());
+        Ok(match (replies(r), lead) {
+            (0, Some(l)) if l == "p1" => one("GoalPlan", json!({"action": "item", "text": "Go there", "about": ["secret"]})),
+            (1, Some(l)) if l == "p1" => one("GoalPlan", json!({"action": "item", "text": "Go there", "about": ["p1"]})),
+            (0, Some(l)) => one("GoalPlan", json!({"action": "item", "text": "Go there", "about": [l]})),
+            _ => says("Planned."),
+        })
+    });
+    let (at, id) = (t.goals.clone(), t.id);
+    let worker = Does::new(move |r, _| {
+        let told = all(r);
+        let page = told.split_once("It is about:\n- page p").unwrap().1[..1].parse::<u32>().unwrap();
+        Ok(match replies(r) {
+            0 => {
+                let (at, next) = (at.clone(), find(&format!("p{}", page + 1), Some(&format!("p{page}")), false));
+                let work = move || at.task(id, "finder").unwrap().unwrap().finds(found, &[next]).unwrap();
+                if page < 4 {
+                    std::thread::spawn(work).join().unwrap();
+                }
+                bash(&format!("touch p{page}"))
+            }
+            1 => hand_in("seen"),
+            _ => says("ok"),
+        })
+    });
+    let r = t.work(planner.clone(), worker.clone()).await;
+    assert_eq!((r.task.state, r.items), (TaskState::Done, (4, 4)), "{r}");
+    let sent = planner.sent.lock().unwrap();
+    let all: String = sent.iter().map(|s| format!("{:?}", s.2)).collect();
+    assert!(all.contains("lies outside of what the user allowed, so nobody can follow it") && all.contains("p2 (found by p1)"), "{all}");
+    assert!(all.contains("It waits for them:\\n- page secret"), "{all}");
+    assert!((1..=4).all(|p| t.file(&format!("p{p}")).exists()) && !t.file("secret").exists());
+}

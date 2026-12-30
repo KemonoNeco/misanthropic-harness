@@ -1,9 +1,11 @@
 //! The report of a test, as Markdown. What the target said stands in blocks that it can't end, and is marked as its words.
 
 use crate::findings::hash;
-use crate::store::{Finding, Records, Try};
+use crate::assets;
+use crate::store::{Finding, Map, Records, Try};
 use crate::targets::Frozen;
 use misan_database::Error;
+use misan_plugin_goals::Tie;
 use serde_json::Value;
 use std::fmt::Write as _;
 
@@ -83,7 +85,7 @@ fn about_it(text: &str) -> String {
 }
 
 /// Blocks, since it reads from the database.
-pub fn write(records: &Records, test: &str, list: &Frozen, coverage: &[(String, u32)]) -> Result<String, Error> {
+pub fn write(records: &Records, map: &Map, test: &str, list: &Frozen, coverage: &[(String, u32)]) -> Result<String, Error> {
     let mut out = format!("# Security test {test}\n\nOnly these targets were tested. The user agreed to them, at these addresses:\n\n");
     list.lines(|a| a.to_string()).iter().for_each(|l| out += &format!("{l}\n"));
     out += "\n## What was looked at\n\n";
@@ -108,12 +110,15 @@ pub fn write(records: &Records, test: &str, list: &Frozen, coverage: &[(String, 
             let _ = writeln!(out, "- {} ({}): {}", line(&f.title), f.id, line(&why));
         }
     }
-    let assets = records.all_assets(test)?;
-    if !assets.is_empty() {
+    let (graph, notes) = (map.task.view().graph()?, records.notes(map.task.id())?);
+    let things: Vec<_> = graph.things.iter().filter(|t| [assets::NAME, assets::ADDRESS, assets::SERVICE, assets::ENDPOINT].contains(&t.what.as_str())).collect();
+    if !things.is_empty() {
         out += "\n## What was found to exist\n\nWhat is not a target was only named somewhere, and never contacted. The names are by the target or another program.\n\n";
-        for (name, kind, parent, is_target, by, about) in &assets {
-            let parent = parent.as_ref().map(|p| format!(", part of {}", line(p))).unwrap_or_default();
-            let _ = writeln!(out, "- {kind} {}{parent}, from {}: {}{}", line(name), line(by), if *is_target { "target" } else { "not a target" }, about_it(about));
+        for t in things {
+            let ties: String = t.ties.iter().map(|(tie, _, name)| format!(", {} {}", if *tie == Tie::PartOf { "part of" } else { "found by" }, line(name))).collect();
+            let (by, about) = notes.get(&(t.what.clone(), t.name.clone())).cloned().unwrap_or_default();
+            let seen = if t.outside { "not a target" } else if t.by.iter().any(|(_, sum)| sum.is_some()) { "target, looked at" } else { "target, **not looked at**" };
+            let _ = writeln!(out, "- {} {}{ties}, from {}: {seen}{}", t.what, line(&t.name), line(&by), about_it(&about));
         }
     }
     Ok(out)

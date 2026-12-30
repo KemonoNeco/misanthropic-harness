@@ -2625,6 +2625,7 @@ dependencies = [
  "misan-database",
  "misan-harness",
  "misan-plugin-containers",
+ "misan-plugin-goals",
  "misan-plugin-traffic",
  "misan-testkit",
  "rcgen",

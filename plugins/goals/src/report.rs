@@ -33,6 +33,9 @@ pub struct Report {
     pub looks: Vec<(NodeId, String)>,
     /// How many work items are done, and how many there are without those that were dropped.
     pub items: (usize, usize),
+    /// How far the map was gone through, and how many finds wait outside of what the user allowed.
+    pub covered: Vec<Covered>,
+    pub outside: usize,
     /// Why items are blocked, in the words of whoever was at them. That can be what a worker needs from the user.
     pub stuck: Vec<(NodeId, String)>,
     /// What the agent said last. It is its own word: only a goal that is proven is reached.
@@ -103,6 +106,8 @@ impl View {
             looks,
             stuck: of(Kind::Item).filter(|n| n.state == State::Blocked && !n.why.trim().is_empty()).map(|n| (n.id, n.why.trim().into())).collect(),
             items: (of(Kind::Item).filter(|n| n.state == State::Done).count(), all),
+            covered: graph.coverage(),
+            outside: graph.things.iter().filter(|t| t.outside).count(),
             said: last.remove("said").unwrap_or_default(),
             session: last.remove("session"),
             runs: vec![],
@@ -182,6 +187,12 @@ impl fmt::Display for Report {
         }
         if self.items.1 > 0 {
             writeln!(f, "Work items: {} of {} done.", self.items.0, self.items.1)?;
+        }
+        if !self.covered.is_empty() {
+            writeln!(f, "What was found: {}.", self.covered.iter().map(Covered::to_string).collect::<Vec<_>>().join("; "))?;
+        }
+        if self.outside > 0 {
+            writeln!(f, "Found outside of what you allowed, and left alone: {}.", self.outside)?;
         }
         for (id, why) in self.stuck.iter().rev().take(STUCK).rev().filter(|_| t.state != TaskState::Done) {
             writeln!(f, "Item {id} is blocked. The worker said: {}", short(&in_one_line(why), GOAL))?;

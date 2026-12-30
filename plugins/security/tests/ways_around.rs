@@ -256,7 +256,7 @@ async fn imports(given: Value) -> (String, usize) {
         c
     });
     let run = kit.run([calls(&[("AssetImport", json!({"tool": "list_assets"}))])], []).await;
-    (run.results[0].text.clone(), testing::ask(h.db.place(), "SELECT name FROM security_assets").len())
+    (run.results[0].text.clone(), testing::ask(h.db.place(), "SELECT name FROM security_notes WHERE by = 'AssetImport'").len())
 }
 
 #[tokio::test]

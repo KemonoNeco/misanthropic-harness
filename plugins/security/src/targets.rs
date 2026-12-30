@@ -454,6 +454,7 @@ pub(crate) async fn freeze(targets: &Targets, resolver: &dyn Resolver, most: Opt
         paths: vec![],
         says: Some(says),
         heard_others: false,
+        by: None,
     };
     match user.ask(&question).await {
         Answer::Yes => Ok(list),

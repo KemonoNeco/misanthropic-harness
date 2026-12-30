@@ -11,7 +11,7 @@
 use crate::claims::may_write;
 use crate::forbids::{parts, place, quote, sum_of, Held, Quote};
 use crate::overview::{self, Sight};
-use crate::{mark, note, Claim, Claimed, Error, Goals, Kind, Left, LimitState, NewNode, NodeId, Role, Shows, State};
+use crate::{mark, note, Claim, Claimed, Error, Goals, Kind, Left, LimitState, NewNode, NodeId, Pointer, Role, Shows, State};
 use crate::{Task, TaskId, View, What, Words};
 use futures::future::BoxFuture;
 use misan_harness::effects::changed_files;
@@ -386,6 +386,8 @@ struct PlanArgs {
     id: Option<i64>,
     goal: Option<i64>,
     #[serde(default)]
+    about: Vec<String>,
+    #[serde(default)]
     why: String,
 }
 
@@ -505,6 +507,7 @@ impl Which {
                                   it is done"),
                     "id": number("For change, drop and again: the item or hint"),
                     "goal": number("For item: the goal, criterion or item that it is a part of, if there are several goals"),
+                    "about": {"type": "array", "items": {"type": "string"}, "description": "For item: the names of the leads that it follows, exactly as the record has them"},
                     "why": text("For change, drop and again: the reason")
                 }),
                 json!(["action"]),
@@ -653,6 +656,10 @@ impl Tool for GoalTool {
     }
 }
 
+fn pointer(t: crate::Thing) -> Pointer {
+    Pointer { what: t.what, name: t.name, sum: None }
+}
+
 /// What went wrong, for the model.
 fn say(e: Error) -> String {
     match e {
@@ -712,6 +719,23 @@ impl Tools {
         })
     }
 
+    /// What the map has by these names. Nothing else can be followed: a new name has to be found first.
+    fn things(&self, names: &[String]) -> Result<Vec<Pointer>, String> {
+        if names.is_empty() {
+            return Ok(vec![]);
+        }
+        let (all, mut out) = (self.view().graph().map_err(say)?.things, vec![]);
+        for name in names {
+            let mut found = all.iter().filter(|t| t.name == name.trim()).peekable();
+            match found.peek() {
+                None => return Err(format!("The map has nothing with the name {name:?}. Take it exactly as the record has it, without what it is.")),
+                Some(t) if t.outside => return Err(format!("{name} lies outside of what the user allowed, so nobody can follow it. It waits for them.")),
+                Some(_) => out.extend(found.cloned().map(pointer)),
+            }
+        }
+        Ok(out)
+    }
+
     fn plan(&self, a: PlanArgs, job: &Job) -> Result<String, String> {
         let id = a.id.map(NodeId);
         match a.action {
@@ -723,7 +747,8 @@ impl Tools {
                 if matches!(of.state, State::Proven | State::Dropped | State::Done) {
                     return Err(format!("#{} is {}, so nothing more is to do for it.", of.id, of.state));
                 }
-                let new = NewNode { links: vec![(What::PartOf, of.id)], ..self.node(Kind::Item, &a.text, job)? };
+                let things = self.things(&a.about)?;
+                let new = NewNode { links: vec![(What::PartOf, of.id)], things, ..self.node(Kind::Item, &a.text, job)? };
                 let id = self.task.add(&new).map_err(say)?;
                 Ok(format!("Added item #{id} for #{}.", of.id))
             }
@@ -741,7 +766,14 @@ impl Tools {
             }
             Action::Change => {
                 let old = self.find(id.ok_or("Say in `id` which one.")?, &[Kind::Item, Kind::Hint])?;
-                let new = self.node(old.kind, &a.text, job)?;
+                // What the old one followed, the new one does, unless it says otherwise.
+                let things = if !a.about.is_empty() {
+                    self.things(&a.about)?
+                } else {
+                    let of = |t: &crate::Thing| t.what != "file" && t.by.iter().any(|(n, _)| *n == old.id);
+                    self.view().graph().map_err(say)?.things.into_iter().filter(of).map(pointer).collect()
+                };
+                let new = NewNode { things, ..self.node(old.kind, &a.text, job)? };
                 let id = self.task.replace(old.id, &new, self.words(&a.why, job)).map_err(say)?;
                 Ok(format!("The {} #{id} is in the place of #{}.", old.kind, old.id))
             }

@@ -4,31 +4,30 @@ use crate::assets::Asset;
 use crate::findings::{hash, Check, Saved, Tried, Verdict};
 use crate::targets::Frozen;
 use misan_database::{random, Database, Error};
+use misan_plugin_goals::{Kind, NewNode, NodeId, Pointer, State, Task, TaskId, What, Words};
+use std::collections::HashMap;
 
 /// The steps never change once they were in use.
 const STEPS: &[&str] = &["
     CREATE TABLE security_tests (
         id text PRIMARY KEY,
+        task bigint NOT NULL REFERENCES goal_tasks ON DELETE CASCADE,
         began timestamptz NOT NULL DEFAULT now(),
         targets text NOT NULL
     );
-    CREATE TABLE security_assets (
-        test text NOT NULL REFERENCES security_tests,
-        kind text NOT NULL CHECK (kind IN ('name', 'address', 'service', 'endpoint')),
+    -- What was said of a thing that a test found. The thing itself, and what led to it, is in the map of the goal.
+    CREATE TABLE security_notes (
+        task bigint NOT NULL,
+        kind text NOT NULL,
         name text NOT NULL,
-        parent_kind text,
-        parent text,
-        is_target boolean NOT NULL,
-        found_by text NOT NULL,
+        by text NOT NULL,
         about text NOT NULL,
-        place bigserial,
-        PRIMARY KEY (test, kind, name),
-        CHECK ((parent IS NULL) = (parent_kind IS NULL)),
-        FOREIGN KEY (test, parent_kind, parent) REFERENCES security_assets (test, kind, name)
+        PRIMARY KEY (task, kind, name),
+        FOREIGN KEY (task, kind, name) REFERENCES goal_things (task, what, name) ON DELETE CASCADE
     );
     CREATE TABLE security_findings (
         id text PRIMARY KEY,
-        test text NOT NULL REFERENCES security_tests,
+        test text NOT NULL REFERENCES security_tests ON DELETE CASCADE,
         place bigserial,
         title text NOT NULL,
         severity text NOT NULL CHECK (severity IN ('info', 'low', 'medium', 'high', 'critical')),
@@ -43,8 +42,9 @@ const STEPS: &[&str] = &["
     );
     CREATE TABLE security_tries (
         id text PRIMARY KEY,
-        finding text NOT NULL REFERENCES security_findings,
-        test text NOT NULL REFERENCES security_tests,
+        finding text NOT NULL REFERENCES security_findings ON DELETE CASCADE,
+        -- Of a goal that was deleted, nothing says any more that it tried this. The evidence stays with the finding.
+        test text REFERENCES security_tests ON DELETE SET NULL,
         place bigserial,
         at timestamptz NOT NULL DEFAULT now(),
         verdict text NOT NULL CHECK (verdict IN ('there', 'gone', 'unclear')),
@@ -58,6 +58,13 @@ const STEPS: &[&str] = &["
     );
     ALTER TABLE security_findings ADD FOREIGN KEY (proof, id, proof_verdict) REFERENCES security_tries (id, finding, verdict);
 "];
+
+/// Where a test puts what it finds: the graph of its goal, and the node there that says that it was this test.
+#[derive(Clone)]
+pub struct Map {
+    pub task: Task,
+    pub node: NodeId,
+}
 
 /// The findings of one test, or of all that were made for the same targets. Every call blocks.
 #[derive(Clone)]
@@ -109,40 +116,54 @@ impl Records {
     }
 
     /// Notes a test with its frozen list, and gives its number.
-    pub fn begin(&self, list: &Frozen) -> Result<String, Error> {
-        let (id, list) = (format!("T{}", random()), serde_json::to_string(list).unwrap_or_default());
-        self.db.work(|w| w.run("INSERT INTO security_tests (id, targets) VALUES ($1, $2) ON CONFLICT DO NOTHING", &[&id, &list]))?;
-        Ok(id)
+    pub fn begin(&self, task: Task, list: &Frozen) -> Result<(String, Map), Error> {
+        let names = list.targets.iter().map(|p| p.target.to_string()).chain(list.ports.iter().map(|p| p.ports.to_string()));
+        let names = names.collect::<Vec<_>>().join(", ");
+        let (id, list, of) = (format!("T{}", random()), serde_json::to_string(list).unwrap_or_default(), task.id().0);
+        self.db.work(|w| w.run("INSERT INTO security_tests (id, task, targets) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING", &[&id, &of, &list]))?;
+        // The names in the map are those that targets and others gave.
+        let text = format!("The security test {id} may reach these and nothing else: {names}. What it finds is in the map.");
+        let node = task.add(&NewNode { from_others: true, ..NewNode::new(&format!("security test {id}"), Kind::Fact, &text) })?;
+        Ok((id, Map { task, node }))
     }
 
-    /// Keeps these, parents first. What is there already stays as it is. Gives those that are new.
-    pub fn assets(&self, test: &str, all: &[Asset], found_by: &str) -> Result<Vec<Asset>, Error> {
+    /// Puts these into the map of the goal, parents first. Gives those that are new.
+    pub fn assets(&self, map: &Map, all: &[Asset], by: &str) -> Result<Vec<Asset>, Error> {
+        let all: Vec<Asset> = all.iter().map(|a| Asset { name: plain(&a.name), parent: a.parent.as_ref().map(|(k, n)| (*k, plain(n))), ..a.clone() }).collect();
+        let new = map.task.finds(map.node, &all.iter().map(Asset::find).collect::<Vec<_>>())?;
+        let id = map.task.id().0;
         self.db.work(|w| {
-            // Read first, so that a second run of this after a break says the same as the first, unless that was saved.
-            let known = w.rows("SELECT kind, name FROM security_assets WHERE test = $1", &[&test])?;
-            let known: std::collections::HashSet<(String, String)> = known.iter().map(|r| (r.get(0), r.get(1))).collect();
-            let mut new = vec![];
-            for a in all {
-                if known.contains(&(a.kind.into(), plain(&a.name))) {
-                    continue;
-                }
-                let (parent_kind, parent) = a.parent.as_ref().map(|(k, n)| (*k, plain(n))).unzip();
-                let sql = "INSERT INTO security_assets (test, kind, name, parent_kind, parent, is_target, found_by, about) \
-                           VALUES ($1, $2, $3, $4, $5, $6, $7, $8) ON CONFLICT DO NOTHING";
-                if w.run(sql, &[&test, &a.kind, &plain(&a.name), &parent_kind, &parent, &a.is_target, &found_by, &plain(&a.about)])? > 0 {
-                    new.push(a.clone());
-                }
+            for a in &all {
+                let sql = "INSERT INTO security_notes AS n (task, kind, name, by, about) VALUES ($1, $2, $3, $4, $5)
+                           ON CONFLICT (task, kind, name) DO UPDATE SET about = excluded.about WHERE n.about = ''";
+                w.run(sql, &[&id, &a.kind, &a.name, &by, &plain(&a.about)])?;
             }
-            Ok(new)
-        })
+            Ok(())
+        })?;
+        Ok(new.into_iter().map(|n| all[n].clone()).collect())
     }
 
-    /// Name, kind, parent, whether it is a target, who found it, and what is said of it.
-    #[allow(clippy::type_complexity)]
-    pub fn all_assets(&self, test: &str) -> Result<Vec<(String, String, Option<String>, bool, String, String)>, Error> {
-        let sql = "SELECT name, kind, parent, is_target, found_by, about FROM security_assets WHERE test = $1 ORDER BY place";
-        let rows = self.db.look(|w| w.rows(sql, &[&test]))?;
-        Ok(rows.iter().map(|r| (r.get(0), r.get(1), r.get(2), r.get(3), r.get(4), r.get(5))).collect())
+    /// What was said of the things of a goal, by kind and name: who found it, and the words.
+    pub fn notes(&self, task: TaskId) -> Result<HashMap<(String, String), (String, String)>, Error> {
+        let rows = self.db.look(|w| w.rows("SELECT kind, name, by, about FROM security_notes WHERE task = $1", &[&task.0]))?;
+        Ok(rows.iter().map(|r| ((r.get(0), r.get(1)), (r.get(2), r.get(3)))).collect())
+    }
+
+    /// Says in the graph of the goal what came of a finding. `there` is what it is about, with the checksum of its evidence. One that is gone
+    /// still counts, since it was seen once.
+    pub fn tells(&self, map: &Map, f: &Finding, there: Pointer) -> Result<(), Error> {
+        let text = format!("Finding {} ({}): {}", f.id, f.severity, f.title);
+        let goals: Vec<_> = map.task.view().graph()?.nodes.into_iter().filter(|n| n.kind == Kind::Goal && n.state == State::Open).collect();
+        let links = if let [one] = goals.as_slice() { vec![(What::Supports, one.id)] } else { vec![] };
+        let new = NewNode { from_others: true, links, things: vec![there.clone()], ..NewNode::new(&format!("finding {}", f.id), Kind::Fact, &text) };
+        let node = map.task.add(&new)?;
+        map.task.about(node, &[there])?;
+        let why = match f.state.as_str() {
+            "confirmed" => "The harness sent its request and saw it.",
+            "gone" => "It was there, and is gone at the last retest.",
+            _ => return Ok(()),
+        };
+        map.task.set(node, State::Counts, Words { text: why.into(), from_others: true, folders: vec![] })
     }
 
     /// Keeps what the agent proposes, and what came of the harness's own try. Only one that is there makes it confirmed. Gives its number.

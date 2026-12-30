@@ -12,6 +12,7 @@ use misan_plugin_traffic::proxy::{Answers, Asked, Front, Reply};
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::TcpStream;
@@ -44,7 +45,9 @@ impl Way {
                 let _ = std::fs::remove_file(e.path());
             }
         }
-        let certificate = place.canonicalize()?.join(format!("{test}.pem"));
+        // Several sessions can work for the same test, and each removes its own.
+        static NUMBER: AtomicU64 = AtomicU64::new(0);
+        let certificate = place.canonicalize()?.join(format!("{test}-{}.pem", NUMBER.fetch_add(1, Ordering::Relaxed)));
         std::fs::write(&certificate, front.authority())?;
         let proxy = format!("http://127.0.0.1:{}", relay::PORT);
         let mut env: Vec<_> = TRUSTS.iter().map(|n| (n.to_string(), INSIDE.to_string())).collect();

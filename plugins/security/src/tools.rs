@@ -8,14 +8,15 @@ use crate::page::{self, Found};
 use crate::report;
 use crate::resolve::Kind;
 use crate::run::Way;
-use crate::store::{Finding, Records};
+use crate::store::{Finding, Map, Records};
+use misan_plugin_goals::Pointer;
 use crate::targets::{address, Frozen, Ports, Target};
 use futures::future::BoxFuture;
 use misan_harness::guard::Job;
 use misan_harness::settings::Settings;
 use misan_harness::tools::{args, cut, Access, Output, Plan, Spec, Tool};
 use serde::Deserialize;
-use serde_json::{json, Map, Value};
+use serde_json::{json, Map as Fields, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
 use std::path::Path;
@@ -46,12 +47,13 @@ const FILES: usize = 40;
 pub(crate) struct Shared {
     pub gate: Arc<Gate>,
     pub records: Records,
+    pub map: Map,
     pub test: String,
     pub list: Frozen,
     /// The way for commands. None if no container is to be had, or why.
     pub way: Result<Way, String>,
     /// The requests of all findings that can be tried again, so that the user sees what a retest sends.
-    pub known: Mutex<HashMap<String, Again>>,
+    pub known: Arc<Mutex<HashMap<String, Again>>>,
     /// The server and the reading tools of it that the user named.
     pub import: Option<(String, Vec<String>)>,
 }
@@ -88,9 +90,24 @@ impl Shared {
         done.map_err(|e| format!("The database: {e}."))
     }
 
+    /// Says in the graph of the goal what is known of a finding now.
+    async fn tells(self: &Arc<Self>, id: &str, s: &Sending, tried: &Tried) -> Result<(), String> {
+        let (id, name, sum) = (id.to_string(), format!("{} {}", s.method, s.url), tried.evidence.as_deref().map(findings::hash));
+        self.records(move |shared| {
+            let Some(f) = shared.records.finding(&id)? else { return Ok(()) };
+            // The map takes no longer names. Then its service has to do.
+            let service = || Target::of(&Url::parse(name.split_once(' ')?.1).ok()?).ok().map(|t| t.to_string());
+            let (what, name) = if name.len() <= ASSET { (assets::ENDPOINT, name.clone()) } else { (assets::SERVICE, service().unwrap_or_default()) };
+            shared.records.tells(&shared.map, &f, Pointer { what: what.into(), name, sum })
+        })
+        .await
+    }
+
     /// Keeps assets, and tells the user of names that are new and no targets. It allows nothing.
-    async fn keep(self: &Arc<Self>, all: Vec<Asset>, by: &'static str) -> Result<usize, String> {
-        let new = self.records(move |s| s.records.assets(&s.test, &all, by)).await?;
+    async fn keep(self: &Arc<Self>, mut all: Vec<Asset>, by: &'static str) -> Result<usize, String> {
+        // None of them can be the parent of another, since those are hosts and services.
+        all.retain(|a| a.name.len() <= ASSET);
+        let new = self.records(move |s| s.records.assets(&s.map, &all, by)).await?;
         let others: BTreeSet<_> = new.iter().filter(|a| !a.is_target && matches!(a.kind, assets::NAME | assets::ADDRESS)).map(|a| &a.name).collect();
         if !others.is_empty() {
             let some: Vec<_> = others.iter().take(20).map(|n| n.as_str()).collect();
@@ -211,7 +228,7 @@ struct ReportArgs {
 struct ImportArgs {
     tool: String,
     #[serde(default)]
-    arguments: Map<String, Value>,
+    arguments: Fields<String, Value>,
 }
 
 impl RequestArgs {
@@ -508,6 +525,8 @@ async fn dns(shared: &Arc<Shared>, job: &Job) -> Result<String, String> {
             }
         }
     }
+    assets.name(&shared.gate, &a.name);
+    assets.looked(assets::NAME, &a.name, out.as_bytes());
     shared.keep(assets.all, DNS).await?;
     if failed == Kind::ALL.len() { Err(out) } else { Ok(out) }
 }
@@ -585,6 +604,9 @@ async fn site(shared: &Arc<Shared>, job: &Job) -> Result<String, String> {
     }
     let mut assets = Assets::default();
     assets.service(&shared.gate, &base, &about);
+    if let Ok(target) = Target::of(&base) {
+        assets.looked(assets::SERVICE, &target.to_string(), &got.body);
+    }
     shared.keep(assets.all, SITE).await?;
     Ok(out)
 }
@@ -712,6 +734,13 @@ async fn request(shared: &Arc<Shared>, job: &Job) -> Result<String, String> {
     let got = shared.gate.send(&s, changes).await.map_err(|e| e.to_string())?;
     let mut out = head(job.settings(), &s, &got);
     let text = clean_body(job, &got).await?;
+    // With a key in it, the address is not for the map.
+    if job.settings().for_saving(s.url.as_str()) == s.url.as_str() {
+        let mut assets = Assets::default();
+        assets.url(&shared.gate, &s.url, Some(&s.method), None, &format!("status {}", got.status));
+        assets.looked(assets::ENDPOINT, &format!("{} {}", s.method, s.url), &got.body);
+        shared.keep(assets.all, REQUEST).await?;
+    }
     let short = cut(&text, BODY);
     let _ = write!(out, "\n{short}");
     if short.len() < text.len() || got.cut {
@@ -750,11 +779,12 @@ async fn add(shared: &Arc<Shared>, job: &Job, a: AddArgs, s: Sending, changes: b
     findings::repeatable(&settings, &s, &a.check)?;
     let tried = judged(&settings, &s, &a.check, shared.gate.send(&s, changes).await).await?;
     let (title, about) = (clean(&settings, &a.title), clean(&settings, &a.about));
-    let (kept, again) = (tried.clone(), Again { sending: s.clone(), check: a.check.clone(), changes });
+    let (kept, again, sent) = (tried.clone(), Again { sending: s.clone(), check: a.check.clone(), changes }, s.clone());
     let id = shared
         .records(move |shared| shared.records.propose(&shared.test, &title, &a.severity, &about, &Saved::of(&s), &a.check, changes, &kept))
         .await?;
     shared.known.lock().unwrap_or_else(PoisonError::into_inner).insert(id.clone(), again);
+    shared.tells(&id, &sent, &tried).await?;
     let text = verdict(&tried, &id);
     match tried.verdict {
         Verdict::There => Ok(format!("Confirmed. {text}")),
@@ -801,6 +831,10 @@ async fn retest(shared: &Arc<Shared>, job: &Job) -> Result<String, String> {
     let (kept, of) = (tried.clone(), id.clone());
     let note = a.note.map(|n| clean(job.settings(), &n));
     shared.records(move |s| s.records.retest(&s.test, &of, &kept, note.as_deref())).await?;
+    // A try that is unclear says nothing about it.
+    if tried.verdict != Verdict::Unclear {
+        shared.tells(&id, &sending, &tried).await?;
+    }
     let was = if f.state == "proposed" { " It was never confirmed before." } else { "" };
     Ok(match tried.verdict {
         Verdict::There => format!("Still there. {}", verdict(&tried, &id)),
@@ -812,7 +846,7 @@ async fn retest(shared: &Arc<Shared>, job: &Job) -> Result<String, String> {
 async fn report(shared: &Arc<Shared>, job: &Job) -> Result<String, String> {
     let a: ReportArgs = args(REPORT, job.input())?;
     let caller = job.caller().ok_or("This can't be called by another tool.")?;
-    let text = shared.records(|s| report::write(&s.records, &s.test, &s.list, &s.gate.coverage())).await?;
+    let text = shared.records(|s| report::write(&s.records, &s.map, &s.test, &s.list, &s.gate.coverage())).await?;
     let project = job.settings().project().to_path_buf();
     let file = match a.file_path {
         Some(f) => f,
