@@ -119,6 +119,7 @@ pub struct App {
 
 impl App {
     pub fn new(agent: &Agent, side: Side, wishes: UnboundedSender<Wish>) -> App {
+        side.beside.iter().for_each(|b| b.shown());
         let mut app = App {
             model: agent.model().name().into(),
             effort: side.program.as_ref().and_then(|p| p.effort()),
@@ -397,7 +398,7 @@ impl App {
         if let Some(open) = &mut self.open {
             match (open, key.code) {
                 // Whoever asked goes on without an answer.
-                (Open::Picking(p), KeyCode::Esc) if p.may_skip() => self.open = None,
+                (Open::Picking(p), KeyCode::Esc) if p.may_skip() || p.is_of_others() => self.open = None,
                 // There is no answer to give, so the turn ends.
                 (Open::Picking(_), KeyCode::Esc) => {
                     // First, or whoever asked could go on before it.
@@ -513,6 +514,8 @@ impl App {
             match self.open.take() {
                 // Its no must still be heard, so the stop goes with it.
                 Some(Open::Asking(a)) => a.stop(self.steer.clone()),
+                // The session has nothing to do with it.
+                Some(Open::Picking(p)) if p.is_of_others() => {}
                 // Before the question closes, or whoever asked could go on.
                 _open => self.steer.stop(),
             }

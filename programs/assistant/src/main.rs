@@ -401,12 +401,15 @@ struct Window(Assistant, Choices, Option<String>, Option<OwnGoals>);
 struct OwnGoals(Desk, Arc<Apart>);
 
 /// Lets a goal ask in the conversation that the window shows, beside what that has anyway.
-struct Asks(Arc<Apart>, Arc<dyn Beside>);
+struct Asks(Arc<dyn Beside>, Arc<dyn Beside>);
 
 impl Beside for Asks {
     fn user(&self, user: Arc<dyn Approver>) -> Arc<dyn Approver> {
-        self.0.shows(user.clone());
-        self.1.user(user)
+        self.1.user(self.0.user(user))
+    }
+    fn shown(&self) {
+        self.0.shown();
+        self.1.shown();
     }
     fn model(&self, model: Arc<dyn Model>) -> Arc<dyn Model> {
         self.1.model(model)
@@ -440,7 +443,7 @@ impl Program for Window {
     }
     fn beside(&self) -> Arc<dyn Beside> {
         match &self.3 {
-            Some(OwnGoals(_, apart)) => Arc::new(Asks(apart.clone(), self.0.beside())),
+            Some(OwnGoals(_, apart)) => Arc::new(Asks(apart.beside(), self.0.beside())),
             None => self.0.beside(),
         }
     }
@@ -531,7 +534,8 @@ fn cleared(assistant: Assistant, resume: Option<&str>) -> Result<Assistant, Fail
 
 /// Does this one thing with the goals, and stays until what it began is over.
 async fn goal(assistant: Assistant, order: Order) -> Result<(), Failure> {
-    let says = |t: &str| println!("{}", misan_tui::clean(t));
+    // Whoever reads it can be gone, such as after `| head`. The work goes on.
+    let says = |t: &str| _ = std::io::Write::write_all(&mut std::io::stdout(), format!("{}\n", misan_tui::clean(t)).as_bytes());
     let terminal = AtTerminal::new().map(Arc::new);
     let user: Arc<dyn Approver> = terminal.clone().map_or_else(|| Arc::new(Nobody) as _, |t| t as _);
     let at = terminal.clone();

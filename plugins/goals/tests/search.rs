@@ -196,7 +196,7 @@ async fn it_finds_all_words_and_nodes_and_says_what_it_does_not_show() {
     }
     // As a model writes it, though it stands in JSON.
     add("quoted", json!({"command": "grep \"a\\b\" C:\\new"}), "It is \u{4e2d}\u{6587}, 100% \u{dc}BER_x", "TRUE");
-    let fact = w.task().add(&NewNode { from_others: true, ..node("f", Kind::Fact, "The heron stands in the pond") }).unwrap();
+    let fact = w.task().add(&NewNode { from_others: true, folders: vec![w.kit.project().canonicalize().unwrap()], ..node("f", Kind::Fact, "The heron stands in the pond") }).unwrap();
     let hidden = NewNode { folders: vec!["/elsewhere".into()], ..node("h", Kind::Hint, "The heron flies") };
     w.task().add(&hidden).unwrap();
     let (tools, _claim) = w.worker("one", cloud());
