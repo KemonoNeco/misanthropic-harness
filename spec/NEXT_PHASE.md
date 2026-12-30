@@ -47,7 +47,7 @@ plugins for it, are under [Base and plugins](#base-and-plugins).
 | N11 | More dangerous commands recognised | | small | base | yes |
 | N12 | Loop guard | | small | base | yes |
 | N13 | Undo | | medium | plugin, normally on | |
-| N14 | Scripts that call tools | | medium to large | plugin | |
+| N14 | Scripts that call tools | | medium to large | plugin | yes |
 | N15 | Searchable history | N01, N03 | medium | base | yes |
 | N16 | Messages between sessions and agents | N01, N04, N06 | medium | split | base half |
 | N17 | Goal checks | N10 | small | plugin, with N10 | |
@@ -96,10 +96,10 @@ come after [Order of work](#order-of-work), with an order of their own. Size and
 | N54 | Cloud manager | N39, N40, N53 | medium | plugin `goals` | |
 | N55 | A container for each worker | N36, N53 | large | plugin | |
 | N56 | Switching models on failure | N39 | medium | plugin | |
-| N57 | Self-made tools | N14 | large | plugin | |
-| N58 | Adding MCP servers while running | | medium | base | |
-| N59 | Browser setup | N58 | small | programs | |
-| N60 | Interactive terminal | | medium | plugin | |
+| N57 | Self-made tools | N14 | large | plugin | yes |
+| N58 | Adding MCP servers while running | | medium | base | yes |
+| N59 | Browser setup | N58 | small | programs | yes, 5.4 is left for the developer's computer |
+| N60 | Interactive terminal | | medium | plugin | yes, not run on Windows and macOS |
 | N61 | Coding-agent integration | N50 | medium | a program of its own | |
 | N62 | Traffic recording | N50, N65 | large | plugin | |
 | N63 | Approval history | N44, N65 | small | base | |
@@ -1434,6 +1434,11 @@ was read (N39).
 **Asked:** "needs this" (a ready-made browser setup)
 
 **Must:** one setting that starts the MCP server of Playwright, with a browser profile of its own.
+
+**Without a question:** three looks at the page that is open run without one: `browser_snapshot` (its text), `browser_console_messages` (its messages) and `browser_tabs` with
+`action: "list"` (the list of tabs). This holds only for the harness's own server at its fixed version, and only without an argument that writes a file or any other that isn't known here.
+What comes back is text by others as before, and the user's deny and ask rules come first. It follows from the approved plan, "As few approvals by hand as is safe", by which a tool that only
+reads asks nothing. The developer hasn't confirmed this case by name.
 
 | ID | Done when | How |
 |---|---|---|

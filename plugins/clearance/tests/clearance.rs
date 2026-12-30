@@ -339,17 +339,21 @@ async fn a_folder_whose_name_goes_on_after_a_space_is_not_the_cleared_one() {
     std::fs::create_dir(&beside).unwrap();
     std::fs::copy(&private, beside.join("a.txt")).unwrap();
     let file = display(&beside.join("a.txt"));
+    let shop = display(&project);
     #[allow(unused_mut)]
     let mut commands = vec![format!("cat '{file}'"), format!("cat \"{file}\"")];
     let name = project.file_name().unwrap().to_str().unwrap();
-    commands.extend([format!("cat ../{name}' (old), 2'/a.txt"), format!("diff ../{name}{{,' (old), 2'}}/a.txt"), format!("tar -xzf../{name} (old), 2/a.txt")]);
+    commands.extend([format!("cat ../{name}' (old), 2'/a.txt"), format!("diff ../{name}{{,' (old), 2'}}/a.txt"), format!("tar -xzf../{name} (old), 2/a.txt"),
+                     format!("S={shop}; cat \"$S (old), 2/a.txt\""), format!("S={shop}; cat \"${{S}} (old), 2/a.txt\""), format!("cat {shop}\\ ?old?,*/a.txt"),
+                     format!("cat \"$(dirname \"$PWD\")/{name} (old), 2/a.txt\""), format!("cat \"{shop}/../{name} (old), 2/a.txt\"")]);
     #[cfg(unix)]
     {
         std::os::unix::fs::symlink(private.parent().unwrap(), project.join("link")).unwrap();
         std::fs::create_dir_all(project.join("sub")).unwrap();
         std::os::unix::fs::symlink(private.parent().unwrap(), project.join("sub/link")).unwrap();
         commands.extend(["cat link/a.txt", "cd sub && cat link/a.txt", "cat sub/li*/a.txt", "cat sub/l'ink'/a.txt",
-                         "(cd sub && cat link/a.txt)", "git -Csub show link/a.txt", "env --chdir=sub cat link/a.txt"].map(String::from));
+                         "(cd sub && cat link/a.txt)", "git -Csub show link/a.txt",
+                         "cat \"$(pwd)/link/a.txt\"", "cat ${PWD}/link/a.txt", "x=link; cat \"$x\"/a.txt", "env --chdir=sub cat link/a.txt"].map(String::from));
     }
     for command in commands {
         let cloud = model("cloud", vec![calls(&[("Bash", json!({"command": command}))])]);
@@ -358,6 +362,61 @@ async fn a_folder_whose_name_goes_on_after_a_space_is_not_the_cleared_one() {
         say(&mut w.start(c, false).await, "go").await.unwrap();
         let asked = w.asked();
         assert!(asked.len() == 1 && asked[0].contains("May cloud see") && !cloud.sent().contains(SECRET), "{command}: {asked:?}");
+    }
+}
+
+/// Where a variable leads is known here, so nothing is asked about the home folder of the user.
+#[tokio::test]
+async fn a_variable_with_a_known_value_asks_only_about_that() {
+    let w = World::new();
+    let project = w.config(&model("cloud", vec![])).settings.project().to_path_buf();
+    let shop = display(&project);
+    let asked = async |command: &str| {
+        let cloud = model("cloud", vec![calls(&[("Bash", json!({"command": command}))])]);
+        let mut c = w.config(&cloud);
+        c.settings = c.settings.allow("Bash").unwrap();
+        say(&mut w.start(c, false).await, "go").await.unwrap();
+        w.asked().into_iter().filter(|a| a.contains("May cloud see")).collect::<Vec<_>>()
+    };
+    for command in [&format!("S={shop}; ls $S/a.txt"), "ls \"$PWD/a.txt\"", "echo $HOME", "echo ~", "echo \"In ${HOME}\" && ls", "D=$PWD; ls $D/x"] {
+        assert_eq!(asked(command).await, [""; 0], "{command}");
+    }
+    let home = std::env::home_dir().unwrap().canonicalize().unwrap();
+    // One that nobody knows can lead there.
+    for command in ["ls $NOT_SET_HERE/a", "S=$(cat a.txt); ls $S/a", "ls $HOME", "ls \"$HOME\"", "echo $HOME | xargs ls", "ls $(echo ~)"] {
+        let all = asked(command).await;
+        assert!(all.len() == 1 && all[0].lines().any(|l| l == display(&home)), "{command}: {all:?}");
+        w.clearance.take_back("cloud", &home).unwrap();
+    }
+}
+
+/// A yes is kept, so one to a folder above would clear far more than was meant.
+#[tokio::test]
+async fn a_path_that_is_cut_asks_for_no_folder_above() {
+    let w = World::new();
+    let project = w.config(&model("cloud", vec![])).settings.project().to_path_buf();
+    std::fs::create_dir(project.join("src")).unwrap();
+    std::fs::create_dir(w.at("my private")).unwrap();
+    std::fs::write(w.at("my private").join("a.txt"), SECRET).unwrap();
+    let (at, private, spaced) = (display(&w.at("")).trim_end_matches('/').to_string(), display(&w.at("private")), display(&w.at("my private")));
+    let all = [
+        ("ls \"src\"/*".to_string(), None), ("ls \"$PWD\"/*".into(), None), ("ls {src,x}/*".into(), None), ("ls $(git rev-parse --show-toplevel)/*".into(), None),
+        // A command that stands in no file starts in this folder, so that is the one above.
+        ("cd \"$(dirname \"$0\")\"/..".into(), Some(&at)), ("cat > a.c <<'E'\n/* a */\nE".into(), None), ("docker run x ls /not-there/*".into(), None),
+        ("rsync -a \"src\"/ x".into(), None), (format!("ls '{at}'/private/*"), Some(&private)), (format!("cat {at}/{{private,x}}/a.txt"), Some(&private)),
+        (format!("cat {at}/priv*/a.txt"), Some(&private)), (format!("cat '{spaced}'/a.txt"), Some(&spaced)), (format!("cat '{spaced}/a.txt'"), Some(&spaced)),
+        (format!("cat \"${{NOT_SET_x:-{private}}}/a.txt\""), Some(&private)),
+    ];
+    for (command, folder) in &all {
+        let cloud = model("cloud", vec![calls(&[("Bash", json!({"command": command}))])]);
+        let mut c = w.config(&cloud);
+        c.settings = c.settings.allow("Bash").unwrap();
+        say(&mut w.start(c, false).await, "go").await.unwrap();
+        w.clearance.take_back("cloud", &w.at("")).unwrap();
+        let asked: Vec<_> = w.asked().into_iter().filter(|a| a.contains("May cloud see")).collect();
+        let folders: Vec<_> = asked.iter().flat_map(|a| a.lines().skip(1)).filter(|l| !l.is_empty()).collect();
+        assert_eq!(folders, folder.iter().map(|f| f.as_str()).collect::<Vec<_>>(), "{command}");
+        assert!(!cloud.sent().contains(SECRET), "{command}");
     }
 }
 
@@ -384,7 +443,13 @@ async fn daily_commands_ask_nothing() {
     #[cfg(unix)]
     std::os::unix::fs::symlink("/usr/bin/env", project.join(".venv/bin/python")).unwrap();
     let all = ["git diff HEAD^..", "git log main..x -- src", ".venv/bin/python -m pytest", "rg 'Some(..)' src", "cargo test 2>&1 | tail -5", "npm run build",
-               "git commit -F - <<'E'\nA fix\n\n* and/or (1/2), see (..)\nE", "sed -i 's/a/b/' a.txt", "ls 2>/dev/null", "echo \"10 / 2 // 3\"", "python3 -c \"print('a'.split('/'))\"", "find . -name '*.rs' -not -path './target/*'"];
+               "git commit -F - <<'E'\nA fix\n\n* and/or (1/2), see (..)\nE", "sed -i 's/a/b/' a.txt", "ls 2>/dev/null", "echo \"10 / 2 // 3\"", "python3 -c \"print('a'.split('/'))\"", "find . -name '*.rs' -not -path './target/*'",
+               "ls \"$PWD\"/src/*", "for f in \"$PWD\"/src/*; do echo \"$f\"; done", "rm -rf \"$PWD\"/target/*", "ls \"${PWD}\"/src/*.rs", "cat \"$PWD\"/src/a.rs \"$PWD/b\"*",
+               "cd \"$(git rev-parse --show-toplevel)\" && ls", "python3 -c \"print(2 * 3)\"", "awk '{ print $1 * 2 }' a.txt", "curl -H \"Accept: */*\" -V", "tar --exclude '*' -cf x.tar .venv", "x=$(dirname a\u{a0}b); echo $x",
+               "cp -r \"src\"/* target/"];
+    // One leads out, which a star in quotes doesn't mean.
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(w.at("private"), project.join("far")).unwrap();
     let cloud = model("cloud", all.iter().map(|c| calls(&[("Bash", json!({"command": c}))])).collect());
     let mut c = w.config(&cloud);
     c.settings = c.settings.allow("Bash").unwrap();
@@ -392,7 +457,7 @@ async fn daily_commands_ask_nothing() {
     let _ = say(&mut agent, "go").await;
     let asked = w.asked();
     assert!(!asked.iter().any(|a| a.contains("May cloud see")), "{asked:?}");
-    assert!(cloud.sent().contains("not -path"), "not all of them were made");
+    assert!(cloud.sent().contains("not -path") && cloud.sent().contains("cp: cannot stat"), "not all of them were made");
 }
 
 #[cfg(windows)]

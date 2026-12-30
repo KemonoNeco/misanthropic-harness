@@ -22,12 +22,14 @@ pub struct Sight<'a> {
     /// All that the answer rests on.
     shown: RefCell<BTreeSet<PathBuf>>,
     held: Cell<bool>,
+    /// A task was held back only because a session for it ran under "local models only".
+    is_local: Cell<bool>,
     trouble: RefCell<Option<String>>,
 }
 
 impl<'a> Sight<'a> {
     pub fn new(home: &'a Home, base: &'a Base) -> Sight<'a> {
-        Sight { home, base, known: RefCell::default(), shown: RefCell::default(), held: false.into(), trouble: RefCell::default() }
+        Sight { home, base, known: RefCell::default(), shown: RefCell::default(), held: false.into(), is_local: false.into(), trouble: RefCell::default() }
     }
 
     /// Whether the client may see a text from there. If not, the answer says that something is held back.
@@ -73,14 +75,14 @@ impl<'a> Sight<'a> {
         }
     }
 
-    /// Notes that something is held back, whatever it is.
-    pub fn holds_back(&self) {
-        self.held.set(true);
-    }
-
     /// Whether something was held back so far.
     pub fn held(&self) -> bool {
         self.held.get()
+    }
+
+    /// The same for "local models only", which no clearing of a folder lifts.
+    pub fn held_for_local(&self) -> bool {
+        self.is_local.get()
     }
 
     /// Looks once more whether all that the answer rests on is still cleared. False if it isn't, so the answer must not go out.
@@ -95,14 +97,18 @@ impl<'a> Sight<'a> {
     /// user lifted that since.
     pub fn sees_task(&self, view: &View, info: &TaskInfo, reach: Option<&Reach>) -> Result<Option<PathBuf>, Error> {
         let project = project(info);
-        let lifted = matches!(reach, Some(Reach::Anywhere));
-        if !lifted && LocalOnly::is_on_in(&self.base.db, &view.sessions()?)? {
-            self.held.set(true);
-            return Ok(None);
-        }
         // Its name can lead elsewhere by now than when its texts were written, so that name has to be cleared as well.
         let from = project.clone().and_then(|p| and(saved(&[info.project.clone().into()]), [p]));
-        Ok(project.filter(|_| self.sees(&from)))
+        // First, so that nobody hears more of a task in a folder that isn't cleared.
+        if !self.sees(&from) {
+            return Ok(None);
+        }
+        let lifted = matches!(reach, Some(Reach::Anywhere));
+        if !lifted && LocalOnly::is_on_in(&self.base.db, &view.sessions()?)? {
+            self.is_local.set(true);
+            return Ok(None);
+        }
+        Ok(project)
     }
 }
 
@@ -144,6 +150,11 @@ pub fn of_node(project: &Path, n: &Node) -> Origin {
 /// Of a text of an agent, with the folders that this one had read from.
 pub fn of_agent(project: &Path, folders: &[PathBuf]) -> Origin {
     and(saved(folders), [project.to_path_buf()])
+}
+
+/// Of a text about the whole task or about a look at a goal, with the folders that its origin says. What it names counts too.
+pub fn of_text(project: &Path, folders: &[PathBuf], text: &str) -> Origin {
+    and(of_agent(project, folders), folders_in(text, project))
 }
 
 /// Of a saved call. What it names counts too, since the harness doesn't note that for a check that it runs itself.

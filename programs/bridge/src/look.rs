@@ -1,8 +1,8 @@
 //! What the tools do. The reading ones make a text of what the database has, as far as the client may see it, and the other two change one
 //! thing each.
 
-use crate::home::{Base, Home, REFUSED};
-use crate::sight::{of_call, of_file, of_limit, of_node, of_user, Sight};
+use crate::home::{Base, Home};
+use crate::sight::{of_call, of_file, of_limit, of_node, of_text, of_user, Sight};
 use crate::text::{name, part, quote, short, HEAD};
 use crate::tools::{Ask, Sort};
 use misan_database::{random, Error};
@@ -54,6 +54,11 @@ fn no<T>(why: impl Into<String>) -> Result<T, No> {
 /// The same whether it isn't there or isn't cleared, since that is nobody's business either.
 fn nothing<T>(home: &Home, what: &str) -> Result<T, No> {
     no(format!("There is no such {what}, or it is held back because the user hasn't cleared it for {}.", home.whom.service()))
+}
+
+fn for_local(home: &Home) -> String {
+    let lifts = home.lifts();
+    format!("A goal is held back, since a session for it ran under \"local models only\". No clearing of a folder changes that. Only the user can lift it, {lifts}")
 }
 
 /// A task that the client may hear of, with all that is read at once.
@@ -180,7 +185,11 @@ impl<'a> Answers<'a> {
 
     fn one(&self, goals: &Goals, id: i64, page: &Page) -> Result<Seen, No> {
         let Some(view) = goals.earlier(TaskId(id))? else { return nothing(self.home, "goal") };
-        self.load(view, page)?.map_or_else(|| nothing(self.home, "goal"), Ok)
+        match self.load(view, page)? {
+            Some(seen) => Ok(seen),
+            None if page.sight.held_for_local() => no(for_local(self.home)),
+            None => nothing(self.home, "goal"),
+        }
     }
 
     /// All tasks that the client may hear of, the newest first.
@@ -220,8 +229,12 @@ impl<'a> Answers<'a> {
             let service = self.home.whom.service();
             text += &format!(
                 "\nSomething is held back, since the user hasn't cleared all folders that it came from for {service}, or nobody can tell where it \
-                 came from. Only the user can clear a folder, with: misan-assistant clear {service} FOLDER\n"
+                 came from. Only the user can clear a folder, with: {}\n",
+                self.home.clears()
             );
+        }
+        if page.sight.held_for_local() {
+            text += &format!("\n{}\n", for_local(self.home));
         }
         Ok(done(text))
     }
@@ -320,7 +333,15 @@ impl<'a> Answers<'a> {
             page.line("\nEvidence, as the harness saw it:");
             calls.iter().for_each(|c| page.call(&s, c, ONE / 2));
         }
-        page.line("\nNot here: why the goal is in its state, and what the agent said last. Nothing says where these came from, so only the user sees them.");
+        // The texts first, and then where they can come from, which only ever grows.
+        let said = s.view.report()?.said;
+        let from = s.view.origin()?.folders;
+        for (what, text) in [(format!("Why it is {}", i.state), &i.why), ("What the agent said last, which nobody checked".into(), &said)] {
+            if !text.trim().is_empty() && page.sight.sees(&of_text(&s.project, &from, text)) {
+                page.line(&format!("\n{what}:"));
+                page.quote(text, 4 * ONE, "The user sees all of it in the harness.");
+            }
+        }
         Ok(())
     }
 
@@ -338,7 +359,6 @@ impl<'a> Answers<'a> {
             let call: Vec<i64> = t.call.into_iter().collect();
             let call: Vec<i64> = self.calls(s, &call, page)?.iter().map(|c| c.id).collect();
             calls.extend(&call);
-            // The words are not here: only what a call gave has its folders noted.
             let line = match (t.by, t.passed) {
                 (Looks::Harness, true) => "The harness looked, and it passed",
                 (Looks::Harness, false) => "The harness looked, and it did not pass",
@@ -350,19 +370,26 @@ impl<'a> Answers<'a> {
             };
             let call = call.first().map_or(String::new(), |c| format!(", in call {c}"));
             page.line(&format!("    {line} ({}{call}).", time(t.at)));
+            if t.said.trim().is_empty() {
+                continue;
+            }
+            // The user says so themselves, so nothing has to be noted of where they read it.
+            let is_users = t.by == Looks::User && !t.from_others && t.folders.is_empty();
+            let from = if is_users { of_user(&s.project, &t.said) } else { of_text(&s.project, &t.folders, &t.said) };
+            if page.sight.sees(&from) {
+                page.quote(&t.said, ONE, "The user sees all of it in the harness.");
+            }
         }
         Ok(())
     }
 
     /// What is asked of the user, as far as that can be told from what was set.
     fn needs(&self, s: &Seen, page: &mut Page) {
-        page.line("\nIt needs the user, and goes on once they answered in the harness. Nobody can answer from here.");
+        page.line("\nIt needs the user, and goes on once they answered in the harness. Nobody can answer from here. What it asks is at the end.");
         let waits = |n: &&Node| n.kind.is_aim() && n.state == State::Open && n.proof == Some(Proof::Look);
         for n in s.graph.nodes.iter().filter(waits).filter(|n| page.sees_node(s, n)).map(|n| n.id).collect::<Vec<_>>() {
             page.line(&format!("  #{n} is open until the user has looked at it."));
         }
-        page.line("  The question itself is held back, since nothing says where its words came from.");
-        page.sight.holds_back();
     }
 
     /// Those of these calls that the client may see.
@@ -557,7 +584,7 @@ impl<'a> Answers<'a> {
 
     /// Looked up right before the change, and first of all, so that whoever may not change learns nothing.
     fn is_allowed(&self) -> Result<(), No> {
-        if self.home.may_change() { Ok(()) } else { no(REFUSED) }
+        if self.home.may_change() { Ok(()) } else { no(self.home.refused()) }
     }
 
     fn add_hint(&self, goals: &Goals, goal: i64, text: &str) -> Result<Done, No> {

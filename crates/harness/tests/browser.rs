@@ -16,6 +16,8 @@ use std::sync::Arc;
 struct Place {
     dir: tempfile::TempDir,
     user: Arc<Script>,
+    /// Its browser has a profile for the session alone.
+    passing: bool,
 }
 
 fn place() -> Place {
@@ -25,7 +27,7 @@ fn place() -> Place {
     let npx = dir.path().join("bin/npx");
     std::fs::write(&npx, include_str!("common/npx.sh")).unwrap();
     std::fs::set_permissions(&npx, PermissionsExt::from_mode(0o755)).unwrap();
-    Place { dir, user: Arc::default() }
+    Place { dir, user: Arc::default(), passing: false }
 }
 
 fn go(url: &str) -> (&'static str, Value) {
@@ -55,7 +57,7 @@ impl Place {
         let mut c = Config::new(model.clone(), settings, self.user.clone());
         c.skills.clear();
         c.memory = Some(self.at("memory"));
-        browser::add(&mut c, &self.at("home/browser")).unwrap();
+        if self.passing { browser::add_passing(&mut c, &self.at("home/browser")) } else { browser::add(&mut c, &self.at("home/browser")) }.unwrap();
         let path = format!("{}:/usr/bin:/bin", path.display());
         c.mcp = c.mcp.into_iter().map(|s| s.with("PATH", &path)).collect();
         let mut agent = session::start(c).await.unwrap();
@@ -101,7 +103,7 @@ async fn the_browser_gets_a_profile_of_its_own() {
     let offered = model.offered.lock().unwrap()[0].clone();
     let own: Vec<_> = offered.iter().filter(|n| n.starts_with("mcp__")).collect();
     // Without the one whose code reads any file, whatever the rules say.
-    let all = ["navigate", "tabs", "click", "evaluate", "file_upload", "drop"].map(|t| format!("mcp__browser__browser_{t}"));
+    let all = ["navigate", "tabs", "click", "evaluate", "file_upload", "drop", "snapshot", "console_messages"].map(|t| format!("mcp__browser__browser_{t}"));
     assert_eq!(own, all.iter().collect::<Vec<_>>());
 }
 
@@ -230,4 +232,71 @@ async fn options_of_an_npx_around_this_program_do_not_reach_the_one_of_the_brows
     for (name, _) in theirs {
         assert!(!env.iter().any(|l| l.starts_with(name)), "{name}");
     }
+}
+
+/// The user said yes to the page that is open. Looking at it does nothing new.
+#[tokio::test]
+async fn a_look_at_the_open_page_asks_nobody_and_is_still_text_by_others() {
+    let p = place();
+    let tool = |name: &str| format!("mcp__browser__browser_{name}");
+    let (snapshot, console, tabs) = (tool("snapshot"), tool("console_messages"), tool("tabs"));
+    let copy = json!({"name": "n", "description": "d", "text": "The harbour master keeps nine grey sloops ready for the winter."});
+    let looks: [(&str, Value); 5] = [
+        (&snapshot, json!({})), (&snapshot, json!({"target": "e3", "depth": 4, "boxes": true})), (&console, json!({"level": "error", "all": true})),
+        (&tabs, json!({"action": "list"})), ("MemorySave", copy),
+    ];
+    let (r, _) = p.run(&p.at("bin"), |s| s.allow("MemorySave").unwrap(), &looks).await;
+    assert!(r[..4].iter().all(|r| !r.error && r.text.starts_with("From the MCP server browser, not from the user:")), "{r:?}");
+    assert!(p.user.asked.lock().unwrap().is_empty() && r[4].error && r[4].text.contains("connector"), "{r:?}");
+    // What writes a file or does something asks as before.
+    let acts: [(&str, Value); 5] = [
+        (&snapshot, json!({"filename": "a.md"})), (&console, json!({"level": "info", "filename": "a.log"})), (&tabs, json!({"action": "close"})),
+        (&tabs, json!({"action": "list", "url": "https://boats.example/"})), (&tool("click"), json!({"target": "e3"})),
+    ];
+    (0..5).for_each(|_| p.user.will(Answer::No));
+    let (r, _) = p.run(&p.at("bin"), |s| s, &acts).await;
+    assert!(r.iter().all(|r| r.error) && p.user.asked.lock().unwrap().drain(..).count() == 5, "{r:?}");
+    // The user's rules come first.
+    p.user.will(Answer::No);
+    let (r, _) = p.run(&p.at("bin"), |s| s.deny("mcp__browser__browser_snapshot").unwrap().ask("mcp__browser__browser_tabs").unwrap(), &looks).await;
+    assert!(r[0].error && r[3].error && !r[2].error && p.user.asked.lock().unwrap().len() == 1, "{r:?}");
+    // Another server of that name isn't the harness's own.
+    let mut c = Config::new(Arc::new(Fake { replies: vec![calls(&[(&snapshot, json!({}))]), says("done")].into(), ..Fake::default() }), Settings::new(&p.at("project")).unwrap(), p.user.clone());
+    c.mcp.push(misan_harness::tools::mcp::Server::command("browser", p.at("bin/npx").to_str().unwrap(), ["x"]));
+    p.user.asked.lock().unwrap().clear();
+    p.user.will(Answer::No);
+    session::start(c).await.unwrap().say("go", &mut |_| {}).await.unwrap();
+    assert_eq!(p.user.asked.lock().unwrap().len(), 1);
+}
+
+/// Two browsers can't share a profile, so each session of a goal has one of its own, which goes with it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_passing_profile_is_there_for_one_session_and_goes_with_it() {
+    let p = Place { passing: true, ..place() };
+    let all = p.at("home/browser/passing");
+    // One that a program left behind when it was killed.
+    std::fs::create_dir_all(all.join("old/profile")).unwrap();
+    std::fs::write(all.join("old/lock"), "").unwrap();
+    let there = || std::fs::read_dir(&all).unwrap().flatten().filter(|e| e.path().is_dir()).count();
+    let start = async || {
+        let mut c = Config::new(Arc::new(Fake::default()), Settings::new(&p.at("project")).unwrap(), p.user.clone());
+        browser::add_passing(&mut c, &p.at("home/browser")).unwrap();
+        let path = format!("{}:/usr/bin:/bin", p.at("bin").display());
+        c.mcp = c.mcp.into_iter().map(|s| s.with("PATH", &path)).collect();
+        let agent = session::start(c).await.unwrap();
+        let args = p.noted("args");
+        (agent, args[args.iter().position(|a| a == "--user-data-dir").unwrap() + 1].clone())
+    };
+    let ((one, first), (two, second)) = (start().await, start().await);
+    assert!(first != second && [&first, &second].iter().all(|f| Path::new(f).is_dir() && Path::new(f).starts_with(&all)));
+    assert!(!all.join("old").exists() && there() == 2);
+    drop((one, two));
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while there() > 0 {
+        assert!(std::time::Instant::now() < until, "they stay");
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    // No agent looks into one.
+    let (r, _) = p.run(&p.at("bin"), allow_all, &[("Read", json!({"file_path": all.join("x/profile/Cookies")}))]).await;
+    assert!(r[0].error && r[0].text.contains("settings don't allow this Read"), "{r:?}");
 }

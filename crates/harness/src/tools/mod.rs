@@ -101,6 +101,9 @@ pub struct Plan {
     /// session, or for a goal, it says that too. It allows nothing: a
     /// call that needs a yes still asks. It only says for the history whose decision it was if the call needs none for that reason.
     pub agreed: Option<String>,
+    /// It reaches out, but only looks at what is open there already, and sends and changes nothing. So nobody is asked, unless a rule of the user says so.
+    /// What it gives back is by others all the same. For the harness's own [browser](browser); a plugin's tool that asks nobody is [`Access::Own`].
+    pub only_looks: bool,
     /// Names that rules can put in brackets, such as `computer(left_click)` or `Skill(deploy)`. Deny and ask rules look
     /// at all of them, allow rules only at the first, but a look at MCP resources needs one for each server.
     pub names: Vec<String>,
@@ -206,6 +209,7 @@ impl From<Access> for Plan {
             says: None,
             own_text: false,
             agreed: None,
+            only_looks: false,
             names: vec![],
             typed: None,
         }

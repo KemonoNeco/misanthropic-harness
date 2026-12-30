@@ -1,11 +1,11 @@
 //! What the bridge uses of the home of the harness: its database, what the user allowed and cleared, and the usual record.
 
 use crate::text::clean;
-use crate::For;
+use crate::{For, Kept};
 use misan_database::{Database, Error, Place, Server};
 use misan_harness::local::Reach;
 use misan_harness::record::Recorder;
-use misan_harness::settings::Settings;
+use misan_harness::settings::{display, Settings};
 use misan_plugin_clearance::Clearance;
 use misan_plugin_goals::Goals;
 use serde::Deserialize;
@@ -24,13 +24,11 @@ const ALLOWED: &str = "settings.json";
 /// Bytes that a file with settings has at most.
 const LARGEST: u64 = 1 << 20;
 
-pub const REFUSED: &str = "Refused, and nothing was changed: only the user can allow changes from here, by writing {\"changes\": true} into the file \
-                           bridge/settings.json in the home of the harness.";
-
 /// The paths, and what is told apart before the database is asked.
 #[derive(Clone)]
 pub struct Home {
     folder: PathBuf,
+    kept: Kept,
     pub whom: For,
     pub settings: Settings,
 }
@@ -60,9 +58,13 @@ fn small(path: &Path) -> Result<Option<Vec<u8>>, String> {
 }
 
 impl Home {
-    pub fn new(folder: PathBuf, whom: For) -> Result<Home, String> {
+    pub fn new(kept: Kept, whom: For) -> Result<Home, String> {
+        let folder = match &kept {
+            Kept::Home(home) => home.clone(),
+            Kept::Sessions(all) => all.parent().ok_or("The sessions can't be the whole disk.")?.into(),
+        };
         let settings = Settings::new(&folder).map_err(|e| format!("{}: {e}", folder.display()))?;
-        Ok(Home { folder, whom, settings })
+        Ok(Home { folder, kept, whom, settings })
     }
 
     /// The variables of this program with keys are hidden already, but for those whose names don't show it. The user names them in files, also
@@ -100,6 +102,30 @@ impl Home {
     pub fn clean_whole(&self, text: &str) -> String {
         let line = |l: &str| if self.settings.for_saving(l) == l { format!("{l}\n") } else { "    | [hidden: a line that looks like a key]\n".into() };
         text.lines().map(line).collect()
+    }
+
+    /// With what the user clears a folder in this very home. Without its name, that would be done in the usual one.
+    pub fn clears(&self) -> String {
+        let service = self.whom.service();
+        match &self.kept {
+            Kept::Home(home) => format!("misan-assistant clear {service} \"FOLDER\" --home \"{}\"", display(home)),
+            Kept::Sessions(all) => format!("misan clear {service} \"FOLDER\" --sessions \"{}\"", display(all)),
+        }
+    }
+
+    /// With what the user lifts "local models only" for what was saved under it.
+    pub fn lifts(&self) -> String {
+        match &self.kept {
+            Kept::Home(home) => format!("by starting the assistant with: misan-assistant --local-only off --home \"{}\"", display(home)),
+            Kept::Sessions(all) => {
+                format!("by going on with each such session: misan --resume SESSION --local-only off --sessions \"{}\"", display(all))
+            }
+        }
+    }
+
+    pub fn refused(&self) -> String {
+        let file = display(&self.folder.join(FOLDER).join(ALLOWED));
+        format!("Refused, and nothing was changed: only the user can allow changes from here, by writing {{\"changes\": true}} into the file {file}")
     }
 
     /// Whether the user allowed changes. Looked up at each call, so that a no counts at once.
@@ -150,7 +176,11 @@ pub struct Base {
 impl Base {
     /// Joins the server of the home, or starts it as the other programs do. Nothing if the harness never saved anything here.
     pub fn open(home: &Home) -> Result<Option<Base>, Error> {
-        let (_, server) = misan_import::folders(&home.folder.join("sessions"), None).map_err(|e| Error::Away(e.to_string()))?;
+        let sessions = match &home.kept {
+            Kept::Home(home) => home.join("sessions"),
+            Kept::Sessions(all) => all.clone(),
+        };
+        let (_, server) = misan_import::folders(&sessions, None).map_err(|e| Error::Away(e.to_string()))?;
         if !server.join("data").is_dir() {
             return Ok(None);
         }

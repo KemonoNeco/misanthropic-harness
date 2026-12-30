@@ -314,15 +314,36 @@ fn paths_in(word: &str) -> Vec<String> {
 }
 
 /// The folders that a command names. Only a guess, since a program can read what does not stand there.
+///
+/// A closer look finds what this does and more, and leaves out what only seems to be named. But it may believe a value that doesn't hold there.
+/// So it takes a question away **only in a plain command**, see `misan_harness::named::plain`. In all others, the rough guess counts too.
 fn named(command: &str, project: &Path) -> Vec<PathBuf> {
+    let Some(plain) = misan_harness::named::plain(command) else {
+        let mut found = looked_at(command, project, None);
+        found.extend(guessed(command, project, true));
+        return found;
+    };
+    let Some(input) = plain.input.clone() else { return looked_at(&misan_harness::named::without_words(command), project, Some(&plain)) };
+    // What a program gets as its input is looked at by itself, so that no value in it counts for the command.
+    let (rest, input) = (format!("{}{}", &command[..input.start], &command[input.end..]), &command[input]);
+    let mut found = looked_at(&rest, project, Some(&plain));
+    let whole = format!("cat <<'_THE_END_'\n{input}\n_THE_END_\n");
+    found.extend(looked_at(&whole, project, None));
+    if !plain.is_only_saved {
+        found.extend(guessed(&misan_harness::named::without_remarks_in(input), project, misan_harness::named::names_all(&whole)));
+    }
+    found
+}
+
+/// What could be named in a command by its words alone. `slashes` says whether a slash that stands alone means the whole disk.
+fn guessed(command: &str, project: &Path, slashes: bool) -> Vec<PathBuf> {
     let home = std::env::home_dir().unwrap_or_default();
     let words = || command.split(|c: char| c.is_whitespace() || "\"'`;|&<>(){},=".contains(c)).filter(|w| !w.is_empty());
     let is_slash = |w: &str| WITH_SLASHES.iter().any(|p| w.to_ascii_lowercase().trim_end_matches(".exe") == *p);
     let has_slashes = words().any(is_slash);
     let mut found = vec![];
-    let is_all = LazyCell::new(|| misan_harness::named::names_all(command));
     for plain in words().flat_map(paths_in) {
-        if misan_harness::named::is_device(&plain) || !plain.is_empty() && plain.trim_matches('/').is_empty() && !*is_all {
+        if !slashes && plain.trim_matches('/').is_empty() {
             continue;
         }
         let b = plain.as_bytes();
@@ -341,8 +362,7 @@ fn named(command: &str, project: &Path) -> Vec<PathBuf> {
         } else if plain.contains('/') && (plain.starts_with('$') || plain.starts_with('%')) {
             // Most variables with paths lead there.
             home.clone()
-        } else if plain.contains('/') && plain.split('/').any(|p| p == "..") || plain.starts_with('/') {
-            // Two dots alone can also be a range. The look below tells that apart.
+        } else if plain.contains("..") || plain.starts_with('/') {
             project.join(&plain)
         } else {
             continue;
@@ -356,8 +376,74 @@ fn named(command: &str, project: &Path) -> Vec<PathBuf> {
             found.push(folder);
         }
     }
-    // The words above are cut at each space and quote, but a name can go on after it. This looks at what is really there.
-    found.extend(misan_harness::named::folders(command, project));
+    found
+}
+
+/// The folders that a command names by what is on the disk and by the values that its variables seem to have. `told` if it is a plain one.
+fn looked_at(command: &str, project: &Path, told: Option<&misan_harness::named::Plain>) -> Vec<PathBuf> {
+    let home = std::env::home_dir().unwrap_or_default();
+    let unknown = LazyCell::new(|| misan_harness::named::unknown(command, project));
+    // This looks at what is really there, so it also finds names that go on after a space or a quote.
+    let there = misan_harness::named::folders(command, project);
+    let command = &misan_harness::named::joined(command);
+    let words = || command.split(|c: char| c.is_whitespace() || "\"'`;|&<>(){},=".contains(c)).filter(|w| !w.is_empty());
+    let is_slash = |w: &str| WITH_SLASHES.iter().any(|p| w.to_ascii_lowercase().trim_end_matches(".exe") == *p);
+    let has_slashes = words().any(is_slash);
+    let mut found = vec![];
+    let is_all = LazyCell::new(|| told.is_some_and(|t| t.names_all) || misan_harness::named::names_all(command));
+    for plain in words().flat_map(paths_in) {
+        if misan_harness::named::is_device(&plain) || !plain.is_empty() && plain.trim_matches('/').is_empty() && !*is_all {
+            continue;
+        }
+        // The look below knows from where a plain command goes up, and also counts the folder above if nothing is there.
+        if told.is_some() && plain.starts_with("..") {
+            continue;
+        }
+        let b = plain.as_bytes();
+        // Git Bash writes a drive as /c/.
+        let drive = b.len() > 1 && b[0] == b'/' && b[1].is_ascii_alphabetic() && (b.len() == 2 || b[2] == b'/');
+        if drive && b.len() == 2 && has_slashes {
+            continue;
+        }
+        let path = if cfg!(windows) && drive {
+            PathBuf::from(format!("{}:/{}", b[1] as char, plain.get(3..).unwrap_or("")))
+        } else if cfg!(windows) && b.len() > 1 && b[1] == b':' && b[0].is_ascii_alphabetic() {
+            // Without a slash, it goes on from where that drive is, which is mostly its root.
+            PathBuf::from(format!("{}:/{}", b[0] as char, plain[2..].trim_start_matches('/')))
+        } else if let Some(rest) = plain.strip_prefix('~') {
+            home.join(rest.trim_start_matches('/'))
+        } else if plain.contains('/') && (plain.starts_with('$') || plain.starts_with('%')) {
+            // The look below knows most of them by their value. Others mostly lead there.
+            let name: String = plain[1..].chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
+            let is_env = plain[1..].starts_with("env:");
+            if plain.starts_with('$') && !name.is_empty() && !is_env && !name.starts_with(|c: char| c.is_ascii_digit()) && !unknown.contains(&name) {
+                continue;
+            }
+            home.clone()
+        } else if plain.contains('/') && plain.split('/').any(|p| p == "..") || plain.starts_with('/') {
+            // Two dots alone can also be a range. The look below tells that apart.
+            project.join(&plain)
+        } else {
+            continue;
+        };
+        // What is not there yet can't be read, but the folder that it will be in can.
+        let Some((up, real)) = path.ancestors().find_map(|p| Some((p, p.canonicalize().ok()?))) else { continue };
+        let rest = path.strip_prefix(up).unwrap_or(Path::new(""));
+        let folder = folder_of(&real);
+        // A pattern right in this folder.
+        let is_pattern = rest.iter().next().is_some_and(|n| n.to_string_lossy().contains(['*', '?', '[']));
+        // It was only cut at a space or a pattern, and the look above knows where it leads.
+        let start = display(&real.join(rest)).trim_end_matches('/').to_string();
+        let leads_on = |f: &PathBuf| *f != folder && if is_pattern { f.starts_with(&folder) } else { display(f).starts_with(&start) };
+        if up != path && there.iter().any(leads_on) {
+            continue;
+        }
+        // Much looks like a path and is none, such as an option. Then only the root of the drive is there, which was not meant.
+        if folder.parent().is_some() || up == path || is_pattern {
+            found.push(folder);
+        }
+    }
+    found.extend(there);
     found
 }
 
@@ -494,5 +580,67 @@ impl Model for Through {
             };
             Err(ModelError::new(ErrorKind::Rejected, format!("Nothing was sent, since {why}.")))
         })
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    /// These once read a private folder without a question, since a value or a word was believed that doesn't hold there.
+    const NOT_PLAIN: &[&str] = &[
+        "HOME=$PWD/.home npm --version; cat $HOME/@/a", "env HOME=/app true; cat $HOME/@/a", "(HOME=src; true); cat $HOME/@/a", "bash -c 'HOME=src; true'; cat $HOME/@/a",
+        "make HOME=src; cat $HOME/@/a", "docker run -e HOME=/app x; cat $HOME/@/a", "awk -v HOME=src 1; cat $HOME/@/a", "HOME= true; cat $HOME/@/a", "false && HOME=src; cat $HOME/@/a",
+        "# HOME=src\ncat $HOME/@/a", "f() { local HOME=src; }\nf; cat $HOME/@/a", "[ $HOME = /app ] && exit; cat $HOME/@/a", "[[ $HOME = /app ]] && exit; cat $HOME/@/a",
+        "if [ $HOME = /app ]; then exit; fi; cat $HOME/@/a", "echo \"HOME=/app\" && cat $HOME/@/a", "D=src; . src/env.sh; cat $D/a", "D=src; source src/env.sh; cat $D/a",
+        "D=src; eval \"$(cat src/env.sh)\"; cat $D/a", "D=src; export $(cat src/env.sh); cat $D/a", "D=src; set -a; . x; cat $D/a", "true && D=.. || D=src; cat $D/../@/a",
+        "D=src; npm --version D=..; cat $D/../@/a", "cd src && cat $OLDPWD/link/a", "f() {\n  grep -r X ..\n}\nf", "{\n  cd ..\n}\ncat @/a", "grep -r X {.,..}", "cd ..>/dev/null; cat @/a",
+        "tar -cC.. @", "echo start # the 5\" one\ncat ../@/a", "echo Files' '; cat ../@/a", "tar -C/ -cf - ./tmp", "env -C/ cat ./tmp/a", "Get-ChildItem \\ -Recurse", "gci -Path:/", "gci ..,src",
+        "& { gci .. }", "$d = Get-Content where.txt; gc \"$d/a.txt\"", "for D in x; do cat $D/a; done", "IFS=/; cat $HOME/@/a", "sh <<'E'\nHOME=src; cat $HOME/@/a\nE",
+        "du -d 1 / 2 # it's", "cat $HOME/@/a; x=`y`",
+    ];
+
+    fn project() -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let at = dir.path().canonicalize().unwrap();
+        for folder in ["project/src", "private", "shop"] {
+            std::fs::create_dir_all(at.join(folder)).unwrap();
+            std::fs::write(at.join(folder).join("a"), "").unwrap();
+        }
+        (dir, at.join("project"))
+    }
+
+    /// The closer look may only take a question away where nothing can mean something else.
+    #[test]
+    fn a_command_that_is_not_plain_names_all_that_the_rough_guess_does() {
+        let (_dir, project) = project();
+        for command in NOT_PLAIN.iter().map(|c| c.replace('@', "private")) {
+            let (named, guess) = (named(&command, &project), guessed(&command, &project, true));
+            assert!(misan_harness::named::plain(&command).is_none(), "{command}");
+            assert!(!guess.is_empty() && guess.iter().all(|f| named.contains(f)), "{command}: {named:?} {guess:?}");
+        }
+    }
+
+    /// Here not even the rough guess saw it.
+    #[test]
+    fn what_a_shell_means_by_other_words_counts_too() {
+        let (_dir, project) = project();
+        let (above, home) = (project.parent().unwrap().to_path_buf(), std::env::home_dir().unwrap().canonicalize().unwrap());
+        for command in ["bash -c 'cd; cat private/a'", "if true; then cd; cat a; fi", "cd --; cat a", "cd -P; cat a", "command cd; cat a", "cd >/dev/null; cat a", "cat ${NOT_SET_x}/a"] {
+            assert!(named(command, &project).contains(&home), "{command}");
+        }
+        for command in ["cat ${PWD%/*}/private/a", "cat `dirname $PWD`/private/a", "cat $(realpath .)/../private/a", "cat $(pwd -P)/../private/a", "cat \"$(dirname \"$0\")\"/../private/a"] {
+            assert!(named(command, &project).contains(&above.join("private")), "{command}");
+        }
+        assert!(named("cat ${PWD/project/private}/a", &project).contains(&above));
+        for command in ["du -d 1 / 2", "ls -w 80 /\n"] {
+            assert!(named(command, &project).contains(&PathBuf::from("/")), "{command}");
+        }
+        std::os::unix::fs::symlink(above.join("private"), project.join("src/link")).unwrap();
+        assert!(named("cat src/$NOT_SET_x/a", &project).contains(&above.join("private")));
+        // Nothing of this is far away.
+        for command in ["cd src && ls ../src", "cat > a.c <<'E' && make\n/* a */\nx = 1 / 2;\nE"] {
+            assert!(named(command, &project).iter().all(|f| f.starts_with(&project)), "{command}: {:?}", named(command, &project));
+        }
     }
 }

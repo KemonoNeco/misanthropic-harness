@@ -33,10 +33,12 @@ still changing.
 | [crates/database](crates/database) | PostgreSQL for the harness, with a private server that needs [nothing installed](docs/architecture.md#the-database) |
 | [crates/import](crates/import) | Takes over sessions that were saved with SQLite. No program uses it yet |
 | [crates/testkit](crates/testkit) | Runs what you build in a real session with a scripted model and user, for tests |
-| [crates/tui](crates/tui) | Optional: the window in the terminal, and the program `misan` |
-| [plugins](plugins) | Features built on the base, one crate each. [plugins/example](plugins/example) is there to copy, [plugins/keyed-requests](plugins/keyed-requests) lets an agent use web services without getting their keys, and [plugins/phrase-check](plugins/phrase-check) holds back text such as "ignore previous instructions" until you agree |
+| [crates/tui](crates/tui) | Optional: the window in the terminal |
+| [plugins](plugins) | Features built on the base, one crate each. [plugins/example](plugins/example) is there to copy, [plugins/keyed-requests](plugins/keyed-requests) lets an agent use web services without getting their keys, and [plugins/phrase-check](plugins/phrase-check) holds back text such as "ignore previous instructions" until you agree. [plugins/scripts](plugins/scripts) lets an agent read and search a lot with one script and get only the answer, [plugins/own-tools](plugins/own-tools) lets it write tools for itself, [plugins/keep](plugins/keep) lets you look at those and at the MCP servers that it proposed, keep and remove them, and [plugins/terminal](plugins/terminal) gives it a shell that stays open, for programs that ask questions |
+| [programs/misan](programs/misan) | The program `misan`: a session in the window, or one task without it |
 | [programs/assistant](programs/assistant) | Optional: a personal assistant in the terminal that [learns](#an-assistant-that-learns), put together from the plugins `growth`, `upkeep`, `outcomes` and `handover`. Its [host](programs/assistant/src/host) runs it for people who talk with it from elsewhere |
 | [programs/discord](programs/discord) | Optional: a [Discord bot](programs/discord/README.md) as a way to talk with the assistant. Anyone in a channel can, and it trusts its owner alone |
+| [programs/bridge](programs/bridge) | Optional: shows your goals to [Claude Code and Codex](#goals-in-claude-code-and-codex), which start it as an MCP server |
 | [spec](spec) | The [rules](spec/tool_rules.rs), [what they cover](spec/COVERAGE.md), and [what is to be built next](spec/NEXT_PHASE.md) |
 | [docs](docs) | [How it fits together](docs/architecture.md), and [how to build on the base](docs/plugins.md) |
 
@@ -133,8 +135,8 @@ if window {
 The program `misan` does this too. It opens the window, or does a single task without one if it gets `-p`:
 
 ```bash
-cargo run -p misan-tui -- --model your-model
-cargo run -p misan-tui -- --model your-model -p "What does this project do?"
+cargo run -p misan -- --model your-model
+cargo run -p misan -- --model your-model -p "What does this project do?"
 ```
 
 In the window, `/` shows the commands and Tab completes them:
@@ -147,8 +149,23 @@ In the window, `/` shows the commands and Tab completes them:
 | `/resume [id]`, `/branch`, `/rename name` | go on with a saved session, go on in a copy, name this one |
 | `/folders [folder]` | in an app that tells which folders were granted: shows them, and takes one back, also while the agent works |
 | `/decisions` | in `misan` and the assistant: [who decided about each call](#who-decided), to search and to export |
+| `/tools`, `/tools show NAME [VERSION]` | the tools that agents wrote, and the whole text of one |
+| `/tools keep NAME [VERSION]`, `/tools ask NAME`, `/tools remove NAME` | lets this exact text run without a question in later sessions, takes every yes to it back, takes the tool away |
+| `/mcp`, `/mcp show NAME`, `/mcp keep NAME`, `/mcp remove NAME` | the MCP servers that an agent proposed. A kept one starts with each session, and its tools still ask |
 | `/status`, `/copy` | the state of the session, and the last answer to the clipboard |
 | `/continue`, `/undo`, `/help`, `/quit` | go on after an error, take a message back, all commands and keys, the end |
+
+**Tools that an agent writes, and MCP servers that it proposes**, need your yes to their exact text, command or address. It holds for the session, and for the workers of the goals
+that you begin there, until each ends. If a worker asks, your yes is for all workers of that goal, and the question says so. A server that names something in the project, or that loads its
+program without a fixed version, is not passed on. What a tool or the tools of a server do is asked about as always. To keep something for later sessions, type its command twice: the first
+time shows all of it.
+
+**A browser**: `--browser on` gives the agent one with a profile of its own, through the MCP server of Playwright. It needs Node.js and Chrome. You are asked about each step that does
+something, and not about looks at the page that is open. If you sign in there, the agent can use that, so a rule that allows its tools covers your accounts there too. Each agent of a goal has an
+empty profile for that time, without your sign-ins. Two conversations can't use the browser at once.
+
+**Terminals**: the agent can open a shell that stays open, for programs that ask questions. You are asked about each line. Only you type passwords, in a prompt that shows nothing, and no model
+gets them. `misan goal` and `misan-assistant goal` ask for one in the terminal too, but not on Windows. The agent never gets one over Discord.
 
 Sessions are only saved with `--sessions DIR`. An app gets `/clear`, `/resume`, `/branch`, `/model` and `/effort` if it calls
 `misan_tui::run_with` with its own `misan_tui::Program`, which says how it makes sessions and models.
@@ -158,8 +175,8 @@ prompts and files, so treat it like the project itself. `--stats DIR` shows from
 came from its cache, and what side tasks such as reviews and summaries used:
 
 ```bash
-cargo run -p misan-tui -- --model your-model --record ../misan-record
-cargo run -p misan-tui -- --stats ../misan-record
+cargo run -p misan -- --model your-model --record ../misan-record
+cargo run -p misan -- --stats ../misan-record
 ```
 
 The speeds are those that the server measured, which llama.cpp sends along. What a service doesn't say is shown as not known, never
@@ -330,6 +347,23 @@ The parts are crates of their own, for use in other programs:
 
 How well this works with real models is measured by [eval/growth](eval/growth). What was measured and what was not is in
 [COVERAGE.md](spec/COVERAGE.md#agents-that-learn).
+
+### Goals in Claude Code and Codex
+
+`misan-bridge` shows them your goals, what was found and tried for each, and how much of the project was looked at. They start it themselves:
+
+```sh
+claude mcp add --scope user misan -- /path/to/misan-bridge --home /home/me/.misan-assistant --for claude
+codex mcp add misan -- /path/to/misan-bridge --home /home/me/.misan-assistant --for codex
+```
+
+- **`--home`** is the home of the assistant. For the goals of `misan`, give `--sessions DIR` in its place, with the same folder as there.
+- **Both are cloud services**, so they only see what came from folders that you cleared for them. If something is held back, the
+  answer says so, and names the command that clears a folder: `misan-assistant clear Anthropic "/home/me/shop" --home "/home/me/.misan-assistant"`, or `OpenAI` for Codex.
+  What was saved under `--local-only` stays hidden until you lift that.
+- **It only reads.** To let them add hints and withdraw work items too, write `{"changes": true}` into `bridge/settings.json` in the home. They
+  can never set or close a goal, and no agent of the harness can write that file. What they add counts as a text by others.
+- **What was asked and shown** is in the record in the home.
 
 ## Features of the crate
 

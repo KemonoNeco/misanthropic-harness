@@ -10,12 +10,11 @@ use crate::home::Home;
 use crate::look::Done;
 use crate::tools::{self, Ask};
 use crate::work::{self, failed, Job, Worker};
-use crate::For;
+use crate::{For, Kept};
 use misan_harness::record::{ms, Entry, Recorder};
 use serde_json::{json, Value};
 use std::collections::VecDeque;
 use std::io::{BufRead, Write};
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
@@ -108,8 +107,8 @@ impl Shared {
 }
 
 /// Answers until the input ends.
-pub fn serve(home: PathBuf, whom: For) -> Result<(), String> {
-    let home = Home::new(home, whom)?;
+pub fn serve(kept: Kept, whom: For) -> Result<(), String> {
+    let home = Home::new(kept, whom)?;
     let (shared, (tell, hear)) = (Arc::new(Shared::default()), channel());
     stops_when_told(shared.clone(), tell.clone()).map_err(|e| format!("Can't begin: {e}"))?;
     let theirs = shared.clone();

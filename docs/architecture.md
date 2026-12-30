@@ -264,6 +264,32 @@ and instructions of its own. `host::Stage` is the side of the front in one open 
 So another way to talk is a program with a `Front` of its own. `programs/discord/tests/layers.rs` fails if the assistant needs Discord, or if the bot takes
 in the plugins that learn. Both run in one process.
 
+**`programs/bridge`** shows goals to Claude Code and Codex over MCP, on its standard input and output. It joins the database of the home, asks no
+model and starts no work. For each text, it asks the clearance about the folders that this came from, and once more right before the answer goes
+out. A text of unknown origin is held back. Which service it is says the command line, never the client. A hint from there is saved as a text by
+others, from the folder `bridge/from-claude` or `bridge/from-codex` in the home, so no other service gets it unless you clear that folder. It lets
+go of the database two seconds after a call, since Claude Code kills its servers half a second after it asks them to end.
+
+## Tools that come later
+
+Tools can come while a session runs. They come to a shelf (`tools/shelf.rs`), where ToolSearch looks each time it is called. The system prompt, the list of tools at
+the start and what ToolSearch says about itself stay the same. Only the main agent has these tools, and they go with the session. A name that stood for one tool can only come back
+with the same description and arguments, since the model may still have it.
+
+With `Config::mcp_add` the main agent can propose an MCP server with the tool McpAdd: a program with its arguments, or an address. The user is asked each time and sees all of it.
+Until the yes nothing starts. The server is called `added-NAME`, gets no keys, and ends with the session. It carries `Server::proposed`, and an allow rule only covers its tools
+if it names exactly that server: `mcp__added-NAME(/usr/bin/thing --flag)`. Such a program runs with the user's rights and is not held by the guard.
+
+The schemas of all MCP servers are made valid for JSON Schema 2020-12 at every depth (`tools/mcp_schema.rs`), since a service that refuses one tool refuses the whole request.
+What can't be said in a valid way is told in words where it stood.
+
+`tools/browser.rs` sets up the MCP server of Playwright at a fixed version. It runs in a folder of its own, which no agent reads, and gets no variable that leads elsewhere.
+`Plan::opens` has the guard hold each address that a call names to the user's rules for WebFetch. Where links, forms and redirects of a page lead, the harness can't see. Only looks
+at the open page ask nobody (`browser::only_looks`), and they count as text by others like all that it gives.
+
+The engine in `tools/workflow/script.rs` runs two kinds of scripts. Those of a workflow have `agent`, `parallel`, `pipeline`, `phase` and `log`. Those of a plugin have `call`,
+`print` and `console.log`, and the plugin has to make each call with `Job::caller`. If one call brought text by others, all that the script gives back is marked as theirs.
+
 ## What keeps the work in bounds
 
 These are plugins too, on top of the guard, which stays the one that decides:
@@ -276,7 +302,19 @@ These are plugins too, on top of the guard, which stays the one that decides:
 - **`fence`** runs a script in an AppContainer of Windows that reaches one folder and nothing else, so it needs no question
   (`Access::Within`). It gives each file the right that it needs, writes that down first, and takes it back after.
 - **`clearance`** goes around every model of a session. It notes from which folders the session read, and lets no request out to a service
-  that may not see one of them.
+  that may not see one of them. What a command names is looked up on the disk. That only spares a question if the command is so plain that nothing
+  in it can mean something else (`named::plain`). Any other one is asked about for all that it could mean.
+- **`scripts`** runs a script of the agent that can do nothing but call tools that read. Once it has read a file, or if it holds a key, it can't go to the web any more.
+- **`own-tools`** lets an agent write tools as scripts that can only call other tools. The user says yes to the exact text. The files are read again before
+  each use, and what was read is what runs. The yes ends with the session.
+- **`keep`** holds what the user wants to last: the fingerprints of such texts, and proposed MCP servers with their exact program and a hash of each file that
+  they name. Only the user's commands write that, the files are closed to all agents (`Settings::close`), and no tool offers it. While a goal runs, it also
+  knows what the user agreed to in the session in which they began it (`Keep::begins`), and what they answered its workers. The session of a worker
+  (`Keep::joins_goal`) has those tools without a question, and those servers from its start (`Config::mcp_agreed`), as if its agent had just proposed them.
+  The end of the goal (`Keep::is_over`) or of the program ends it.
+- **`terminal`** gives the main agent shells that stay open. Each line counts as a command, together with what the shell remembers, for the user's rules and
+  questions. Closing one ends what was started in it, and so do the end of the session and a crash. A password goes from the user to the program, and is taken
+  out of all that the shell shows.
 - **`budget`** goes around a model that costs money. It takes the highest price of a request from the month's limit before anything is
   sent, and puts it right after.
 

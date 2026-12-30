@@ -93,7 +93,8 @@ It remembers these, so you give them once:
                     puts it. Off at first
   --browser on|off  lets it use a browser in conversations, with a profile of its own in the home. Yours is not touched. This
                     starts the MCP server of Playwright, which needs Node.js and Chrome, and is fetched once. You are asked
-                    about each step, unless a rule allows it. Off at first
+                    about each step that does something, unless a rule allows it, but not about looks at the open page. Agents of
+                    a goal each get an empty profile for that time, so your sign-ins are not there. Off at first
 
   --database DIR    where the database of the conversations lies, if it can't be started in the home. It is a PostgreSQL server of
                     this program, which the first start fetches once (about 30 MB)
@@ -551,7 +552,7 @@ fn cleared(assistant: Assistant, resume: Option<&str>) -> Result<Assistant, Fail
     let list = |all: &[PathBuf]| all.iter().map(|p| misan_harness::settings::display(p)).collect::<Vec<_>>().join("\n  ");
     if let Some(own) = own {
         if !agrees(&format!("May {service} see what is in this folder, now and later?\n  {}\n", list(std::slice::from_ref(&own)))) {
-            return Err(format!("Nothing was sent. This lets {service} see what is in there: misan-assistant clear {service} \"{}\"", list(&[own])).into());
+            return Err(format!("Nothing was sent. This lets {service} see what is in there: {}", assistant.to_clear(&service, &own)).into());
         }
         assistant.clear(&[own])?;
     }
@@ -609,7 +610,7 @@ async fn talk(assistant: Assistant, choices: Choices, key: Option<String>, newes
     }
     if let Some((service, folders)) = assistant.cloud_waits(resume.as_deref())? {
         println!("The assistant can send no task from this folder to {service} yet. For that, clear these folders for it:");
-        folders.iter().for_each(|f| println!("  misan-assistant clear {service} \"{}\"", misan_harness::settings::display(f)));
+        folders.iter().for_each(|f| println!("  {}", assistant.to_clear(&service, f)));
     }
     let upkeep = assistant.upkeep().cloned();
     let works = tokio::spawn(async move {
@@ -881,7 +882,7 @@ fn try_proof(proof: &Path, commands: Vec<String>, choices: &Choices, keys: Keys,
     let service = choices.service();
     let cleared = clearance.as_ref().zip(service.as_deref()).map(|((b, c), s)| (b.shared(), c, s));
     let kept = requests::open(home)?;
-    let next = Asker { requests: kept.clone(), ..Asker::default() }.asks(misan_assistant::trial::next(proof, keys.model, key, commands, cleared));
+    let next = Asker { requests: kept.clone(), ..Asker::default() }.asks(misan_assistant::trial::next_in(Some(home), proof, keys.model, key, commands, cleared));
     let next = runtime.block_on(next);
     tell(kept);
     match next? {

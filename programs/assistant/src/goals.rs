@@ -92,7 +92,7 @@ impl House for Rooms {
         let mut withheld = false;
         if let (Some(c), Some(s)) = (&p.clearance, &service) {
             if let Some(f) = c.missing(s, project, false).map_err(|e| e.to_string())?.first() {
-                return Err(format!("{s} may not see what is in {}. This allows it: misan-assistant clear {s} \"{}\"", display(f), display(f)));
+                return Err(format!("{s} may not see what is in {}. This allows it: {}", display(f), crate::to_clear(s, f, &p.home)));
             }
             withheld = !c.withheld(s).map_err(|e| e.to_string())?.is_empty();
         }
@@ -126,7 +126,8 @@ impl House for Rooms {
                     c = clearance.session(false).guards(c, |_| at.clone());
                 }
                 if parts.choices.browser {
-                    browser::add(&mut c, &parts.home.join(BROWSER))?;
+                    // The conversation can have the one with the user's sign-ins open.
+                    browser::add_passing(&mut c, &parts.home.join(BROWSER))?;
                 }
                 if parts.choices.has(Part::Terminal) {
                     c.plugins.push(Arc::new(Terminals));

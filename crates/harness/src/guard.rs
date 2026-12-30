@@ -2003,7 +2003,8 @@ impl Guard {
         let safe = match &plan.access {
             Access::Read(_) | Access::Own => true,
             Access::Change(p) | Access::Within(p) => self.settings.may_change(p),
-            Access::Shell(_) | Access::Web(_) | Access::Outside => false,
+            Access::Outside => plan.only_looks,
+            Access::Shell(_) | Access::Web(_) => false,
         };
         if safe {
             return Ok(unasked(plan, match plan.access {
