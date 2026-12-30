@@ -498,14 +498,20 @@ fn is_readable(path: &Path) -> bool {
 impl View {
     /// The calls of this task that were saved after the one with this number, the oldest first.
     pub fn calls(&self, after: i64) -> Result<Vec<Call>, Error> {
-        self.calls_where("id > $2", after)
+        self.calls_where("id > $2", &after)
     }
 
-    pub(crate) fn call(&self, id: i64) -> Result<Option<Call>, Error> {
-        Ok(self.calls_where("id = $2", id)?.pop())
+    /// One of them, also if it did not run.
+    pub fn call(&self, id: i64) -> Result<Option<Call>, Error> {
+        Ok(self.calls_where("id = $2", &id)?.pop())
     }
 
-    fn calls_where(&self, which: &str, id: i64) -> Result<Vec<Call>, Error> {
+    /// Those of these numbers that are in this task, the oldest first.
+    pub fn calls_of(&self, ids: &[i64]) -> Result<Vec<Call>, Error> {
+        self.calls_where("id = ANY($2)", &ids)
+    }
+
+    fn calls_where(&self, which: &str, id: &(dyn misan_database::ToSql + Sync)) -> Result<Vec<Call>, Error> {
         let sql = format!("SELECT id, session, tool, input, output, error, ran, inner_call, by_harness, node, path, from_others, folders, at
                            FROM goal_calls WHERE task = $1 AND {which} ORDER BY id");
         let call = |r: &Row| Call {
@@ -524,7 +530,7 @@ impl View {
             folders: paths(r, 12),
             at: r.get(13),
         };
-        Ok(self.db().look(|w| w.rows(&sql, &[&self.id().0, &id]))?.iter().map(call).collect())
+        Ok(self.db().look(|w| w.rows(&sql, &[&self.id().0, id]))?.iter().map(call).collect())
     }
 }
 
