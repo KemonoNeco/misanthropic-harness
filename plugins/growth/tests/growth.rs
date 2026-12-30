@@ -817,6 +817,33 @@ async fn two_skills_from_one_conversation_are_pointed_out_and_can_be_joined() {
     let said: Vec<_> = t.results.iter().map(|r| (r.error, r.text.contains("You also wrote the skill greetings"))).collect();
     assert_eq!(said, [(false, false), (false, true), (false, false)], "{:?}", t.results);
     assert!(w.text("learned/skills/greetings/SKILL.md").is_none() && w.text("learned/skills/mails/SKILL.md").is_some());
+    // They were joined at once, so one undo brings back all that went.
+    let id = w.journal().iter().find(|c| c.file.contains("mails")).unwrap().id;
+    let t = w.talk(&[("Not joined, please", vec![call("LearnedUndo", json!({"undo": id}))])]).await;
+    assert!(!t.results[0].error, "{:?}", t.results);
+    let there = |n: &str| w.text(&format!("learned/skills/{n}/SKILL.md")).is_some();
+    assert!(there("greetings") && there("owner-lines") && !there("mails"));
+}
+
+#[tokio::test]
+async fn a_description_is_listed_as_it_was_written() {
+    let w = World::new();
+    for about in ["issue #12 and others", "\"quick\" mails # not letters", "# headings, 'short' ones", "it's \"quick\" # now"] {
+        assert!(!learn(&w, "mails", about).await.results[0].error);
+        let listed = w.talk(&[("Hi", vec![])]).await.tools.iter().find(|(n, _)| n == "Skill").unwrap().1.clone();
+        let about = if about.starts_with("it's") { about.replace('"', "'") } else { about.into() };
+        assert!(listed.contains(&format!("(not proven yet): {about}\n")), "{about}: {listed}");
+    }
+}
+
+#[tokio::test]
+async fn what_stays_for_good_gets_a_line_of_its_own() {
+    let w = World::new();
+    w.put(SELF, "I joke.\nI am brief.\n");
+    w.put("learned/keep.md", "- I joke.");
+    let t = w.talk(&[("Always stay brief", vec![change("keep", json!({"text": "I am brief.", "quote": "always stay brief"}))])]).await;
+    assert!(!t.results[0].error, "{:?}", t.results);
+    assert_eq!(w.text("learned/keep.md").unwrap(), "- I joke.\n- I am brief.\n");
 }
 
 #[tokio::test]

@@ -273,16 +273,16 @@ impl Learned {
         let journal = self.journal();
         let now = SystemTime::now();
         let mut id = journal.last().map_or(0, |c| c.id);
+        let new: Vec<_> = new.into_iter().map(|(file, after)| (self.read(&file), file, after)).filter(|(now, _, after)| now != after).collect();
+        // Several files that change at once, such as skills that are joined, are taken back at once.
+        let together = Why { batch: Some(format!("with-{}", id + 1)), ..why.clone() };
+        let why = if new.len() > 1 && why.batch.is_none() { &together } else { why };
         let mut entry = |file: &str, after: Option<String>, why: &Why, undoes| {
             id += 1;
             self.entry(id, now, file, after, why, undoes)
         };
         let (mut unseen, mut made) = (vec![], vec![]);
-        for (file, after) in new {
-            let now = self.read(&file);
-            if now == after {
-                continue;
-            }
+        for (now, file, after) in new {
             if let Some(by) = self.unseen(&journal, &file) {
                 unseen.push(entry(&file, now, &outside(by, why), None));
             }

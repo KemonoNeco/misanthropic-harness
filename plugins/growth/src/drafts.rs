@@ -45,8 +45,27 @@ impl Draft {
         folders.is_none() || self.projects.as_ref().is_some_and(|all| all.iter().all(|p| may_see(folders, p)))
     }
 
-    /// For the user and the agent.
+    /// What it does besides writing its text, which nobody could tell from that.
+    fn puts_away(&self) -> Option<String> {
+        let name = self.input["name"].as_str().unwrap_or_default();
+        let is_empty = self.input["text"].as_str().is_none_or(|t| t.trim().is_empty());
+        let joins = self.input["joins"].as_array().into_iter().flatten().filter_map(Value::as_str).filter(|n| *n != name);
+        let joins: Vec<_> = joins.map(|n| format!("\"{n}\"")).collect();
+        match self.input["what"].as_str() {
+            _ if self.skill && self.input["retire"] == true => Some(format!("puts away the skill \"{name}\"")),
+            _ if self.skill && !joins.is_empty() => Some(format!("puts away the skills {}, which this one replaces", joins.join(", "))),
+            Some("note") if is_empty => Some(format!("puts away the note \"{name}\"")),
+            _ => None,
+        }
+    }
+
+    /// For the user and the agent, with all that it would write and put away.
     pub fn says(&self) -> String {
+        self.says_up_to(usize::MAX)
+    }
+
+    /// The same with at most so many bytes of its text. What it puts away is always told.
+    fn says_up_to(&self, most: usize) -> String {
         let careful = if self.others { " Careful: that conversation had read text by others before." } else { "" };
         let get = |name: &str| self.input[name].as_str().map(|t| crate::topics::line(t).to_string()).filter(|t| !t.is_empty());
         let kind = match self.input["what"].as_str() {
@@ -56,16 +75,24 @@ impl Draft {
             _ => "to keep",
         };
         let name = get("name").map(|n| format!(" \"{n}\"")).unwrap_or_default();
-        let parts = [("", "description"), ("when: ", "when"), ("steps: ", "steps"), ("", "new"), ("", "text"), ("in place of: ", "old")];
+        let puts_away = self.puts_away().map(|t| format!(" It {t}.")).unwrap_or_default();
+        let old = if get("new").is_some() { "in place of: " } else { "takes out: " };
+        let parts = [
+            ("", "description"), ("when: ", "when"), ("steps: ", "steps"), ("what you corrected: ", "corrected"), ("check: ", "check"),
+            ("", "new"), ("", "text"), (old, "old"), ("reason: ", "reason"),
+        ];
         let texts: Vec<_> = parts.iter().filter_map(|(label, field)| Some(format!("{label}{}", get(field)?))).collect();
         let says = if texts.is_empty() { crate::topics::line(&self.words()).to_string() } else { texts.join(" | ") };
-        format!("Draft {}, {kind}{name}, because of {}:{careful} {}", self.id, self.evidence, misan_harness::tools::cut(&says, 300))
+        let shown = misan_harness::tools::cut(&says, most);
+        let more = says.len() - shown.len();
+        let more = if more > 0 { format!(" [{more} more bytes, which LearnedUndo shows. Read them before you ask the user]") } else { String::new() };
+        format!("Draft {}, {kind}{name}, because of {}:{puts_away}{careful} {shown}{more}", self.id, self.evidence)
     }
 
-    /// All its texts, for the guard.
+    /// All its texts and what it puts away, for the guard and the tidy-up.
     pub fn words(&self) -> String {
-        let texts = self.input.as_object().into_iter().flatten().filter_map(|(_, v)| v.as_str());
-        texts.collect::<Vec<_>>().join("\n")
+        let texts = self.input.as_object().into_iter().flatten().filter_map(|(_, v)| v.as_str().map(String::from));
+        self.puts_away().map(|t| format!("It {t}.")).into_iter().chain(texts).collect::<Vec<_>>().join("\n")
     }
 }
 
@@ -78,10 +105,10 @@ pub fn waiting(here: &Here) -> Vec<Draft> {
     of(&here.learned).into_iter().filter(|d| d.is_on(here.character, here.skills)).collect()
 }
 
-/// What the agent reads of these drafts. Those from folders that its model may not see are only counted.
-pub fn list(here: &Here, all: &[Draft], most: usize) -> String {
+/// What the agent reads of these drafts, with at most so many bytes of each text. Those from folders that its model may not see are only counted.
+pub fn list(here: &Here, all: &[Draft], most: usize, bytes: usize) -> String {
     let (shown, hidden): (Vec<_>, Vec<_>) = all.iter().partition(|d| d.may_go_to(&here.folders));
-    let mut text: String = shown.iter().take(most).map(|d| format!("\n- {}", d.says())).collect();
+    let mut text: String = shown.iter().take(most).map(|d| format!("\n- {}", d.says_up_to(bytes))).collect();
     if shown.len() > most {
         text += &format!("\n[and {} more, which LearnedUndo lists]", shown.len() - most);
     }

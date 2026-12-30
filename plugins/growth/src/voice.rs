@@ -241,6 +241,18 @@ fn mostly_bans(text: &str) -> bool {
     forbid * 2 > all
 }
 
+/// Whether a tidy-up had a note or a draft before it that comes from a conversation with text by others. It can make one of several, and
+/// nobody knows which went in. Those that it put away before count too.
+fn read_marked(here: &Here) -> bool {
+    if !matches!(here.mode, Mode::TidyUp { .. }) {
+        return false;
+    }
+    let there = here.learned.names("learned/notes", Some(".md")).into_iter().map(|n| note_file(&n));
+    let batch = here.mode.batch();
+    let gone = here.learned.journal().into_iter().filter(|c| c.batch == batch && c.file.starts_with("learned/notes/")).map(|c| c.file);
+    here.learned.had_others(&there.chain(gone).collect::<Vec<_>>()) || drafts::waiting(here).iter().any(|d| d.others && d.may_go_to(&here.folders))
+}
+
 fn quote(here: &Here, job: &Job, a: &Args) -> Result<String, String> {
     let talk = job.talk();
     quoted(here, talk.parts(), talk.user_said(&a.quote), &a.quote).map(|(_, e)| e)
@@ -308,7 +320,7 @@ pub fn run(here: &Here, job: &Job) -> Result<String, String> {
     }
     // What a topic rests on can come from a conversation with text by others.
     let topics: Vec<_> = a.topics.iter().map(|t| topics::file(t)).collect();
-    let others = job.heard_others() || here.learned.had_others(&topics);
+    let others = job.heard_others() || here.learned.had_others(&topics) || (a.what == What::Note && read_marked(here));
     let done = if matches!(a.what, What::Myself | What::Note) && here.mode.drafts() {
         files(here, &a).and_then(|_| drafts::add(here, false, job, &evidence, others))
     } else {
@@ -365,7 +377,9 @@ fn files(here: &Here, a: &Args) -> Result<Vec<(String, Option<String>)>, String>
                 return Err(format!("`text` must be a passage of your character as it is now:\n{now}"));
             }
             let kept = here.learned.read(KEEP).unwrap_or_default();
-            Ok(vec![(KEEP.into(), Some(format!("{kept}- {passage}\n")))])
+            // The user may have edited it, without an end of the last line.
+            let end = if kept.is_empty() || kept.ends_with('\n') { "" } else { "\n" };
+            Ok(vec![(KEEP.into(), Some(format!("{kept}{end}- {passage}\n")))])
         }
         What::Note => {
             if !is_name(&a.name) {
@@ -556,7 +570,7 @@ pub fn run_undo(here: &Here, job: &Job) -> Result<String, String> {
         return Ok(format!("Draft {id} is gone."));
     }
     let Some(id) = a.undo.or(a.back_to) else {
-        let waiting = drafts::list(here, &drafts::waiting(here), usize::MAX);
+        let waiting = drafts::list(here, &drafts::waiting(here), usize::MAX, usize::MAX);
         let more = if waiting.is_empty() { String::new() } else { format!("\n\nDrafts that wait for the user's yes:{waiting}") };
         return Ok(list(here) + &more);
     };

@@ -376,7 +376,7 @@ fn new_drafts(here: &Here) -> Result<Option<String>, String> {
     for d in &new {
         here.events.tell(&format!("I would like to keep this, if you agree. {}", d.says()), json!(d));
     }
-    let all = drafts::list(here, &new, 5);
+    let all = drafts::list(here, &new, 5, 300);
     Ok(Some(format!(
         "Going over earlier conversations left drafts, which only count once the user agrees. The user was shown them. If they agree, \
          SelfChange with what=draft puts one into effect. If they don't want it, LearnedUndo with drop_draft drops it.{all}"

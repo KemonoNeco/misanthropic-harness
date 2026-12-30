@@ -285,7 +285,12 @@ fn evidence(here: &Here, job: &Job, a: &Args) -> Result<String, String> {
 }
 
 fn text(a: &Args) -> String {
-    let mut text = format!("---\ndescription: {}\n---\n", crate::topics::line(&a.description));
+    let about = crate::topics::line(&a.description);
+    // As it is, it would end at a ` #`, and lose quotes around it.
+    let is_plain = !about.contains(" #") && !about.starts_with(['"', '\'', '#', '>', '|']);
+    let quote = if about.contains('"') && !about.contains('\'') { '\'' } else { '"' };
+    let about = if is_plain { about } else { format!("{quote}{}{quote}", if quote == '"' { about.replace('"', "'") } else { about }) };
+    let mut text = format!("---\ndescription: {about}\n---\n");
     let parts = [
         ("When to use it", &a.when),
         ("Steps", &a.steps),
