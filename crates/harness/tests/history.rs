@@ -105,6 +105,23 @@ async fn a_later_session_finds_what_was_said_and_what_tools_gave_and_sees_what_i
     assert!(around.contains("fails since yesterday") && around.contains("It called Read with") && around.contains("done"), "{around}");
 }
 
+/// Japanese, Chinese and Thai put no space between words.
+#[tokio::test]
+async fn a_word_is_found_in_text_without_spaces() {
+    let p = place();
+    p.run("会議は毎週火曜日に行います", &[]).await;
+    p.run("猫が好きです。Rustも使う", &[]).await;
+    p.run("我们明天去北京开会", &[]).await;
+    p.run("ฉันชอบกินข้าวผัด", &[]).await;
+    let all = [("火曜日", "会議は"), ("会議", "毎週"), ("猫", "好き"), ("Rust", "猫が"), ("北京", "我们"), ("ข้าว", "ฉัน")];
+    for (word, beside) in all {
+        let r = p.run("go", &[find(word)]).await;
+        assert!(!r[0].error && r[0].text.contains(beside), "{word}: {}", r[0].text);
+    }
+    // All of these letters are there, but not in this order.
+    assert!(p.run("go", &[find("曜火")]).await[0].error);
+}
+
 #[tokio::test]
 async fn only_sessions_of_the_same_agent_and_project_are_found() {
     let p = place();
