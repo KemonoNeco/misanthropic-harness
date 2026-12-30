@@ -91,6 +91,14 @@ What {
     Digests = "digests",
 });
 
+words!(/// What ties one thing of the map to another.
+Tie {
+    /// Such as a service to its server.
+    PartOf = "part_of",
+    /// What led there, such as the page that named it.
+    FoundBy = "found_by",
+});
+
 words!(TaskState {
     Waiting = "waiting",
     Running = "running",
@@ -422,6 +430,16 @@ pub struct Pointer {
     pub sum: Option<String>,
 }
 
+/// Something new for the map, which work can follow.
+#[derive(Clone, Debug, PartialEq)]
+pub struct NewThing {
+    pub thing: Pointer,
+    /// To others that are in the map already or come before this one, by what they are and their names.
+    pub ties: Vec<(Tie, String, String)>,
+    /// Nobody may go there yet, since it lies outside of what the user allowed.
+    pub outside: bool,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct TaskInfo {
     pub id: TaskId,
@@ -478,6 +496,26 @@ pub struct Thing {
     pub name: String,
     /// Each with the checksum of the version that was looked at, if it was.
     pub by: Vec<(NodeId, Option<String>)>,
+    /// What it belongs to and what led to it, each by what that is and its name.
+    pub ties: Vec<(Tie, String, String)>,
+    /// See [`NewThing::outside`].
+    pub outside: bool,
+}
+
+/// See [`Graph::coverage`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct Covered {
+    pub what: String,
+    pub looked: usize,
+    pub planned: usize,
+    pub all: usize,
+}
+
+impl Display for Covered {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(f, "{}: {} of {} looked at", self.what, self.looked, self.all)?;
+        if self.planned > 0 { write!(f, ", {} planned or set aside", self.planned) } else { Ok(()) }
+    }
 }
 
 /// All of a task at one moment, the oldest first.
@@ -498,9 +536,36 @@ impl Graph {
     /// Whether anyone looked at this thing as it is now, by its checksum. What was withdrawn, turned down or dropped since
     /// doesn't count, nor what was looked at in another version.
     pub fn is_checked(&self, thing: &Thing, now: &str) -> bool {
-        let is_void = |s| matches!(s, State::Withdrawn | State::TurnedDown | State::Dropped);
-        let still_counts = |id: NodeId| self.nodes.iter().any(|n| n.id == id && !is_void(n.state));
-        thing.by.iter().any(|(node, sum)| sum.as_deref() == Some(now) && still_counts(*node))
+        thing.by.iter().any(|(node, sum)| sum.as_deref() == Some(now) && self.counting(*node).is_some())
+    }
+
+    fn counting(&self, id: NodeId) -> Option<&Node> {
+        self.nodes.iter().find(|n| n.id == id && !matches!(n.state, State::Withdrawn | State::TurnedDown | State::Dropped))
+    }
+
+    /// How far the map was gone through: for each kind of thing but files, how many were looked at, how many are only planned, were done without
+    /// a look or were set aside, and how many there are where the task may go.
+    pub fn coverage(&self) -> Vec<Covered> {
+        let mut all: Vec<Covered> = vec![];
+        let leads = self.leads();
+        for t in self.things.iter().filter(|t| t.what != "file" && !t.outside) {
+            let at = all.iter().position(|c| c.what == t.what).unwrap_or_else(|| {
+                all.push(Covered { what: t.what.clone(), looked: 0, planned: 0, all: 0 });
+                all.len() - 1
+            });
+            let is_looked = t.by.iter().any(|(id, sum)| sum.is_some() && self.counting(*id).is_some());
+            all[at].all += 1;
+            all[at].looked += usize::from(is_looked);
+            all[at].planned += usize::from(!is_looked && !leads.iter().any(|l| std::ptr::eq(*l, t)));
+        }
+        all
+    }
+
+    /// What was found and may be followed, but nobody looked at yet, and neither an item nor a hint is about. A hint sets it aside. Files are none: they are only there once
+    /// somebody dealt with them.
+    pub fn leads(&self) -> Vec<&Thing> {
+        let is_followed = |t: &Thing| t.by.iter().any(|(id, sum)| self.counting(*id).is_some_and(|n| sum.is_some() || matches!(n.kind, Kind::Item | Kind::Hint)));
+        self.things.iter().filter(|t| t.what != "file" && !t.outside && !is_followed(t)).collect()
     }
 }
 

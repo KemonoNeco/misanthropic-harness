@@ -444,3 +444,29 @@ async fn a_digest_that_a_session_does_not_get_hides_nothing_and_text_by_others_s
     let text = w.goals.tools(w.id, Role::Planner, far).unwrap().overview().unwrap().text;
     assert!(old.iter().all(|id| shows(&text, *id)) && text.contains("1 nodes are left out"), "{text}");
 }
+
+/// 4.3: a lead that nobody followed is work that is still open. It was found by a node that is short by now, and it still stands there.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lead_that_nobody_followed_stays_in_sight_however_old_it_is() {
+    let w = Work::new();
+    let done = w.done(40);
+    let find = |name: String, outside| NewThing { thing: Pointer { what: "page".into(), name, sum: None }, ties: vec![], outside };
+    let task = w.task();
+    // What an item is about counts as followed, so an item can't be where a lead is from.
+    assert!(task.finds(done[3], &[find("lead-one".into(), false)]).is_err());
+    let from: Vec<_> = (3..6).map(|i| w.add(Kind::Fact, &format!("Found {i}"), &[], None)).collect();
+    task.finds(from[0], &[find("lead-one".into(), false), find("beyond".into(), true)]).unwrap();
+    // One that somebody works on is none.
+    task.finds(from[1], &[find("followed".into(), false)]).unwrap();
+    task.add(&NewNode { things: vec![find("followed".into(), false).thing], ..node("i", Kind::Item, "Look at it") }).unwrap();
+    w.rounds(QUIET);
+    assert!(!w.shorten().await.is_empty());
+    let text = w.overview(32_000);
+    assert!(!shows(&text, from[0]) && text.contains("no item is about:\n- page lead-one\n") && text.contains("It waits for them:\n- page beyond"), "{text}");
+    assert!(!text.contains("- page followed"), "{text}");
+    // Without room for all, it says how many there are.
+    task.finds(from[2], &(0..900).map(|i| find(format!("more-{i}-{}", "x".repeat(60)), false)).collect::<Vec<_>>()).unwrap();
+    let text = w.overview(8_000);
+    let shown = text.lines().filter(|l| l.starts_with("- page lead-one") || l.starts_with("- page more-")).count();
+    assert!(text.contains(&format!("{} more of what was found and nobody looked at", 901 - shown)), "{shown} {text}");
+}

@@ -94,6 +94,12 @@ fn told(hall: &Hall, tools: &Tools, item: NodeId, most: usize) -> Result<Words, 
     let graph = view.graph()?;
     let Some(n) = graph.nodes.iter().find(|n| n.id == item) else { return crate::wrong(format!("There is no item {item}.")) };
     let mut out = Words { text: format!("Your item, #{item}:\n{}", overview::within(&n.text)), from_others: n.from_others, folders: vec![] };
+    let leads: Vec<_> = graph.things.iter().filter(|t| t.what != "file" && t.by.iter().any(|(id, _)| *id == item)).collect();
+    if !leads.is_empty() {
+        out.from_others = true;
+        let names: String = leads.iter().map(|t| format!("\n- {} {}", t.what, overview::within(&t.name))).collect();
+        out.text += &format!("\nIt is about:{}", without_middle(&names, most / 4));
+    }
     if !n.why.trim().is_empty() {
         out.text += &format!("\nWhat was said about it before: {}", overview::within(&without_middle(n.why.trim(), WHY)));
     }
