@@ -146,7 +146,10 @@ fn the_bridge_tells_nothing_that_is_not_cleared() {
     });
     let naming = naming.unwrap().0;
     task.set_todo(&Words { text: format!("Next {MARKER}"), from_others: false, folders: vec![open.clone(), private.clone()] }).unwrap();
-    w.goals.task(TaskId(naming), "user").unwrap().unwrap().pause(&format!("{MARKER} is why")).unwrap();
+    w.goals.task(TaskId(naming), "user").unwrap().unwrap().pause(&format!("As {named} says")).unwrap();
+    task.pause("").unwrap();
+    w.sql(&format!("UPDATE goal_tasks SET why = '{MARKER} is why' WHERE id = {id}"));
+    w.sql(&format!("INSERT INTO goal_events(task, who, what, words) VALUES({id}, 'agent', 'said', '{MARKER} was said')"));
     w.allow_changes(r#"{"changes": true}"#);
 
     let everything = |c: &mut Client| {
@@ -421,6 +424,10 @@ fn criteria_judgements_and_what_the_user_is_needed_for_are_shown() {
         "INSERT INTO goal_results(task, by, proof, call, passed, said, who) SELECT p.task, x.by, p.id, x.call, x.passed, '{MARKER}', x.who FROM goal_proofs p
          JOIN (VALUES('check', 'a', FALSE, 'harness', NULL), ('check', 'b', TRUE, 'harness', {call}), ('judged', 'c', FALSE, 'judge', NULL)) x(kind, by, passed, who, call)
          ON x.kind = p.kind WHERE p.task = {id}"));
+    w.node(&task, Kind::Fact, "Was there", &[&p, &private], &[]);
+    w.sql(&format!("UPDATE goal_results SET folders = ARRAY['{}', '{}'], from_others = TRUE WHERE who = 'judge'", p.display(), private.display()));
+    // For the checks, nobody noted it.
+    w.sql("UPDATE goal_results SET said = 'NOWHERE' WHERE who = 'harness'");
     w.sql(&format!("UPDATE goal_tasks SET rounds = 7, tokens = 12345, seconds = 60 WHERE id = {id}"));
     task.end(&End::NeedsUser(format!("Which {MARKER}?"))).unwrap();
 
@@ -435,8 +442,17 @@ fn criteria_judgements_and_what_the_user_is_needed_for_are_shown() {
     let list = c.reads("list_goals", json!({}));
     assert!(list.contains("needs_user") && list.contains("Criteria met: 0 of 2.") && list.contains("12,345 tokens"), "{list}");
     assert!(c.reads("search_results", json!({"kind": "criterion", "words": "tests"})).contains("The tests pass"));
-    // Nothing says where the words of the judge and the question came from.
+    // Nothing says where the words of the judge and the question came from, but somebody was in the other folder.
     assert!(!c.got.contains(MARKER));
+    // With what is noted now, they are shown where all of it is cleared.
+    w.clear(&private);
+    let text = c.reads("read_goal", json!({ "goal": id }));
+    assert!(text.contains(&format!("Why it is needs_user:\n    | Which {MARKER}?")) && text.matches(MARKER).count() == 2, "{text}");
+    w.clearance.take_back("Anthropic", &private).unwrap();
+    c.got.clear();
+    c.reads("read_goal", json!({ "goal": id }));
+    assert!(!c.got.contains(MARKER));
+    assert!(!c.got.contains("NOWHERE"));
     // Neither can be answered or changed from here.
     w.allow_changes(r#"{"changes": true}"#);
     let node = task.view().graph().unwrap().nodes.iter().find(|n| n.kind == Kind::Criterion).unwrap().id.0;

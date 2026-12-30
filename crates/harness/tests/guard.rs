@@ -3065,7 +3065,7 @@ async fn an_offer_gives_way_to_whatever_else_has_to_ask() {
     let mut agent = misan_harness::session::start(c).await.unwrap();
     let offers = plugin.0.lock().unwrap().clone().unwrap();
     let pick = |label: &str| Pick { label: label.into(), description: String::new(), preview: None };
-    let offer = Choice { question: "A rule?".into(), options: vec![pick("No"), pick("Yes")], multi_select: false, header: None, may_skip: true };
+    let offer = Choice { question: "A rule?".into(), options: vec![pick("No"), pick("Yes")], by: None, multi_select: false, header: None, may_skip: true };
     let (to, again) = (offers.clone(), offer.clone());
     let open = tokio::spawn(async move { to.make(again).await });
     while *user.0.lock().unwrap() == 0 {

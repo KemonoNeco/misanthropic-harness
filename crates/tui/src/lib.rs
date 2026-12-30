@@ -175,6 +175,8 @@ pub trait Beside: Send + Sync {
     fn model(&self, model: Arc<dyn Model>) -> Arc<dyn Model> {
         model
     }
+    /// The window shows this session from here on. One that could not start never comes to that.
+    fn shown(&self) {}
     /// A turn is over. Not called if the model could not be reached.
     fn ended(&self, _: &Ended) {}
 }

@@ -185,7 +185,7 @@ impl Habits {
         let pick = |label: &str, about: String| Pick { label: label.into(), description: about, preview: None };
         // The careful answer comes first, for a user who presses Enter without reading.
         let options = vec![pick(KEEP_ASKING, "You are not asked about a rule for this again.".into()), pick(ALLOW, format!("Adds: {}", kind.rules.join(", ")))];
-        let choice = Choice { question, options, multi_select: false, header: Some("Rule".into()), may_skip: true };
+        let choice = Choice { question, options, by: None, multi_select: false, header: Some("Rule".into()), may_skip: true };
         match offers.make(choice).await {
             Ok(answers) if answers.as_deref().is_some_and(|a| a == [ALLOW]) => {}
             Ok(_) => return,

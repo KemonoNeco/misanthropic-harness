@@ -405,17 +405,21 @@ async fn a_folder_whose_name_goes_on_after_a_space_is_not_the_cleared_one() {
     std::fs::create_dir(&beside).unwrap();
     std::fs::copy(&private, beside.join("a.txt")).unwrap();
     let file = display(&beside.join("a.txt"));
+    let shop = display(&project);
     #[allow(unused_mut)]
     let mut commands = vec![format!("cat '{file}'"), format!("cat \"{file}\"")];
     let name = project.file_name().unwrap().to_str().unwrap();
-    commands.extend([format!("cat ../{name}' (old), 2'/a.txt"), format!("diff ../{name}{{,' (old), 2'}}/a.txt"), format!("tar -xzf../{name} (old), 2/a.txt")]);
+    commands.extend([format!("cat ../{name}' (old), 2'/a.txt"), format!("diff ../{name}{{,' (old), 2'}}/a.txt"), format!("tar -xzf../{name} (old), 2/a.txt"),
+                     format!("S={shop}; cat \"$S (old), 2/a.txt\""), format!("S={shop}; cat \"${{S}} (old), 2/a.txt\""), format!("cat {shop}\\ ?old?,*/a.txt"),
+                     format!("cat \"$(dirname \"$PWD\")/{name} (old), 2/a.txt\""), format!("cat \"{shop}/../{name} (old), 2/a.txt\"")]);
     #[cfg(unix)]
     {
         std::os::unix::fs::symlink(private.parent().unwrap(), project.join("link")).unwrap();
         std::fs::create_dir_all(project.join("sub")).unwrap();
         std::os::unix::fs::symlink(private.parent().unwrap(), project.join("sub/link")).unwrap();
         commands.extend(["cat link/a.txt", "cd sub && cat link/a.txt", "cat sub/li*/a.txt", "cat sub/l'ink'/a.txt",
-                         "(cd sub && cat link/a.txt)", "git -Csub show link/a.txt", "env --chdir=sub cat link/a.txt"].map(String::from));
+                         "(cd sub && cat link/a.txt)", "git -Csub show link/a.txt",
+                         "cat \"$(pwd)/link/a.txt\"", "cat ${PWD}/link/a.txt", "x=link; cat \"$x\"/a.txt", "env --chdir=sub cat link/a.txt"].map(String::from));
     }
     for command in commands {
         let cloud = model("cloud", vec![calls(&[("Bash", json!({"command": command}))])]);
@@ -424,6 +428,31 @@ async fn a_folder_whose_name_goes_on_after_a_space_is_not_the_cleared_one() {
         say(&mut w.start(c, false).await, "go").await.unwrap();
         let asked = w.asked();
         assert!(asked.len() == 1 && asked[0].contains("May cloud see") && !cloud.sent().contains(SECRET), "{command}: {asked:?}");
+    }
+}
+
+/// Where a variable leads is known here, so nothing is asked about the home folder of the user.
+#[tokio::test]
+async fn a_variable_with_a_known_value_asks_only_about_that() {
+    let w = World::new();
+    let project = w.config(&model("cloud", vec![])).settings.project().to_path_buf();
+    let shop = display(&project);
+    let asked = async |command: &str| {
+        let cloud = model("cloud", vec![calls(&[("Bash", json!({"command": command}))])]);
+        let mut c = w.config(&cloud);
+        c.settings = c.settings.allow("Bash").unwrap();
+        say(&mut w.start(c, false).await, "go").await.unwrap();
+        w.asked().into_iter().filter(|a| a.contains("May cloud see")).collect::<Vec<_>>()
+    };
+    for command in [&format!("S={shop}; ls $S/a.txt"), "ls \"$PWD/a.txt\"", "echo $HOME", "echo ~", "echo \"In ${HOME}\" && ls", "D=$PWD; ls $D/x"] {
+        assert_eq!(asked(command).await, [""; 0], "{command}");
+    }
+    let home = std::env::home_dir().unwrap().canonicalize().unwrap();
+    // One that nobody knows can lead there.
+    for command in ["ls $NOT_SET_HERE/a", "S=$(cat a.txt); ls $S/a", "ls $HOME", "ls \"$HOME\"", "echo $HOME | xargs ls", "ls $(echo ~)"] {
+        let all = asked(command).await;
+        assert!(all.len() == 1 && all[0].lines().any(|l| l == display(&home)), "{command}: {all:?}");
+        w.clearance.take_back("cloud", &home).unwrap();
     }
 }
 

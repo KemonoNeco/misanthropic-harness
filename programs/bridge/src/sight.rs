@@ -73,11 +73,6 @@ impl<'a> Sight<'a> {
         }
     }
 
-    /// Notes that something is held back, whatever it is.
-    pub fn holds_back(&self) {
-        self.held.set(true);
-    }
-
     /// Whether something was held back so far.
     pub fn held(&self) -> bool {
         self.held.get()
@@ -144,6 +139,11 @@ pub fn of_node(project: &Path, n: &Node) -> Origin {
 /// Of a text of an agent, with the folders that this one had read from.
 pub fn of_agent(project: &Path, folders: &[PathBuf]) -> Origin {
     and(saved(folders), [project.to_path_buf()])
+}
+
+/// Of a text about the whole task or about a look at a goal, with the folders that its origin says. What it names counts too.
+pub fn of_text(project: &Path, folders: &[PathBuf], text: &str) -> Origin {
+    and(of_agent(project, folders), folders_in(text, project))
 }
 
 /// Of a saved call. What it names counts too, since the harness doesn't note that for a check that it runs itself.

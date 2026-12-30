@@ -2,7 +2,7 @@
 //! thing each.
 
 use crate::home::{Base, Home, REFUSED};
-use crate::sight::{of_call, of_file, of_limit, of_node, of_user, Sight};
+use crate::sight::{of_call, of_file, of_limit, of_node, of_text, of_user, Sight};
 use crate::text::{name, part, quote, short, HEAD};
 use crate::tools::{Ask, Sort};
 use misan_database::{random, Error};
@@ -320,7 +320,15 @@ impl<'a> Answers<'a> {
             page.line("\nEvidence, as the harness saw it:");
             calls.iter().for_each(|c| page.call(&s, c, ONE / 2));
         }
-        page.line("\nNot here: why the goal is in its state, and what the agent said last. Nothing says where these came from, so only the user sees them.");
+        // The texts first, and then where they can come from, which only ever grows.
+        let said = s.view.report()?.said;
+        let from = s.view.origin()?.folders;
+        for (what, text) in [(format!("Why it is {}", i.state), &i.why), ("What the agent said last, which nobody checked".into(), &said)] {
+            if !text.trim().is_empty() && page.sight.sees(&of_text(&s.project, &from, text)) {
+                page.line(&format!("\n{what}:"));
+                page.quote(text, 4 * ONE, "The user sees all of it in the harness.");
+            }
+        }
         Ok(())
     }
 
@@ -338,7 +346,6 @@ impl<'a> Answers<'a> {
             let call: Vec<i64> = t.call.into_iter().collect();
             let call: Vec<i64> = self.calls(s, &call, page)?.iter().map(|c| c.id).collect();
             calls.extend(&call);
-            // The words are not here: only what a call gave has its folders noted.
             let line = match (t.by, t.passed) {
                 (Looks::Harness, true) => "The harness looked, and it passed",
                 (Looks::Harness, false) => "The harness looked, and it did not pass",
@@ -350,19 +357,26 @@ impl<'a> Answers<'a> {
             };
             let call = call.first().map_or(String::new(), |c| format!(", in call {c}"));
             page.line(&format!("    {line} ({}{call}).", time(t.at)));
+            if t.said.trim().is_empty() {
+                continue;
+            }
+            // The user says so themselves, so nothing has to be noted of where they read it.
+            let is_users = t.by == Looks::User && !t.from_others && t.folders.is_empty();
+            let from = if is_users { of_user(&s.project, &t.said) } else { of_text(&s.project, &t.folders, &t.said) };
+            if page.sight.sees(&from) {
+                page.quote(&t.said, ONE, "The user sees all of it in the harness.");
+            }
         }
         Ok(())
     }
 
     /// What is asked of the user, as far as that can be told from what was set.
     fn needs(&self, s: &Seen, page: &mut Page) {
-        page.line("\nIt needs the user, and goes on once they answered in the harness. Nobody can answer from here.");
+        page.line("\nIt needs the user, and goes on once they answered in the harness. Nobody can answer from here. What it asks is at the end.");
         let waits = |n: &&Node| n.kind.is_aim() && n.state == State::Open && n.proof == Some(Proof::Look);
         for n in s.graph.nodes.iter().filter(waits).filter(|n| page.sees_node(s, n)).map(|n| n.id).collect::<Vec<_>>() {
             page.line(&format!("  #{n} is open until the user has looked at it."));
         }
-        page.line("  The question itself is held back, since nothing says where its words came from.");
-        page.sight.holds_back();
     }
 
     /// Those of these calls that the client may see.

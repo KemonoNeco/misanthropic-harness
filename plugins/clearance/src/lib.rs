@@ -353,6 +353,7 @@ struct Guess {
 /// The folders that a command names. Only a guess, since a program can read what does not stand there.
 fn named(command: &str, project: &Path, settings: &Settings) -> Vec<PathBuf> {
     let home = std::env::home_dir().unwrap_or_default();
+    let unknown = LazyCell::new(|| misan_harness::named::unknown(command, project));
     let words = || command.split(|c: char| c.is_whitespace() || "\"'`;|&<>(){},=".contains(c)).filter(|w| !w.is_empty());
     let is_slash = |w: &str| WITH_SLASHES.iter().any(|p| w.to_ascii_lowercase().trim_end_matches(".exe") == *p);
     let has_slashes = words().any(is_slash);
@@ -366,8 +367,15 @@ fn named(command: &str, project: &Path, settings: &Settings) -> Vec<PathBuf> {
     let went = went.get(1..).unwrap_or_default();
     let as_word = |plain: &str| plain.trim_end_matches('/').replace(char::is_whitespace, "_");
     let mut found = vec![];
+    // What `echo` only prints still counts, but for the home folder by itself, as in `echo $HOME`: that says where it is and not what is in it.
+    let read = LazyCell::new(|| misan_harness::named::without_words(command));
+    let is_home = |w: &str| w.trim_end_matches('/') == "~" || is_of_home(w) && !w.contains('/');
+    let is_read_home = LazyCell::new(|| effects::files(&read).iter().flat_map(|w| paths_in(w)).any(|w| is_home(&w)));
     let is_all = LazyCell::new(|| misan_harness::named::names_all(command));
     for plain in plain {
+        if is_home(&plain) && !*is_read_home {
+            continue;
+        }
         if misan_harness::named::is_device(&plain) || !plain.is_empty() && plain.trim_matches('/').is_empty() && !*is_all {
             continue;
         }
@@ -393,6 +401,12 @@ fn named(command: &str, project: &Path, settings: &Settings) -> Vec<PathBuf> {
         } else if plain.contains('/') && (plain.starts_with('$') || plain.starts_with('%')) {
             // Most variables with paths lead there. The home itself is among the words with `~`.
             if has_home && is_of_home(&plain) {
+                continue;
+            }
+            // The look below knows most of them by their value. Others mostly lead there.
+            let name: String = plain[1..].chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
+            let is_env = plain[1..].starts_with("env:");
+            if plain.starts_with('$') && !name.is_empty() && !is_env && !name.starts_with(|c: char| c.is_ascii_digit()) && !unknown.contains(&name) {
                 continue;
             }
             paths.push(home.clone());
@@ -430,7 +444,11 @@ fn named(command: &str, project: &Path, settings: &Settings) -> Vec<PathBuf> {
     // Also as the disk has the names, which finds those that go on after a bracket or a comma.
     // What is on another computer and named already isn't asked about twice.
     let is_new = |f: &PathBuf| !is_elsewhere(f) || !folders.iter().any(|o| o.starts_with(f));
-    let more: Vec<_> = misan_harness::named::by_name(command, project).into_iter().filter(is_new).collect();
+    let mut more = misan_harness::named::by_name(command, project);
+    if let Some(home) = home.canonicalize().ok().filter(|h| more.contains(h) && !misan_harness::named::by_name(&read, project).contains(h)) {
+        more.remove(&home);
+    }
+    let more: Vec<_> = more.into_iter().filter(is_new).collect();
     folders.extend(more);
     folders
 }

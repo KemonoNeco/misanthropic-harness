@@ -119,6 +119,9 @@ pub enum Answer {
 pub struct Choice {
     pub question: String,
     pub options: Vec<Pick>,
+    /// Who asks, as in [`Question::by`].
+    #[serde(skip)]
+    pub by: Option<String>,
     /// Claude Code calls it `multiSelect`, and so do models that know it.
     #[serde(default, alias = "multiSelect")]
     pub multi_select: bool,

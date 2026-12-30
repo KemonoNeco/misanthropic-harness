@@ -283,7 +283,7 @@ impl Approver for Named {
     fn choose<'a>(&'a self, all: &'a [Choice]) -> BoxFuture<'a, Option<Vec<String>>> {
         Box::pin(self.slot.waits_for(async move {
             let _turn = self.turn.lock().await;
-            let named: Vec<_> = all.iter().map(|c| Choice { question: format!("{} asks: {}", self.who, c.question), ..c.clone() }).collect();
+            let named: Vec<_> = all.iter().map(|c| Choice { question: format!("{} asks: {}", self.who, c.question), by: Some(self.who.clone()), ..c.clone() }).collect();
             self.user.choose(&named).await
         }))
     }

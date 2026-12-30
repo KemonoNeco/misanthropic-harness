@@ -5,11 +5,13 @@
 //! folder that nobody noted.
 //!
 //! This is no shell. Where one would put a name together (`shop{,-old}`, `sh*`), the folder that it lies in counts, since it may be any in there.
-//! What isn't on the disk isn't found, nor what a program reads without its name standing in the text.
+//! What isn't on the disk isn't found. **What it can't see**, since the name doesn't stand in the text: what a program reads by itself, what the
+//! output of another command says (`"/a/shop $(echo '(old)')/x"`), and what code puts together (`'/a/shop' + ' (old)/x'`).
 
 use crate::settings::is_elsewhere;
 use globset::Glob;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::ffi::OsString;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
@@ -32,35 +34,300 @@ const JOINS: &[char] = &['{', '*', '?', '[', '$', '`'];
 /// The real folders that this text names. For a file, that is the folder that it lies in. Names count from the project and from where the
 /// text goes with `cd`, and links by where they lead. Folders in the project are among them.
 pub fn folders(text: &str, project: &Path) -> BTreeSet<PathBuf> {
-    let (mut found, mut above) = look(text, project);
-    found.append(&mut above);
-    found
+    folders_from(text, project, std::env::home_dir().as_deref())
 }
 
 /// The same without the folders further up to which only `..` leads, for whoever knows better from where a command goes up. A question
 /// about one of those would be about far more than what the text names.
 pub fn by_name(text: &str, project: &Path) -> BTreeSet<PathBuf> {
-    look(text, project).0
+    look(text, project, std::env::home_dir().as_deref()).0
+}
+
+fn folders_from(text: &str, project: &Path, home: Option<&Path>) -> BTreeSet<PathBuf> {
+    let (mut found, mut above) = look(text, project, home);
+    found.append(&mut above);
+    found
 }
 
 /// What the text names, and apart from that where `..` ends if what stands behind it isn't there.
-fn look(text: &str, project: &Path) -> (BTreeSet<PathBuf>, BTreeSet<PathBuf>) {
-    let mut disk = Disk { lists: HashMap::new(), left: LOOKS, found: BTreeSet::new(), above: BTreeSet::new(), dirs: vec![], from: vec![(project.into(), true)] };
-    disk.reads(text);
-    // A shell takes quotes out, also in the middle of a name. A backslash can stand before a space, or between two folders.
-    let quotes: &[char] = &['"', '\''];
-    let plain = text.replace("\\\n", "").replace('\\', "");
-    if text.contains(quotes) {
-        disk.reads(&plain.replace(quotes, ""));
+fn look(text: &str, project: &Path, home: Option<&Path>) -> (BTreeSet<PathBuf>, BTreeSet<PathBuf>) {
+    let (from, home) = (vec![(project.into(), true)], home.map(Path::to_path_buf));
+    let mut disk = Disk { lists: HashMap::new(), left: LOOKS, found: BTreeSet::new(), above: BTreeSet::new(), dirs: vec![], from, home };
+    // As it stands, and with what its variables stand for: the project by its name, and also as the folder in which the text is by then.
+    let mut all = vec![text.to_string()];
+    let place = project.to_string_lossy();
+    for here in [place.as_ref(), "."] {
+        let new = Values::new(here, disk.home.as_deref()).put_in(text, 0);
+        if !all.contains(&new) {
+            all.push(new);
+        }
     }
-    if text.contains('\\') {
-        disk.reads(&plain);
-        disk.reads(&text.replace('\\', "/"));
-    }
+    all.iter().for_each(|t| disk.reads_all(t));
     let is_system = |f: &PathBuf| cfg!(unix) && SYSTEM.iter().any(|s| f == Path::new(s));
     disk.found.retain(|f| !is_system(f));
     disk.above.retain(|f| !is_system(f));
     (disk.found, disk.above)
+}
+
+/// A name of a variable at the start of this text.
+fn variable(text: &str) -> &str {
+    let end = text.find(|c: char| !c.is_ascii_alphanumeric() && c != '_').unwrap_or(text.len());
+    if text.starts_with(|c: char| c.is_ascii_digit()) { "" } else { &text[..end] }
+}
+
+/// The word at the start of this text as a shell takes it, without its quotes, and its length there.
+fn word(text: &str) -> (String, usize) {
+    let (mut out, mut open, mut is_plain) = (String::new(), None, false);
+    for (i, c) in text.char_indices() {
+        match open {
+            _ if is_plain => (is_plain, _) = (false, out.push(c)),
+            None if c == '\\' => is_plain = true,
+            None if c == '"' || c == '\'' => open = Some(c),
+            Some(q) if q == c => open = None,
+            None if c.is_whitespace() || ";&|)`".contains(c) => return (out, i),
+            _ => out.push(c),
+        }
+    }
+    (out, text.len())
+}
+
+/// Commands that give a variable a value that does not stand there.
+const SETS: [&str; 9] = ["read", "for", "foreach", "select", "mapfile", "readarray", "getopts", "unset", "printf"];
+
+/// What the variables of a command stand for.
+struct Values<'a> {
+    /// Those that are set in it.
+    known: HashMap<String, String>,
+    /// Those that got a value somewhere that nobody knows, or that were used without one.
+    unknown: BTreeSet<String>,
+    used: BTreeSet<String>,
+    /// The project.
+    here: &'a str,
+    home: Option<String>,
+}
+
+/// The variables in this command whose value can't be told from it nor from the environment. What they stand for can be anywhere.
+pub fn unknown(command: &str, project: &Path) -> BTreeSet<String> {
+    let mut values = Values::new(&project.to_string_lossy(), std::env::home_dir().as_deref()).unknown_in(command);
+    // By a number or a sign, a script means what it was started with.
+    values.remove("");
+    values
+}
+
+impl Values<'_> {
+    fn new<'a>(here: &'a str, home: Option<&Path>) -> Values<'a> {
+        Values { known: HashMap::new(), unknown: BTreeSet::new(), used: BTreeSet::new(), here, home: home.map(|h| h.to_string_lossy().into_owned()) }
+    }
+
+    fn unknown_in(mut self, text: &str) -> BTreeSet<String> {
+        self.put_in(text, 0);
+        self.unknown.intersection(&self.used).cloned().collect()
+    }
+
+    fn of(&mut self, name: &str) -> String {
+        self.used.insert(name.into());
+        if let Some(v) = self.known.get(name) {
+            return v.clone();
+        }
+        let found = match name {
+            "HOME" | "USERPROFILE" => self.home.clone(),
+            "PWD" => Some(self.here.into()),
+            _ if self.unknown.contains(name) => None,
+            _ => std::env::var_os(name).map(|v| v.to_string_lossy().into_owned()),
+        };
+        let Some(v) = found else {
+            self.unknown.insert(name.into());
+            return ".".into();
+        };
+        // Only one that is a path. What else is in there is nobody's business.
+        let is_path = Path::new(&v).is_absolute() && !v.contains('\n') && (cfg!(windows) || !v.contains(':')) || v == self.here;
+        if is_path {
+            return v;
+        }
+        // Such as `../other`. Nobody opens a file below all of the folders of programs.
+        if name != "PATH" {
+            self.unknown.insert(name.into());
+        }
+        ".".into()
+    }
+
+    /// Notes a value that is set in the text, which begins here.
+    fn set(&mut self, name: &str, text: &str, deep: usize) {
+        let raw = &text[..whole_word(text)];
+        let whole = if deep < 4 && raw.len() < 1 << 12 { self.put_in(raw, deep + 1) } else { "$(".into() };
+        let value = word(&whole).0;
+        if whole.contains(['$', '`', '*', '?']) || value.len() > 1 << 12 {
+            // What another command says, for example.
+            self.known.remove(name);
+            self.unknown.insert(name.into());
+        } else {
+            // It can have had another one before, such as in a loop.
+            self.known.insert(name.into(), value);
+        }
+    }
+
+    /// The text with the values of its variables, as far as they stand in it or are those of this program. One that nobody knows is taken for
+    /// the folder in which the text is. It also writes out what a shell means by `cd` alone, `$(dirname x)` and `$'x'`.
+    fn put_in(&mut self, text: &str, deep: usize) -> String {
+        let most = text.len() * 4 + (1 << 16);
+        let (mut out, mut at, mut before, mut sign, mut said) = (String::new(), 0, ' ', ';', "");
+        while let Some(c) = text[at..].chars().next() {
+            if out.len() > most {
+                return out + &text[at..];
+            }
+            let rest = &text[at..];
+            let is_start = before.is_whitespace() || "\"'`;|&(){}".contains(before);
+            let (put, len) = if c == '$' {
+                let name = variable(&rest[1..]);
+                let braced = rest.strip_prefix("${").map(variable).unwrap_or_default();
+                let set = rest[1 + name.len()..].trim_start_matches(' ');
+                if let Some(inner) = rest.strip_prefix("$'") {
+                    let end = inner.find('\'').unwrap_or(inner.len());
+                    (unescaped(&inner[..end]), (end + 3).min(rest.len()))
+                } else if rest.starts_with("$(pwd)") {
+                    (self.here.into(), "$(pwd)".len())
+                } else if let Some(inner) = rest.strip_prefix("$(dirname ").filter(|_| deep < 4) {
+                    let len = whole_word(inner);
+                    let of = word(&self.put_in(&inner[..len], deep + 1)).0;
+                    (format!("{of}/.."), ("$(dirname ".len() + len + 1).min(rest.len()))
+                } else if let Some(name) = rest.get(..5).filter(|r| r.eq_ignore_ascii_case("$env:")).map(|_| variable(&rest[5..])).filter(|n| !n.is_empty()) {
+                    (self.of(name), 5 + name.len())
+                } else if !name.is_empty() && is_start && set.starts_with('=') && !set.starts_with("==") {
+                    // As PowerShell sets one.
+                    self.set(name, set[1..].trim_start_matches(' '), deep);
+                    (rest[..1 + name.len()].into(), 1 + name.len())
+                } else if !name.is_empty() {
+                    (self.of(name), 1 + name.len())
+                } else if !braced.is_empty() {
+                    // What is behind the name there changes the value, such as `%/*`. The whole one is the best guess.
+                    let end = rest.find('}').map_or(rest.len(), |e| e + 1);
+                    let value = self.of(braced);
+                    if end != braced.len() + 3 {
+                        self.unknown.insert(braced.into());
+                    }
+                    (value, end)
+                } else {
+                    ("$".into(), 1)
+                }
+            } else if c == '~' && is_start && !rest[1..].starts_with(|c: char| goes_on(c) || c == '/') {
+                ("~/".into(), 1)
+            } else if rest.starts_with("`pwd`") {
+                (self.here.into(), "`pwd`".len())
+            } else if rest.starts_with("cd") && is_start && ";&|({`\n".contains(sign) && goes_home(&rest[2..]) {
+                ("cd ~/".into(), 2)
+            } else {
+                let name = if is_start { variable(rest) } else { "" };
+                if let Some(new) = rest[name.len()..].strip_prefix('=').filter(|_| !name.is_empty()) {
+                    self.set(name, new, deep);
+                } else if !name.is_empty() && (SETS.contains(&said) || rest[name.len()..].starts_with("+=")) {
+                    self.known.remove(name);
+                    self.unknown.insert(name.into());
+                }
+                // `read a b` sets each of them.
+                if ";&|\n".contains(c) {
+                    said = "";
+                } else if !name.is_empty() && !SETS.contains(&said) {
+                    said = name;
+                }
+                // All of a word at once, or its rest could be taken for one.
+                let len = name.len().max(c.len_utf8());
+                (rest[..len].into(), len)
+            };
+            let last = text[..at + len].chars().next_back().unwrap_or(' ');
+            if last == '\n' || !last.is_whitespace() {
+                sign = last;
+            }
+            (out, at, before) = (out + &put, at + len, last);
+        }
+        out
+    }
+}
+
+/// The length of the word at the start of this text, with its quotes and with commands in it.
+fn whole_word(text: &str) -> usize {
+    let (mut open, mut inner, mut before) = (None, 0usize, ' ');
+    for (i, c) in text.char_indices() {
+        match open {
+            Some('\'') if c == '\'' => open = None,
+            Some('\'') => {}
+            _ if before == '\\' => {}
+            _ if c == '(' && (before == '$' || inner > 0) => inner += 1,
+            _ if c == ')' && inner > 0 => inner -= 1,
+            _ if inner > 0 => {}
+            Some(q) if q == c => open = None,
+            None if c == '"' || c == '\'' => open = Some(c),
+            None if c.is_whitespace() || ";&|)".contains(c) => return i,
+            _ => {}
+        }
+        before = if before == '\\' { ' ' } else { c };
+    }
+    text.len()
+}
+
+/// The command without what it only says by `echo` or `printf`, since nothing is read there, so `echo $HOME` is no reason to ask. That holds
+/// only where the words go nowhere else. So a command stays as it is if it has a pipe, a file, a group, a pattern or another command in it.
+pub fn without_words(command: &str) -> String {
+    let plain = command.replace("${", "").replace("||", "");
+    // `${a:=/b}` sets one.
+    let sets = command.split("${").skip(1).any(|p| !p[variable(p).len()..].starts_with('}'));
+    let is_more = sets || plain.contains(['|', '(', '`', '{', '<', '>', '*', '?', '[', '\\']) || ["alias", "function", "$_", "!", "-v", "_}"].iter().any(|w| plain.contains(w));
+    if is_more || !["echo", "printf"].iter().any(|w| command.contains(w)) {
+        return command.into();
+    }
+    let quoted = quoted(command);
+    let mut parts = vec![];
+    let mut from = 0;
+    for (i, c) in command.char_indices() {
+        if matches!(c, ';' | '&' | '|' | '\n') && !quoted.iter().any(|q| q.contains(&i)) {
+            parts.push(&command[from..i]);
+            parts.push(&command[i..i + 1]);
+            from = i + 1;
+        }
+    }
+    parts.push(&command[from..]);
+    parts.into_iter().filter(|p| !matches!(p.split_whitespace().next(), Some("echo" | "printf"))).collect()
+}
+
+/// Whether nothing comes after a `cd` that ends here.
+fn goes_home(rest: &str) -> bool {
+    let next = rest.trim_start_matches([' ', '\t']);
+    next.is_empty() || next.starts_with([';', '&', '|', ')', '`', '\n', '\r'])
+}
+
+/// What stands between `$'` and `'`. It can be a name that is no text.
+fn unescaped(text: &str) -> String {
+    let (mut out, mut at) = (vec![], 0);
+    let bytes = text.as_bytes();
+    while at < bytes.len() {
+        let digits = |from: usize, most: usize, of: u32| {
+            let all = &text[from.min(text.len())..];
+            let len = all.bytes().take(most).take_while(|b| char::from(*b).is_digit(of)).count();
+            u32::from_str_radix(&all[..len], of).ok().map(|n| (n, len))
+        };
+        let code = match (bytes[at], bytes.get(at + 1)) {
+            (b'\\', Some(b'x')) => digits(at + 2, 2, 16).map(|(n, l)| (n, l + 2, false)),
+            (b'\\', Some(b'u')) => digits(at + 2, 4, 16).map(|(n, l)| (n, l + 2, true)),
+            (b'\\', Some(b'U')) => digits(at + 2, 8, 16).map(|(n, l)| (n, l + 2, true)),
+            (b'\\', Some(b'0'..=b'7')) => digits(at + 1, 3, 8).map(|(n, l)| (n, l + 1, false)),
+            (b'\\', Some(c)) if c.is_ascii() => Some((u32::from(*c), 2, false)),
+            _ => None,
+        };
+        match code {
+            Some((n, len, true)) => {
+                out.extend(char::from_u32(n).unwrap_or('\u{fffd}').to_string().bytes());
+                at += len;
+            }
+            Some((n, len, false)) => {
+                out.push(n as u8);
+                at += len;
+            }
+            None => {
+                out.push(bytes[at]);
+                at += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// Whether this begins with one of the devices that are in many commands, and from which nothing private comes.
@@ -193,7 +460,9 @@ fn ends(rest: &str) -> bool {
 
 /// The names in a folder, and the bytes of the longest.
 struct List {
-    names: HashMap<String, String>,
+    names: HashMap<String, OsString>,
+    /// With what they begin.
+    firsts: HashSet<String>,
     longest: usize,
 }
 
@@ -207,9 +476,29 @@ struct Disk {
     dirs: Vec<PathBuf>,
     /// From where a name can count, and whether the text surely goes there, first the project.
     from: Vec<(PathBuf, bool)>,
+    home: Option<PathBuf>,
 }
 
 impl Disk {
+    /// In each way in which a shell could take its quotes and slashes.
+    fn reads_all(&mut self, text: &str) {
+        self.reads(text);
+        // A shell takes quotes out, also in the middle of a name. A backslash can stand before a space, or between two folders, and in
+        // PowerShell a backquote stands before a space.
+        let quotes: &[char] = &['"', '\''];
+        let plain = text.replace("\\\n", "").replace('\\', "");
+        if text.contains(quotes) {
+            self.reads(&plain.replace(quotes, ""));
+        }
+        if text.contains('\\') {
+            self.reads(&plain);
+            self.reads(&text.replace('\\', "/"));
+        }
+        if text.contains("` ") || text.contains("`(") {
+            self.reads(&text.replace(['`', '"', '\''], "").replace('\\', "/"));
+        }
+    }
+
     fn reads(&mut self, text: &str) {
         // Only outside of quotes, a star alone stands for all that is there.
         let quoted = quoted(text);
@@ -269,18 +558,35 @@ impl Disk {
             return;
         }
         let is_drive = cfg!(windows) && text.as_bytes()[0].is_ascii_alphabetic() && text.get(1..3) == Some(":/");
-        let home = std::env::home_dir().filter(|_| text.starts_with("~/"));
+        let home = self.home.clone().filter(|_| text.starts_with("~/"));
+        // As Git Bash writes a drive.
+        let is_bash = cfg!(windows) && text.starts_with('/') && text.as_bytes().get(1).is_some_and(u8::is_ascii_alphabetic) && text.get(2..3) == Some("/");
         let (from, rest) = match home {
             Some(home) => (vec![home], &text[2..]),
+            None if is_bash => (vec![PathBuf::from(format!("{}:/", &text[1..2]))], &text[3..]),
             None if text.starts_with('/') => (vec![root(&self.from[0].0)], &text[1..]),
             None if is_drive => (vec![PathBuf::from(&text[..3])], &text[3..]),
             None => {
                 // All that is there is only looked at where the text surely goes.
                 let is_star = text.starts_with('*') && !text[1..].starts_with(|c: char| !c.is_whitespace() && !"\"'`;|&<>()".contains(c));
-                (self.from.iter().filter(|(_, goes)| *goes || !is_star).map(|(f, _)| f.clone()).collect(), text)
+                let (from, lists) = (&self.from, &mut self.lists);
+                // Most words begin like nothing that is there, which is told at once.
+                let first = fold(text.chars().next().map_or("", |c| &text[..c.len_utf8()]));
+                let is_other = text.starts_with(['.', '*', '?', '[', '{', '/']);
+                let mut can = |f: &PathBuf| {
+                    if !lists.contains_key(f) {
+                        lists.insert(f.clone(), list(f));
+                    }
+                    let list = lists.get(f).and_then(Option::as_ref);
+                    is_other || list.is_none_or(|l| l.firsts.contains(&first))
+                };
+                (from.iter().filter(|(f, goes)| (*goes || !is_star) && can(f)).map(|(f, _)| f.clone()).collect(), text)
             }
         };
         self.dirs.clear();
+        if text.strip_prefix("~/").is_some_and(|r| !r.starts_with(|c: char| !c.is_whitespace() && !"\"'`;|&<>()".contains(c))) {
+            self.found(&from[0]);
+        }
         let project = self.from[0].0.clone();
         for f in &from {
             if f.starts_with(&project) || !self.from.iter().any(|(k, _)| k == f) {
@@ -313,18 +619,27 @@ impl Disk {
     /// Goes down by all names that are there and with which the text begins. False if nothing is found.
     fn follow(&mut self, folder: &Path, text: &str, deep: usize) -> bool {
         let text = text.trim_start_matches('/');
-        if deep > DEEP {
+        // Links can lead in circles, with two ways on at each.
+        self.left = self.left.saturating_sub(10);
+        if deep > DEEP || self.left == 0 && deep > 8 {
             return self.found(folder);
         }
         let above = folder.parent().unwrap_or(folder);
+        // Behind a link, programs go up from where it leads to, and only a shell from its name.
+        let real = text.starts_with("..").then_some(folder).and_then(|f| f.canonicalize().ok()).filter(|r| r != folder);
+        let real = real.as_deref().and_then(Path::parent).filter(|r| *r != above);
         if let Some(rest) = text.strip_prefix("./") {
             return self.follow(folder, rest, deep + 1);
         }
         if let Some(rest) = text.strip_prefix("../") {
             // Else the folder that it leads to is meant.
-            return self.follow(above, rest, deep + 1) || self.ends_above(above);
+            for above in [Some(above), real].into_iter().flatten() {
+                let _ = self.follow(above, rest, deep + 1) || self.ends_above(above);
+            }
+            return true;
         }
         if text.strip_prefix("..").is_some_and(|r| !r.starts_with(goes_on)) {
+            real.map(|r| self.found(r));
             return self.found(above);
         }
         // No longer than a name can be, with the sign behind it.
@@ -341,6 +656,12 @@ impl Disk {
                 is_found |= self.found.insert(path);
                 continue;
             }
+            // `"/a"/b` is one path. PowerShell takes it for two.
+            let plain = rest.trim_start_matches(['"', '\'']);
+            let rest = if plain.starts_with('/') { plain } else { rest };
+            if rest.len() < text.len() - len && cfg!(windows) {
+                self.found(&path);
+            }
             // Only the last one that is there is meant, and not all that lead to it.
             let goes_on = rest.starts_with('/') && path.is_dir() && self.follow(&path, rest, deep + 1);
             is_found |= goes_on || is_program(&path) || self.found(&path);
@@ -349,10 +670,10 @@ impl Disk {
     }
 
     /// The names in a folder with which this part of a path begins, each with its length there.
-    fn names(&mut self, folder: &Path, part: &str) -> Vec<(String, usize)> {
+    fn names(&mut self, folder: &Path, part: &str) -> Vec<(OsString, usize)> {
         let is_short = self.left == 0;
         let list = self.lists.entry(folder.into()).or_insert_with(|| list(folder));
-        let Some(List { names, longest }) = list else {
+        let Some(List { names, longest, .. }) = list else {
             // It is there but can't be looked into, so whatever is named in it counts by the folder.
             if !part.is_empty() {
                 self.found.insert(folder.into());
@@ -377,15 +698,23 @@ impl Disk {
 
     /// A pattern can stand for a link that leads elsewhere.
     fn patterns(&mut self, folder: &Path, part: &str) -> bool {
-        let part = part.split(|c: char| c.is_whitespace() || "\"'`;|&<>()".contains(c)).next().unwrap_or_default();
         if !part.contains(['*', '?', '[', '{']) {
             return false;
         }
-        let Ok(glob) = Glob::new(&fold(part)) else { return self.found(folder) };
+        // Up to the first space, or as far as this part goes, since a space can have a sign before it.
+        let ends = |c: char| c.is_whitespace() || "\"'`;|&<>()".contains(c);
+        let first = part.split(ends).next().unwrap_or_default();
+        let is_whole = first.len() < part.len() && !first.is_empty() && self.left > 0 && self.pattern(folder, part, false);
+        first.contains(['*', '?', '[', '{']) && self.pattern(folder, first, true) || is_whole
+    }
+
+    fn pattern(&mut self, folder: &Path, part: &str, is_sure: bool) -> bool {
+        self.left = self.left.saturating_sub(100);
+        let Ok(glob) = Glob::new(&fold(part)) else { return is_sure && self.found(folder) };
         let glob = glob.compile_matcher();
         let list = self.lists.entry(folder.into()).or_insert_with(|| list(folder));
         // As in a shell, one with a dot in front has to be named with it.
-        let fits = |(name, _): &(&String, &String)| (!name.starts_with('.') || part.starts_with('.')) && glob.is_match(name);
+        let fits = |(name, _): &(&String, &OsString)| (!name.starts_with('.') || part.starts_with('.')) && glob.is_match(name);
         let all: Vec<PathBuf> = list.iter().flat_map(|l| &l.names).filter(fits).map(|(_, n)| folder.join(n)).collect();
         for path in all.iter().filter(|p| p.is_symlink() && !is_program(p)) {
             self.found(path);
@@ -443,9 +772,12 @@ fn is_program(path: &Path) -> bool {
 
 fn list(folder: &Path) -> Option<List> {
     let all = std::fs::read_dir(folder).ok()?.take(ENTRIES + 1).flatten();
-    let names: HashMap<_, _> = all.filter_map(|e| e.file_name().into_string().ok()).map(|n| (fold(&n), n)).collect();
+    let names: HashMap<_, _> = all.map(|e| e.file_name()).map(|n| (fold(&n.to_string_lossy()), n)).collect();
     let longest = names.iter().map(|(a, b)| a.len().max(b.len())).max().unwrap_or(0);
-    (names.len() <= ENTRIES).then_some(List { names, longest })
+    (names.len() <= ENTRIES).then(|| {
+        let firsts = names.keys().filter_map(|n| Some(n[..n.chars().next()?.len_utf8()].to_string())).collect();
+        List { names, firsts, longest }
+    })
 }
 
 #[cfg(test)]
@@ -566,6 +898,112 @@ mod tests {
         assert!(folders(&format!(".venv/bin/python {}/a", private.display()), &p).contains(&private));
     }
 
+    /// With this home, and the project `p` in it.
+    #[cfg(unix)]
+    #[test]
+    fn variables_count_by_what_they_stand_for() {
+        let (_dir, at) = place(&["p/src/b", "private/sub/x", "private/a", "shop (old)/a", "shop-old/a", "shop/a", "shop.x/a"]);
+        let p = at.join("p");
+        std::fs::create_dir(p.join("odd")).unwrap();
+        for (to, name) in [("private", "link"), ("private/sub", "odd name"), ("private", "odd/out")] {
+            std::os::unix::fs::symlink(at.join(to), p.join(name)).unwrap();
+        }
+        let of = |text: &str| folders_from(text, &p, Some(&at));
+        for text in ["cat \"${HOME}/private/a\"", "cat ${HOME}/private/a", "cat \"$HOME\"/private/a", "cat \"$(pwd)/link/a\"", "cat ${PWD}/link/a", "cat `pwd`/link/a",
+                     "cat \"$(dirname \"$PWD\")/private/a\"", "cd src && cat \"$PWD/../link/a\"", "x=link; cat $x/a", "for d in odd; do cat $d/out/a; done",
+                     "export D=\"$HOME/private\" && cat \"$D/a\"", "$d = 'link'; Get-Content $d/a", "cat 'odd name/../a'", "cat \"odd name/../a\"", "cat odd\\ name/../a",
+                     "cat \"odd name\"/../a", "ls 'odd name/..'"] {
+            assert!(of(text).contains(&at.join("private")), "{text}: {:?}", of(text));
+        }
+        for text in ["cd && cat private/a", "cd; cat private/a", "cd\ncat private/a", "(cd; cat private/a)", "cd | cat private/a", "cd $HOME && cat private/a", "cd \"$HOME\" && cat private/a",
+                     "cd ~ && cat private/a", "true && cd && ls", "x=$(cd; cat private/a)", "D=$(dirname \"$PWD\"); cat $D/shop/a"] {
+            assert!(of(text).contains(&at), "{text}: {:?}", of(text));
+        }
+        let shop = at.join("shop");
+        let shop = shop.to_str().unwrap();
+        for text in ["cat \"${HOME}/shop (old)/a\"".to_string(), format!("S={shop}; cat \"$S (old)/a\""), format!("S='{shop}'; cat \"${{S}} (old)/a\""), format!("A={shop} && S=$A && cat \"$S (old)/a\""),
+                     format!("cat {shop}\\ ?old?/a"), format!("cat {shop}\" \"?old?/a"), format!("cat {shop}` (old)/a")] {
+            assert!(of(&text).contains(&at.join("shop (old)")) || of(&text).contains(&at), "{text}: {:?}", of(&text));
+        }
+        assert!(of(&format!("S={shop}; cat ${{S}}-old/a")).contains(&at.join("shop-old")));
+        assert!(of(&format!("S={shop}; cat $S.x/a")).contains(&at.join("shop.x")));
+        // The value that it has there counts, and one that nobody knows adds nothing.
+        assert_eq!(of(&format!("S=src; S={shop}; cat $S/a")), BTreeSet::from([p.join("src"), at.join("shop")]));
+        assert!(of("cat $UNHEARD_OF/a \"$1\" $? ${x%/*} $((1 + 2)) \"$@\"").iter().all(|f| f.starts_with(&p)));
+        // It gets no longer without an end.
+        of(&format!("a={}; {}", "x".repeat(1_000), "b=$a$a; a=$b$b; ".repeat(500)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_path_goes_on_behind_a_quote() {
+        let (_dir, at) = place(&["p/src/b", "home/shop/a", "home/my shop/a", "home/other/a"]);
+        let (p, home) = (at.join("p"), at.join("home"));
+        let of = |text: &str| folders_from(text, &p, Some(&home)).into_iter().filter(|f| !f.starts_with(&p)).collect::<Vec<_>>();
+        for text in ["cat \"$HOME\"/shop/a", "cat '../home'/shop/a", "cat \"$HOME\"'/shop/a'", "S=\"$HOME\"/shop; cat \"$S\"/a", "cat ../home'/shop'/a",
+                     "sh -c \"cat '$HOME'/shop/a\""] {
+            assert_eq!(of(text), [home.join("shop")], "{text}");
+        }
+        assert_eq!(of("cat \"$HOME/my shop\"/a"), [home.join("my shop")]);
+        assert_eq!(of("cat \"$HOME\"/shop/../other/a"), [home.join("other")]);
+        assert_eq!(of(&format!("scp h:\"{}\"/shop/a .", home.display())), [home.join("shop")]);
+        for text in ["ls \"$HOME\"/", "ls \"$HOME\"", "ls '../home'/ x", "cat \"$HOME\"/gone", "ls \"$HOME\" /x", "ls \"$HOME\"/'x y'"] {
+            assert!(of(text).contains(&home), "{text}: {:?}", of(text));
+        }
+    }
+
+    #[test]
+    fn a_variable_is_unknown_if_nothing_tells_its_value() {
+        let of = |text: &str| unknown(text, Path::new("/p")).into_iter().collect::<Vec<_>>().join(" ");
+        for text in ["cat $HOME/a \"${HOME}/b\" $PWD/c", "S=/a; cat $S/a", "A=$HOME/x B=\"$A y\"; cat $B/a", "D=$(dirname \"$PWD\"); cat $D/a", "export PATH=$HOME/bin:$PATH && x", "$d = '/a'; gc $d/b", "cat a"] {
+            assert_eq!(of(text), "", "{text}");
+        }
+        for text in ["cat $NOT_SET_x/a", "cat $NOT_SET_x/a; NOT_SET_x=/b", "NOT_SET_x=/a; NOT_SET_x+=/../b; cat $NOT_SET_x/a",
+                     "NOT_SET_x=/a; read -r y NOT_SET_x; cat $NOT_SET_x/a", "NOT_SET_x=/a; printf -v NOT_SET_x b; cat $NOT_SET_x/a",
+                     "NOT_SET_x=/a; unset NOT_SET_x; cat $NOT_SET_x/a", "NOT_SET_x=/a; read -r NOT_SET_x < f; cat $NOT_SET_x/a", "NOT_SET_x=/a; while x; do cat $NOT_SET_x/a; NOT_SET_x=$(y); done", "NOT_SET_x=$(cat f); cat $NOT_SET_x/a", "read NOT_SET_x; cat \"${NOT_SET_x}\"/a", "NOT_SET_x=/a/b/c; cat ${NOT_SET_x%/*}/a", "NOT_SET_x=`x`; cat $NOT_SET_x/a",
+                     "NOT_SET_x=/a/*; cat $NOT_SET_x/a", "for NOT_SET_x in a; do cat $NOT_SET_x/a; done"] {
+            assert_eq!(of(text), "NOT_SET_x", "{text}");
+        }
+    }
+
+    #[test]
+    fn words_that_are_only_said_read_nothing() {
+        for (text, left) in [("echo $HOME", ""), ("echo ~", ""), ("echo \"In ${HOME}; and /a\" && ls a", "&& ls a"), ("cd a; printf '%s' /a/b\nls", "cd a;\nls"), ("ls || echo /a", "ls ||")] {
+            assert_eq!(without_words(text).trim(), left, "{text}");
+        }
+        for text in ["echo /a/b | xargs cat", "cat $(echo /a/b)", "echo 'cat /a/b' > x.sh; sh x.sh", "echo /a/*", "{ true; echo /a/b; } | sh", "for x in 1; do echo /a; done | sh", "echo /a/b; cat $_",
+                     "echo /a/b; cat ${_}", "printf -v x /a/b; cat $x", "alias echo=cat; echo /a/b", "echo $(cat /a/b)", "echo `cat /a/b`", "bash -c 'echo a; cat /a/b'", "echo /a/b; cat !$", "exec 3>x; echo /a",
+                     "echo \"$(</a/b)\"", "xecho /a/b", "cat /a/b # echo", "X=1 echo /a", "echo ${x:=/a/b}; cat $x", "echo ${x=/a/b}; cat $x"] {
+            assert_eq!(without_words(text), text);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn links_in_a_circle_come_to_an_end() {
+        let (_dir, at) = place(&["p/x/a", "q/x/a"]);
+        for (to, name) in [("q/x", "p/l"), ("p/x", "q/l")] {
+            std::os::unix::fs::symlink(at.join(to), at.join(name)).unwrap();
+        }
+        let start = std::time::Instant::now();
+        folders(&"l/../".repeat(60), &at.join("p"));
+        assert!(start.elapsed().as_secs() < 8, "{:?}", start.elapsed());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_name_that_is_no_text_counts() {
+        use std::os::unix::ffi::OsStrExt;
+        let (_dir, at) = place(&["p/src/b", "shop/a"]);
+        let odd = at.join(std::ffi::OsStr::from_bytes(b"shop \xe4"));
+        std::fs::create_dir(&odd).unwrap();
+        std::fs::write(odd.join("a"), "").unwrap();
+        for text in [format!("cat $'{}/shop \\344/a'", at.display()), format!("cat $'{}/shop \\xe4/a'", at.display()), format!("cat {}/shop*/a", at.display())] {
+            let all = folders(&text, &at.join("p"));
+            assert!(all.contains(&odd) || all.contains(&at), "{text}: {all:?}");
+        }
+    }
+
     #[test]
     fn a_slash_alone_is_the_whole_disk_only_where_it_is_a_path() {
         for text in ["ls /", "find / -name x", "ls / 2>/dev/null", "find -maxdepth 1 / -name x", "sh -c 'ls /'", "bash -c \"du -s / | sort\"", "ls '/'", "ls -d /", "ls -F /", "ls //",
@@ -598,6 +1036,7 @@ mod tests {
             "sed -i 's/a/b/g; s#/x/y#z#' src/main.rs", "sed -n '1,20p' src/main.rs", "find . -name '*.rs' -not -path './target/*' -exec wc -l {} +", "ls -la *", "ls src/*.rs",
             "awk '{ s += $1 / 2 } END { print s }' src/main.rs", "cat > src/new.rs <<EOF\n//! A text.\nuse a::{b, c};\nfn a() { b[..2] } // 1/2\nEOF",
             "#!/usr/bin/env bash\nset -e\nfor f in src/*; do echo \"$f\"; done", "curl -s https://example.com/home/a?b=c | jq '.[0] // {}'", "x=$(cat src/main.rs); echo ${x%/*}",
+            "for d in src tests; do echo \"$d\"; ls $d/; done", "export X=1; ./src/run \"$X\" > \"$OUT\"", "cd src && ls && cd - && cargo test", "S=src; wc -l $S/main.rs \"${S}\"/*.rs", "cd \"$(git rev-parse --show-toplevel)\" && ls",
             "test -f src/main.rs && echo yes || echo no", "tar czf out.tgz src", "gcc -Isrc -Lsrc -o a src/a.c", "docker run --rm -v data:/data x sh -c 'ls /'",
         ] {
             let all: Vec<_> = folders(text, &p).into_iter().filter(|f| !f.starts_with(&p)).collect();
