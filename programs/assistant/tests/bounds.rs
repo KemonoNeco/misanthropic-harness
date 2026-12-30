@@ -243,6 +243,9 @@ async fn granted_folders_are_listed_and_one_that_was_kept_is_taken_back_for_good
     assert_eq!(a.granted().unwrap(), working);
     assert!(a.take_back(other.path()).unwrap_err().contains("not among them"));
     assert!(a.take_back(kept.path()).unwrap().contains("also for later"));
+    // The history has it as the word of the user.
+    let all = a.store().decisions(&misan_harness::decisions::Wanted { tool: Some("/folders".into()), ..Default::default() }, None, 9).unwrap();
+    assert!(all.len() == 1 && all[0].who == "user" && all[0].decided.name() == "refused", "{all:?}");
     assert!(a.granted().unwrap().is_empty() && Choices::read(home.path()).unwrap().working.is_empty());
     drop(agent);
     // Nor has the next conversation of the same window it.

@@ -119,7 +119,7 @@ impl Approver for Apart {
 /// A text and how it is said.
 type Later = (String, fn(&str));
 
-/// Asks in the terminal, line by line, for a program without a window.
+/// Asks in the terminal, line by line, for a program without a window. While the user types a password, the terminal shows nothing.
 pub struct AtTerminal {
     /// Nothing for a password that the user doesn't want to type.
     lines: tokio::sync::Mutex<UnboundedReceiver<Option<String>>>,

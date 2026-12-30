@@ -1,6 +1,7 @@
 //! The core loop: ask the model, run the tools it calls, give it the results, until it answers.
 
 use crate::compact::{self, bytes, whole_bytes, Block, Gist, Room, BYTES_PER_TOKEN, LARGE};
+use crate::decisions::PartOf;
 use crate::facts::Facts;
 use crate::guard::{Cleared, Finished, Guard, Refused};
 use crate::local::LocalOnly;
@@ -364,17 +365,24 @@ async fn clear(
 ) -> Result<Cleared, Refused> {
     match tool {
         Some(t) => match waits(guard, t.as_ref(), call).filter(|_| wraps) {
-            Some(no) => Err(no),
+            Some(no) => {
+                guard.turned_down(call, &no);
+                Err(no)
+            }
             None => guard.clear_agreed(t, call, msg, agreed).await,
         },
         None => {
             let names: Vec<_> = specs.iter().map(|s| s.name.as_str()).collect();
             if names.contains(&call.name.as_str()) {
                 let message = format!("The tool {} is gone, so this call did not run. Go on without it.", call.name);
-                return Err(Refused { kind: "unknown tool", message });
+                let no = Refused { kind: "unknown tool", message };
+                guard.turned_down(call, &no);
+                return Err(no);
             }
             let message = format!("There is no tool called {}. The tools are: {}.", call.name, names.join(", "));
-            Err(Refused { kind: "unknown tool", message })
+            let no = Refused { kind: "unknown tool", message };
+            guard.turned_down(call, &no);
+            Err(no)
         }
     }
 }
@@ -498,6 +506,8 @@ pub(crate) struct Keep {
     pub more: Arc<More>,
     /// Whether to save what the user said without a message. Only plugins ask for that, so without any it is left out.
     pub said: bool,
+    /// For the history of decisions.
+    pub part_of: PartOf,
 }
 
 /// What an agent needs to go on after its program ended, besides its messages, the user's words and the facts.
@@ -724,6 +734,8 @@ impl Agent {
 
     /// Saves the agent from here on.
     pub(crate) fn kept_by(mut self, keep: Keep) -> Agent {
+        self.guard.decided = Some(vec![]);
+        self.guard.part_of = keep.part_of.clone();
         self.keep = Some(keep);
         self.save();
         self
@@ -769,6 +781,7 @@ impl Agent {
     /// program hears of it, and the agent goes on.
     fn save(&mut self) {
         let Some(keep) = &self.keep else { return };
+        self.unsaved.extend(self.guard.decided.iter_mut().flat_map(std::mem::take).map(|d| Line::decided(&d)));
         let (saver, more, untold) = (keep.saver.clone(), keep.more.clone(), !self.first.is_empty());
         self.behind = saver.came_of(&mut self.unsaved).map_or(self.behind, Result::err);
         let mut own = vec![];
@@ -1945,7 +1958,13 @@ impl Agent {
             }
             let tool = self.tool(&call.name).map(|(t, _)| t);
             match clear(&mut self.guard, self.wraps, tool, &self.specs, &call, self.replies, None).await {
-                Ok(c) => ready.push((i, call, c)),
+                Ok(c) => {
+                    ready.push((i, call, c));
+                    // The next one can wait for an answer for long, and the program can end meanwhile.
+                    if parallel && self.guard.was_answered() {
+                        self.save();
+                    }
+                }
                 Err(e) => {
                     let id = call.id.clone();
                     let text = self.refused(call, e, false);
@@ -2002,12 +2021,32 @@ impl Agent {
     async fn serve(&mut self, asks: &mut UnboundedReceiver<Ask>, mut at_work: FuturesUnordered<BoxFuture<'static, Ran>>, goes_on: bool) {
         // Calls that tools or hooks make. One whose tool can't run beside others waits until it is alone among them.
         let (mut waiting, mut inner, mut alone) = (VecDeque::<Ask>::new(), 0, false);
+        // Those that may run, but whose decision is not saved yet.
+        let mut cleared_ones = VecDeque::<(ToolCall, Cleared, oneshot::Sender<Answered>)>::new();
+        let mut back: Option<BoxFuture<'static, Result<(), ModelError>>> = None;
+        let no = |text: &str| Answered { text: text.into(), error: true, images: vec![], ran: false, in_plan_mode: false };
         loop {
+            // New calls can come faster than `back` gets to its end, so this doesn't wait for that.
+            if let (false, Some(keep)) = (self.may_start(), &self.keep) {
+                self.behind = keep.saver.came_of(&mut self.unsaved).map_or(self.behind, Result::err);
+            }
+            if self.may_start() {
+                // The answer to a question can bring a stop along, and nothing may start after it.
+                let is_stopped = !cleared_ones.is_empty() && self.is_stopped().await;
+                for (call, cleared, to) in cleared_ones.drain(..) {
+                    if is_stopped || to.is_closed() {
+                        inner -= 1;
+                        let _ = to.send(no(STOPPED));
+                    } else {
+                        at_work.push(self.work(None, call, cleared, Some(to)));
+                    }
+                }
+            }
             // None starts before all is saved.
             while let Some(ask) = self.may_start().then(|| waiting.pop_front()).flatten() {
                 // As with the calls of a reply: those that have not started wait for what the message wants.
                 if self.steer.has_now() {
-                    let _ = ask.to.send(Answered { text: SKIPPED.into(), error: true, images: vec![], ran: false, in_plan_mode: false });
+                    let _ = ask.to.send(no(SKIPPED));
                     continue;
                 }
                 let parallel = self.tool(&ask.tool).is_some_and(|(_, parallel)| parallel);
@@ -2042,42 +2081,58 @@ impl Agent {
                     // The stop or the message came while the guard decided. Who made the call hears which.
                     Some(Ok(_)) if is_stopped || self.steer.has_now() => {
                         let text = if is_stopped { STOPPED } else { SKIPPED };
-                        let _ = to.send(Answered { text: text.into(), error: true, images: vec![], ran: false, in_plan_mode: false });
+                        let _ = to.send(no(text));
                     }
                     Some(Ok(cleared)) => {
                         (inner, alone) = (inner + 1, !parallel);
-                        at_work.push(self.work(None, call, cleared, Some(to)));
+                        cleared_ones.push_back((call, cleared, to));
                     }
                     Some(Err(e)) => {
                         let in_plan_mode = e.kind == "plan mode";
                         let text = self.refused(call, e, true);
-                        let _ = to.send(Answered { text, error: true, images: vec![], ran: false, in_plan_mode });
+                        let _ = to.send(Answered { in_plan_mode, ..no(&text) });
                     }
                     None => {}
                 }
                 inner -= self.take_ended();
                 self.save();
+                if !cleared_ones.is_empty() {
+                    break;
+                }
             }
-            let store = self.keep.as_ref().map(|k| k.saver.clone()).filter(|_| !waiting.is_empty() && !self.may_start());
-            let back = async {
-                let Some(s) = &store else { return Ok(()) };
-                s.settled().await;
-                tokio::time::sleep(PAUSE).await;
-                s.ready().await
+            if !cleared_ones.is_empty() && self.may_start() {
+                continue;
+            }
+            let store = self.keep.as_ref().map(|k| k.saver.clone()).filter(|_| !(waiting.is_empty() && cleared_ones.is_empty() || self.may_start()));
+            back = match (store, back) {
+                (None, _) => None,
+                // It goes on also if new calls come meanwhile, or its pause would never end.
+                (Some(_), Some(goes)) => Some(goes),
+                (Some(s), None) => Some(Box::pin(async move {
+                    s.settled().await;
+                    tokio::time::sleep(PAUSE).await;
+                    s.ready().await
+                })),
             };
             tokio::select! {
                 Some(ask) = asks.recv() => waiting.push_back(ask),
-                back = back, if store.is_some() => match back {
-                    Ok(()) => {
-                        self.settle().await;
-                        if !self.may_start() {
-                            self.save();
+                is_back = async { back.as_mut().expect("it is there").await }, if back.is_some() => {
+                    back = None;
+                    match is_back {
+                        Ok(()) => {
+                            self.settle().await;
+                            if !self.may_start() {
+                                self.save();
+                            }
+                        }
+                        Err(e) => {
+                            inner -= cleared_ones.len();
+                            for to in waiting.drain(..).map(|a| a.to).chain(cleared_ones.drain(..).map(|c| c.2)) {
+                                let _ = to.send(no(&e.message));
+                            }
                         }
                     }
-                    Err(e) => for ask in waiting.drain(..) {
-                        let _ = ask.to.send(Answered { text: e.message.clone(), error: true, images: vec![], ran: false, in_plan_mode: false });
-                    }
-                },
+                }
                 ran = at_work.next(), if !(goes_on && at_work.is_empty()) => {
                     let Some(ran) = ran else { break };
                     inner -= ran.at.is_none() as usize;

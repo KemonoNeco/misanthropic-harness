@@ -26,6 +26,7 @@
 
 use crate::connect::Kind;
 use crate::{Assistant, Choices, Part};
+use misan_harness::decisions::{Outcome, Outside};
 use misan_harness::guard::Reviewer;
 use misan_harness::model::ollama::place;
 use misan_harness::model::Model;
@@ -35,9 +36,11 @@ use misan_plugin_clearance::{Clearance, Session};
 use misan_plugin_outcomes::log::Cleared;
 use misan_plugin_outcomes::{At, Options, Outcomes};
 use serde::Deserialize;
+use serde_json::json;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 const FILE: &str = "reviewers.json";
 
@@ -230,6 +233,14 @@ impl Assistant {
         let was_kept = choices.working.len() < before;
         if was_kept {
             choices.save(home).map_err(|e| format!("It is taken back for now, but the next start will have it again: {e}"))?;
+        }
+        if had.is_some() || was_kept {
+            let input = json!({ "folder": display(&wanted) });
+            let (store, (tell, hear)) = (self.store().clone(), std::sync::mpsc::channel());
+            // The window waits for this, and the database can take its time. If it says no later, the history has a gap there and says so.
+            std::thread::spawn(move || tell.send(store.note_decision(&Outside::user("/folders", &input, Outcome::Refused))));
+            let noted = hear.recv_timeout(Duration::from_secs(1)).unwrap_or(Ok(()));
+            noted.map_err(|e| format!("{} is taken back, but the history of decisions could not note it: {e}", display(&wanted)))?;
         }
         match (had, was_kept) {
             (None, false) => Err(format!("{} is not among them. /folders shows them.", display(folder))),

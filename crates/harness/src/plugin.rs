@@ -24,6 +24,7 @@ pub use onlooker::Onlooker;
 pub(crate) use onlooker::{Unasked, LOOKS, NAME as JUDGE};
 
 use crate::agent::Listener;
+use crate::decisions::PartOf;
 use crate::local::LocalOnly;
 use crate::memory::Memory;
 use crate::guard::Offers;
@@ -210,6 +211,7 @@ pub(crate) struct Base {
     pub utc_offset: i32,
     pub memory: Option<Arc<Memory>>,
     pub offers: Offers,
+    pub part_of: PartOf,
     pub used: Used,
     pub onlooker: Onlooker,
     pub shelves: Arc<Shelves>,
@@ -318,6 +320,11 @@ impl Registry {
     /// The folder of the agent that the session is with, if it has one.
     pub fn agent_folder(&self) -> Option<&Path> {
         self.base.agent.as_deref()
+    }
+
+    /// The larger work that the session belongs to, for the history of decisions. Whoever leads such work sets it, and takes it back after.
+    pub fn part_of(&self) -> PartOf {
+        self.base.part_of.clone()
     }
 
     /// The id of the session.

@@ -9,6 +9,7 @@ mod whole;
 mod words;
 
 use crate::agent::{Event, Listener};
+use crate::decisions::{self, gap::Mark, Made};
 use crate::env::Hidden;
 use crate::guard::Shared;
 use crate::layers::is_name;
@@ -85,12 +86,12 @@ const STEPS: &[&str] = &["
     CREATE TABLE outputs(session TEXT, folder TEXT, PRIMARY KEY(session, folder));
 ", "
     CREATE TABLE deleted(session TEXT PRIMARY KEY);
-"];
+", decisions::TABLE];
 /// The tables that hold the text of a session.
 fn texts(w: &mut Work, session: &str) -> Result<Vec<String>, misan_database::Error> {
     let sql = "SELECT n FROM generate_series(0, 15) n WHERE satisfies_hash_partition('events'::regclass, 16, n, $1::text)";
     let n: i32 = w.rows(sql, &[&session])?[0].get(0);
-    Ok(vec!["sessions".into(), format!("events_{n}"), format!("state_{n}"), format!("words_{n}")])
+    Ok(vec!["sessions".into(), format!("events_{n}"), format!("state_{n}"), format!("words_{n}"), format!("decisions_{n}")])
 }
 /// How long a deletion waits until its text is gone from the files too. With many sessions, the rest happens after it.
 const CLEAN: Duration = Duration::from_secs(5);
@@ -150,7 +151,7 @@ type There = (Weak<()>, Weak<()>);
 #[derive(Clone)]
 pub struct Store(Arc<Inner>);
 
-fn failed(e: impl Into<Wrong>) -> io::Error {
+pub(crate) fn failed(e: impl Into<Wrong>) -> io::Error {
     let e = e.into();
     let kind = match &e {
         Wrong::Database(misan_database::Error::Away(_)) => io::ErrorKind::NotConnected,
@@ -161,8 +162,8 @@ fn failed(e: impl Into<Wrong>) -> io::Error {
     io::Error::new(kind, format!("The saved sessions: {e}"))
 }
 
-fn millis(t: SystemTime) -> i64 {
-    t.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64)
+pub(crate) fn millis(t: SystemTime) -> i64 {
+    t.duration_since(UNIX_EPOCH).map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
 }
 
 pub(crate) fn time(ms: i64) -> SystemTime {
@@ -272,7 +273,8 @@ impl Store {
         self.change(id, "archived", archived.into())
     }
 
-    /// Makes a copy that goes its own way, and returns its id. Long output that was kept in files stays with the original.
+    /// Makes a copy that goes its own way, and returns its id. Long output that was kept in files stays with the original, and so does
+    /// what was decided about its calls.
     pub fn branch(&self, id: &str) -> io::Result<String> {
         let old = self.get(id)?;
         let new = self.db().0.look(|w| beside(w, id))?;
@@ -314,7 +316,7 @@ impl Store {
         self.until_saved(id, &|| {});
         let _alone = self.lock(id)?;
         let delete = |t: &mut Step| {
-            for table in ["words", "events", "state", "steps"] {
+            for table in ["words", "events", "state", "decisions", "steps"] {
                 t.run(&format!("DELETE FROM {table} WHERE session = $1"), values![id])?;
             }
             t.run("DELETE FROM sessions WHERE id = $1", values![id])?;
@@ -351,9 +353,10 @@ impl Store {
         t.run(sql, values![id, &*self.folder_name()]).map(drop)
     }
 
-    /// Deletes the long output of a session in the folder of a store. What can't be deleted stays noted, for the next start there.
+    /// Deletes the long output of a session in the folder of a store, and what is noted there about gaps in its history. What can't be deleted stays noted, for the next start there.
     fn delete_outputs(&self, folder: &Path, id: &str) -> io::Result<()> {
         gone(std::fs::remove_dir_all(outputs(folder, id)))?;
+        decisions::gap::forget(folder, id)?;
         let sql = "DELETE FROM outputs WHERE session = $1 AND folder = $2";
         self.db().work(|t| t.run(sql, values![id, &*folder.to_string_lossy()])).map(drop).map_err(failed)
     }
@@ -552,6 +555,9 @@ pub(crate) fn new_id() -> String {
     format!("{:011x}-{:016x}", millis(now), RandomState::new().hash_one((now, std::process::id())))
 }
 
+/// The kind of the lines that go to the approval history.
+const DECIDED: &str = "decided";
+
 /// One thing that happened, ready to be saved.
 #[derive(Clone, PartialEq)]
 pub(crate) struct Line {
@@ -594,6 +600,15 @@ impl Line {
 
     pub fn done(i: usize, r: &ToolResult) -> Line {
         Line { kind: "done", data: json(&(i, r)), words: None, by_user: false }
+    }
+
+    /// Someone or something decided about a call.
+    pub fn decided(made: &Made) -> Line {
+        Line { kind: DECIDED, data: json(made), words: None, by_user: false }
+    }
+
+    pub fn is_decision(&self) -> bool {
+        self.kind == DECIDED
     }
 
     /// These messages take the place of all before.
@@ -830,6 +845,8 @@ struct AtWork {
     done: Option<Result<Vec<Line>, Trouble>>,
     /// What this agent told of last.
     told: Option<Trouble>,
+    /// Says that decisions of this agent are missing.
+    gap: Mark,
 }
 
 impl Aside {
@@ -962,7 +979,12 @@ impl Saver {
 
     /// The same for a sub-agent. Its conversation is kept, but no one goes on with it.
     pub fn sub_agent(&self, name: &str) -> Saver {
-        Saver { agent: agent_name(name), _held: None, tried: Arc::default(), aside: Arc::default(), ..self.clone() }
+        let mut clean = hide(name.into(), &self.hidden);
+        if clean != name {
+            // Two names must not become one, and a sum of the name would tell something about the key in it.
+            clean = format!("{clean} {}", new_id());
+        }
+        Saver { agent: agent_name(&clean), _held: None, tried: Arc::default(), aside: Arc::default(), ..self.clone() }
     }
 
     pub fn is_main(&self) -> bool {
@@ -1158,15 +1180,25 @@ impl Saver {
     fn save_step(&self, job: Job) -> Result<Vec<Line>, Trouble> {
         match self.write_step(&job.lines, |saved| (job.states)(saved)) {
             Ok(step) => {
-                self.aside.lock().told = None;
+                let mut now = self.aside.lock();
+                now.told = None;
+                now.gap.clear();
+                drop(now);
                 if !job.lines.is_empty() {
                     // The agent hears of it later, and may save something before.
                     self.tries().unheard.push(Tried { step, lines: job.lines.clone() });
                 }
                 Ok(job.lines)
             }
-            Err(e) => {
+            Err(mut e) => {
                 let trouble = e.trouble;
+                // Before the agent hears that it failed, since its calls start then if the store refused this.
+                let missing: Vec<_> = job.lines.iter().filter(|l| l.is_decision()).map(|l| l.data.as_str()).collect();
+                let marked = self.aside.lock().gap.set(&self.store.0.folder, &self.session, &self.agent, &missing);
+                if trouble == Trouble::Refused {
+                    e.why += " The session goes on. Until this works again, the history of decisions about its calls has a gap.";
+                    e.why += &marked.map_or_else(|e| format!(" It can't say so itself, since that can't be written: {e}"), |()| " It says so too.".into());
+                }
                 self.tell_once(e);
                 Err(trouble)
             }
@@ -1289,6 +1321,10 @@ impl Saver {
                 }
                 count += i64::from(self.is_main() && l.kind == "message");
                 let data = without_keys(&l.data, &self.hidden);
+                if l.kind == DECIDED {
+                    decisions::insert(t, &self.session, &self.agent, &data)?;
+                    continue;
+                }
                 let sql = "INSERT INTO events(session, agent, at, kind, data) VALUES($1, $2, $3, $4, $5) RETURNING id";
                 let id = t.row(sql, values![&self.session, &self.agent, now, l.kind, &data], |r| r.number(0))?;
                 if let (Some(w), Some(id)) = (&l.words, id) {
@@ -1540,6 +1576,41 @@ mod tests {
         let (_, old) = store.resume(&id, Hidden::default()).unwrap();
         let text = |m: &Message| if let Message::User(t) | Message::Note(t) = m { t.clone() } else { String::new() };
         assert_eq!(old.messages.iter().map(text).collect::<Vec<_>>(), ["walnut one", "n", "", "walnut three"]);
+    }
+
+    /// A decision goes to a table of its own, but in the same step as the call, so it is there once in any case.
+    #[test]
+    fn a_decision_is_there_once_though_the_line_breaks_off_at_any_step() {
+        let dir = tempfile::tempdir().unwrap();
+        let own = misan_database::testing::Own::new("decided-once");
+        let wire = Deaf::to(own.port());
+        let store = Store::in_database(&dir.path().join("s"), Place::named(&own.address(wire.port)).unwrap()).unwrap();
+        let saver = store.begin(dir.path(), None, Hidden::default()).unwrap();
+        let decided = |n: i64| {
+            let (tool, input) = (format!("T{n}"), Value::from(n));
+            Line::decided(&Made {
+                at: n, call: n.to_string(), tool, input, decided: decisions::Outcome::Allowed, decider: decisions::Decider::Person,
+                who: "user".into(), why: None, asked: None, took_ms: 1, part_of: None, says: None, asked_by: None,
+            })
+        };
+        let mut unsaved = vec![line("one"), decided(1)];
+        wire.armed.store(true, SeqCst);
+        assert!(saver.write(&unsaved, |_| vec![]).is_err());
+        wire.armed.store(false, SeqCst);
+        wire.dead.store(false, SeqCst);
+        // It was saved all the same, and the agent goes on with more.
+        unsaved.extend([decided(2), Line::started(0), line("two")]);
+        saver.write(&unsaved, |_| vec![]).unwrap();
+        // One that is undone leaves nothing.
+        let sub = saver.sub_agent("bob");
+        let breaks = "CREATE FUNCTION misan.breaks() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'broke off'; END $$;
+                      CREATE TRIGGER breaks BEFORE INSERT ON misan.events FOR EACH ROW EXECUTE FUNCTION misan.breaks()";
+        misan_database::testing::beside(&own.place(), breaks);
+        assert!(sub.write(&[decided(3), line("three")], |_| vec![]).is_err());
+        misan_database::testing::beside(&own.place(), "DROP TRIGGER breaks ON misan.events");
+        sub.write(&[decided(3), line("three")], |_| vec![]).unwrap();
+        let all = store.decisions(&decisions::Wanted::default(), None, 10).unwrap();
+        assert_eq!(all.iter().map(|d| (d.tool.as_str(), d.agent.as_str())).collect::<Vec<_>>(), [("T3", "bob"), ("T2", ""), ("T1", "")]);
     }
 
     /// A line to the server that breaks off once it has passed on the end of a step, before the answer.
@@ -1862,9 +1933,14 @@ mod tests {
         let store = Store::in_database(&dir.path().join("store"), own.place()).unwrap();
         let saver = store.begin(dir.path(), None, Hidden::default()).unwrap();
         let step = |i: usize| {
-            // An answer with a call, its result, and what the agent keeps beside the conversation.
+            // An answer with a call, who decided about it, its result, and what the agent keeps beside the conversation.
             let words = |n: usize| (0..n).map(|w| format!("word{} ", (w * 31 + i) % 5_000)).collect::<String>();
-            let lines = [line(&words(60)), line(&words(400))];
+            let decided = Line::decided(&Made {
+                at: i as i64, call: format!("{i:016x}"), tool: "Bash".into(), input: serde_json::json!({"command": words(400)}),
+                decided: decisions::Outcome::Allowed, decider: decisions::Decider::Person, who: "user".into(), why: Some(words(20)),
+                asked: Some("NoReviewer".into()), took_ms: 1, part_of: Some("goal 7".into()), says: Some(words(60)), asked_by: None,
+            });
+            let lines = [line(&words(60)), decided, line(&words(400))];
             let state = |k: &str, n| (k.to_string(), json(&format!("{i} {}", words(n))));
             let states = vec![state("agent", 20), state("words", 100), state("facts", 200)];
             // As an agent does it, which waits for a moment.

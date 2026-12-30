@@ -34,6 +34,7 @@ pub const ALL: &[Command] = &[
     command("mcp", "[show, keep or remove, and a name]", "the MCP servers that I proposed, and which start each time", false),
     command("traffic", "[id, goal, session or before]", "the newest web requests, or one of them. Only in private", false),
     command("goal", "[show, pause or stop, and its number]", "your goals that agents work on, or pause or end one", false),
+    command("decisions", "[filters, a number, or export NAME]", "who decided about each call: you, a rule, a model or a time limit. In private", false),
     command("channels", "[all or this]", "where I talk: in the whole server, or only in this channel", false),
     command("off", "", "unload the model, to free the memory of the computer", false),
     command("on", "", "load the model again", false),

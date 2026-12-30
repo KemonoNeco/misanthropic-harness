@@ -6,6 +6,7 @@
 use crate::goals::{notes, Round, What, Whose, Yeses};
 use crate::Keep;
 use futures::future::BoxFuture;
+use misan_harness::decisions::Outcome;
 use misan_harness::plugin::{Called, Hooks, Look, Plugin, Registry, Shelf, Then};
 use misan_harness::session::Config;
 use misan_harness::settings::{display, Decision, Paths, Settings, Subject};
@@ -245,7 +246,7 @@ impl Plugin for Here {
             let server = Some(look).filter(|l| l.tool == "McpAdd").and_then(|l| Server::proposed_by(l.input, l.project))?;
             let kept = Kept::unread(&server, &home);
             let other = open.round.has_other(&kept).then(|| "the goal has another server of that name".into());
-            open.round.about(other.or_else(|| kept.stays_here(&home, &open.settings)))
+            open.round.about_server(other.or_else(|| kept.stays_here(&home, &open.settings)))
         });
         Ok(())
     }
@@ -393,15 +394,17 @@ impl Keep {
                 told(&server)
             ));
         }
+        let input = json!({"name": name, "server": server.exactly()});
         self.servers.change(|all: &mut Vec<Kept>| {
             if all.iter().all(|k| k.name != name) {
                 all.push(kept);
             }
         })?;
-        Ok(format!(
+        let said = format!(
             "{name} starts with each later session, exactly like this. Its tools still ask before they run, unless one of your rules allows \
              them. /mcp remove {name} takes it away."
-        ))
+        );
+        Ok(self.noted("/mcp keep", input, Outcome::Allowed, said))
     }
 
     fn remove_server(&self, name: &str) -> Result<String, String> {
@@ -414,11 +417,12 @@ impl Keep {
             all.retain(|k| k.name != name);
             had = all.len() < before;
         })?;
-        Ok(match (had || in_goals, ended) {
+        let said = match (had || in_goals, ended) {
             (_, true) => format!("{name} is gone."),
             (true, false) => format!("{name} does not start any more. If this session began with it, it is there until the session ends."),
             (false, false) => return Err(none(name)),
-        })
+        };
+        Ok(self.noted("/mcp remove", json!({ "name": name }), Outcome::Refused, said))
     }
 }
 

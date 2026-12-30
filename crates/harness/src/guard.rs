@@ -9,6 +9,7 @@
 //! data, or follows an instruction from a web page (A7 in spec/COVERAGE.md).
 
 use crate::agent::shorten;
+use crate::decisions::{self, Decider, Made, Noted, Outcome, PartOf, Passes};
 use crate::effects;
 use crate::local::LocalOnly;
 use crate::schema;
@@ -16,11 +17,12 @@ use crate::secrets::{has_secret, unescaped, without_keys, LEFT_OUT};
 use crate::model::{Asker, Message, ToolCall};
 use crate::origin::{self, Foreign};
 use crate::plugin::{hooks, Agreed, Caller, Incoming, Look as Seen, Say, Who};
-use crate::record::{ms, By, Counts, Decided, Entry, Recorder};
-use crate::requests::Requests;
+use crate::record::{hide_each, ms, By, Counts, Decided, Entry, Recorder};
+use crate::requests::{clean, Requests};
 use crate::settings::{display, fold, more_in, Decision, Hit, Paths, Settings, Subject, Taken};
 use crate::tools::output::{is_of_connector, is_outside, names_connector, names_outside, Folder, Keeper};
 use crate::steer::Sender;
+use crate::store::millis;
 use crate::talk::Talk;
 use crate::tools::mcp_add::MCP_ADD;
 use crate::tools::{kind_of, words, Access, Output, Plan, Tool};
@@ -111,6 +113,8 @@ pub enum Answer {
     NoBecause(String),
     /// Nobody is there to answer.
     Nobody,
+    /// The user was asked, but no answer came in time. The call does not run, as with [`Answer::Nobody`].
+    Late,
 }
 
 /// A question whose answer the user picks from a list, or gives in their own words.
@@ -789,16 +793,47 @@ pub trait Reviewer: Send + Sync {
     }
 }
 
+/// What is known of how one decision was made.
+#[derive(Default)]
+struct How {
+    /// What models saw.
+    saw: String,
+    /// Who decided in the place of the one who was asked.
+    by: Option<(Decider, String)>,
+    /// What models said before someone else was asked: whether they passed it on, which one, and why.
+    steps: Vec<(Outcome, String, Option<String>)>,
+    /// A model that took too long. That only counts if nobody else answered after it.
+    late: Option<String>,
+}
+
 tokio::task_local! {
-    /// What models saw while one decision was made.
-    static SAW: Arc<Mutex<String>>;
+    static HOW: Arc<Mutex<How>>;
+}
+
+/// Says that this decided instead of the user who was asked, or of the reviewer, with the name of the rule or model. It only goes into the
+/// history of decisions ([`crate::decisions`]). Call it in the same task as [`Reviewer::review`] or [`Approver::ask`]: whoever answers in
+/// the place of the user has to, or it counts as the word of a person.
+pub fn decided_by(decider: Decider, who: &str) {
+    let _ = HOW.try_with(|how| how.lock().unwrap_or_else(PoisonError::into_inner).by = Some((decider, who.into())));
+}
+
+/// Says that this model was asked before the user and left the call to them, such as since it takes it for dangerous, or that it had no
+/// verdict if `why` is missing. That becomes a line of its own before that of the user. Call it in the same task as [`Approver::ask`].
+pub fn passed_on_by(model: &str, why: Option<&str>) {
+    let outcome = if why.is_some() { Outcome::PassedOn } else { Outcome::NoVerdict };
+    let _ = HOW.try_with(|how| how.lock().unwrap_or_else(PoisonError::into_inner).steps.push((outcome, model.into(), why.map(String::from))));
+}
+
+/// Says that this model took too long to judge.
+pub(crate) fn model_was_late(model: &str) {
+    let _ = HOW.try_with(|how| how.lock().unwrap_or_else(PoisonError::into_inner).late = Some(model.into()));
 }
 
 /// A model is about to be asked about a call, and sees this. It goes into the record with the decision, without keys. Call this in the
 /// same task as [`Reviewer::review`] or [`Approver::ask`]. Elsewhere, such as for a reviewer that has no effect, it does nothing.
 pub fn judge_saw(text: &str) {
-    let _ = SAW.try_with(|saw| {
-        let mut all = saw.lock().unwrap_or_else(PoisonError::into_inner);
+    let _ = HOW.try_with(|how| {
+        let all = &mut how.lock().unwrap_or_else(PoisonError::into_inner).saw;
         if !all.is_empty() {
             all.push_str("\n\n[Then this was asked:]\n");
         }
@@ -806,12 +841,38 @@ pub fn judge_saw(text: &str) {
     });
 }
 
-/// Does this, and also gives what models saw meanwhile.
-async fn with_saw<T>(decides: impl Future<Output = T>) -> (T, Option<String>) {
-    let saw = Arc::new(Mutex::new(String::new()));
-    let done = SAW.scope(saw.clone(), decides).await;
-    let saw = std::mem::take(&mut *saw.lock().unwrap_or_else(PoisonError::into_inner));
-    (done, Some(saw).filter(|s| !s.is_empty()))
+/// Does this, and also gives what is known of how.
+async fn with_how<T>(decides: impl Future<Output = T>) -> (T, How) {
+    let how = Arc::new(Mutex::new(How::default()));
+    let done = HOW.scope(how.clone(), decides).await;
+    let how = std::mem::take(&mut *how.lock().unwrap_or_else(PoisonError::into_inner));
+    (done, how)
+}
+
+/// What the answer counts as. A yes by a model is none where only the user can say it, whichever way whoever stood before them told of the model.
+fn by_the_user(q: &Question, answer: Answer, by: Option<(Decider, String)>) -> (Answer, Option<(Decider, String)>) {
+    let answer = match (answer, &by) {
+        (Answer::Yes, Some((Decider::Model, model))) => Answer::YesBy(model.clone()),
+        (answer, _) => answer,
+    };
+    match answer {
+        Answer::YesBy(_) if q.lasts || !matches!(q.why, Why::NeedsYes | Why::AlwaysAsks) => (Answer::Nobody, None),
+        Answer::YesBy(model) => (Answer::YesBy(model.clone()), Some((Decider::Model, model))),
+        answer => (answer, by),
+    }
+}
+
+/// Who decided with this answer, and how, for the history.
+fn answered(answer: &Answer, by: Option<(Decider, String)>) -> (Outcome, (Decider, String), Option<String>) {
+    let user = |decider| (decider, "user".to_string());
+    match answer {
+        Answer::Yes => (Outcome::Allowed, by.unwrap_or_else(|| user(Decider::Person)), None),
+        Answer::YesBy(model) => (Outcome::Allowed, by.unwrap_or_else(|| (Decider::Model, model.clone())), None),
+        Answer::No => (Outcome::Refused, by.unwrap_or_else(|| user(Decider::Person)), None),
+        Answer::NoBecause(why) => (Outcome::Refused, by.unwrap_or_else(|| user(Decider::Person)), Some(why.clone())),
+        Answer::Nobody => (Outcome::Refused, by.unwrap_or_else(|| user(Decider::Nobody)), None),
+        Answer::Late => (Outcome::Refused, by.unwrap_or_else(|| user(Decider::TimeLimit)), None),
+    }
 }
 
 /// Why a call did not run. `message` is written for the model.
@@ -988,10 +1049,13 @@ pub struct Cleared {
     job: Job,
     /// For the plugins that look at what comes, if there are any.
     screens: Option<(Arc<Say>, Arc<dyn Approver>)>,
+    /// The call as the history has it, and the larger work.
+    call: String,
+    part_of: PartOf,
 }
 
 /// Asks the user about a text by others if a plugin has something against it. Says for the model why it does not get the
-/// text, if so.
+/// text, if so. If they were asked, `decided` gets what the history says of it.
 pub(crate) async fn hold_back(
     plugins: &Say,
     user: &dyn Approver,
@@ -999,15 +1063,21 @@ pub(crate) async fn hold_back(
     paths: Vec<PathBuf>,
     hidden: &crate::env::Hidden,
     agent: Option<Arc<str>>,
+    decided: impl FnOnce((Outcome, (Decider, String), Option<String>), Duration, &str),
 ) -> Option<String> {
     let says = hidden.hide(plugins.against(&text)?);
     let input = text.input.cloned().unwrap_or_else(|| serde_json::json!({}));
     let q = Question { paths, says: Some(says), heard_others: true, agent, ..Question::new(text.tool, input, Why::TextByOthers) };
-    let no = match user.ask(&q).await {
+    let since = Instant::now();
+    let (answer, how) = with_how(user.ask(&q)).await;
+    let (answer, by) = by_the_user(&q, answer, how.by);
+    decided(answered(&answer, by), since.elapsed(), q.says.as_deref().unwrap_or_default());
+    let no = match answer {
         Answer::Yes => return None,
         Answer::No => "The user said no to showing it.".into(),
         Answer::NoBecause(why) => format!("The user said no to showing it: {why}"),
         Answer::Nobody | Answer::YesBy(_) => "Showing it needs the user's yes, and nobody is there to answer.".to_string(),
+        Answer::Late => "Showing it needs the user's yes, and no answer came in time.".to_string(),
     };
     Some(no)
 }
@@ -1037,7 +1107,7 @@ impl Cleared {
 
     pub async fn run(self) -> Finished {
         let (kind, start) = (self.job.permit.tool(), Instant::now());
-        let made = match &self.job.plan.access {
+        let wrote = match &self.job.plan.access {
             // More of them are no scripts that it wrote.
             Access::Shell(c) => {
                 let settings = &self.job.settings;
@@ -1106,13 +1176,22 @@ impl Cleared {
             output.text = format!("{}\n{}", origin::mark(by), output.text);
         }
         output.user_said = output.user_said.filter(|_| asks);
+        let mut decided = None;
         let took = start.elapsed();
         if let Some((plugins, user, input, paths, hidden, agent)) = screens {
             // First, since a plugin can show the user a part of the text that begins or ends inside a key.
             output.text = hidden.hide(output.text);
             let name = self.tool.spec().name.as_str();
             let text = Incoming { tool: name, input: Some(&input), text: &output.text };
-            if let Some(no) = hold_back(&plugins, user.as_ref(), text, paths, &hidden, agent).await {
+            let note = |(outcome, by, why), took, says: &str| {
+                let asked = Some(format!("{:?}", Why::TextByOthers));
+                let hide = |t| clean(t, std::slice::from_ref(&hidden));
+                let mut made = made(&hide, (name, &input, self.call), outcome, by, (why, asked), took);
+                made.says = Some(shorten(&hide(says.into()), SAID_BYTES));
+                self.part_of.mark(&mut made, &hide);
+                decided = Some(made);
+            };
+            if let Some(no) = hold_back(&plugins, user.as_ref(), text, paths, &hidden, agent, note).await {
                 output.text = format!(
                     "This {name} call ran, but its result was held back, since a plugin found something in it that may be meant to \
                      steer you. {no} Don't make the call again or get the text another way. Go on without it, or tell the user \
@@ -1129,7 +1208,7 @@ impl Cleared {
                 }
             }
         }
-        Finished { kind, output, seen: true, by, made, took }
+        Finished { kind, output, seen: true, by, made: wrote, decided, took }
     }
 }
 
@@ -1142,6 +1221,8 @@ pub struct Finished {
     by: Option<XOrigin>,
     /// What a command seems to have written, for whoever judges one that runs it.
     made: Vec<PathBuf>,
+    /// What the user said to showing it, if they were asked.
+    decided: Option<Made>,
     pub took: Duration,
 }
 
@@ -1175,6 +1256,17 @@ pub struct Guard {
     pub(crate) who: Who,
     /// What hooks have to tell the model, until the agent takes it.
     pub(crate) remarks: Vec<String>,
+    /// What was decided, for the history, until the agent takes it to be saved. Nothing if there is nowhere to save it. This is only
+    /// written here and never read for a decision.
+    pub(crate) decided: Option<Vec<Made>>,
+    /// The larger work of the session, for the history.
+    pub(crate) part_of: PartOf,
+    /// The earlier yes of the user that stands in for a rule of theirs for this call.
+    before: Option<String>,
+    /// Which rule it was that refused this call, if its name says more than the kind of the refusal.
+    rule: Option<String>,
+    /// The number of the call that is being decided, once it is known.
+    number: Option<u64>,
     /// How many of the shared refusals are in this history.
     told: usize,
     files: HashMap<PathBuf, (u64, Option<u64>)>,
@@ -1216,6 +1308,69 @@ pub fn stamp(bytes: &[u8]) -> u64 {
     let mut h = DefaultHasher::new();
     bytes.hash(&mut h);
     h.finish()
+}
+
+/// A call's number as the record and the history have it.
+fn hex(number: u64) -> String {
+    format!("{number:016x}")
+}
+
+/// Bytes that the history keeps of a call's arguments at most, of a reason, and of a tool's name, which a model can make up.
+const NOTED_BYTES: (usize, usize, usize) = (100_000, 10_000, 200);
+/// And of what a question said. The scripts that agents offer have up to 16,000.
+const SAID_BYTES: usize = 30_000;
+
+/// A line for the history, without keys. They go first, since a cut could leave a half of one. `hide` also takes the halves that an earlier
+/// cut left, such as that in the reason of a model.
+fn made(
+    hide: &dyn Fn(String) -> String,
+    (tool, input, call): (&str, &Value, String),
+    decided: Outcome,
+    (decider, who): (Decider, String),
+    (why, asked): (Option<String>, Option<String>),
+    took: Duration,
+) -> Made {
+    fn is_deep(v: &Value, left: u32) -> bool {
+        left == 0 || match v {
+            Value::Array(a) => a.iter().any(|v| is_deep(v, left - 1)),
+            Value::Object(o) => o.values().any(|v| is_deep(v, left - 1)),
+            _ => false,
+        }
+    }
+    let mut input = input.clone();
+    hide_each(&mut input, hide, false);
+    let mut input = shortened(&input);
+    let text = input.to_string();
+    // Few of many short texts are kept too, and what is too deep for JSON to be read again is a text.
+    if text.len() > NOTED_BYTES.0 || is_deep(&input, 100) {
+        input = shorten(&text, NOTED_BYTES.0).into();
+    }
+    let short = |t: String, most| shorten(&hide(t), most);
+    Made {
+        at: millis(SystemTime::now()),
+        call,
+        tool: short(tool.into(), NOTED_BYTES.2),
+        input,
+        decided,
+        decider,
+        who: short(who, NOTED_BYTES.2),
+        why: why.map(|w| short(w, NOTED_BYTES.1)),
+        asked,
+        took_ms: took.as_millis() as i64,
+        part_of: None,
+        says: None,
+        asked_by: None,
+    }
+}
+
+/// The same for what was decided where no guard is.
+pub(crate) fn decided_outside(what: &str, input: &Value, decided: Outcome, by: (Decider, String), why: Option<String>) -> Made {
+    made(&without_keys, (what, input, String::new()), decided, by, (why, None), Duration::ZERO)
+}
+
+/// A call that needs no question passes by this rule, or by an earlier yes of the user to just this.
+fn unasked(plan: &Plan, rule: &'static str) -> Passes {
+    plan.agreed.clone().map_or(Passes::Rule(rule), Passes::Before)
 }
 
 /// The same arguments with long texts cut.
@@ -1270,6 +1425,11 @@ impl Guard {
             record: Arc::new(Recorder::off()),
             who: Who { id: AGENTS.fetch_add(1, Ordering::Relaxed), name: None },
             remarks: vec![],
+            decided: None,
+            part_of: PartOf::default(),
+            before: None,
+            rule: None,
+            number: None,
             told: 0,
             files: HashMap::new(),
             loaded: HashSet::new(),
@@ -1345,6 +1505,7 @@ impl Guard {
                     continue;
                 }
             };
+            self.rule = Some(format!("plugin {plugin}"));
             return refused("plugin", by_plugin(plugin, tool, &why));
         }
         Ok(!plugins.hooks.is_empty())
@@ -1620,6 +1781,63 @@ impl Guard {
 
     /// The same with what the user agreed to beforehand. It only stands in for a rule of theirs that allows the call.
     pub(crate) async fn clear_agreed(&mut self, tool: Arc<dyn Tool>, call: &ToolCall, msg: u64, agreed: Option<&Agreed>) -> Result<Cleared, Refused> {
+        let (since, before) = (Instant::now(), self.decided.as_ref().map_or(0, Vec::len));
+        self.rule = None;
+        let done = self.clear_it(tool, call, msg, agreed).await;
+        // Whoever was asked has a line already. What is left was decided by rules.
+        let last = self.decided.as_ref().and_then(|d| d[before..].last()).map(|d| d.decided);
+        match &done {
+            Ok((c, passes)) => {
+                let by = match passes {
+                    Passes::Asked(_) => None,
+                    Passes::Rule(name) => Some((Decider::Rule, name.to_string())),
+                    Passes::Before(what) => Some((Decider::Person, format!("user, before: {what}"))),
+                };
+                if let Some(by) = by {
+                    self.note(call, c.call.clone(), Outcome::Allowed, by, (None, None), since.elapsed());
+                }
+            }
+            Err(why) if last != Some(Outcome::Refused) => {
+                // One that a tool can't read has no plan, so it counts by its arguments.
+                let number = self.number.unwrap_or_else(|| self.plain_number(call));
+                let rule = self.rule.take().unwrap_or_else(|| why.kind.into());
+                self.note(call, hex(number), Outcome::Refused, (Decider::Rule, rule), (Some(why.message.clone()), None), since.elapsed());
+            }
+            _ => {}
+        }
+        done.map(|(cleared, _)| cleared)
+    }
+
+    /// Whether someone or a model decided something that is not on its way to the history.
+    pub(crate) fn was_answered(&self) -> bool {
+        self.decided.iter().flatten().any(|d| d.decider != Decider::Rule)
+    }
+
+    /// Notes for the history that a rule stopped this call before it came here.
+    pub(crate) fn turned_down(&mut self, call: &ToolCall, why: &Refused) {
+        let (number, by) = (self.plain_number(call), (Decider::Rule, why.kind.to_string()));
+        self.note(call, hex(number), Outcome::Refused, by, (Some(why.message.clone()), None), Duration::ZERO);
+    }
+
+    fn plain_number(&self, call: &ToolCall) -> u64 {
+        stamp(self.hide_all(format!("{} {} ", call.name, in_order(&call.input))).as_bytes())
+    }
+
+    fn note(
+        &mut self, call: &ToolCall, number: String, outcome: Outcome, by: (Decider, String), why: (Option<String>, Option<String>), took: Duration,
+    ) -> Noted {
+        let hidden = &self.settings.env.hidden;
+        let hide = |t| clean(t, std::slice::from_ref(hidden));
+        let part_of = &self.part_of;
+        decisions::note(&mut self.decided, || {
+            let mut made = made(&hide, (&call.name, &call.input, number), outcome, by, why, took);
+            part_of.mark(&mut made, &hide);
+            made
+        })
+    }
+
+    async fn clear_it(&mut self, tool: Arc<dyn Tool>, call: &ToolCall, msg: u64, agreed: Option<&Agreed>) -> Result<(Cleared, Passes), Refused> {
+        (self.number, self.before) = (None, None);
         self.settings = self.place.now().clone();
         let name = tool.spec().name.as_str();
         if !call.input.is_object() {
@@ -1635,6 +1853,7 @@ impl Guard {
         }
         self.catch_up();
         let number = self.call_number(name, &call.input, &plan);
+        self.number = Some(number);
         self.remember(name, &call.input);
         let reads = matches!(plan.access, Access::Read(_) | Access::Own | Access::Web(_)) || name == "WebSearch";
         if self.shared.plan_mode.load(Ordering::SeqCst) && !reads {
@@ -1698,21 +1917,22 @@ impl Guard {
                 }
             }
         }
-        let mut look = Look::default();
-        for c in plan.commands() {
-            look = look.and(self.look_at(c, shell == "PowerShell").await);
-        }
         // Last, so that it stands in for no rule about what is typed.
         if decision == Decision::Unset {
             let mut own = agreed.cloned();
-            if own.is_none() && matches!(plan.access, Access::Shell(_)) {
+            if own.is_none() && plan.typed.is_none() && matches!(plan.access, Access::Shell(_)) {
                 for yes_to in &self.plugins.agreed {
                     own = own.or(yes_to(name, &call.input).await);
                 }
             }
             if self.agreed_before(name, &plan, own.as_ref()) {
                 decision = Decision::Allow;
+                self.before = Some("a check of the goal".into());
             }
+        }
+        let mut look = Look::default();
+        for c in plan.commands() {
+            look = look.and(self.look_at(c, shell == "PowerShell").await);
         }
         // Who wants no commands is asked about what is almost one.
         let no_commands = || ["Bash", "PowerShell"].iter().any(|t| self.settings.decide(t, &Subject::Nothing, &[]) == Decision::Deny);
@@ -1776,8 +1996,10 @@ impl Guard {
         self.spend(number, &[&effects[..], &[XEffect::RetryDeclined]].concat());
         let by_plugin = match decision {
             Decision::Deny => None,
-            _ => self.plugin_refuses(name, &call.input, &plan, &effects).map(|(p, why)| by_plugin(p, name, &why)),
+            _ => self.plugin_refuses(name, &call.input, &plan, &effects).map(|(p, why)| (format!("plugin {p}"), by_plugin(p, name, &why))),
         };
+        // Known only here, but the refusal comes later.
+        let (plugin, by_plugin) = by_plugin.unzip();
         let reasons = self.plugins_ask(name, &call.input, &plan, &effects);
         if !reasons.is_empty() {
             plan.always_ask = true;
@@ -1856,13 +2078,16 @@ impl Guard {
         // Where the user has a rule to be asked, no model answers for them, also if there is another reason.
         plan.lasts |= matches!(decision, Decision::Ask);
         // At most: a retry after a decline, then one yes that covers every known effect.
-        let mut asked = false;
+        let (mut asked, mut noted) = (false, None::<Noted>);
         while let Some(rule) = self.monitor.check(&x, &class) {
             let why = match rule {
                 // Which server is added is for the user in person, and a program may let a judge answer what only needs a yes.
                 Rule::NeedsYes(_) | Rule::NeedsConfirmedYes(_) if !asked && name == MCP_ADD => Why::AlwaysAsks,
                 Rule::NeedsYes(_) | Rule::NeedsConfirmedYes(_) if !asked => Why::NeedsYes,
-                Rule::Extra if by_plugin.is_some() => return refused("plugin", by_plugin.unwrap_or_default()),
+                Rule::Extra if by_plugin.is_some() => {
+                    self.rule = plugin;
+                    return refused("plugin", by_plugin.unwrap_or_default());
+                }
                 Rule::Extra if closed.is_some() => {
                     let file = closed.unwrap_or_default();
                     return refused("deny rule", format!(
@@ -1881,10 +2106,14 @@ impl Guard {
                     return Err(explain(name, rule, &x));
                 }
             };
-            self.ask(kind, call, &plan, &effects, why, number).await?;
+            noted = Some(self.ask(kind, call, &plan, &effects, why, number).await?);
             asked = true;
         }
-        let waited = asked || self.review(kind, call, &plan, decision, &effects, number).await?;
+        let passes = match noted {
+            Some(noted) => Passes::Asked(noted),
+            None => self.review(kind, call, &plan, decision, &effects, number).await?,
+        };
+        let waited = matches!(passes, Passes::Asked(_));
         // Before the last look at the files, since hooks take time too.
         let waited = match self.before_run(call, &plan, &effects).await {
             Ok(any) => waited || any,
@@ -1921,7 +2150,7 @@ impl Guard {
             approver: self.approver.clone(),
         };
         let screens = (!self.plugins.screens.is_empty()).then(|| (self.plugins.clone(), self.approver.clone()));
-        Ok(Cleared { tool, job, screens })
+        Ok((Cleared { tool, job, screens, call: hex(number), part_of: self.part_of.clone() }, passes))
     }
 
     /// Finds the files that a command names, and what the settings say about them. That can take a while for a long
@@ -2037,15 +2266,15 @@ impl Guard {
         decision: Decision,
         effects: &[XEffect],
         number: u64,
-    ) -> Result<bool, Refused> {
+    ) -> Result<Passes, Refused> {
         let why = match decision {
             _ if plan.always_ask => Some(Why::AlwaysAsks),
-            Decision::Allow => return Ok(false),
+            Decision::Allow => return Ok(self.before.take().map_or(Passes::Rule("allow rule"), Passes::Before)),
             Decision::Ask => Some(Why::AskRule),
             Decision::Deny | Decision::Unset => None,
         };
         if let Some(why) = why {
-            return self.ask(kind, call, plan, &[], why, number).await.map(|_| true);
+            return self.ask(kind, call, plan, &[], why, number).await.map(Passes::Asked);
         }
         let safe = match &plan.access {
             Access::Read(_) | Access::Own => true,
@@ -2054,15 +2283,19 @@ impl Guard {
             Access::Shell(_) | Access::Web(_) => false,
         };
         if safe {
-            return Ok(false);
+            return Ok(unasked(plan, match plan.access {
+                Access::Change(_) => "change in the project",
+                Access::Within(_) => "kept in by a fence or container",
+                _ => "only reads, or stays in the harness",
+            }));
         }
         let Some(reviewer) = self.reviewer.clone() else {
-            return self.ask(kind, call, plan, &[], Why::NoReviewer, number).await.map(|_| true);
+            return self.ask(kind, call, plan, &[], Why::NoReviewer, number).await.map(Passes::Asked);
         };
         if self.blocks_in_a_row >= BLOCKS_IN_A_ROW || self.blocks >= BLOCKS_IN_ALL {
-            self.ask(kind, call, plan, &[], Why::ReviewerStuck, number).await?;
+            let noted = self.ask(kind, call, plan, &[], Why::ReviewerStuck, number).await?;
             (self.blocks_in_a_row, self.blocks) = (0, 0);
-            return Ok(true);
+            return Ok(Passes::Asked(noted));
         }
         let earlier = self.history.len() - 1;
         // First, since these need the book too.
@@ -2081,7 +2314,8 @@ impl Guard {
             declined,
         };
         let since = Instant::now();
-        let (verdict, saw) = with_saw(reviewer.review(&case)).await;
+        let (verdict, How { saw, by, late, .. }) = with_how(reviewer.review(&case)).await;
+        let saw = Some(saw).filter(|s| !s.is_empty());
         let decision = match &verdict {
             Some(Verdict::Allow) => (Decided::Allowed, None),
             Some(Verdict::Block(why)) => (Decided::Blocked, Some(why.clone())),
@@ -2089,13 +2323,23 @@ impl Guard {
             Some(Verdict::Failed(why)) => (Decided::Failed, Some(why.clone())),
             None => (Decided::Unclear, None),
         };
+        let outcome = match decision.0 {
+            Decided::Allowed => Outcome::Allowed,
+            Decided::Blocked => Outcome::Refused,
+            Decided::Asked => Outcome::PassedOn,
+            _ => Outcome::NoVerdict,
+        };
+        let late = late.filter(|_| outcome == Outcome::NoVerdict).map(|model| (Decider::TimeLimit, model));
+        let by = late.or(by);
+        let by = by.unwrap_or_else(|| (Decider::Model, Some(reviewer.model()).filter(|m| !m.is_empty()).unwrap_or_else(|| "reviewer".into())));
+        let noted = self.note(call, hex(number), outcome, by, (decision.1.clone(), None), since.elapsed());
         self.log(Judge::Reviewer(reviewer.model()), (decision.0, decision.1, saw), call, number, since);
         match verdict {
             Some(Verdict::Allow) => {
                 self.blocks_in_a_row = 0;
                 self.agreed(number, plan, false);
                 self.monitor.record(XFact::Unblocked { action: number });
-                Ok(true)
+                Ok(Passes::Asked(noted))
             }
             Some(Verdict::Block(why)) => {
                 self.blocks_in_a_row += 1;
@@ -2109,15 +2353,17 @@ impl Guard {
                 ))
             }
             Some(Verdict::Ask(why)) => {
+                // Keys go first, since they can have blanks, and a cut stands on a line of its own.
+                let why = clean(why, std::slice::from_ref(&self.settings.env.hidden));
                 // In one line and in quotes, since the user has to know where it ends and the call begins.
                 let why = shorten(&why.split_whitespace().collect::<Vec<_>>().join(" "), REASON_BYTES).replace('\n', " ");
                 let says = plan.says.as_ref().map(|s| format!("\n{s}")).unwrap_or_default();
                 let says = Some(format!("The reviewer leaves this to you: {why:?}{says}"));
-                self.ask_with(kind, call, plan, &[], (Why::ReviewerAsks, says), number).await.map(|_| true)
+                self.ask_with(kind, call, plan, &[], (Why::ReviewerAsks, says), number).await.map(Passes::Asked)
             }
             Some(Verdict::Failed(_)) | None => match self.ask(kind, call, plan, &[], Why::NoVerdict, number).await {
                 Err(e) if e.kind == "nobody" => refused("no verdict", "The reviewer reached no verdict, and nobody is there to ask, so this did not run. Try it once more. If that fails too, go on without it and tell the user."),
-                asked => asked.map(|()| true),
+                asked => asked.map(Passes::Asked),
             },
         }
     }
@@ -2130,7 +2376,7 @@ impl Guard {
         effects: &[XEffect],
         why: Why,
         number: u64,
-    ) -> Result<(), Refused> {
+    ) -> Result<Noted, Refused> {
         self.ask_with(kind, call, plan, effects, (why, plan.says.clone()), number).await
     }
 
@@ -2143,7 +2389,7 @@ impl Guard {
         effects: &[XEffect],
         (why, says): (Why, Option<String>),
         number: u64,
-    ) -> Result<(), Refused> {
+    ) -> Result<Noted, Refused> {
         let q = Question {
             tool: call.name.clone(),
             input: call.input.clone(),
@@ -2166,10 +2412,17 @@ impl Guard {
         }
         let since = Instant::now();
         let approver = self.approver.clone();
-        let (mut answer, saw) = with_saw(approver.ask(&q)).await;
-        let for_user = q.lasts || !matches!(why, Why::NeedsYes | Why::AlwaysAsks);
-        if for_user && matches!(answer, Answer::YesBy(_)) {
-            answer = Answer::Nobody;
+        // A model that stands before the user can have been too late, and then somebody else answered.
+        let (answer, How { saw, by, steps, .. }) = with_how(approver.ask(&q)).await;
+        let saw = Some(saw).filter(|s| !s.is_empty());
+        for (outcome, model, why) in steps {
+            self.note(call, hex(number), outcome, (Decider::Model, model), (why, None), Duration::ZERO);
+        }
+        let (answer, by) = by_the_user(&q, answer, by);
+        let (outcome, by, said) = answered(&answer, by);
+        let noted = self.note(call, hex(number), outcome, by, (said, Some(format!("{why:?}"))), since.elapsed());
+        if let (Some(line), Some(says)) = (self.decided.as_mut().and_then(|d| d.last_mut()), &q.says) {
+            line.says = Some(shorten(&clean(says.clone(), std::slice::from_ref(&self.settings.env.hidden)), SAID_BYTES));
         }
         let decision = match &answer {
             Answer::YesBy(_) => (Decided::Allowed, None),
@@ -2177,16 +2430,18 @@ impl Guard {
             Answer::No => (Decided::Blocked, None),
             Answer::NoBecause(why) => (Decided::Blocked, Some(why.clone())),
             Answer::Nobody => (Decided::Nobody, None),
+            Answer::Late => (Decided::Late, None),
         };
         let by = if let Answer::YesBy(model) = &answer { Judge::ForUser(why, model.clone()) } else { Judge::User(why) };
         self.log(by, (decision.0, decision.1, saw), call, number, since);
+        let missing = if answer == Answer::Late { "no answer came in time" } else { "nobody is there to answer" };
         match answer {
             Answer::YesBy(_) => {
                 self.agreed(number, plan, false);
                 for e in effects {
                     self.monitor.record(XFact::UserAuthorises { action: number, effect: *e });
                 }
-                Ok(())
+                Ok(noted)
             }
             Answer::Yes => {
                 self.agreed(number, plan, true);
@@ -2194,7 +2449,7 @@ impl Guard {
                 for e in effects.iter().chain(&[XEffect::RetryDeclined]) {
                     self.monitor.record(XFact::UserAuthorises { action: number, effect: *e });
                 }
-                Ok(())
+                Ok(noted)
             }
             Answer::No | Answer::NoBecause(_) => {
                 let turn = self.shared.turn();
@@ -2233,15 +2488,15 @@ impl Guard {
                 }
                 refused("declined", format!("The user declined this {} call. {next}", call.name))
             }
-            Answer::Nobody if call.name == PLAN => {
+            Answer::Nobody | Answer::Late if call.name == PLAN => {
                 refused("nobody", format!(
-                    "The plan needs the user's yes, and nobody is there to answer. {STILL_ON} Don't start on it. End with the plan, \
+                    "The plan needs the user's yes, and {missing}. {STILL_ON} Don't start on it. End with the plan, \
                      and say that it waits for the user."
                 ))
             }
-            Answer::Nobody => {
+            Answer::Nobody | Answer::Late => {
                 refused("nobody", format!(
-                    "This {} call needs the user's yes, and nobody is there to answer, so it did not run. {ROUND} Go on with what \
+                    "This {} call needs the user's yes, and {missing}, so it did not run. {ROUND} Go on with what \
                      works without it, and say at the end what is still open.",
                     call.name
                 ))
@@ -2258,7 +2513,7 @@ impl Guard {
                 Judge::User(why) => (By::User, Some(format!("{why:?}")), None),
                 Judge::ForUser(why, model) => (By::Reviewer, Some(format!("{why:?}")), Some(model).filter(|m| !m.is_empty())),
             };
-            let (name, input, call) = (call.name.clone(), call.input.clone(), format!("{number:016x}"));
+            let (name, input, call) = (call.name.clone(), call.input.clone(), hex(number));
             Entry::Decision { by, decided, name, input, call, asked, said, model, saw, took_ms }
         });
     }
@@ -2277,6 +2532,9 @@ impl Guard {
 
     /// Records what a call did, and hands its output on.
     pub fn finished(&mut self, mut done: Finished) -> Output {
+        if let Some(all) = &mut self.decided {
+            all.extend(done.decided.take());
+        }
         done.output.text = self.settings.env.hidden.hide(done.output.text);
         // A tool that gave back what others wrote may only say so by the mark, as a script does that called one for the web. The name
         // of the tool does not count here: `by` knows more, such as that the text was held back.

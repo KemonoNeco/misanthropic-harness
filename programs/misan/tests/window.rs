@@ -24,13 +24,20 @@ fn service_that(says: impl Fn(&str, usize) -> Option<(&'static str, Value)> + Se
         for s in l.incoming() {
             let mut s = BufReader::new(s.unwrap());
             let (mut line, mut len, mut is_post) = (String::new(), 0, false);
+            let mut is_check = false;
             while s.read_line(&mut line).unwrap_or(0) > 2 {
+                // The program asks first whether this is Ollama, which can hand on some of its models.
+                is_check |= line.starts_with("POST /api/show ");
                 is_post |= line.starts_with("POST");
                 len = line.to_lowercase().strip_prefix("content-length:").map_or(len, |l| l.trim().parse().unwrap());
                 line.clear();
             }
             let mut body = vec![0; len];
             s.read_exact(&mut body).unwrap();
+            if is_check {
+                let _ = s.get_mut().write_all(b"HTTP/1.1 404 Not Found\r\nconnection: close\r\ncontent-length: 0\r\n\r\n");
+                continue;
+            }
             let body = String::from_utf8(body).unwrap();
             let id: u64 = body.rsplit("Terminal ").find_map(|t| t.split_once(" is open")?.0.parse().ok()).unwrap_or(0);
             log.lock().unwrap().push_str(&body);
@@ -121,6 +128,20 @@ impl Window {
             self.keys.write_all(c.to_string().as_bytes()).unwrap();
             self.keys.flush().unwrap();
             std::thread::sleep(Duration::from_millis(60));
+        }
+    }
+    /// Has the user export these into a file in the project. The window only draws what changed, so a list there can't be read.
+    fn decisions(&mut self, home: &Path, name: &str, which: &str) -> Vec<Value> {
+        self.press(&format!("/decisions export {name} {which}\r"));
+        let (file, end) = (home.join("project").join(name), Instant::now() + Duration::from_secs(30));
+        loop {
+            let text = std::fs::read_to_string(&file).unwrap_or_default();
+            let all: Result<Vec<Value>, _> = text.lines().map(serde_json::from_str).collect();
+            if let Some(all) = all.ok().filter(|a| !a.is_empty()) {
+                return all;
+            }
+            assert!(Instant::now() < end, "no {name}: {}", self.seen.text(0));
+            std::thread::sleep(Duration::from_millis(50));
         }
     }
     fn ends(&mut self) {
@@ -323,7 +344,7 @@ fn a_worker_has_what_the_user_agreed_to_in_the_window_where_they_began_the_goal(
         w.press("y");
     }
     w.seen.until("all-finished");
-    w.press("/goal set Have a file --check test -f made\r");
+    w.press("/goal set Have a file\ncheck: test -f made\r");
     for what in ["touch made", "added-s"] {
         w.seen.until(what);
         w.press("y");
@@ -331,10 +352,85 @@ fn a_worker_has_what_the_user_agreed_to_in_the_window_where_they_began_the_goal(
     w.seen.until("is done");
     w.press("/mcp\r");
     w.seen.until("until this session ends");
+    // The history has the worker's use of the tool as the user's earlier yes, with the goal and who it was.
+    let all = w.decisions(home.path(), "goal.json", "goal:1");
+    let of = |tool: &str| all.iter().find(|d| d["tool"] == tool).unwrap_or_else(|| panic!("no {tool} in {all:#?}")).clone();
+    let (tool, does) = (of("own_it"), of("Bash"));
+    assert_eq!((&tool["decider"], &tool["who"]), (&json!("person"), &json!("user, before: own_it, in the session or by a worker of the same goal")));
+    assert!(tool["asked_by"].as_str().unwrap().contains("(item ") && tool["part_of"] == "goal 1", "{tool}");
+    assert_eq!((&does["decider"], &does["who"], &does["decided"]), (&json!("person"), &json!("user"), &json!("allowed")));
+    // What the user agreed to before the goal is not of the goal, and has the whole script that they saw.
+    assert!(!all.iter().any(|d| d["tool"] == "ToolOffer"));
+    let offer = w.decisions(home.path(), "offer.json", "tool:ToolOffer").remove(0);
+    assert!(offer["says"].as_str().unwrap().contains("return await call('Bash'") && offer["part_of"].is_null(), "{offer}");
+    // What they typed outside of a session has its line too: the goal with its check, and the tool that they keep and take back.
+    let checks = of("checks of a goal");
+    assert_eq!((&checks["decider"], &checks["decided"], &checks["session"]), (&json!("person"), &json!("allowed"), &json!("")));
+    assert_eq!(checks["input"]["checks"], json!([{"tool": "Bash", "command": "test -f made"}]));
+    // Being shown it is no yes, so the first of these two gives no line.
+    w.press("/tools keep it\r");
+    w.seen.until("type the same once more");
+    let mut typed = vec![];
+    for (n, command) in ["/tools keep it\r", "/tools ask it\r", "/mcp remove s\r"].into_iter().enumerate() {
+        w.press(command);
+        let end = Instant::now() + Duration::from_secs(30);
+        for i in 0.. {
+            typed = w.decisions(home.path(), &format!("typed-{n}-{i}.json"), "by:person");
+            typed.retain(|d| d["session"] == "" && d["tool"] != "checks of a goal");
+            if typed.len() > n {
+                break;
+            }
+            assert!(Instant::now() < end, "{command}: {typed:?}");
+        }
+    }
+    let seen: Vec<_> = typed.iter().map(|d| (d["tool"].as_str().unwrap(), d["decided"].as_str().unwrap(), d["who"].as_str().unwrap())).collect();
+    assert_eq!(seen, [("/tools keep", "allowed", "user"), ("/tools ask", "refused", "user"), ("/mcp remove", "refused", "user")]);
+    assert!(typed[0]["input"]["text"].as_str().unwrap().contains("return await call('Bash'"), "{typed:?}");
     w.press("/quit\r");
     w.ends();
     let sent = sent.lock().unwrap().clone();
     assert!(sent.contains("the server works") && home.path().join("project/made").exists(), "{}", w.seen.text(0));
     // Once for the session, and once for the worker.
     assert_eq!(std::fs::read_to_string(home.path().join("starts")).unwrap(), "started\nstarted\n");
+}
+
+/// 6.2 in this program: who decided is listed, found, and exported, also what another program decided in the same database.
+#[test]
+fn the_user_sees_who_decided_in_the_window_and_exports_it() {
+    let home = misan_testkit::home();
+    let (project, sessions) = (home.path().join("project"), home.path().join("sessions"));
+    std::fs::create_dir(&project).unwrap();
+    {
+        let before = misan_import::open(&sessions, None, &|_| {}).unwrap();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(misan_testkit::decided_by_all(&before.store, &project));
+    }
+    let (url, _) = service(vec![("Bash", json!({"command": "echo in-the-window"}))]);
+    let mut w = Window::open(home.path(), &["--url", &url, "--sessions", sessions.to_str().unwrap()]);
+    w.seen.until("Ask for something");
+    w.press("go\r");
+    w.seen.until("Allow this?");
+    w.press("y");
+    w.seen.until("all-finished");
+    w.press("/decisions\r");
+    w.seen.until("judge-1");
+    for (by, called) in [("person", "echo by-person"), ("rule", ""), ("model", "echo by-model"), ("time", "echo by-time")] {
+        // The one of the window comes last, and is a person's too.
+        let all = w.decisions(home.path(), &format!("{by}.json"), &format!("by:{by}"));
+        assert!(all.iter().all(|d| d["decider"].as_str().unwrap().starts_with(by)) && all.len() == if by == "person" { 2 } else { 1 }, "{all:?}");
+        assert_eq!(all[0]["input"]["command"].as_str().unwrap_or_default(), called);
+    }
+    w.press("/decisions export who.csv\r");
+    let end = Instant::now() + Duration::from_secs(30);
+    while std::fs::read_to_string(project.join("who.csv")).map_or(0, |t| t.lines().count()) < 6 {
+        assert!(Instant::now() < end, "{}", w.seen.text(0));
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    w.press("/quit\r");
+    w.ends();
+    let table = std::fs::read_to_string(project.join("who.csv")).unwrap();
+    for by in ["person", "rule", "model", "time limit"] {
+        assert!(table.contains(&format!(",\"{by}\",")), "{by}: {table}");
+    }
+    assert_eq!(table.lines().count(), 6);
 }

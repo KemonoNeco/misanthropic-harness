@@ -276,3 +276,29 @@ pub fn holds(folder: &Path, text: &str) -> Vec<String> {
     }
     found
 }
+
+/// Runs a session in which one call each is decided by a person, a rule, a model and a time limit, and saves it here. For the tests of programs
+/// that show who decided. The calls are `echo by-person`, the reading of `by-rule`, `echo by-model` and `echo by-time`.
+pub async fn decided_by_all(store: &Store, project: &Path) {
+    struct Judge;
+    impl misan_harness::guard::Reviewer for Judge {
+        fn review<'a>(&'a self, case: &'a misan_harness::guard::Case) -> BoxFuture<'a, Option<misan_harness::guard::Verdict>> {
+            let is_its = case.input["command"] == "echo by-model";
+            Box::pin(async move { is_its.then_some(misan_harness::guard::Verdict::Allow) })
+        }
+        fn model(&self) -> String {
+            "judge-1".into()
+        }
+    }
+    let bash = |c: &str| calls(&[("Bash", serde_json::json!({"command": c}))]);
+    let read = calls(&[("Read", serde_json::json!({"file_path": project.join("by-rule")}))]);
+    let model = Arc::new(Scripted::default());
+    model.replies.lock().unwrap().extend([bash("echo by-person"), read, bash("echo by-model"), bash("echo by-time"), says("done")]);
+    let user = Arc::new(User { answers: Mutex::new([Answer::Yes, Answer::Late].into()), asked: Mutex::default() });
+    let settings = Settings::new(project).expect("the project").ask("Bash(echo by-person)").and_then(|s| s.ask("Bash(echo by-time)")).expect("the rules");
+    let mut c = Config::new(model, settings, user);
+    c.reviewer = Some(Arc::new(Judge));
+    c.store = Some(store.clone());
+    c.skills.clear();
+    session::start(c).await.expect("a session").say(TASK, &mut |_| {}).await.expect("a turn");
+}

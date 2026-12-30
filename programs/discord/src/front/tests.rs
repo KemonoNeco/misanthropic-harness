@@ -1207,6 +1207,15 @@ async fn a_tool_of_its_own_needs_the_owners_yes_to_its_whole_text() {
     assert!(says("keep it").await.contains("text.txt") && lock(&t.channel.sent)[0].contains(&script));
     assert!(says("").await.contains("asks once in each session"));
     assert!(says("keep it").await.contains("from now on") && says("").await.contains("runs without a question"));
+    // The history has what the owner said here outside of a conversation, and who answers their questions.
+    says("ask it").await;
+    t.rooms.auto("on");
+    t.rooms.auto("off");
+    let mut all = t.rooms.assistant().unwrap().store().decisions(&Wanted { session: Some(String::new()), ..Wanted::default() }, None, 9).unwrap();
+    all.reverse();
+    let all: Vec<_> = all.iter().map(|d| (d.tool.as_str(), d.decided, d.decider)).collect();
+    use misan_harness::decisions::{Decider::Person, Outcome::{Allowed, Refused}, Wanted};
+    assert_eq!(all, [("/tools keep", Allowed, Person), ("/tools ask", Refused, Person), ("auto mode", Allowed, Person), ("auto mode", Refused, Person)]);
 }
 
 #[tokio::test]
@@ -1525,6 +1534,16 @@ async fn count2(t: &Test, ms: u64, yes: bool) -> usize {
     n
 }
 
+/// The history of decisions (N63) tells a question that ran out from one that could not be asked.
+#[tokio::test(start_paused = true)]
+async fn a_question_that_nobody_answers_in_time_is_late() {
+    use misan_harness::guard::{Answer, Approver, Why};
+    let owner = crate::ask::Owner { desk: Arc::new(Desk::new(OWNER, Arc::new(Fake::default()))), thread: THREAD, work: false, cause: Arc::new(|_| OWNER) };
+    let (input, why) = (json!({"command": "echo"}), Why::NoReviewer);
+    let q = Question::new("Bash", input, why);
+    assert_eq!(owner.ask(&q).await, Answer::Late);
+}
+
 #[tokio::test]
 async fn nobody_types_a_password_over_discord_and_the_owner_is_told_why() {
     let t = at_work();
@@ -1572,4 +1591,49 @@ async fn what_was_finished_before_a_new_message_is_posted_once() {
     let answer = rooms.hear(THREAD, said(OWNER, "Tell me all")).await.0;
     let all = format!("{}\n{answer}", lock(&channel.posted).join("\n"));
     assert_eq!(all.matches("All of it.").count(), 1, "{all}");
+}
+
+/// The bot with these rooms, as the program makes it.
+fn bot(t: &Test, rooms: Arc<Rooms>) -> crate::bot::Bot {
+    crate::bot::Bot {
+        owner: OWNER, channels: Mutex::default(), channels_file: t.dir.path().join("channels"), homes: Mutex::default(), newest: Mutex::default(), rooms,
+        desk: t.desk.clone(), posts: t.channel.clone(), limits: Mutex::new(crate::limits::Limits::new(9, 9)),
+        switch: crate::switch::Switch { off: None, picked: None, models: vec![] }, pause: Pause::default(), threads: true, only_mentions: false,
+        heard: Mutex::default(), me: std::sync::OnceLock::new(), loader: crate::media::Loader::new().unwrap(), extras: Mutex::default(),
+    }
+}
+
+/// 6.2 on Discord: only for the owner, in private, and a file goes into a folder of the home.
+#[tokio::test]
+async fn the_owner_sees_in_private_who_decided_and_exports_it() {
+    let mut t = at_work();
+    let store = t.rooms.assistant().unwrap().store().clone();
+    misan_testkit::decided_by_all(&store, &t.dir.path().join("work")).await;
+    // And one that the owner decides here.
+    t.replies([call("Bash", json!({"command": "echo on-discord", "description": "d"}))]);
+    let yes = async {
+        let (id, _) = t.question().await;
+        t.desk.click(OWNER, &id, true);
+    };
+    tokio::join!(t.hear(OWNER, "Go"), yes);
+    let home = t.rooms.assistant().unwrap().home().to_path_buf();
+    let rooms = std::mem::replace(&mut t.rooms, test().rooms);
+    let bot = bot(&t, Arc::new(rooms));
+    let types = async |text: &str, in_private| {
+        let (c, rest) = crate::commands::read(text).unwrap();
+        bot.command(5, in_private, false, c, rest).await
+    };
+    assert_eq!(types("!decisions", false).await, "I only show that in our direct messages.");
+    let said = types("!decisions", true).await;
+    // A long text comes as a file.
+    let all = if said.contains("text.txt") { lock(&t.channel.sent).last().unwrap().clone() } else { said };
+    for line in ["by person: Bash echo on-discord", "by time limit (user): Bash echo by-time", "by model (judge-1): Bash echo by-model", "by rule (only reads", "by person: Bash echo by-person"] {
+        assert!(all.contains(line), "{line}: {all}");
+    }
+    assert!(all.contains("!decisions export") && !all.contains("/decisions"), "{all}");
+    assert!(types("!decisions by:time", true).await.contains("echo by-time"));
+    assert!(types("!decisions export ../who.csv", true).await.contains("only gets a name"));
+    assert!(types("!decisions export who.csv", true).await.contains("6 decisions are in "));
+    let table = std::fs::read_to_string(home.join("exports/who.csv")).unwrap();
+    assert!(["person", "rule", "model", "time limit"].iter().all(|by| table.contains(&format!(",\"{by}\","))), "{table}");
 }

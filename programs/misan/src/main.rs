@@ -97,11 +97,15 @@ misan clear SERVICE DIR --sessions DIR    the models of --crew at this service m
 Goals need --sessions, which also holds them. With another computer in --url, name it in --local-only too if asking it costs
 nothing. Else it counts as one that costs money: then give --price, and each goal a limit, such as --money 5.
 For goal set and goal suggest, each of these can be an option, or a line below the goal, such as check: cargo test
-";
 
 To let the agent search the web, set a service in .misan/search.json in your own folder: {\"service\": \"searxng\", \"url\":
 \"http://127.0.0.1:8888\"} for a server of your own, or {\"service\": \"brave\", \"key_env\": \"NAME OF THE VARIABLE WITH THE KEY\"}.
-You are asked before each search.";
+You are asked before each search.
+
+The agent can write tools for itself and propose MCP servers. You are asked about each. In the window, /tools and /mcp show
+them, remove them, and keep a yes of yours for later sessions. They lie in .misan in your own folder.
+It can also open terminals, for programs that ask questions. You are asked about each line, and only you type passwords.
+";
 
 /// How many minutes the user's clock is ahead of UTC. A month of costs begins with theirs.
 fn utc_offset() -> i32 {
@@ -385,7 +389,9 @@ impl Args {
             let more = if e.kind() == std::io::ErrorKind::Other { " (--database puts the database into another folder)" } else { "" };
             format!("{e}{more}")
         })?;
-        Ok(self.opened.get_or_init(|| all).store.clone())
+        let store = &self.opened.get_or_init(|| all).store;
+        self.keep.iter().for_each(|k| k.notes_in(store));
+        Ok(store.clone())
     }
 
     /// The web requests that are recorded, or were before. The sessions have to be open.
@@ -447,7 +453,8 @@ impl Args {
         self.keep.as_ref().filter(|_| !holds_own(project))
     }
 
-    /// A new session with this model in this folder, still without what [`Args::keep_for`] gives it.
+    /// A new session with this model in this folder, still without what [`Args::keep_for`] gives it. For a goal, whatever else its agents have comes from
+    /// the crew, which knows where each works.
     fn config_in(&self, project: &Path, model: Arc<dyn Model>, for_goal: bool) -> Result<Config, Failed> {
         let mut settings = Settings::new(project)?;
         for rule in &self.allow {
@@ -497,16 +504,17 @@ impl Args {
                 if let Some(why) = browser::missing() {
                     return Err(why.into());
                 }
-                // The session in the window can have the one with the user's sign-ins open.
-                if for_goal { browser::add_passing(&mut config, &folder)? } else { browser::add(&mut config, &folder)? }
+                if for_goal { browser::keeps_from(&mut config.settings, &folder)? } else { browser::add(&mut config, &folder)? }
             }
             // Another session may have one.
             Some(folder) => browser::keeps_from(&mut config.settings, &folder)?,
             None if self.browser => return Err("There can be no browser, since your own folder is not known.".into()),
             None => {}
         }
-        config.plugins.push(Arc::new(Scripts));
-        config.plugins.push(Arc::new(Terminals));
+        if !for_goal {
+            config.plugins.push(Arc::new(Scripts));
+            config.plugins.push(Arc::new(Terminals));
+        }
         if let Some(folder) = &self.sessions {
             config.store = Some(self.store(folder, config.settings.project())?);
             self.recording()?.offer(&mut config)?;
@@ -679,9 +687,7 @@ fn clears(args: &Args) -> Result<String, Failed> {
     let sessions = args.sessions.as_deref().ok_or("Say with --sessions where the sessions are.")?;
     args.store(sessions, args.project())?;
     let place = args.opened.get().ok_or("The sessions are not open.")?.place.clone();
-    let (lists, service, folder) = (args.clearance(&misan_database::Database::open(place)?)?, service.to_lowercase(), std::path::absolute(folder)?);
-    // As the services are called everywhere.
-    let service = if service == "anthropic" { "Anthropic".into() } else { service };
+    let (lists, service, folder) = (args.clearance(&misan_database::Database::open(place)?)?, misan_plugin_crew::meant(service), std::path::absolute(folder)?);
     if *may {
         lists.allow(&service, &folder)?;
         return Ok(format!("{service} may see what is in {}.", display(&folder)));

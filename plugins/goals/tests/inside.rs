@@ -9,6 +9,7 @@ mod crew;
 mod working;
 use common::*;
 use crew::*;
+use misan_harness::plugin::Plugin;
 use misan_harness::guard::Answer;
 use misan_plugin_containers::{Containers, RUN, TOOLS};
 use misan_plugin_goals::*;
@@ -39,8 +40,10 @@ fn there(test: &str) -> bool {
 
 /// As a program does it, but for the place.
 async fn inside(t: &T) -> Inside {
-    let room = Containers::find_in(&t.dir.path().join("containers"), IMAGE).await.unwrap().room("goal 1", false);
-    Inside { worker: Arc::new(room.clone()), checks: Arc::new(room.only_commands()), tools: TOOLS.map(String::from).into(), run: RUN.into() }
+    let found = Containers::find_in(&t.dir.path().join("containers"), IMAGE).await.unwrap();
+    let pair = |network| -> (Arc<dyn Plugin>, Arc<dyn Plugin>) { (Arc::new(found.room("goal 1", network)), Arc::new(found.room("goal 1", network).only_commands())) };
+    let (worker, checks) = pair(false);
+    Inside { worker, checks, with_network: Some(pair(true)), tools: TOOLS.map(String::from).into(), run: RUN.into() }
 }
 
 fn run(command: &str) -> misan_harness::model::Reply {
@@ -157,5 +160,37 @@ async fn without_a_container_a_command_of_a_worker_asks() {
         let worker = Does::new(|r, _| Ok(match replies(r) { 0 => bash("touch made"), 1 => bash("python3 -c 'open(\"py\", \"w\")'"), 2 => hand_in("made"), _ => says("ok") }));
         t.engine(t.crew(Does::new(plans(&["make it"])), worker, user.clone())).work().await.unwrap();
         assert_eq!((user.commands().len(), t.file("made").exists(), t.file("py").exists()), (2, runs, runs));
+    }
+}
+
+/// The user says for one goal where its workers work. Whether the container has a network shows in the devices that it has.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_goal_has_a_network_or_no_containers_only_if_the_user_wants_that() {
+    if !there("a_goal_has_a_network_or_no_containers_only_if_the_user_wants_that") {
+        return;
+    }
+    for (outside, network) in [(false, false), (false, true), (true, false)] {
+        let (dir, place) = place();
+        let project = dir.path().join("p");
+        std::fs::create_dir_all(&project).unwrap();
+        let goals = open(&place);
+        let id = goals.add(&NewTask { project: project.to_str().unwrap().into(), goals: vec![("Make it".into(), check("cat made"))], outside, network, ..new("The task") }).unwrap();
+        assert!(goals.earlier(id).unwrap().unwrap().info().is_ok_and(|i| (i.outside, i.network) == (outside, network)));
+        let t = T { dir, place, goals, id, told: Arc::default() };
+        let worker = Does::new(move |r, _| Ok(match replies(r) {
+            0 if outside => bash("ls /sys/class/net > made; pwd >> made"),
+            0 => run("ls /sys/class/net > made; pwd >> made"),
+            1 => hand_in("made it"),
+            _ => says("ok"),
+        }));
+        let user = User::new(Answer::Yes);
+        let c = Crew { inside: Some(inside(&t).await), ..t.crew(Does::new(plans(&["make it"])), worker, user.clone()) };
+        let r = t.engine(c).work().await.unwrap();
+        let made = std::fs::read_to_string(t.file("made")).unwrap_or_default();
+        assert_eq!(r.task.state, TaskState::Done, "{r}");
+        assert_eq!((made.contains("/work"), !outside && made.contains("eth0")), (!outside, network), "{outside} {network}: {made}");
+        // What can reach something else asks as ever.
+        assert_eq!(user.commands().len(), usize::from(outside || network));
+        none_left(&t);
     }
 }

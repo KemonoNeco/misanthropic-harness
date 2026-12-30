@@ -29,6 +29,7 @@ use misan_harness::plugin::{Look, Plugin, Registry};
 use misan_harness::settings::{display, Decision, Settings, Subject};
 use misan_harness::tools::{Access, Output};
 pub use room::{Beside, Talk};
+use serde_json::Value;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -44,6 +45,52 @@ const GLOB: &str = "ContainerGlob";
 const GREP: &str = "ContainerGrep";
 /// The tool for commands. It takes the text in `command` and the time in `seconds`.
 pub const RUN: &str = "ContainerRun";
+
+/// Tools that only run a script, which reaches nothing but by calls of other tools. Each of those calls is looked at by itself, and only what runs
+/// inside is let through, see [`instead`].
+fn only_calls(tool: &str) -> bool {
+    tool == "ToolScript" || tool.starts_with("own_")
+}
+
+/// The call in the container for one that a script makes with the name of a usual tool. Nothing for those that the container has not.
+/// What it can't do as asked, it says itself.
+pub fn instead(tool: &str, input: &Value) -> Option<(String, Value)> {
+    let mut input = input.clone();
+    let name = match tool {
+        "Read" => READ,
+        "Write" => WRITE,
+        "Edit" => EDIT,
+        "Glob" => GLOB,
+        "Grep" => {
+            let all = input.as_object_mut()?;
+            // Lines always have their numbers.
+            all.remove("-n");
+            let is_only = |mode: &Value| mode == "files_with_matches";
+            // Without a word about it, the usual tool gives only the names of the files.
+            let files_only = all.get("output_mode").is_none_or(is_only);
+            if files_only || all["output_mode"] == "content" {
+                all.remove("output_mode");
+            }
+            all.insert("files_only".into(), files_only.into());
+            for (from, to) in [("-i", "ignore_case"), ("-C", "context")] {
+                if let Some(v) = all.remove(from) {
+                    all.insert(to.into(), v);
+                }
+            }
+            GREP
+        }
+        "Bash" => {
+            let all = input.as_object_mut()?;
+            all.remove("description");
+            if let Some(ms) = all.remove("timeout").and_then(|t| t.as_u64()) {
+                all.insert("seconds".into(), ms.div_ceil(1_000).into());
+            }
+            RUN
+        }
+        _ => return None,
+    };
+    Some((name.into(), input))
+}
 
 /// Where all programs of this user keep what they have to know of each other's containers. It is the same for each of them, whatever home of its
 /// own a program has. Two places would not know of each other, and commands of both could run in one task folder at once.
@@ -231,7 +278,7 @@ impl Plugin for Room {
 fn refuses(look: &Look, network: bool, rules: &misan_harness::settings::Settings) -> Option<String> {
     if !TOOLS.contains(&look.tool) {
         // Such as the task list, or handing in a result.
-        let own = matches!(look.access, Access::Own);
+        let own = matches!(look.access, Access::Own) || only_calls(look.tool);
         return (!own).then(|| format!("it would run on the computer itself, and here all work is done in the container. Use {}", TOOLS.join(", ")));
     }
     let changes = matches!(look.access, Access::Change(_));

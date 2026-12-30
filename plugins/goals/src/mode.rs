@@ -1190,6 +1190,7 @@ impl Plugin for Mode {
 
     fn register(&self, to: &mut Registry) -> io::Result<()> {
         self.0.meter.counts(to.used());
+        to.part_of().set(Some(&crate::work(self.0.task().id())));
         let (session, notices, jobs) = (to.session().into(), to.notices(), Arc::downgrade(&to.jobs()));
         let (proof, tools): (Arc<dyn Proves>, _) = match &self.0.with {
             With::Proof(proof) => (proof.clone(), None),

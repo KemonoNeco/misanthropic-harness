@@ -136,7 +136,7 @@ fn the_bridge_tells_nothing_that_is_not_cleared() {
     task.about(NodeId(fine), &[thing]).unwrap();
     std::fs::write(private.join("tests"), "").unwrap();
     let naming = w.goals.add(&NewTask {
-            alone: false,
+        alone: false, outside: false, network: false,
         by: "names".into(),
         project: open.to_str().unwrap().into(),
         title: format!("As in {named}"),
@@ -421,7 +421,7 @@ fn criteria_judgements_and_what_the_user_is_needed_for_are_shown() {
     let tests = Proof::Check { tool: "Bash".into(), command: "cargo test".into(), time: LONG };
     let of = |text: &str, proof: Proof| (0, Criterion { text: text.into(), proof });
     let id = w.goals.add(&NewTask {
-            alone: false,
+        alone: false, outside: false, network: false,
         by: "c".into(),
         project: p.to_str().unwrap().into(),
         title: "Repair the shop".into(),
@@ -483,7 +483,7 @@ fn coverage_is_counted_as_the_harness_does_it() {
     ["a.rs", "b.rs", "c.rs"].iter().for_each(|f| std::fs::write(p.join(f), format!("fn {f}")).unwrap());
     let project: String = p.to_str().unwrap().into();
     let goals = vec![("All is looked at".to_string(), Proof::Measure { pattern: "*.rs".into(), percent: 100 })];
-    let new = NewTask { alone: false, by: "c".into(), project, title: "Look".into(), goals, criteria: vec![], frozen: vec![], budget: Budget::default(), reads: vec![] };
+    let new = NewTask { alone: false, outside: false, network: false, by: "c".into(), project, title: "Look".into(), goals, criteria: vec![], frozen: vec![], budget: Budget::default(), reads: vec![] };
     let id = w.goals.add(&new).unwrap().0;
     // Two of them were read as they are.
     w.sql(&format!("INSERT INTO goal_calls(task, by, session, tool, input, output, ran, folders, path, hash)
@@ -831,7 +831,7 @@ fn looking_makes_no_table() {
     let goals = Goals::open(&misan_database::Database::open(place.clone()).unwrap()).unwrap();
     let project = home.path().join("p");
     std::fs::create_dir(&project).unwrap();
-    let new = NewTask { alone: false, by: "a".into(), project: project.to_str().unwrap().into(), title: MARKER.into(), goals: vec![("a".into(), Proof::Look)],
+    let new = NewTask { alone: false, outside: false, network: false, by: "a".into(), project: project.to_str().unwrap().into(), title: MARKER.into(), goals: vec![("a".into(), Proof::Look)],
                         criteria: vec![], frozen: vec![], budget: Budget::default(), reads: vec![] };
     goals.add(&new).unwrap();
     let tables = || misan_database::testing::ask(&place, "SELECT relname::text FROM pg_class WHERE relnamespace = 'misan'::regnamespace ORDER BY 1");
@@ -930,7 +930,7 @@ fn coverage_does_not_read_what_nobody_checked() {
     std::fs::write(p.join("a.md"), "a").unwrap();
     let project: String = p.to_str().unwrap().into();
     let goals = vec![("All is looked at".to_string(), Proof::Measure { pattern: "*.md".into(), percent: 100 })];
-    let new = NewTask { alone: false, by: "c".into(), project, title: "Look".into(), goals, criteria: vec![], frozen: vec![], budget: Budget::default(), reads: vec![] };
+    let new = NewTask { alone: false, outside: false, network: false, by: "c".into(), project, title: "Look".into(), goals, criteria: vec![], frozen: vec![], budget: Budget::default(), reads: vec![] };
     let id = w.goals.add(&new).unwrap().0;
     // Takes no room on the disk, and hours to read.
     std::fs::File::create(p.join("big.md")).unwrap().set_len(1 << 42).unwrap();
@@ -962,4 +962,43 @@ fn a_home_without_a_database_holds_up_no_end() {
     let _ = child.kill();
     child.wait().unwrap();
     assert!(start.elapsed() < Duration::from_secs(25), "{:?}", start.elapsed());
+}
+
+/// N63: each change that the bridge lets through or refuses is in the history of decisions, and a client that tries again and again doesn't make it grow.
+#[test]
+fn the_history_has_what_the_bridge_lets_through_and_refuses() {
+    use misan_harness::decisions::{Decider, Wanted};
+    use misan_harness::local::{LocalOnly, Reach};
+    let w = world();
+    let store = misan_harness::store::Store::in_database(&w.home().join("sessions"), w.place.clone()).unwrap();
+    let p = w.folder("shop");
+    w.clear(&p);
+    let id = w.goal(&p, "Repair the shop").id().0;
+    let hint = |n: usize| json!({"goal": id, "text": format!("hint {n}")});
+    let (mut claude, mut codex) = (w.client("claude"), w.client("codex"));
+    (0..20).for_each(|n| drop(claude.fails("add_hint", hint(n))));
+    codex.fails("add_hint", hint(0));
+    claude.fails("withdraw_item", json!({"goal": id, "item": 1, "why": "x"}));
+    w.allow_changes(r#"{"changes": true}"#);
+    claude.reads("add_hint", hint(100));
+    claude.reads("add_hint", hint(101));
+    claude.reads("list_goals", json!({}));
+    let reach = Some(Reach::LocalOnly(LocalOnly::default()));
+    misan_assistant::Choices { reach, ..Default::default() }.save(&w.home()).unwrap();
+    let why = claude.fails("list_goals", json!({}));
+    assert!(why.contains("local models only"), "{why}");
+    drop((claude, codex));
+
+    let mut all = store.decisions(&Wanted { words: "bridge:".into(), ..Wanted::default() }, None, 50).unwrap();
+    all.reverse();
+    assert!(all.iter().all(|d| d.decider == Decider::Rule && d.session.is_empty()), "{all:#?}");
+    let mut seen: Vec<_> = all.iter().map(|d| (d.tool.as_str(), d.asked_by.as_deref().unwrap(), d.decided.name(), d.who.as_str(), d.times)).collect();
+    seen.sort();
+    let (on, off) = ("changes are allowed in bridge/settings.json", "changes are not allowed in bridge/settings.json");
+    assert_eq!(seen, [
+        ("bridge: add_hint", "Claude Code", "allowed", on, 1), ("bridge: add_hint", "Claude Code", "allowed", on, 1),
+        ("bridge: add_hint", "Claude Code", "refused", off, 20), ("bridge: add_hint", "Codex", "refused", off, 1),
+        ("bridge: list_goals", "Claude Code", "refused", "local models only", 1), ("bridge: withdraw_item", "Claude Code", "refused", off, 1),
+    ]);
+    assert_eq!(all.iter().find(|d| d.decided.name() == "allowed").unwrap().input["text"], "hint 100");
 }

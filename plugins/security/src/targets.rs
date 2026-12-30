@@ -608,6 +608,7 @@ pub(crate) async fn freeze(from: &Targets, resolver: &dyn Resolver, most: Option
         Answer::NoBecause(why) => Err(format!("The user didn't agree to the test, so it did not begin: {why}")),
         Answer::YesBy(_) => Err("A test needs the yes of the user in person, and only a model said yes, so it did not begin.".into()),
         Answer::Nobody => Err("A test needs the user's yes, and nobody is there to give it.".into()),
+        Answer::Late => Err("A test needs the user's yes, and no answer came in time, so it did not begin.".into()),
     }
 }
 

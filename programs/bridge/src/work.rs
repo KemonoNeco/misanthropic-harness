@@ -3,15 +3,18 @@
 //! It lets go of the database soon after the last call. Clients end their servers within half a second, and one that is killed can't stop the
 //! server of the database, which would then be left behind if nobody else uses it.
 
-use crate::home::{Base, Home};
+use crate::home::{Base, Home, LOCAL_ONLY, UNREAD};
 use crate::look::{Answers, Done, No};
 use crate::tools::Ask;
+use misan_harness::decisions::{note_beside, Decider, Outcome, Outside};
 use misan_harness::local::Reach;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
+/// The rule that lets a change pass.
+const CHANGES: &str = "changes are allowed in bridge/settings.json";
 /// How long the database is kept after a call, for the next one.
 const KEEP: Duration = Duration::from_secs(2);
 
@@ -66,21 +69,27 @@ fn run(home: &Home, get: &Receiver<Job>) {
             }
             Err(RecvTimeoutError::Disconnected) => return let_go(&mut base),
         };
-        let done = answer(home, &mut base, &job.ask).unwrap_or_else(|No(text, why)| failed(&text, &why));
+        let done = answer(home, &mut base, &job.ask);
+        let refused = done.as_ref().err().and_then(|No(text, _)| home.rule(text));
         // If nobody waits any more, it is said in the next call.
-        let _ = job.tell.send(done);
+        let _ = job.tell.send(done.unwrap_or_else(|No(text, why)| failed(&text, &why)));
+        // The client need not wait for this, since nothing was done.
+        if let Some(rule) = refused {
+            let noted = open(home, &mut base).map_err(|e| e.to_string()).and_then(|there| note(home, there, &job.ask, Err(rule)));
+            noted.unwrap_or_else(|e| eprintln!("misan-bridge: the history of decisions could not note a refusal: {e}"));
+        }
     }
 }
 
 fn answer(home: &Home, base: &mut Option<Base>, ask: &Ask) -> Result<Done, No> {
     let reach = match home.reach() {
         Ok(Some(Reach::LocalOnly(_))) => {
-            let text = "The user set the harness to local models only, so nothing is shown or changed from here.";
+            let text = LOCAL_ONLY;
             return Err(No(format!("{text} Only the user can lift that, {}", home.lifts()), text.into()));
         }
         Ok(reach) => reach,
         Err(e) => {
-            let text = "Whether the user set the harness to local models only can't be read, so nothing is shown or changed from here.";
+            let text = UNREAD;
             return Err(No(text.into(), format!("choices.json can't be read: {e}")));
         }
     };
@@ -88,6 +97,16 @@ fn answer(home: &Home, base: &mut Option<Base>, ask: &Ask) -> Result<Done, No> {
     if ask.changes() && !home.may_change() {
         return Err(No(home.refused(), home.refused()));
     }
+    let Some(there) = open(home, base)? else { return Err(No("The harness has not saved anything in this home yet.".into(), "no database".into())) };
+    // Before it is done. If that fails, the work goes on, as it does in a session.
+    if ask.changes() {
+        note(home, Some(there), ask, Ok(CHANGES)).unwrap_or_else(|e| eprintln!("misan-bridge: the history of decisions could not note a change: {e}"));
+    }
+    Answers::new(home, there, reach).answer(ask)
+}
+
+/// Joins the database, if there is one.
+fn open<'a>(home: &Home, base: &'a mut Option<Base>) -> Result<Option<&'a Base>, misan_database::Error> {
     if base.is_none() {
         IS_AT_SERVER.store(true, Ordering::SeqCst);
         let opened = Base::open(home);
@@ -96,6 +115,15 @@ fn answer(home: &Home, base: &mut Option<Base>, ask: &Ask) -> Result<Done, No> {
         }
         *base = opened?;
     }
-    let Some(there) = base else { return Err(No("The harness has not saved anything in this home yet.".into(), "no database".into())) };
-    Answers::new(home, there, reach).answer(ask)
+    Ok(base.as_ref())
+}
+
+/// Notes in the history of decisions which rule let this pass, or refused it. A client can be refused as often as it likes, so that counts up.
+fn note(home: &Home, there: Option<&Base>, ask: &Ask, by: Result<&str, &str>) -> Result<(), String> {
+    let Some(there) = there else { return Ok(()) };
+    let (decided, Ok(who) | Err(who)) = (if by.is_ok() { Outcome::Allowed } else { Outcome::Refused }, by);
+    let (tool, input) = ask.shown(&|t| home.clean(t));
+    let what = format!("bridge: {tool}");
+    let line = Outside { decider: Decider::Rule, who, asked_by: Some(home.whom.program()), counts_up: by.is_err(), ..Outside::user(&what, &input, decided) };
+    note_beside(&there.db, &line).map(drop).map_err(|e| e.to_string())
 }

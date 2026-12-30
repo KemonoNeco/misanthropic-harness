@@ -258,6 +258,17 @@ async fn does(hall: &Arc<Hall>, post: &Post, hand: &Hand, claim: &Arc<Claim>, re
     // Without a store nobody can go on in a session.
     let resume = resume.filter(|_| ready.prepared.config.store.is_some());
     let goes_on = resume.is_some();
+    // Only now it is known whether the work of this goal is done inside.
+    let (is_inside, equips, mut ready) = (hall.crew.inside.is_some(), hall.crew.equips.clone(), ready);
+    let mut brought = vec![];
+    if let Some(equips) = equips {
+        let made = aside(move || {
+            let brought = equips(&mut ready.prepared.config, is_inside);
+            Ok((ready, brought))
+        });
+        let (with, names) = made.await.map_err(fault)?;
+        (ready, brought) = (with, names.map_err(Fault::Kept)?);
+    }
     let place = Place {
         who: format!("{} (item {item})", hand.name),
         counts: CountsAs::Named("worker".into()),
@@ -267,7 +278,7 @@ async fn does(hall: &Arc<Hall>, post: &Post, hand: &Hand, claim: &Arc<Claim>, re
         change: Box::new(|c| {
             (c.options.max_steps, c.options.wrap_up) = (STEPS.min(c.options.max_steps), WRAP_UP);
             if let Some(inside) = &hall.crew.inside {
-                c.tools = Some(inside.tools.iter().cloned().chain(TOOLS.iter().map(|t| t.to_string())).collect());
+                c.tools = Some(inside.tools.iter().cloned().chain(brought).chain(TOOLS.iter().map(|t| t.to_string())).collect());
                 c.plugins.push(inside.worker.clone());
             }
         }),

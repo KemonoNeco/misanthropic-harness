@@ -68,6 +68,8 @@ pub use tools::Tools;
 pub use types::*;
 
 use misan_database::{Database, Work};
+use misan_harness::decisions::{note_beside, Outcome, Outside};
+use serde_json::json;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -116,10 +118,19 @@ impl Goals {
     /// and the agents of the task run them in its folder without asking each time. Any other text is asked about as ever, and so is the same one
     /// in another session. What a rule of the user refuses or asks about, and what always asks, still does.
     ///
-    /// A program calls it once the user says to go on with a task, with the checks that it showed them. No tool of a model may lead here.
+    /// A program calls it once the user says to go on with a task, with the checks that it showed them. No tool of a model may lead here. The
+    /// history of decisions gets it too. If that can't note it, the yes doesn't count, and each run asks and has its line.
     pub fn agree(&self, task: TaskId, checks: &[Proof]) -> Result<(), Error> {
         let one = |p: &Proof| if let Proof::Check { tool, command, .. } = p { Some((tool.clone(), command.clone())) } else { None };
         let agreed = Agreed { checks: checks.iter().filter_map(one).collect(), end: self.view(task).last_end()? };
+        if !agreed.checks.is_empty() {
+            let checks: Vec<_> = agreed.checks.iter().map(|(tool, command)| json!({"tool": tool, "command": command})).collect();
+            let (input, goal) = (json!({ "checks": checks }), work(task));
+            let yes = Outside { part_of: Some(&goal), ..Outside::user("checks of a goal", &input, Outcome::Allowed) };
+            if note_beside(&self.db, &yes).is_err() {
+                return Ok(());
+            }
+        }
         self.agreed.lock().unwrap_or_else(PoisonError::into_inner).insert(task, agreed);
         Ok(())
     }
@@ -172,6 +183,11 @@ impl Goals {
         // Also if it was gone already, since this can have failed the last time.
         self.release(id)
     }
+}
+
+/// How the history of decisions names a task, see [`misan_harness::decisions::Wanted::part_of`].
+pub fn work(task: TaskId) -> String {
+    format!("goal {task}")
 }
 
 fn wrong<T>(why: impl Into<String>) -> Result<T, Error> {

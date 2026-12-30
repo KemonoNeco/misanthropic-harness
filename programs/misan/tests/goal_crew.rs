@@ -175,6 +175,12 @@ fn a_service_works_on_a_goal_once_it_is_cleared_and_its_money_is_limited() {
     let (went, said) = misan(home.path(), &["unclear", service, words[2]], &[]);
     assert!(went && said.contains("any more"), "{said}");
     assert!(run(&["--money", "5"]).1.contains("may not see what is in"));
+    // Both are in the history as the word of the user.
+    let store = misan_import::open(&home.path().join("sessions"), None, &|_| {}).unwrap().store;
+    let mut all = store.decisions(&misan_harness::decisions::Wanted { words: "clear".into(), ..Default::default() }, None, 9).unwrap();
+    all.reverse();
+    let all: Vec<_> = all.iter().map(|d| (d.tool.as_str(), d.input["service"].as_str().unwrap(), d.decided.name(), d.who.as_str())).collect();
+    assert_eq!(all, [("clear", service, "allowed", "user"), ("unclear", service, "refused", "user")]);
 }
 
 /// The user counts that computer as theirs, so it costs nothing. The project still has to be cleared for it.

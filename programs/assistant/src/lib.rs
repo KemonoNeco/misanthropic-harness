@@ -23,6 +23,7 @@ use futures::future::BoxFuture;
 use misan_database::Database;
 use misan_harness::agent::Ended;
 use misan_harness::features::Feature;
+use misan_harness::decisions::To;
 use misan_harness::guard::{Answer, Approver, Question};
 use misan_harness::local::{is_cloud_name, on_this_computer as is_local, LocalOnly, Reach};
 use misan_harness::model::http::Sizes;
@@ -323,7 +324,6 @@ impl Choices {
     }
 }
 
-/// One that is gone keeps nobody from talking.
 /// The command that clears a folder in this very home. Without its name, that would be done in the usual one.
 pub fn to_clear(service: &str, folder: &Path, home: &Path) -> String {
     let home = std::path::absolute(home).unwrap_or_else(|_| home.into());
@@ -331,6 +331,7 @@ pub fn to_clear(service: &str, folder: &Path, home: &Path) -> String {
     format!("misan-assistant clear {service} \"{}\" --home \"{}\"", show(folder), show(&home))
 }
 
+/// One that is gone keeps nobody from talking.
 fn allow(all: &Clearance, service: &str, folder: &Path) -> io::Result<()> {
     all.allow(service, folder).or_else(|e| if folder.is_dir() { Err(e) } else { Ok(()) })
 }
@@ -506,6 +507,7 @@ impl Assistant {
         let traffic = Recording::open(db, &home.join(TRAFFIC))?;
         let has_jobs = choices.has(Part::Reviews) || heartbeat.is_some();
         let parts = Arc::new(Parts { home: home.clone(), shared: db.clone(), _used: base.used.clone(), secret: base.secret.clone(), choices, key, model, store: base.store.clone(), growth, reviews, clearance, folders, keep: Keep::new(home), requests, traffic, heartbeat, project: project.clone(), scripts: OnceLock::new(), cloud: OnceLock::new(), search: OnceLock::new(), around: OnceLock::new(), crew: OnceLock::new() });
+        parts.keep.notes_in(&parts.store);
         let upkeep = match has_jobs {
             true => Some(Upkeep::open(db, &home.join("upkeep"), jobs::all(&parts), now, Arc::new(ThisComputer))?),
             false => None,
@@ -552,6 +554,15 @@ impl Assistant {
 
     pub fn store(&self) -> &Store {
         &self.parts.store
+    }
+
+    pub fn home(&self) -> &Path {
+        &self.parts.home
+    }
+
+    /// What the user typed behind `/decisions`, see [`Store::decisions_command`]. It asks the database.
+    pub fn show_decisions(&self, called: &str, rest: &str, to: To) -> Result<String, String> {
+        self.store().decisions_command(called, rest, now().utc_offset, to)
     }
 
     /// Lets it send tasks to this model, too.

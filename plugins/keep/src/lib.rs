@@ -21,10 +21,13 @@ mod servers;
 
 use book::Book;
 use goals::{Goals, Round, What, Whose};
+use misan_harness::decisions::{Outcome, Outside};
 use misan_harness::session::Config;
 use misan_harness::settings::{display, Settings};
-use misan_plugin_own_tools::{remove, saved, OwnTools, Saved};
+use misan_harness::store::Store;
+use misan_plugin_own_tools::{remove, saved, OwnTools, Saved, Turns};
 use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -47,6 +50,8 @@ pub struct Keep {
     shown: Arc<Mutex<HashMap<String, String>>>,
     sessions: servers::Sessions,
     goals: Goals,
+    /// Where the history of decisions is.
+    store: Arc<Mutex<Option<Store>>>,
 }
 
 impl Keep {
@@ -56,7 +61,20 @@ impl Keep {
         let book = |name: &str, head| Book { file: home.join("kept").join(name), head };
         let texts = book("tools.txt", "The tools by agents that run without a question. /tools changes this.");
         let servers = book("servers.txt", "The MCP servers proposed by agents that start with each session. /mcp changes this.");
-        Keep { texts, servers, shown: Arc::default(), sessions: Arc::default(), goals: Goals::default(), home }
+        Keep { texts, servers, shown: Arc::default(), sessions: Arc::default(), goals: Goals::default(), store: Arc::default(), home }
+    }
+
+    /// Has the history of decisions in this store say what the user keeps and takes back with commands.
+    pub fn notes_in(&self, store: &Store) {
+        *self.store.lock().unwrap_or_else(PoisonError::into_inner) = Some(store.clone());
+    }
+
+    /// Notes it once it is done, and gives what to tell the user.
+    fn noted(&self, what: &str, input: Value, decided: Outcome, said: String) -> String {
+        // Not for as long as the database needs.
+        let store = self.store.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        let done = store.map_or(Ok(()), |s| s.note_decision(&Outside::user(what, &input, decided)));
+        done.err().map(|e| format!("{said}\nBut the history of decisions could not note it: {e}")).unwrap_or(said)
     }
 
     fn folder(&self) -> PathBuf {
@@ -85,6 +103,22 @@ impl Keep {
     /// The same without the tools that agents wrote.
     pub fn serves_goal(&self, c: &mut Config, worker_of: Option<i64>) {
         self.serves_as(c, Round { goals: self.goals.clone(), whose: self.goals.whose(worker_of) });
+    }
+
+    /// The same for a worker in a container: its tools make their calls there, as `turns` says, and it has no servers, which would run outside of it. From
+    /// here on the question about a server says so. Gives the names of the tools, for a session that only has those of a list.
+    pub fn joins_inside(&self, c: &mut Config, worker_of: i64, turns: Turns) -> Vec<String> {
+        self.goals.in_containers();
+        let round = Round { goals: self.goals.clone(), whose: self.goals.whose(Some(worker_of)) };
+        let tools = self.tools().along_with(Arc::new(round)).turning(turns);
+        let names = tools.names();
+        c.plugins.push(Arc::new(tools));
+        names
+    }
+
+    /// Workers of goals work in containers in this program, or some of them. For a program that knows it before the first one does.
+    pub fn has_containers(&self) {
+        self.goals.in_containers();
     }
 
     fn round(&self, c: &mut Config, whose: Whose) {
@@ -191,12 +225,16 @@ impl Keep {
             ["show", name, v] => self.show_tool(name, number(v)?),
             ["keep", name] => self.keep_tool(name, None),
             ["keep", name, v] => self.keep_tool(name, number(v)?),
-            ["ask", name] => self.ask_again(name),
+            ["ask", name] => {
+                let said = self.ask_again(name)?;
+                Ok(self.noted("/tools ask", json!({ "name": name }), Outcome::Refused, said))
+            }
             ["remove", name] => {
                 let to = remove(&self.folder(), name)?;
                 let kept = self.ask_again(name).err().filter(|_| self.texts.all::<Yes>().is_err());
                 let more = kept.map(|e| format!("\nBut your yes to it could not be taken back: {e}")).unwrap_or_default();
-                Ok(format!("It is gone, and can't be used any more. Its files are in {} now.{more}", display(&to)))
+                let said = format!("It is gone, and can't be used any more. Its files are in {} now.{more}", display(&to));
+                Ok(self.noted("/tools remove", json!({ "name": name }), Outcome::Refused, said))
             }
             _ => Err("Say /tools, or /tools with show, keep, ask or remove and the name of a tool.".into()),
         }
@@ -217,11 +255,14 @@ impl Keep {
         self.texts.change(|all: &mut Vec<Yes>| {
             all.push(Yes { name: s.name.clone(), version: s.version, fingerprint: s.fingerprint.clone() });
         })?;
-        Ok(format!(
+        let said = format!(
             "{what} runs without a question from now on, as long as not one byte of it changes. What it does is still asked about as if \
              the agent did it itself. /tools ask {} takes this back.",
             s.name
-        ))
+        );
+        // With the text, since a file can be another one later.
+        let input = json!({"name": s.name, "version": s.version, "text": s.text});
+        Ok(self.noted("/tools keep", input, Outcome::Allowed, said))
     }
 
     /// Has all open sessions and all goals ask again about this. Says whether one had a yes.

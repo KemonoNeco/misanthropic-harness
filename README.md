@@ -34,7 +34,7 @@ still changing.
 | [crates/import](crates/import) | How programs open their saved sessions, and the takeover of those that earlier versions saved with SQLite |
 | [crates/testkit](crates/testkit) | Runs what you build in a real session with a scripted model and user, for tests |
 | [crates/tui](crates/tui) | Optional: the window in the terminal |
-| [plugins](plugins) | Features built on the base, one crate each. [plugins/example](plugins/example) is there to copy, [plugins/keyed-requests](plugins/keyed-requests) lets an agent use web services without getting their keys, and [plugins/phrase-check](plugins/phrase-check) holds back text such as "ignore previous instructions" until you agree. [plugins/security](plugins/security) looks for weaknesses in what you list as yours, and is off until you turn it on with `/targets` |
+| [plugins](plugins) | Features built on the base, one crate each. [plugins/example](plugins/example) is there to copy, [plugins/keyed-requests](plugins/keyed-requests) lets an agent use web services without getting their keys, and [plugins/phrase-check](plugins/phrase-check) holds back text such as "ignore previous instructions" until you agree. [plugins/scripts](plugins/scripts) lets an agent read and search a lot with one script and get only the answer, [plugins/own-tools](plugins/own-tools) lets it write tools for itself, [plugins/keep](plugins/keep) lets you look at those and at the MCP servers that it proposed, keep and remove them, and [plugins/terminal](plugins/terminal) gives it a shell that stays open, for programs that ask questions. [plugins/security](plugins/security) looks for weaknesses in what you list as yours, and is off until you turn it on with `/targets` |
 | [programs/misan](programs/misan) | Optional: `misan`, a session in the terminal, with [goals](#goals) |
 | [programs/assistant](programs/assistant) | Optional: a personal assistant in the terminal that [learns](#an-assistant-that-learns), put together from the plugins `growth`, `upkeep`, `outcomes` and `handover`. Its [host](programs/assistant/src/host) runs it for people who talk with it from elsewhere |
 | [programs/discord](programs/discord) | Optional: a [Discord bot](programs/discord/README.md) as a way to talk with the assistant. Anyone in a channel can, and it trusts its owner alone |
@@ -152,6 +152,7 @@ In the window, `/` shows the commands and Tab completes them:
 | `/model [name]`, `/effort [level]` | another model, or how much it thinks. Without a name, there is a list to choose from |
 | `/resume [id]`, `/branch`, `/rename name` | go on with a saved session, go on in a copy, name this one |
 | `/folders [folder]` | in an app that tells which folders were granted: shows them, and takes one back, also while the agent works |
+| `/decisions` | in `misan` and the assistant: [who decided about each call](#who-decided), to search and to export |
 | `/tools`, `/tools show NAME [VERSION]` | the tools that agents wrote, and the whole text of one |
 | `/tools keep NAME [VERSION]`, `/tools ask NAME`, `/tools remove NAME` | lets this exact text run without a question in later sessions, takes every yes to it back, takes the tool away |
 | `/mcp`, `/mcp show NAME`, `/mcp keep NAME`, `/mcp remove NAME` | the MCP servers that an agent proposed. A kept one starts with each session, and its tools still ask |
@@ -159,7 +160,8 @@ In the window, `/` shows the commands and Tab completes them:
 | `/continue`, `/undo`, `/help`, `/quit` | go on after an error, take a message back, all commands and keys, the end |
 
 **Tools that an agent writes, and MCP servers that it proposes**, need your yes to their exact text, command or address. It holds for the session, and for the workers of the goals
-that you begin there, until each ends. If a worker asks, your yes is for all workers of that goal, and the question says so. A server that names something in the project, or that loads its
+that you begin there, until each ends. If a worker asks, your yes is for all workers of that goal, and the question says so. A worker in a container has the tools too, and what they run, runs in there, but it has no
+servers, no browser and no terminals. A server that names something in the project, or that loads its
 program without a fixed version, is not passed on. What a tool or the tools of a server do is asked about as always. To keep something for later sessions, type its command twice: the first
 time shows all of it.
 
@@ -328,6 +330,26 @@ In a session with a `store`, the agent can search what was said and what tools g
 same project, and in this one before it was summed up. Archived sessions are left out, and so are lines that hold a key. What it
 finds approves nothing. Output of tools is only found in sessions that were saved since this was added. To do without it:
 `off = ["history"]`.
+
+### Who decided
+
+In a session with a `store`, each decision about a call is kept: whether you, a rule, a model or a time limit decided, why, and how long it took. `misan` and the
+window of the assistant show it with `/decisions`, and the Discord bot shows it to its owner with `!decisions`, in direct messages only.
+
+| Typed | What it gives |
+|---|---|
+| `/decisions` | the newest 20, and how to see earlier ones |
+| `/decisions NUMBER` | all of one: the call, what the question said, whose call it was, the reason |
+| `/decisions by:person was:refused tool:Bash days:7 words` | only those that fit. There are also `by:rule`, `by:model`, `by:time`, `by:nobody`, `was:allowed`, `session:ID` and `goal:NUMBER` |
+| `/decisions export FILE` | a new file with all of them, or with those that fit what you add. With `.csv` at its end it is a table, else each line is a JSON object |
+
+It is a record: nothing in it allows a call again, and no agent can read it. Known keys are left out. It goes with its session. If the database is away, a call waits
+for it. If the database can't save a decision, the session goes on, you are told, and each list and export says that the history has a gap there.
+
+What you decide outside of a session is there too, and stays when sessions are deleted: `/tools` and `/mcp` with keep, ask and remove, the checks of a goal that you begin or go
+on with, folders that you clear for a service or take back (`clear`, `unclear`), and auto mode. So is each change to a goal that [Claude Code or Codex](programs/bridge) wanted. If one of them is
+refused the same again and again, that counts up on one line for an hour. What you say with options at the start of a program, such as `--allow`, is not noted by itself: the line of
+each call that it lets pass names the rule.
 
 ## An assistant that learns
 

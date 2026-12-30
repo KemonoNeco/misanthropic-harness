@@ -622,7 +622,7 @@ impl Hooks for Notes {
             let mut folders = folders;
             if let Some(service) = service {
                 // The call runs, so the user said yes to these.
-                asked.iter().try_for_each(|f| session.clearance.allow(&service, f))?;
+                asked.iter().try_for_each(|f| session.clearance.clears(&service, f).map(drop))?;
                 // Only now can a link to another computer be opened. It is cleared by where it leads, so it also counts by that.
                 for f in folders.iter_mut().filter(|f| is_elsewhere(f)) {
                     let Ok(there) = real(f).map(|r| folder_of(&r)) else { continue };

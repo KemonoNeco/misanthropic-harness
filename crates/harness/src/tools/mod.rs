@@ -101,6 +101,10 @@ pub struct Plan {
     /// What this gives back is not by others, whatever it touches: it only says what the tool did. Else the result of a call that
     /// reaches out is marked as text from outside.
     pub own_text: bool,
+    /// The user agreed in person to exactly this at an earlier time, and to what, such as "version 2 of the tool x". If that was in another
+    /// session, or for a goal, it says that too. It allows nothing: a
+    /// call that needs a yes still asks. It only says for the history whose decision it was if the call needs none for that reason.
+    pub agreed: Option<String>,
     /// It reaches out, but only looks at what is open there already, and sends and changes nothing. So nobody is asked, unless a rule of the user says so.
     /// What it gives back is by others all the same. For the harness's own [browser](browser); a plugin's tool that asks nobody is [`Access::Own`].
     pub only_looks: bool,
@@ -210,6 +214,7 @@ impl From<Access> for Plan {
             in_full: false,
             lasts: false,
             own_text: false,
+            agreed: None,
             only_looks: false,
             names: vec![],
             typed: None,

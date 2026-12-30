@@ -8,8 +8,11 @@ use misan_harness::session::Config;
 use misan_harness::settings::Settings;
 use misan_plugin_budget::{Budget, Price};
 use misan_plugin_clearance::Clearance;
-use misan_plugin_crew::{Own, Parts, Rooms, Setup};
+use misan_plugin_crew::{Gear, Own, Parts, Rooms, Setup};
 use misan_plugin_goals::{Crew, House, Limited, TaskId};
+use misan_plugin_keep::Keep;
+use misan_testkit::{calls, says};
+use serde_json::{json, Value};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -63,6 +66,8 @@ impl T {
             clearance: None,
             clears: Box::new(|service, folder| format!("clears {service} {}", folder.display())),
             local_only: None,
+            gear: Arc::new(Gear { keep: Some(Keep::new(self.dir.path().join("home"))), may_keep: Box::new(|_| true), scripts: true, terminals: true, browser: None }),
+            tests: None,
             budget: Box::new(move || Budget::open(&db, &folder, Budget::DEFAULT, 0).map_err(|e| e.to_string())),
             month: "Say another one.".into(),
             tell: Box::new(move |t| told.lock().unwrap().push(t.into())),
@@ -302,6 +307,150 @@ async fn a_suggestion_has_a_limit_before_there_is_a_goal() {
         rooms.allows_money(TaskId(1), Limited::To(2_000_000)).unwrap();
         rooms.moves_money(&one.0, TaskId(1)).unwrap();
         assert!(one.1.say().contains("of $0.00") && rooms.out_of_month(TaskId(1)).is_none());
+    })
+    .await
+    .unwrap();
+}
+
+/// Stands for the tool of a container, and gives back what it was asked for.
+struct Box1;
+
+impl misan_harness::plugin::Plugin for Box1 {
+    fn name(&self) -> &str {
+        "box"
+    }
+    fn register(&self, to: &mut misan_harness::plugin::Registry) -> std::io::Result<()> {
+        to.tool(Runs(misan_harness::tools::Spec::new("ContainerRun", "Runs it inside.", json!({"type": "object"}))));
+        Ok(())
+    }
+}
+
+struct Runs(misan_harness::tools::Spec);
+
+impl misan_harness::tools::Tool for Runs {
+    fn spec(&self) -> &misan_harness::tools::Spec {
+        &self.0
+    }
+    fn plan(&self, _: &Value, _: &Path) -> Result<misan_harness::tools::Plan, String> {
+        Ok(misan_harness::tools::Access::Own.into())
+    }
+    fn run(&self, job: misan_harness::guard::Job) -> futures::future::BoxFuture<'static, misan_harness::tools::Output> {
+        let text = format!("inside: {}", job.input()["command"]);
+        Box::pin(async { misan_harness::tools::Output::ok(text) })
+    }
+}
+
+/// Says yes, and counts.
+#[derive(Default)]
+struct Yes(Mutex<usize>);
+
+impl misan_harness::guard::Approver for Yes {
+    fn ask<'a>(&'a self, _: &'a misan_harness::guard::Question) -> futures::future::BoxFuture<'a, misan_harness::guard::Answer> {
+        *self.0.lock().unwrap() += 1;
+        Box::pin(async { misan_harness::guard::Answer::Yes })
+    }
+}
+
+/// Gives these replies, and keeps the results and the names of the tools.
+struct Steps(Mutex<std::vec::IntoIter<misan_harness::model::Reply>>, Mutex<Vec<String>>, Mutex<Vec<String>>);
+
+impl Model for Steps {
+    fn name(&self) -> &str {
+        "steps"
+    }
+    fn reply<'a>(&'a self, r: misan_harness::model::Request<'a>, _: &'a mut misan_harness::model::Heard<'a>)
+        -> futures::future::BoxFuture<'a, Result<misan_harness::model::Reply, misan_harness::model::ModelError>> {
+        if let Some(misan_harness::model::Message::Results(all)) = r.messages.last() {
+            self.1.lock().unwrap().extend(all.iter().map(|r| r.text.clone()));
+        }
+        *self.2.lock().unwrap() = r.tools.iter().map(|t| t.name.clone()).collect();
+        let reply = self.0.lock().unwrap().next().unwrap_or_else(|| says("done"));
+        Box::pin(async { Ok(reply) })
+    }
+}
+
+/// The user agreed to a tool in their session. A worker in a container has it too, and what it runs, runs inside. On the computer itself, it has the usual
+/// ones, and servers and terminals beside them.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_worker_in_a_container_has_the_tools_of_agents_and_their_calls_run_inside() {
+    let t = T::new();
+    let parts = t.parts("{}");
+    let keep = parts.gear.keep.clone().unwrap();
+    let project = t.project();
+    let session = async |list: Vec<misan_harness::model::Reply>, change: Box<dyn FnOnce(&mut Config) + Send>| {
+        let (model, user) = (Arc::new(Steps(Mutex::new(list.into_iter()), Mutex::default(), Mutex::default())), Arc::new(Yes::default()));
+        let mut c = Config::new(model.clone(), Settings::new(&project).unwrap(), user.clone());
+        change(&mut c);
+        let mut agent = misan_harness::session::start(c).await.unwrap();
+        agent.say("go", &mut |_| {}).await.unwrap();
+        (agent, model, user)
+    };
+    let one = |tool: &str, input: Value| calls(&[(tool, input)]);
+    let load = |names: &str| calls(&[("ToolSearch", json!({"query": format!("select:{names}")}))]);
+    let script = "return await call('Bash', {command: 'touch made', description: 'd'})";
+    let draft = json!({"name": "it", "about": "Makes it.", "calls": ["Bash"], "script": script});
+    let k = keep.clone();
+    let made = vec![load("ToolDraft,ToolOffer"), one("ToolDraft", draft), one("ToolOffer", json!({"draft": 1}))];
+    let (_mine, _, user) = session(made, Box::new(move |c| k.joins(c))).await;
+    assert_eq!(*user.0.lock().unwrap(), 1);
+
+    let (rooms, at) = (Arc::new(Rooms::new(parts)), project.clone());
+    rooms.begins(TaskId(1));
+    let crew = tokio::task::spawn_blocking(move || rooms.crew(&at, Some(TaskId(1)))).await.unwrap().unwrap();
+    let equips = crew.equips.clone().unwrap();
+    let work = vec![one("ToolScript", json!({"script": "return 'a script'"})), load("own_it"), one("own_it", json!({}))];
+    let (_agent, model, user) = session(work, Box::new(move |c| {
+        let names = equips(c, true).unwrap();
+        assert_eq!(names, ["ToolScript", "own_it"]);
+        assert!(c.mcp_agreed.is_empty() && c.mcp.is_empty() && !c.mcp_add);
+        c.tools = Some(names.into_iter().chain(["ContainerRun".into(), "ToolSearch".into()]).collect());
+        c.plugins.push(Arc::new(Box1));
+    })).await;
+    let results = model.1.lock().unwrap().join("\n");
+    assert!(results.contains("a script") && results.contains("inside: \"touch made\""), "{results}");
+    assert!(*user.0.lock().unwrap() == 0 && !project.join("made").exists());
+    let has = model.2.lock().unwrap().clone();
+    assert!(!has.iter().any(|n| n.starts_with("Terminal") || n.starts_with("ToolDraft") || n == "Bash" || n == "McpAdd"), "{has:?}");
+
+    // On the computer itself.
+    let equips = crew.equips.clone().unwrap();
+    let (_agent, model, user) = session(vec![load("own_it,TerminalOpen,McpAdd"), one("own_it", json!({}))], Box::new(move |c| {
+        assert_eq!(equips(c, false).unwrap(), Vec::<String>::new());
+    })).await;
+    let has = model.2.lock().unwrap().clone();
+    assert!(["own_it", "TerminalOpen", "McpAdd"].iter().all(|n| has.iter().any(|h| h == n)), "{has:?}");
+    // Only for the command.
+    assert!(*user.0.lock().unwrap() == 1 && project.join("made").exists());
+}
+
+/// A goal that is a security test, also one from before a restart, gets the rules of a test around all else, for each who works on it. Without them,
+/// no session of it starts, and its workers get none of what other workers do.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_security_test_works_only_by_the_rules_of_one() {
+    use misan_plugin_goals::{Goals, Hand, NewTask, Proof};
+    use misan_plugin_security::{Targets, Tests};
+    let t = T::new();
+    let goals = Goals::open(&t.db).unwrap();
+    let new = |title: &str| NewTask {
+        by: title.into(), project: t.project().display().to_string(), title: title.into(), goals: vec![(title.into(), Proof::Judged)], criteria: vec![],
+        frozen: vec![], budget: Default::default(), reads: vec![], alone: false, outside: false, network: false,
+    };
+    let (plain, test) = (goals.add(&new("Make it")).unwrap(), goals.add(&new("Security test: my shop")).unwrap());
+    let tests = Tests::new(Targets::in_home(t.dir.path()), t.db.clone(), goals, Arc::new(Nobody), |_| ());
+    let text = format!(r#"{{{TWO}, "manager": "small", "judge": "small", "workers": ["own", ["own", "small"]]}}"#);
+    let parts = Parts { tests: Some(Arc::new(tests)), ..t.parts(&text) };
+    let (rooms, project) = (Rooms::new(parts), t.project());
+    tokio::task::spawn_blocking(move || {
+        for (goal, is_test) in [(plain, false), (test, true)] {
+            let c = rooms.crew(&project, Some(goal)).unwrap();
+            let all: Vec<&Hand> = c.models().collect();
+            assert!(all.len() >= 5, "{}", all.len());
+            for hand in all {
+                let ready = (hand.prepare)((c.make)(hand.model.clone()).unwrap(), &[]).map(drop);
+                assert_eq!(ready.is_err_and(|why| why.contains("security test, and those are off")), is_test, "{}", hand.name);
+            }
+            assert_eq!(c.equips.is_none(), is_test);
+        }
     })
     .await
     .unwrap();

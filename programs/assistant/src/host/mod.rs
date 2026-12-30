@@ -26,6 +26,7 @@ use futures::future::{BoxFuture, FutureExt};
 use line::Shared;
 use order::Reach;
 use misan_harness::agent::{Agent, Compacting, Ended, Event, Listener};
+use misan_harness::decisions::{Outcome, Outside};
 use misan_harness::features::Feature;
 use misan_harness::model::ollama::Line;
 use misan_harness::model::{Asker, ErrorKind, Message, Model, ModelError};
@@ -47,6 +48,7 @@ use misan_plugin_search::Service;
 use misan_tui::Beside;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use serde_json::json;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -582,6 +584,12 @@ impl<F: Front> Host<F> {
             return "That could not be saved. The log of the bot says why.".into();
         }
         self.auto.store(on, Ordering::SeqCst);
+        drop(book);
+        let decided = if on { Outcome::Allowed } else { Outcome::Refused };
+        let noted = self.assistant.as_ref().map_or(Ok(()), |a| a.store().note_decision(&Outside::user("auto mode", &json!({ "on": on }), decided)));
+        if let Err(e) = noted {
+            eprintln!("The history of decisions could not note auto mode: {e}");
+        }
         if on {
             format!("Auto mode is on. When you give me work, I only ask you about what the model takes for dangerous and you did not allow, and always about money and weakening protection. All else runs, also deleting, sending and installing things. The model can be wrong, and it is the same one that does the work. {} ends that.", self.front.command("auto off"))
         } else {
@@ -592,6 +600,15 @@ impl<F: Front> Host<F> {
     /// The tools and MCP servers of agents, to look at them, keep and remove them. Nothing if that is switched off. Only for the owner.
     pub fn brought(&self) -> Option<&Keep> {
         self.assistant.as_ref().and_then(|a| a.keep())
+    }
+
+    /// Who decided about calls, or a file with that in the folder `exports` of the home. Only for the owner, in private. Asks the database.
+    pub fn decisions(&self, rest: &str) -> String {
+        let Some(a) = &self.assistant else { return "I only keep that with a folder for work.".into() };
+        let folder = a.home().join("exports");
+        // It stands in a block in which signs for a style show.
+        let called = self.front.command("decisions").replace('`', "");
+        a.show_decisions(&called, rest, misan_harness::decisions::To::Only(&folder)).unwrap_or_else(|e| e)
     }
 
     fn heartbeat(&self) -> Option<&Heartbeat> {

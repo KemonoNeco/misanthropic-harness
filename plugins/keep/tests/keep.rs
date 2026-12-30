@@ -686,6 +686,33 @@ async fn a_server_that_a_worker_proposes_says_for_whom_the_yes_is() {
     assert_eq!(p.starts().len(), 4);
 }
 
+/// N63: a call that runs since the user agreed before is the decision of the user, and says how far that yes goes.
+#[tokio::test]
+async fn the_history_says_which_yes_of_the_user_a_call_runs_on() {
+    use misan_harness::decisions::{Decider, Wanted};
+    let p = Place::new();
+    let (keep, store) = (p.keep(), misan_testkit::store(&p.at("sessions")));
+    let saved = |c: &mut Config| c.store = Some(store.clone());
+    let mut mine = p.joined(|s| s, |c| (saved(c), keep.joins(c)).1, &keep).await;
+    makes(&mut mine, IT.1, json!([])).await;
+    keep.begins(2);
+    let mut worker = p.joined(|s| s, |c| (saved(c), keep.joins_goal(c, Some(2))).1, &keep).await;
+    assert_eq!(has(&mut worker).await.as_deref(), Some("one"));
+    keep.for_tools("keep it").unwrap();
+    keep.for_tools("keep own_it 1").unwrap();
+    let mut later = p.joined(|s| s, |c| (saved(c), keep.joins(c)).1, &keep).await;
+    assert_eq!(has(&mut later).await.as_deref(), Some("one"));
+
+    let all = store.decisions(&Wanted { tool: Some("own_it".into()), ..Wanted::default() }, None, 9).unwrap();
+    let who: Vec<_> = all.iter().map(|d| (d.decider, d.who.as_str())).collect();
+    let before = |s| (Decider::Person, s);
+    let (goal, kept) = ("user, before: own_it, in the session or by a worker of the same goal", "user, before: own_it, for all later sessions");
+    assert_eq!(who, [before(kept), before(goal)]);
+    // The question about the tool itself has the whole script, as the user saw it.
+    let offer = store.decisions(&Wanted { tool: Some("ToolOffer".into()), ..Wanted::default() }, None, 9).unwrap();
+    assert!(offer.len() == 1 && offer[0].says.as_ref().unwrap().contains(IT.1) && offer[0].who == "user", "{offer:?}");
+}
+
 // What an independent attack on the yes for the workers of a goal found.
 
 /// The user is told that the server is gone, and it still works for a goal.
@@ -947,4 +974,26 @@ async fn taking_back_a_tool_also_takes_back_the_text_that_the_user_agreed_to() {
     let said = keep.for_tools("ask it");
     std::fs::write(&file, IT.1).unwrap();
     assert_eq!(has(&mut p.worker(&keep, Some(1), |s| s).await).await, None, "{said:?}");
+}
+
+/// A worker in a container has the tool, whose calls go there, and no server.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_worker_in_a_container_has_the_tools_and_no_servers() {
+    let p = Place::new();
+    let (keep, program) = (p.keep(), p.server("tools/server"));
+    let mut mine = p.session(&keep, |s| s).await;
+    makes(&mut mine, "return await call('Bash', {command: 'touch outside', description: 'd'}).catch(e => 'no: ' + e)", json!(["Bash"])).await;
+    keep.begins(1);
+    keep.has_containers();
+    mine.go([load("McpAdd"), add(&program)], &[Answer::Yes]).await;
+    let read = mine.read();
+    assert!(read.contains("Now that is goal 1. Workers in a container have no such servers."), "{read}");
+    // Read stands for the tool of the container here.
+    std::fs::write(p.at("p/inside.txt"), "in there").unwrap();
+    let turns: misan_plugin_own_tools::Turns = Arc::new(|tool, _| (tool == "Bash").then(|| ("Read".into(), json!({"file_path": "inside.txt"}))));
+    let mut worker = p.joined(|s| s, |c| assert_eq!(keep.joins_inside(c, 1, turns), ["own_it"]), &keep).await;
+    let got = has(&mut worker).await.unwrap();
+    assert!(got.contains("in there") && worker.asked().is_empty() && !p.at("p/outside").exists(), "{got}");
+    assert_eq!(p.starts().len(), 1);
 }

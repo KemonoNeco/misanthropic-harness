@@ -102,7 +102,7 @@ come after [Order of work](#order-of-work), with an order of their own. Size and
 | N60 | Interactive terminal | | medium | plugin | yes, not run on Windows and macOS |
 | N61 | Coding-agent integration | N50 | medium | a program of its own | |
 | N62 | Traffic recording | N50, N65 | large | plugin | |
-| N63 | Approval history | N44, N65 | small | base | |
+| N63 | Approval history | N44, N65 | small | base | yes, not run on Windows and macOS |
 | N64 | Security testing | N55, N62 | large | plugin, normally off | |
 | N65 | PostgreSQL, **comes first** | N01, N15 | large | base, and `crates/database` and `crates/import` | yes, not yet run on Windows and macOS |
 

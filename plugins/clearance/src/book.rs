@@ -9,8 +9,10 @@
 
 use misan_database::{Database, Error, Shared};
 use misan_harness::settings::{display, is_elsewhere};
+use misan_harness::decisions::{note_beside, Outcome, Outside};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+use serde_json::json as value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, TryLockError};
 use std::io;
@@ -229,13 +231,19 @@ impl Clearance {
     }
 
     /// Lets a service see all that is in a folder, from now on. One that is gone counts if something was read there, since that can still be
-    /// in a conversation or a memory.
+    /// in a conversation or a memory. For what the user says outside of a session, so the history of decisions notes it.
     pub fn allow(&self, service: &str, folder: &Path) -> io::Result<()> {
+        self.clears(service, folder)?.map_or(Ok(()), |new| self.noted(service, &[new], Outcome::Allowed))
+    }
+
+    /// The same for a yes to a call, which has its line there already. Gives the folder, if it was not cleared before.
+    pub(crate) fn clears(&self, service: &str, folder: &Path) -> io::Result<Option<PathBuf>> {
         let folder = match folder.canonicalize() {
             Ok(real) => real,
             Err(e) => self.read()?.into_iter().find(|f| within(f, folder) && within(folder, f)).ok_or(e)?,
         };
-        self.change(|b| b.cleared.entry(service.into()).or_default().insert(folder.clone())).map(|_| ())
+        let is_new = self.change(|b| b.cleared.entry(service.into()).or_default().insert(folder.clone()))?;
+        Ok(is_new.then_some(folder))
     }
 
     /// Clears folders that a program kept elsewhere before there were these lists. Only once for them all: after that, only what they
@@ -245,11 +253,14 @@ impl Clearance {
             return Ok(());
         }
         let real: Vec<_> = folders.iter().map(|f| f.canonicalize().unwrap_or_else(|_| f.clone())).collect();
-        self.change(|b| {
-            if let (Some(service), false) = (service, std::mem::replace(&mut b.begun, true)) {
-                b.cleared.entry(service.into()).or_default().extend(real.iter().cloned());
+        let new = self.change(|b| match (service, std::mem::replace(&mut b.begun, true)) {
+            (Some(service), false) => {
+                let all = b.cleared.entry(service.into()).or_default();
+                real.iter().filter(|f| all.insert((*f).clone())).cloned().collect()
             }
-        })
+            _ => vec![],
+        })?;
+        service.map_or(Ok(()), |s| self.noted(s, &new, Outcome::Allowed))
     }
 
     /// For lists that are not those of this home, or old ones. No folder counts as cleared then, for any service. What the home holds can
@@ -283,12 +294,27 @@ impl Clearance {
     /// Takes that back, also for a folder that is gone by now. What the service saw already, it saw. Says whether it was cleared.
     pub fn take_back(&self, service: &str, folder: &Path) -> io::Result<bool> {
         let real = folder.canonicalize().unwrap_or_else(|_| folder.into());
-        self.change(|b| {
+        let had = self.change(|b| {
             let Some(all) = b.cleared.get_mut(service) else { return false };
             let before = all.len();
             all.retain(|f| !(within(f, &real) && within(&real, f)));
             all.len() < before
-        })
+        })?;
+        if had {
+            self.noted(service, &[real], Outcome::Refused)?;
+        }
+        Ok(had)
+    }
+
+    /// The history of decisions says what the user cleared and took back. It counts already, whatever comes of this.
+    fn noted(&self, service: &str, folders: &[PathBuf], decided: Outcome) -> io::Result<()> {
+        let (what, done) = if decided == Outcome::Allowed { ("clear", "cleared") } else { ("unclear", "taken back") };
+        for f in folders {
+            let input = value!({"service": service, "folder": display(f)});
+            note_beside(&self.db, &Outside::user(what, &input, decided))
+                .map_err(|e| io::Error::other(format!("{} is {done} for {service}, but the history of decisions could not note it: {e}", display(f))))?;
+        }
+        Ok(())
     }
 
     /// All that is cleared, by service.

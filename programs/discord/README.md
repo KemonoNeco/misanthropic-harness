@@ -97,6 +97,7 @@ They have the names of the [window in the terminal](../../README.md#in-the-termi
 | `!effort [level]` | how much the model thinks in this thread. Needs `--effort` |
 | `!resume [id]`, `!branch`, `!rename name` | go on with a saved conversation, go on in a copy, name this one |
 | `!status` | the model, the conversation and how full it is |
+| `!decisions` | [who decided about each call](../../README.md#who-decided). Only for you, in direct messages. `!decisions export NAME` writes a file into the folder `exports` of the bot |
 | `!continue`, `!undo` | go on after an error, take the last message back if nothing answered it |
 | `!channels [all or this]` | where it talks: in the whole server, or only in this channel |
 | `!auto [on or off]` | auto mode: you are only asked about what the model takes for dangerous and you did not allow. If you told it that it may do something, that holds until you take it back. Shutting down or wiping a drive needs your plain word, and for money and weakened protection you are always asked. All else runs, also deleting, sending and installing things. For what someone else's message led to, you are still asked if the harness wants a yes. The model can be wrong, and it is the same model that does the work. Off at first |

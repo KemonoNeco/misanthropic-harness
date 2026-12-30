@@ -762,3 +762,67 @@ async fn a_paid_model_needs_a_limit_and_never_passes_it() {
     assert_eq!((r.task.state, paid.count()), (TaskState::OutOfBudget, 5), "{r}");
     assert!(r.to_string().contains("The money for this goal is used up: 0 cents left."), "{r}");
 }
+
+/// N63: what is decided for any agent of a goal is found by the goal, with the name of who asked, and nothing of another goal is.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_history_finds_all_workers_of_one_goal_and_none_of_another() {
+    use misan_harness::decisions::{Decider, Wanted};
+    let t = T::new(&[("Make both", check("test -f one && test -f two"))], Budget::default());
+    let worker = |r: &Request, _: usize| Ok(match replies(r) {
+        0 => bash(if all(r).contains("make two") { "touch two" } else { "touch one" }),
+        1 => hand_in("made"),
+        _ => says("ok"),
+    });
+    let c = t.crew(Does::new(plans(&["make one", "make two"])), Does::new(worker), User::new(Answer::Yes));
+    let r = t.engine(Crew { at_once: 2, local_at_once: 2, ..c }).work().await.unwrap();
+    assert_eq!(r.task.state, TaskState::Done, "{r}");
+    // A second goal in the same project, whose decisions are in the same history.
+    let more = NewTask { by: "2".into(), project: t.project().to_str().unwrap().into(), goals: vec![("x".into(), check("test -f three"))], ..new("n") };
+    let (first, id) = (t.id, t.goals.add(&more).unwrap());
+    let t = T { id, ..t };
+    let worker = |r: &Request, _: usize| Ok(match replies(r) {
+        0 => bash("touch three"),
+        1 => hand_in("made"),
+        _ => says("ok"),
+    });
+    assert_eq!(t.work(Does::new(plans(&["make three"])), Does::new(worker)).await.task.state, TaskState::Done);
+
+    let history = store(&t.dir.path().join("sessions"));
+    let of = |id: TaskId| history.decisions(&Wanted { part_of: Some(work(id)), tool: Some("Bash".into()), ..Wanted::default() }, None, 100).unwrap();
+    let touched = |id: TaskId| {
+        let mut all: Vec<_> = of(id).into_iter().filter(|d| d.decider == Decider::Person && d.input["command"].as_str().unwrap().starts_with("touch"))
+            .map(|d| (d.input["command"].as_str().unwrap().to_string(), d.session, d.asked_by.unwrap_or_default())).collect();
+        all.sort();
+        all
+    };
+    let (one, two) = (touched(first), touched(id));
+    assert_eq!(one.iter().map(|d| d.0.as_str()).collect::<Vec<_>>(), ["touch one", "touch two"]);
+    assert_eq!(two.iter().map(|d| d.0.as_str()).collect::<Vec<_>>(), ["touch three"]);
+    // Each worker has a session and a name of its own.
+    assert!(one[0].1 != one[1].1 && one[0].2 != one[1].2 && one.iter().chain(&two).all(|d| d.2.starts_with("Worker (item ")), "{one:?} {two:?}");
+}
+
+/// N63: the user's yes to the checks of a goal is in the history. One that can't be noted there doesn't count, so each run asks and has its line.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_yes_to_the_checks_of_a_goal_is_in_the_history_or_does_not_count() {
+    use misan_harness::decisions::{Decider, Wanted};
+    let t = T::new(&[("Make it", check("test -f made"))], Budget::default());
+    let history = misan_harness::store::Store::in_database(&t.dir.path().join("sessions"), t.place.clone()).unwrap();
+    let runs = async |t: &T, asked: usize| {
+        let worker = Does::new(|r, _| Ok(match replies(r) { 0 => bash("touch made"), 1 => hand_in("made"), _ => says("ok") }));
+        let user = User::new(Answer::Yes);
+        let r = t.engine(t.crew(Does::new(plans(&["make it"])), worker, user.clone())).work().await.unwrap();
+        assert_eq!(r.task.state, TaskState::Done, "{r}");
+        assert_eq!(user.commands().iter().filter(|c| *c == "test -f made").count(), asked, "{:?}", user.commands());
+    };
+    t.goals.agree(t.id, &[check("test -f made")]).unwrap();
+    let all = history.decisions(&Wanted::default(), None, 9).unwrap();
+    assert!(all.len() == 1 && all[0].tool == "checks of a goal" && all[0].decider == Decider::Person && all[0].part_of == Some(work(t.id)), "{all:?}");
+    assert_eq!(all[0].input["checks"][0]["command"], "test -f made");
+    runs(&t, 0).await;
+
+    beside(&t.place, "ALTER TABLE misan.decisions RENAME COLUMN why TO away");
+    let more = NewTask { by: "2".into(), project: t.project().to_str().unwrap().into(), goals: vec![("x".into(), check("test -f made"))], ..new("n") };
+    let id = t.goals.add(&more).unwrap();
+    runs(&T { id, ..t }, 1).await;
+}

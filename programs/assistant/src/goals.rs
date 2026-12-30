@@ -1,21 +1,21 @@
 //! Goals of the user in the assistant: `/goal` in its window, `misan-assistant goal` without one, and what a chat may do with them.
 
-use crate::{cloud, Assistant, Part};
+use crate::{cloud, Assistant, Part, BROWSER};
 use misan_harness::features::Feature;
 use misan_harness::guard::Approver;
 use misan_harness::plugin::Plugin;
-use misan_harness::settings::display;
 use misan_plugin_budget::Price;
-use misan_plugin_crew::{Own, Rooms};
+use misan_plugin_crew::{Gear, Own, Rooms};
 use misan_plugin_goals::{Desk, Goals, House, Make};
 use misan_plugin_habits::Habits;
+use misan_plugin_security::{as_goal, Findings, Targets, Tests};
 use std::path::Path;
 use std::sync::Arc;
 
 impl Assistant {
     /// Who works on goals: the model of the assistant, or whoever the user set in `crew.json`. They get nothing that was learned in conversations, and
     /// change nothing about who the assistant is.
-    fn rooms(&self, user: Arc<dyn Approver>, tell: Box<dyn Fn(&str) + Send + Sync>) -> Rooms {
+    fn rooms(&self, goals: Goals, user: Arc<dyn Approver>, tell: Arc<dyn Fn(&str) + Send + Sync>) -> Rooms {
         let p = &self.parts;
         // What the assistant does by itself waits meanwhile, since both would want the same model.
         let upkeep = self.upkeep.clone();
@@ -32,8 +32,9 @@ impl Assistant {
         };
         let others = p.cloud.get().map(|c| (cloud::NAME.to_string(), c.for_goals())).into_iter().collect();
         let (parts, counts) = (p.clone(), p.clone());
+        let of_sessions = user.clone();
         let make = move |project: &Path| -> Make {
-            let (parts, user, folder) = (parts.clone(), user.clone(), project.to_path_buf());
+            let (parts, user, folder) = (parts.clone(), of_sessions.clone(), project.to_path_buf());
             Arc::new(move |model| {
                 let mut c = parts.config(&folder)?;
                 (c.model, c.approver) = (model, user.clone());
@@ -55,6 +56,9 @@ impl Assistant {
         };
         // The limit of the month is the same as for tasks that it sends elsewhere.
         let budget = move || counts.budget();
+        let home = p.home.clone();
+        let says = tell.clone();
+        let tests = Targets::of_user().map(|t| Arc::new(Tests::new(t, p.shared.clone(), goals, user, move |t| says(t))));
         Rooms::new(misan_plugin_crew::Parts {
             setup: p.crew.get().cloned().unwrap_or_default(),
             own: Ok(own),
@@ -63,18 +67,43 @@ impl Assistant {
             claude: Arc::new(|name, window, key| crate::claude(name, Some(window), key)),
             around: Some(Arc::new(around)),
             clearance: p.clearance.clone(),
-            clears: Box::new(|service, folder| format!("misan-assistant clear {service} \"{}\"", display(folder))),
+            clears: Box::new(move |service, folder| crate::to_clear(service, folder, &home)),
             local_only: p.choices.local_only().cloned(),
+            gear: Arc::new(Gear {
+                keep: p.choices.has(Part::Tools).then(|| p.keep.clone()),
+                may_keep: Box::new(|_| true),
+                scripts: p.choices.has(Part::Tools),
+                terminals: p.choices.has(Part::Terminal),
+                browser: p.choices.browser.then(|| p.home.join(BROWSER)),
+            }),
+            tests,
             budget: Box::new(budget),
             month: "--dollars-a-month sets another one at the next start, unless cloud.json has a smaller one.".into(),
-            tell,
+            tell: Box::new(move |t| tell(t)),
         })
     }
 
     /// The goals of this home, for a program in which the user can start them. `before` is what they type before a command, `user` answers what
     /// the work asks, and `tell` shows them what it says.
     pub async fn goals(&self, before: &str, user: Arc<dyn Approver>, tell: impl Fn(&str) + Send + Sync + 'static) -> Result<Desk, String> {
-        self.desk(before, Some(Arc::new(self.rooms(user, Box::new(tell))))).await
+        let goals = self.own_goals().await?;
+        self.desk(before, Some(Arc::new(self.rooms(goals, user, Arc::new(tell))))).await
+    }
+
+    async fn own_goals(&self) -> Result<Goals, String> {
+        let db = self.parts.shared.clone();
+        tokio::task::spawn_blocking(move || Goals::open(&db).map_err(|e| e.to_string())).await.unwrap_or_else(|_| Err("The goals could not be opened.".into()))
+    }
+
+    /// What the user typed in person about what of theirs may be tested. A test of it is a goal, so `goals` gets that. Never from a chat, where
+    /// others could write too.
+    pub async fn targets(&self, typed: &str, goals: &Desk) -> Result<String, String> {
+        if let Some(goal) = as_goal(typed) {
+            return goals.command(&goal).await;
+        }
+        let targets = Targets::of_user().ok_or("Nobody knows where your home folder is, and the list is kept there.")?;
+        let (typed, all) = (typed.to_string(), self.own_goals().await?);
+        tokio::task::spawn_blocking(move || targets.command(&typed, Some(&all))).await.map_err(|e| e.to_string())?
     }
 
     /// The same where they can only be shown, paused and stopped, such as in a chat.
@@ -84,7 +113,8 @@ impl Assistant {
 
     async fn desk(&self, before: &str, house: Option<Arc<dyn House>>) -> Result<Desk, String> {
         let (db, project, before) = (self.parts.shared.clone(), self.project.clone(), before.to_string());
-        let made = tokio::task::spawn_blocking(move || Ok(Desk::new(Goals::open(&db).map_err(|e| e.to_string())?, &project, &before, house)));
+        let brings = Findings::beside(self.traffic().evidence(), &db);
+        let made = tokio::task::spawn_blocking(move || Ok(Desk::new(Goals::open(&db).map_err(|e| e.to_string())?.brings(brings), &project, &before, house)));
         made.await.unwrap_or_else(|_| Err("The goals could not be opened.".into()))
     }
 }

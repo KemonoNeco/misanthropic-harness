@@ -18,6 +18,7 @@
 //!
 //! - `own` is the model of the program, which can have others, such as `cloud`. A list is an order: the next one takes over when one can't be asked.
 //! - `manager` plans and looks at each result before it counts. `planner` only plans. `judge` says whether a goal is reached.
+//! - `containers` can have `"network": true`, for the workers of all goals. Else the user turns it on for one goal, with its part `network`.
 //! - **A model elsewhere** costs money, unless the user counts its computer as theirs, and then needs its price and a limit for the goal. Its service
 //!   has to be cleared for the project, and gets nothing from another folder that isn't.
 //! - **It allows nothing**: calls ask as ever.
@@ -26,11 +27,17 @@ use misan_harness::local::{is_cloud_name, on_this_computer, LocalOnly};
 use misan_harness::model::http::{Api, Http};
 use misan_harness::model::Model;
 use misan_harness::plugin::Plugin;
+use misan_harness::session::Config;
 use misan_harness::settings::display;
+use misan_harness::tools::browser;
 use misan_plugin_budget::{Budget, Paid, Price};
 use misan_plugin_clearance::Clearance;
-use misan_plugin_containers::{Containers, RUN, TOOLS};
-use misan_plugin_goals::{Crew, Hand, House, Inside, Limited, Make, Money, Others, Prepare, Prepared, Shows, TaskId};
+use misan_plugin_containers::{instead, Containers, RUN, TOOLS};
+use misan_plugin_goals::{Crew, Equips, Hand, House, Inside, Limited, Make, Money, Others, Prepare, Prepared, Shows, TaskId};
+use misan_plugin_keep::Keep;
+use misan_plugin_security::Tests;
+use misan_plugin_scripts::{Scripts, Turns};
+use misan_plugin_terminal::Terminals;
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -116,6 +123,18 @@ pub fn service(url: Option<&str>, model: &str) -> Option<String> {
     }
     let rest = url.split_once("://").map_or(url, |(_, r)| r);
     Some(rest.split(['/', '?', '#']).next().unwrap_or_default().rsplit('@').next().unwrap_or_default().to_lowercase())
+}
+
+/// The same for a model that is there. One on this computer can still hand on what it gets, and says so.
+pub fn service_of(model: &dyn Model, url: Option<&str>) -> Option<String> {
+    let unnamed = || (!model.is_local()).then(|| model.address().unwrap_or_else(|| "its service".into()));
+    // Without an address of the user it is Claude, or one that knows its own.
+    if url.is_none() && model.is_local() { None } else { service(url, model.name()).or_else(unnamed) }
+}
+
+/// The service that the user means, however they write it. Two have a name, and all others are called by their host.
+pub fn meant(name: &str) -> String {
+    ["Anthropic", "OpenAI"].iter().find(|n| n.eq_ignore_ascii_case(name)).map_or(name.to_lowercase(), |n| n.to_string())
 }
 
 impl Choice {
@@ -225,6 +244,53 @@ pub struct Own {
 pub type Claude = Arc<dyn Fn(&str, u64, Option<&str>) -> Result<Arc<dyn Model>, String> + Send + Sync>;
 type Around = Arc<dyn Fn(Arc<dyn Model>) -> Arc<dyn Model> + Send + Sync>;
 
+/// What the agents of goals have beside their own tools, as in a session of the program.
+pub struct Gear {
+    /// The tools that agents write and the servers that they propose, with what the user agreed to.
+    pub keep: Option<Keep>,
+    /// Whether this project may have those. One that holds their folder could bring some along.
+    pub may_keep: Box<dyn Fn(&Path) -> bool + Send + Sync>,
+    pub scripts: bool,
+    pub terminals: bool,
+    /// The folder of the browser, if the user turned that on. Each session has an empty profile there.
+    pub browser: Option<PathBuf>,
+}
+
+impl Gear {
+    /// For an agent that works on this computer itself: a worker of this goal, or with none another agent.
+    fn joins(&self, c: &mut Config, keep: Option<&Keep>, worker_of: Option<i64>, may_have_tools: bool) -> Result<(), String> {
+        if let Some(folder) = &self.browser {
+            browser::add_passing(c, folder)?;
+        }
+        if self.terminals {
+            c.plugins.push(Arc::new(Terminals));
+        }
+        if self.scripts {
+            c.plugins.push(Arc::new(Scripts));
+        }
+        match keep {
+            Some(keep) if may_have_tools => keep.joins_goal(c, worker_of),
+            Some(keep) => keep.serves_goal(c, worker_of),
+            None => {}
+        }
+        Ok(())
+    }
+
+    /// For a worker in a container: only what runs there, and so no servers, no browser and no terminals. Gives the names of the tools.
+    fn joins_inside(&self, c: &mut Config, keep: Option<&Keep>, goal: i64, may_have_tools: bool) -> Vec<String> {
+        let turns: Turns = Arc::new(instead);
+        let mut names = vec![];
+        if self.scripts {
+            c.plugins.push(Arc::new(Scripts.turning(turns.clone())));
+            names.push(misan_plugin_scripts::NAME.to_string());
+        }
+        if let Some(keep) = keep.filter(|_| may_have_tools) {
+            names.extend(keep.joins_inside(c, goal, turns));
+        }
+        names
+    }
+}
+
 /// What a program has for the work on goals.
 pub struct Parts {
     pub setup: Setup,
@@ -242,6 +308,9 @@ pub struct Parts {
     /// What the user types to clear this service for this folder.
     pub clears: Box<dyn Fn(&str, &Path) -> String + Send + Sync>,
     pub local_only: Option<LocalOnly>,
+    pub gear: Arc<Gear>,
+    /// Goals that are security tests. Nothing if nobody knows where the user keeps their list, and then no session of such a goal starts.
+    pub tests: Option<Arc<Tests>>,
     /// Where costs are counted. It can wait for the database.
     pub budget: Box<dyn Fn() -> Result<Budget, String> + Send + Sync>,
     /// How the user sets another limit for the month.
@@ -295,6 +364,9 @@ pub struct Rooms {
     told: Mutex<BTreeSet<String>>,
 }
 
+/// Gives a session what its agent has beside its own tools.
+type Joins = Arc<dyn Fn(&mut Config) -> Result<(), String> + Send + Sync>;
+
 fn locked<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -344,9 +416,15 @@ impl House for Rooms {
     fn crew(&self, project: &Path, goal: Option<TaskId>) -> Result<Crew, String> {
         let setup = &self.parts.setup;
         let role = if setup.manager.is_some() { "the manager" } else { "the planner" };
-        let planner = self.hand(setup.lead(), role, goal)?;
-        let workers = setup.workers().iter().map(|w| self.hand(w, "the worker", goal)).collect::<Result<Vec<_>, _>>()?;
-        let judge = setup.judge.as_ref().map(|j| self.hand(j, "the judge", goal)).transpose()?;
+        let gear = self.parts.gear.clone();
+        let keep = gear.keep.clone().filter(|_| (gear.may_keep)(project));
+        let may_have_tools = self.may_have_tools()?;
+        // Only workers have what the user agreed to for the goal. All others ask, also the one that judges.
+        let (of_all, kept) = (gear.clone(), keep.clone());
+        let of_others: Joins = Arc::new(move |c| of_all.joins(c, kept.as_ref(), None, may_have_tools));
+        let planner = self.hand(setup.lead(), role, goal, Some(&of_others))?;
+        let workers = setup.workers().iter().map(|w| self.hand(w, "the worker", goal, None)).collect::<Result<Vec<_>, _>>()?;
+        let judge = setup.judge.as_ref().map(|j| self.hand(j, "the judge", goal, Some(&of_others))).transpose()?;
         let mut crew = Crew { judge, manager: setup.manager.is_some(), ..Crew::new((self.parts.make)(project), planner, workers) };
         // Each of them gets what is in the project.
         if let Some(clearance) = &self.parts.clearance {
@@ -358,6 +436,13 @@ impl House for Rooms {
         }
         let money = crew.models().find_map(|h| h.money.clone());
         crew.money = money;
+        let equips: Equips = Arc::new(move |c, is_inside| match goal {
+            Some(goal) if is_inside => Ok(gear.joins_inside(c, keep.as_ref(), goal.0, may_have_tools)),
+            _ => gear.joins(c, keep.as_ref(), goal.map(|g| g.0), may_have_tools).map(|()| vec![]),
+        });
+        // A test has its own tools, and its commands run in a container of its own, whose only way out is its list.
+        let is_test = goal.zip(self.parts.tests.as_ref()).map_or(Ok(false), |(goal, tests)| tests.has(goal))?;
+        crew.equips = (!is_test).then_some(equips);
         crew.at_once = setup.at_once.unwrap_or(crew.workers.len());
         let here = crew.workers.iter().filter(|h| h.local).count().min(crew.at_once);
         crew.local_at_once = match setup.local_at_once {
@@ -366,17 +451,31 @@ impl House for Rooms {
             None if here < 2 => 1,
             None => self.local_at_once(here)?,
         };
-        if let Some(boxes) = &setup.containers {
+        if let Some(boxes) = setup.containers.as_ref().filter(|_| !is_test) {
             match self.containers(boxes) {
                 Ok(found) => {
-                    let room = found.room(&goal.map_or("goal".into(), purpose), boxes.network);
-                    let checks = Arc::new(room.clone().only_commands());
-                    crew.inside = Some(Inside { worker: Arc::new(room), checks, tools: TOOLS.map(String::from).into(), run: RUN.into() });
+                    let pair = |network| -> (Arc<dyn Plugin>, Arc<dyn Plugin>) {
+                        let room = found.room(&goal.map_or("goal".into(), purpose), network);
+                        (Arc::new(room.clone()), Arc::new(room.only_commands()))
+                    };
+                    let (worker, checks) = pair(boxes.network);
+                    crew.inside = Some(Inside { worker, checks, with_network: Some(pair(true)), tools: TOOLS.map(String::from).into(), run: RUN.into() });
                 }
                 Err(why) => self.tell_once(&format!("The workers have no containers, so their commands ask as they always do. {why}")),
             }
         }
         Ok(crew)
+    }
+
+    fn begins(&self, goal: TaskId) {
+        self.parts.gear.keep.iter().for_each(|k| k.begins(goal.0));
+        // The list of a test is taken anew each time that the user says to go on.
+        self.parts.tests.iter().for_each(|t| t.is_over(goal));
+    }
+
+    fn is_over(&self, goal: TaskId) {
+        self.parts.gear.keep.iter().for_each(|k| k.is_over(goal.0));
+        self.parts.tests.iter().for_each(|t| t.is_over(goal));
     }
 
     fn tell(&self, text: &str) {
@@ -386,6 +485,12 @@ impl House for Rooms {
 
 impl Rooms {
     pub fn new(parts: Parts) -> Rooms {
+        if let Some(keep) = &parts.gear.keep {
+            keep.has_goals();
+            if parts.setup.containers.is_some() {
+                keep.has_containers();
+            }
+        }
         Rooms { parts, found: Mutex::default(), told: Mutex::default() }
     }
 
@@ -416,19 +521,34 @@ impl Rooms {
                 Arc::new(if let Some(key) = key { model.key(key) } else { model })
             }
         };
+        let service = service_of(model.as_ref(), c.url.as_deref());
         let around = p.around.as_ref().filter(|_| model.is_local());
         let model = around.map_or(model.clone(), |a| a(model.clone()));
-        Ok(Own { name: name.into(), model, service: service(c.url.as_deref(), &c.model), url: c.url.clone(), price: c.price(name)?, sizes: Some((c.window, c.max_output())) })
+        Ok(Own { name: name.into(), model, service, url: c.url.clone(), price: c.price(name)?, sizes: Some((c.window, c.max_output())) })
     }
 
-    fn hand(&self, names: &Names, role: &str, goal: Option<TaskId>) -> Result<Hand, String> {
-        let mut all = names.all().iter().map(|n| self.one(n, role, goal)).collect::<Result<Vec<_>, _>>()?;
+    /// Whether agents of goals may have the tools that agents wrote. What was learned in a folder could stand in one, so all services have to be cleared
+    /// for that, also those that only take over.
+    fn may_have_tools(&self) -> Result<bool, String> {
+        let Some(clearance) = &self.parts.clearance else { return Ok(true) };
+        for name in self.parts.setup.used() {
+            if let Some(service) = self.model(name)?.service {
+                if !clearance.withheld(&service).map_err(|e| e.to_string())?.is_empty() {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    fn hand(&self, names: &Names, role: &str, goal: Option<TaskId>, gear: Option<&Joins>) -> Result<Hand, String> {
+        let mut all = names.all().iter().map(|n| self.one(n, role, goal, gear)).collect::<Result<Vec<_>, _>>()?;
         let mut first = all.remove(0);
         first.then = all;
         Ok(first)
     }
 
-    fn one(&self, name: &str, role: &str, goal: Option<TaskId>) -> Result<Hand, String> {
+    fn one(&self, name: &str, role: &str, goal: Option<TaskId>, gear: Option<&Joins>) -> Result<Hand, String> {
         let mut own = self.model(name)?;
         if own.service.is_none() {
             // What counts as here costs nothing and gets all, so it is held to being here, such as a server that hands on some of its models.
@@ -436,7 +556,12 @@ impl Rooms {
         }
         let paid = self.costs(&own);
         let money = goal.filter(|_| paid).map(|g| self.purse(name, &own, g)).transpose()?.flatten();
-        let prepare = prepare(self.parts.clearance.clone(), own.service.clone());
+        let prepare = prepare(self.parts.clearance.clone(), own.service.clone(), gear.cloned());
+        // On top of all else, for each hand, so that a test has its rules and tools and no others.
+        let prepare = match (goal, &self.parts.tests) {
+            (Some(goal), Some(tests)) => tests.around(goal, prepare),
+            _ => prepare,
+        };
         Ok(Hand { local: own.service.is_none(), service: own.service, paid, money, prepare, ..Hand::local(&format!("{} as {role}", own.name), own.model) })
     }
 
@@ -494,12 +619,16 @@ impl Rooms {
 }
 
 /// The guards of a session: which service may see what it reads and hears of.
-fn prepare(clearance: Option<Clearance>, service: Option<String>) -> Prepare {
-    Arc::new(move |config, _| {
-        let Some(clearance) = clearance.clone() else { return Ok(Prepared { config, shows: None, others: None }) };
+fn prepare(clearance: Option<Clearance>, service: Option<String>, gear: Option<Joins>) -> Prepare {
+    Arc::new(move |mut config, _| {
+        let Some(clearance) = clearance.clone() else {
+            gear.iter().try_for_each(|g| g(&mut config))?;
+            return Ok(Prepared { config, shows: None, others: None });
+        };
         let session = clearance.session(false);
         let at = service.clone();
-        let config = session.guards(config, |_| at.clone());
+        let mut config = session.guards(config, |_| at.clone());
+        gear.iter().try_for_each(|g| g(&mut config))?;
         let (of, at) = (session.clone(), service.clone());
         let shows: Shows = Arc::new(move |folders: &[PathBuf]| {
             for f in folders {

@@ -1088,3 +1088,30 @@ async fn helper_that_works_beside_another() {
     let run = kit.run([call(), call()], []).await;
     assert!(run.results.iter().all(|r| !r.error), "{:?}", run.results);
 }
+
+/// What a script asks for by the usual names comes to the tools of the container, and does the same there.
+#[tokio::test]
+async fn a_call_by_its_usual_name_becomes_one_in_the_container() {
+    needs_docker!("a_call_by_its_usual_name_becomes_one_in_the_container");
+    let usual = [
+        ("Write", json!({"file_path": "a/b.txt", "content": "one\nTwo\nthree\n"})),
+        ("Read", json!({"file_path": "a/b.txt", "offset": 2, "limit": 1})),
+        ("Edit", json!({"file_path": "a/b.txt", "old_string": "three", "new_string": "four"})),
+        ("Glob", json!({"pattern": "**/*.txt"})),
+        ("Grep", json!({"pattern": "two", "-i": true, "output_mode": "content", "-n": true, "-C": 1})),
+        ("Grep", json!({"pattern": "four"})),
+        ("Bash", json!({"command": "pwd; cat a/b.txt; sleep 9", "timeout": 1500, "description": "shows it"})),
+    ];
+    let inside: Vec<_> = usual.iter().map(|(name, input)| misan_plugin_containers::instead(name, input).unwrap()).collect();
+    let calls: Vec<_> = inside.iter().map(|(name, input)| (name.as_str(), input.clone())).collect();
+    let run = Rig::new().await.calls(&calls).await;
+    let got: Vec<&str> = run.results.iter().map(|r| r.text.as_str()).collect();
+    assert!(got[1].contains("Two") && !got[1].contains("three"), "{got:#?}");
+    assert!(got[3].contains("a/b.txt") && got[4].contains("Two") && got[4].contains("four"), "{got:#?}");
+    assert!(got[5].contains("a/b.txt") && !got[5].contains("four"), "only the names: {got:#?}");
+    // A time of 1.5 s is no less in there.
+    assert!(got[6].contains("/work") && got[6].contains("four") && got[6].contains("2 s"), "{got:#?}");
+    for name in ["WebFetch", "PowerShell", "Agent", "ContainerRun"] {
+        assert_eq!(misan_plugin_containers::instead(name, &json!({})), None, "{name}");
+    }
+}

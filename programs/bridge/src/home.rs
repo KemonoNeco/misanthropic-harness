@@ -21,6 +21,8 @@ const FOLDER: &str = "bridge";
 /// What the assistant calls the lists of cleared folders in the database.
 const LISTS: &str = "clearance";
 const ALLOWED: &str = "settings.json";
+pub const LOCAL_ONLY: &str = "The user set the harness to local models only, so nothing is shown or changed from here.";
+pub const UNREAD: &str = "Whether the user set the harness to local models only can't be read, so nothing is shown or changed from here.";
 /// Bytes that a file with settings has at most.
 const LARGEST: u64 = 1 << 20;
 
@@ -141,6 +143,16 @@ impl Home {
     pub fn refused(&self) -> String {
         let file = display(&self.folder.join(FOLDER).join(ALLOWED));
         format!("Refused, and nothing was changed: only the user can allow changes from here, by writing {{\"changes\": true}} into the file {file}")
+    }
+
+    /// The rule by which a call was refused with this answer. Nothing if it failed for another reason.
+    pub fn rule(&self, answer: &str) -> Option<&'static str> {
+        match answer {
+            a if a == self.refused() => Some("changes are not allowed in bridge/settings.json"),
+            a if a.starts_with(LOCAL_ONLY) => Some("local models only"),
+            UNREAD => Some("choices.json can't be read"),
+            _ => None,
+        }
     }
 
     /// Whether the user allowed changes. Looked up at each call, so that a no counts at once.

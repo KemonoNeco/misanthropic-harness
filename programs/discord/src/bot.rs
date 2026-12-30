@@ -362,16 +362,20 @@ pub(crate) async fn brought(posts: &dyn Channel, at: u64, keep: &Keep, name: &'s
     // It reads and writes files.
     let work = move || if name == "tools" { all.for_tools(&rest) } else { all.for_servers(&rest) };
     let said = tokio::task::spawn_blocking(work).await.unwrap_or_else(|_| Err("It stopped unexpectedly.".into())).unwrap_or_else(|e| e);
+    as_it_is(posts, at, said).await.unwrap_or_else(|e| {
+        keep.was_not_shown();
+        e
+    })
+}
+
+/// A text that can hold what others wrote, so that Discord makes nothing of it. A long one is posted as a file. What to say then, or why
+/// it did not work.
+pub(crate) async fn as_it_is(posts: &dyn Channel, at: u64, said: String) -> Result<String, String> {
     if length(&said) <= MOST && !said.contains("```") {
-        return format!("```\n{said}\n```");
+        return Ok(format!("```\n{said}\n```"));
     }
-    match posts.file(at, "text.txt", said.into_bytes()).await {
-        Ok(()) => "**text.txt** has all of it.".into(),
-        Err(e) => {
-            keep.was_not_shown();
-            format!("The text is too long for a message, and a file could not be posted: {e}")
-        }
-    }
+    let done = posts.file(at, "text.txt", said.into_bytes()).await;
+    done.map(|()| "**text.txt** has all of it.".into()).map_err(|e| format!("The text is too long for a message, and a file could not be posted: {e}"))
 }
 
 impl Bot {
@@ -478,13 +482,13 @@ impl Bot {
             "tasks" => self.rooms.has_tasks(),
             "tools" | "mcp" => self.rooms.brought().is_some(),
             "traffic" => self.rooms.has_traffic(),
-            "goal" => self.rooms.assistant().is_some(),
+            "goal" | "decisions" => self.rooms.assistant().is_some(),
             _ => true,
         }
     }
 
     /// Does a command of the owner. Gives what to post, if anything.
-    async fn command(&self, at: u64, in_private: bool, in_thread: bool, c: &Command, rest: &str) -> String {
+    pub(crate) async fn command(&self, at: u64, in_private: bool, in_thread: bool, c: &Command, rest: &str) -> String {
         if !self.offers(c) {
             return format!("I was started without what `!{}` needs.", c.name);
         }
@@ -519,7 +523,11 @@ impl Bot {
                 let status = if in_thread { tokio::task::spawn_blocking(move || rooms.status(at)).await.ok() } else { None };
                 status.map_or(head.clone(), |s| format!("{head}\n{s}"))
             }
-            "auto" => self.rooms.auto(rest),
+            "auto" => {
+                // The history of decisions is in the database, which can take its time.
+                let (rooms, rest) = (self.rooms.clone(), rest.to_string());
+                tokio::task::spawn_blocking(move || rooms.auto(&rest)).await.unwrap_or_else(|_| "That did not work.".into())
+            }
             "learned" => self.rooms.learned(None),
             "undo-learned" => self.rooms.learned(Some(rest)),
             "tasks" => self.rooms.tasks(rest),
@@ -532,6 +540,14 @@ impl Bot {
             "traffic" => {
                 let (rooms, rest) = (self.rooms.clone(), rest.to_string());
                 tokio::task::spawn_blocking(move || rooms.traffic(&rest)).await.unwrap_or_else(|_| "That did not work.".into())
+}
+
+            // It says what its owner did, and what the calls held.
+            "decisions" if !in_private => "I only show that in our direct messages.".into(),
+            "decisions" => {
+                let (rooms, rest) = (self.rooms.clone(), rest.to_string());
+                let said = tokio::task::spawn_blocking(move || rooms.decisions(&rest)).await.unwrap_or_else(|_| "That did not work.".into());
+                as_it_is(self.posts.as_ref(), at, said).await.unwrap_or_else(|e| e)
             }
             // How a goal stands says what its owner does.
             "goal" if !in_private && !["pause", "stop"].iter().any(|w| rest.starts_with(w)) => "I show your goals only in our direct messages, since others can read this.".into(),

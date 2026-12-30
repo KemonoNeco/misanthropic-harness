@@ -589,3 +589,24 @@ impl misan_harness::guard::Approver for Nobody {
         Box::pin(async { Answer::Nobody })
     }
 }
+
+/// N63: the yes that the user gave to a check before counts as theirs, and says that it was given before.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_history_tells_an_earlier_yes_to_a_check_from_a_yes_just_now() {
+    use misan_harness::decisions::{Decider, Wanted};
+    let dir = tempfile::tempdir().unwrap();
+    let store = misan_testkit::store(&dir.path().join("s"));
+    static AT: std::sync::OnceLock<misan_harness::store::Store> = std::sync::OnceLock::new();
+    AT.set(store.clone()).ok().unwrap();
+    let p = Proving::with(&[check(TEST)], &[], wrong, |mut c| {
+        c.store = AT.get().cloned();
+        c
+    });
+    p.goals.agree(p.id, &[check(TEST)]).unwrap();
+    p.run([says("done"), bash("echo right > src.txt"), says("done")], [Answer::Yes]).await;
+    let mut all = store.decisions(&Wanted::default(), None, 100).unwrap();
+    all.reverse();
+    let who: Vec<_> = all.iter().map(|d| (d.input["command"].as_str().unwrap(), d.decider, d.who.as_str())).collect();
+    let check = (TEST, Decider::Person, "user, before: a check of the goal");
+    assert_eq!(who, [check, ("echo right > src.txt", Decider::Person, "user"), check]);
+}

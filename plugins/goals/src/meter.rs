@@ -16,7 +16,8 @@ use crate::{lock, mark, Error, Task};
 use misan_database::Work;
 use futures::future::BoxFuture;
 use misan_harness::agent::wrap_up_time;
-use misan_harness::guard::{Answer, Approver, Case, Choice, Question, Reviewer, Secret, SecretAsk, Verdict, Why};
+use misan_harness::decisions::Decider;
+use misan_harness::guard::{decided_by, Answer, Approver, Case, Choice, Question, Secret, SecretAsk, Reviewer, Verdict, Why};
 use misan_harness::model::{ErrorKind, Heard, Message, Model, ModelError, Reply, Request};
 use misan_harness::tools::cut;
 use misan_harness::used::{self, Used};
@@ -757,6 +758,7 @@ impl Reviewer for Reviews {
             now.room != Room::Work || now.tokens() >= now.budget.tokens
         };
         if is_over {
+            decided_by(Decider::Rule, "budget of the goal");
             return Box::pin(async { Some(Verdict::Failed("The budget of the goal has no room for a review.".into())) });
         }
         self.0.review(case)
@@ -880,7 +882,7 @@ mod tests {
     fn task(place: &misan_database::Place, budget: Budget) -> (crate::Goals, TaskId) {
         let goals = crate::Goals::open(&misan_database::Database::open(place.clone()).unwrap()).unwrap();
         let new = NewTask {
-            by: "a".into(), project: "/p".into(), title: "a".into(), goals: vec![("g".into(), Proof::Judged)], criteria: vec![], frozen: vec![], budget, reads: vec![], alone: false,
+            by: "a".into(), project: "/p".into(), title: "a".into(), goals: vec![("g".into(), Proof::Judged)], criteria: vec![], frozen: vec![], budget, reads: vec![], alone: false, outside: false, network: false,
         };
         (goals.clone(), goals.add(&new).unwrap())
     }

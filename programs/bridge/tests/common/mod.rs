@@ -62,7 +62,7 @@ impl World {
     pub fn goal(&self, project: &Path, title: &str) -> Task {
         let check = Proof::Check { tool: "Bash".into(), command: "cargo test".into(), time: LONG };
         let id = self.goals.add(&NewTask {
-            alone: false,
+            alone: false, outside: false, network: false,
             by: misan_database::random(),
             project: project.to_str().unwrap().into(),
             title: title.into(),

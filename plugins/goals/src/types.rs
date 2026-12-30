@@ -359,9 +359,26 @@ pub struct Inside {
     pub checks: Arc<dyn Plugin>,
     /// The names of the tools of a worker.
     pub tools: Vec<String>,
+    /// The same two with a network, for a goal of which the user wants that. Without them, such a goal has none either.
+    pub with_network: Option<(Arc<dyn Plugin>, Arc<dyn Plugin>)>,
     /// The one for commands, with the text in `command` and the time in `seconds`. It has the shell of a Linux.
     pub run: String,
 }
+
+impl Inside {
+    /// As the user wants it for this goal. Nothing if its work is done on the computer itself.
+    fn of(self, info: &TaskInfo) -> Option<Inside> {
+        if info.outside {
+            return None;
+        }
+        let (worker, checks) = self.with_network.clone().filter(|_| info.network).unwrap_or((self.worker.clone(), self.checks.clone()));
+        Some(Inside { worker, checks, ..self })
+    }
+}
+
+/// What the session of a worker gets beside the tools for its item, such as what the user agreed to for this goal. It hears whether the worker is
+/// [inside](Inside), and gives the names of the tools that it may have there besides. It can read files, so it runs where nobody waits for it.
+pub type Equips = Arc<dyn Fn(&mut Config, bool) -> Result<Vec<String>, String> + Send + Sync>;
 
 /// Who works on a task: one that plans, and those that do the work.
 #[derive(Clone)]
@@ -374,6 +391,7 @@ pub struct Crew {
     pub judge: Option<Hand>,
     /// Where the calls of the workers run. Without it, on this computer.
     pub inside: Option<Inside>,
+    pub equips: Option<Equips>,
     /// Whether the planner is a manager: it also looks at each result before it counts, and turns down what isn't right. For a strong model
     /// that leads cheaper ones.
     pub manager: bool,
@@ -393,12 +411,17 @@ impl Crew {
     /// With one worker at a time.
     pub fn new(make: Make, planner: Hand, workers: Vec<Hand>) -> Crew {
         let waits = [60, 300, 900].map(Duration::from_secs).into();
-        Crew { make, planner, workers, judge: None, inside: None, manager: false, times_down: 3, at_once: 1, local_at_once: 1, quiet: Duration::from_secs(600), waits, money: None }
+        Crew { make, planner, workers, judge: None, inside: None, equips: None, manager: false, times_down: 3, at_once: 1, local_at_once: 1, quiet: Duration::from_secs(600), waits, money: None }
     }
 
     /// The name of one that costs money, if there is one.
     pub fn pays(&self) -> Option<&str> {
         self.models().find(|h| h.paid).map(|h| h.name.as_str())
+    }
+
+    /// As the user wants it for this goal.
+    pub(crate) fn of(self, info: &TaskInfo) -> Crew {
+        Crew { inside: self.inside.and_then(|i| i.of(info)), ..self }
     }
 
     /// All models that can be asked, also those that only take over.
@@ -436,6 +459,10 @@ pub struct NewTask {
     pub reads: Vec<TaskId>,
     /// One agent plans and works, without a crew.
     pub alone: bool,
+    /// Its workers work on the computer itself, also where they could have containers, such as for programs of Windows.
+    pub outside: bool,
+    /// The containers of its workers have a network.
+    pub network: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -505,6 +532,10 @@ pub struct TaskInfo {
     pub used: Budget,
     /// As in [`NewTask::alone`].
     pub alone: bool,
+    /// As in [`NewTask::outside`].
+    pub outside: bool,
+    /// As in [`NewTask::network`].
+    pub network: bool,
     /// Whether the last round, for a summary, was given.
     pub wrapped: bool,
     /// What the planner wants to do next.

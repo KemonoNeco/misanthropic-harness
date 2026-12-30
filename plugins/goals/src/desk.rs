@@ -126,6 +126,10 @@ pub struct Wanted {
     pub criteria: Vec<Criterion>,
     /// One agent plans and works, without a crew.
     pub alone: bool,
+    /// As in [`NewTask::outside`].
+    pub outside: bool,
+    /// As in [`NewTask::network`].
+    pub network: bool,
     pub frozen: Vec<PathBuf>,
     pub reads: Vec<TaskId>,
     pub budget: More,
@@ -198,13 +202,15 @@ impl More {
 
 impl Wanted {
     /// The words that begin a line of their own below a goal, or that are an option on a command line, with what follows and what it means.
-    pub const PARTS: [(&'static str, &'static str, &'static str); 11] = [
+    pub const PARTS: [(&'static str, &'static str, &'static str); 13] = [
         ("check", "COMMAND", "it is proven when this command ends without an error. After a criterion, it proves that one"),
         ("files", "PATTERN", "it is proven when all files that fit were read, such as docs/*.md, or a share: 80% docs/*.md"),
         ("criterion", "TEXT", "something that has to be so at the end. Can be repeated"),
         ("look", "", "you look at it yourself in the end, and say yes or no"),
         ("freeze", "PATH", "a file or folder that nobody may change, such as the tests. Can be repeated"),
         ("alone", "", "one agent plans and works, without a crew"),
+        ("outside", "", "its workers get no containers, such as for programs of Windows. Their commands ask as ever"),
+        ("network", "", "its workers have a network in their containers, which they don't have without this. Then their commands ask as ever"),
         ("reads", "NUMBER", "an earlier goal whose results this one can read"),
         ("rounds", "NUMBER", "at most so many rounds of planning and work items (default: 30)"),
         ("tokens", "NUMBER", "at most so many tokens, such as 500k (default: 2m)"),
@@ -233,8 +239,8 @@ impl Wanted {
                 }
             }
             "look" => Proof::Look,
-            "alone" => {
-                self.alone = true;
+            "alone" | "outside" | "network" => {
+                *match name { "alone" => &mut self.alone, "outside" => &mut self.outside, _ => &mut self.network } = true;
                 return Ok(true);
             }
             "criterion" => {
@@ -274,7 +280,7 @@ impl Wanted {
             let (name, value) = line_.split_once(':').unwrap_or((line_, ""));
             let name = name.trim().to_lowercase();
             // The first line is the goal, whatever it looks like. A word alone in a line is only a part if nothing has to follow it.
-            let is_part = i > 0 && (line_.contains(':') || name == "look" || name == "alone");
+            let is_part = i > 0 && (line_.contains(':') || Wanted::PARTS.iter().any(|(n, takes, _)| *n == name && takes.is_empty()));
             if !(is_part && out.takes(&name, value)?) {
                 goal.push(line);
             }
@@ -301,6 +307,8 @@ impl Wanted {
             goals: vec![(self.goal.clone(), self.proof.clone().unwrap_or(Proof::Judged))],
             criteria: self.criteria.iter().map(|c| (0, c.clone())).collect(),
             alone: self.alone,
+            outside: self.outside,
+            network: self.network,
             frozen: self.frozen.clone(),
             budget: self.budget.on(Budget::default()),
             reads: self.reads.clone(),
@@ -835,7 +843,7 @@ impl Desk {
         }
         let crew = self.crew_for(wanted.budget.money).await?;
         // One alone works outside.
-        if crew.inside.is_some() && !wanted.alone {
+        if crew.inside.is_some() && !wanted.alone && !wanted.outside {
             wanted.for_containers();
         }
         let services = services(&crew);
@@ -1436,4 +1444,19 @@ fn services(crew: &Crew) -> String {
         return String::new();
     }
     format!("For this goal, these get what they need of the project without a question each time: {}.", all.into_iter().collect::<Vec<_>>().join(", "))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// On Windows a check is one for PowerShell, which no container has.
+    #[test]
+    fn in_containers_each_check_is_one_for_their_shell() {
+        let check = |tool: &str| Proof::Check { tool: tool.into(), command: "cargo test".into(), time: CHECK };
+        let criterion = |proof| Criterion { text: "It works".into(), proof };
+        let mut w = Wanted { proof: Some(check("PowerShell")), criteria: vec![criterion(check("PowerShell")), criterion(Proof::Look)], ..Wanted::default() };
+        w.for_containers();
+        assert_eq!((w.proof, w.criteria), (Some(check("Bash")), vec![criterion(check("Bash")), criterion(Proof::Look)]));
+    }
 }

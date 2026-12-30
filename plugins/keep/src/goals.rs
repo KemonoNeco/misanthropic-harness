@@ -82,6 +82,8 @@ pub struct Goals {
     all: Arc<Mutex<BTreeMap<i64, Goal>>>,
     /// Whether the user can begin some in this program.
     there_are: Arc<AtomicBool>,
+    /// Whether some workers are in containers, where they have no servers.
+    inside: Arc<AtomicBool>,
 }
 
 impl Goals {
@@ -96,6 +98,10 @@ impl Goals {
 
     pub fn can_begin(&self) {
         self.there_are.store(true, Ordering::SeqCst);
+    }
+
+    pub fn in_containers(&self) {
+        self.inside.store(true, Ordering::SeqCst);
     }
 
     pub fn is_over(&self, goal: i64) {
@@ -199,6 +205,14 @@ impl Round {
     /// Whether a goal here has another server of this name, which stays the one for its workers.
     pub fn has_other(&self, server: &Kept) -> bool {
         self.numbers().into_iter().flat_map(|g| self.goals.servers(g)).any(|s| s.name == server.name && !s.is(server))
+    }
+
+    /// The same above a question about a server.
+    pub fn about_server(&self, why_not: Option<String>) -> Option<String> {
+        let holds = why_not.is_none();
+        let says = self.about(why_not)?;
+        let inside = holds && self.goals.inside.load(Ordering::SeqCst);
+        Some(if inside { format!("{says} Workers in a container have no such servers.") } else { says })
     }
 
     /// What the user reads above a question here. `why_not` is why it can't hold for others, if it can't.

@@ -212,9 +212,14 @@ impl Tests {
         self.running.lock().unwrap_or_else(PoisonError::into_inner).remove(&goal);
     }
 
+    /// Whether this goal is a test. Its workers then have the tools of a test, and get nothing else that a program gives to workers.
+    pub fn has(&self, goal: TaskId) -> Result<bool, String> {
+        let task = self.goals.task(goal, "user").map_err(|e| e.to_string())?.ok_or_else(|| format!("There is no goal {goal}."))?;
+        Ok(is_test(&task.view().info().map_err(|e| e.to_string())?.title))
+    }
+
     fn of(&self, goal: TaskId) -> Result<Option<Arc<Test>>, String> {
-        let info = self.goals.task(goal, "user").map_err(|e| e.to_string())?.ok_or_else(|| format!("There is no goal {goal}."))?;
-        if !is_test(&info.view().info().map_err(|e| e.to_string())?.title) {
+        if !self.has(goal)? {
             return Ok(None);
         }
         let _one = self.begins.lock().unwrap_or_else(PoisonError::into_inner);

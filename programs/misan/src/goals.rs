@@ -3,13 +3,15 @@
 use crate::{claude, shown, Args, Failed, Nobody};
 use futures::future::BoxFuture;
 use misan_database::Database;
+use misan_harness::decisions::To;
 use misan_harness::guard::Approver;
 use misan_harness::local::{LocalOnly, Reach};
 use misan_harness::model::Model;
 use misan_harness::session::Config;
 use misan_plugin_budget::{Budget, Price};
-use misan_plugin_crew::{Own, Parts, Rooms};
+use misan_plugin_crew::{Gear, Own, Parts, Rooms};
 use misan_plugin_goals::{Desk, Goals, Make, Order, Wanted};
+use misan_plugin_security::{as_goal, Findings, Targets, Tests};
 use misan_tui::{Apart, AtTerminal, Beside, Command, Program};
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -18,7 +20,9 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
-const COMMANDS: &[Command] = &[Command::new("goal", "[what]", "goals that agents work on until they are reached. /goal help shows all")];
+const GOAL: &str = "goal";
+const TRAFFIC: &str = "traffic";
+const TARGETS: &str = "targets";
 /// How long the end of the program waits until a goal is paused in order.
 const ENDS: Duration = Duration::from_secs(10);
 
@@ -29,28 +33,30 @@ pub fn part(name: &str) -> Option<&'static str> {
 
 /// Who works on goals: the model of this program, or whoever the user set with --crew. `local` is the switch for local models only, also one that the
 /// first session was saved with.
-fn rooms(args: &Arc<Args>, db: Database, local: Option<LocalOnly>, user: Arc<dyn Approver>, tell: Box<dyn Fn(&str) + Send + Sync>) -> Result<Rooms, Failed> {
+fn rooms(args: &Arc<Args>, (db, goals): (Database, Goals), local: Option<LocalOnly>, user: Arc<dyn Approver>, tell: Arc<dyn Fn(&str) + Send + Sync>) -> Result<Rooms, Failed> {
     let own = || {
         let name = args.model.as_deref().ok_or("Say with --model which model works on goals.")?;
         let model = args.model(name, args.effort.as_deref()).map_err(|e| e.to_string())?;
         // Claude's own API charges a quarter more for what goes into its cache, and a reply doesn't tell that apart here.
         let price = args.price.map(|p| if args.claude { Price { input: p.input.saturating_add(p.input.div_ceil(4)), ..p } } else { p });
-        let address = model.address().filter(|_| !args.claude);
-        let service = (!model.is_local()).then(|| misan_plugin_crew::service(address.as_deref(), name).unwrap_or_else(|| "its service".into()));
+        let service = misan_plugin_crew::service_of(model.as_ref(), args.url.as_deref());
         Ok(Own { name: name.into(), model, service, url: args.url.clone(), price, sizes: None })
     };
     // With models of several services, each has to be cleared for the project.
     let clearance = args.crew.as_ref().map(|_| args.clearance(&db)).transpose()?;
     let (reach, made) = (local.clone().map(Reach::LocalOnly), args.clone());
+    let asks = user.clone();
     let make = move |project: &Path| -> Make {
-        let (args, user, project, reach) = (made.clone(), user.clone(), project.to_path_buf(), reach.clone());
+        let (args, user, project, reach) = (made.clone(), asks.clone(), project.to_path_buf(), reach.clone());
         Arc::new(move |model| {
-            let mut c = args.config_in(&project, model).map_err(|e| e.to_string())?;
+            let mut c = args.config_in(&project, model, true).map_err(|e| e.to_string())?;
             (c.approver, c.reach) = (user.clone(), reach.clone());
             Ok(c)
         })
     };
     let (counts, clears) = (args.clone(), args.clone());
+    let (says, of_tests) = (tell.clone(), db.clone());
+    let tests = Targets::of_user().map(|t| Arc::new(Tests::new(t, of_tests, goals, user, move |t| says(t))));
     let budget = move || {
         // No earlier version counted anything here.
         let old = counts.sessions.as_deref().unwrap_or(Path::new(".")).join("budget");
@@ -67,25 +73,34 @@ fn rooms(args: &Arc<Args>, db: Database, local: Option<LocalOnly>, user: Arc<dyn
         clearance,
         clears: Box::new(move |service, folder| clears.clears(service, folder)),
         local_only: local,
+        gear: Arc::new(Gear {
+            keep: args.keep.clone(),
+            may_keep: Box::new(|project| !crate::holds_own(project)),
+            scripts: true,
+            terminals: true,
+            browser: crate::own_folder().filter(|_| args.browser).map(|f| f.join("browser")),
+        }),
+        tests,
         budget: Box::new(budget),
         month: "--dollars-a-month sets another one at the next start.".into(),
-        tell,
+        tell: Box::new(move |t| tell(t)),
     }))
 }
 
 impl Args {
     /// The goals that lie with the saved sessions.
-    async fn desk(self: &Arc<Self>, before: &'static str, user: Arc<dyn Approver>, tell: Box<dyn Fn(&str) + Send + Sync>) -> Result<Desk, Failed> {
+    async fn desk(self: &Arc<Self>, before: &'static str, user: Arc<dyn Approver>, tell: Arc<dyn Fn(&str) + Send + Sync>) -> Result<(Desk, Goals), Failed> {
         let args = self.clone();
         let made = tokio::task::spawn_blocking(move || {
             let folder = args.sessions.as_deref().ok_or("Goals need --sessions.")?;
             args.store(folder, args.project())?;
             let place = args.opened.get().ok_or("The sessions are not open.")?.place.clone();
             let db = Database::open(place)?;
-            let goals = Goals::open(&db)?;
+            let goals = Goals::open(&db)?.brings(Findings::beside(args.recording()?.evidence(), &db));
             let local = args.local_only()?;
             let project = args.project().to_path_buf();
-            Ok::<_, Failed>(Desk::new(goals, &project, before, Some(Arc::new(rooms(&args, db, local, user, tell)?))))
+            let rooms = rooms(&args, (db, goals.clone()), local, user, tell)?;
+            Ok::<_, Failed>((Desk::new(goals.clone(), &project, before, Some(Arc::new(rooms))), goals))
         });
         made.await?
     }
@@ -95,7 +110,7 @@ impl Args {
 pub struct Window {
     args: Arc<Args>,
     apart: Arc<Apart>,
-    desk: Option<Desk>,
+    desk: Option<(Desk, Goals)>,
 }
 
 impl Window {
@@ -103,10 +118,10 @@ impl Window {
         let (args, apart) = (Arc::new(args), Arc::<Apart>::default());
         let to = apart.clone();
         let desk = match args.sessions.is_some() {
-            true => Some(args.desk("/goal ", apart.clone(), Box::new(move |t| to.say(t))).await?),
+            true => Some(args.desk("/goal ", apart.clone(), Arc::new(move |t: &str| to.say(t))).await?),
             false => None,
         };
-        if let Some(desk) = desk.clone() {
+        if let Some((desk, _)) = desk.clone() {
             if let Some(waits) = tokio::task::spawn_blocking(move || desk.waits()).await?? {
                 apart.say(&waits);
             }
@@ -116,11 +131,27 @@ impl Window {
 
     /// The window is closed.
     pub async fn ends(&self) {
-        if let Some(desk) = &self.desk {
+        if let Some((desk, _)) = &self.desk {
             if desk.closes(ENDS).await {
                 println!("The goal that was worked on is paused. /goal go in the window goes on with it.");
             }
         }
+    }
+}
+
+impl Window {
+    /// What of theirs the user lets be tested. A test of it is a goal.
+    async fn targets(&self, typed: String) -> Result<String, String> {
+        let (desk, goals) = self.desk.as_ref().ok_or("Goals need --sessions.")?;
+        let text = match as_goal(&typed) {
+            Some(goal) => desk.command(&goal).await?,
+            None => {
+                let (targets, goals) = (Targets::of_user().ok_or("Nobody knows where your home folder is, and the list is kept there.")?, goals.clone());
+                tokio::task::spawn_blocking(move || targets.command(&typed, Some(&goals))).await.map_err(|e| e.to_string())??
+            }
+        };
+        self.apart.say(&text);
+        Ok(String::new())
     }
 }
 
@@ -140,13 +171,41 @@ impl Program for Window {
     fn effort(&self) -> Option<String> {
         self.args.effort()
     }
-    fn commands(&self) -> &'static [Command] {
-        if self.desk.is_some() { COMMANDS } else { &[] }
+    fn commands(&self) -> Vec<Command> {
+        let mut all = self.args.commands();
+        if self.desk.is_some() {
+            all.push(Command::new(GOAL, "[what]", "goals that agents work on until they are reached. /goal help shows all"));
+            all.push(Command::new(TARGETS, "[what]", "what of yours may be tested for weaknesses, and such tests. /targets help shows all"));
+            all.push(Command::new(TRAFFIC, "[which]", "the newest web requests, if they are recorded, or one of them"));
+            all.push(misan_tui::own::DECISIONS);
+        }
+        all
     }
-    fn command(&self, _: &str, rest: &str) -> BoxFuture<'_, Result<String, String>> {
+    fn command(&self, name: &str, rest: &str) -> BoxFuture<'_, Result<String, String>> {
+        if name == "decisions" {
+            let (args, rest) = (self.args.clone(), rest.to_string());
+            let work = move || {
+                let folder = args.sessions.as_deref().ok_or("Decisions are only kept with --sessions.")?;
+                let store = args.store(folder, args.project()).map_err(|e| e.to_string())?;
+                let here = std::env::current_dir().map_err(|e| e.to_string())?;
+                store.decisions_command("/decisions", &rest, 0, To::Anywhere(&here))
+            };
+            return Box::pin(async move { tokio::task::spawn_blocking(work).await.unwrap_or_else(|_| Err("It stopped unexpectedly.".into())) });
+        }
+        if name == TRAFFIC {
+            let (args, rest) = (self.args.clone(), rest.to_string());
+            let work = move || args.recording().map_err(|e| e.to_string())?.command(&rest, 0);
+            return Box::pin(async move { tokio::task::spawn_blocking(work).await.unwrap_or_else(|_| Err("It stopped unexpectedly.".into())) });
+        }
+        if name == TARGETS {
+            return Box::pin(self.targets(rest.to_string()));
+        }
+        if name != GOAL {
+            return Program::command(self.args.as_ref(), name, rest);
+        }
         let rest = rest.to_string();
         Box::pin(async move {
-            let text = self.desk.as_ref().ok_or("Goals need --sessions.")?.command(&rest).await?;
+            let text = self.desk.as_ref().ok_or("Goals need --sessions.")?.0.command(&rest).await?;
             // To whatever session the window shows by then: the user has to see what they say yes to next.
             self.apart.say(&text);
             Ok(String::new())
@@ -180,7 +239,7 @@ pub async fn alone(mut args: Args) -> Result<ExitCode, Failed> {
     let order = Order::of(&text, &parts)?;
     let terminal = AtTerminal::new().map(Arc::new);
     let user: Arc<dyn Approver> = terminal.clone().map_or_else(|| Arc::new(Nobody) as _, |t| t as _);
-    let desk = Arc::new(args).desk("misan goal ", user, Box::new(says_beside(&terminal))).await?;
+    let (desk, _) = Arc::new(args).desk("misan goal ", user, Arc::new(says_beside(&terminal))).await?;
     let asks = async |text: &str| match &terminal {
         Some(t) => t.line(text).await,
         None => None,
@@ -231,7 +290,7 @@ mod tests {
             let args = read(&[&["--model", "m", "--url", url][..], more].concat()).unwrap();
             let local = args.local_only().unwrap();
             let db = Database::open(misan_database::testing::place(&dir.path().join("db"))).unwrap();
-            rooms(&Arc::new(args), db, local, Arc::new(Nobody), Box::new(|_| ())).unwrap().crew(dir.path(), None).unwrap()
+            rooms(&Arc::new(args), (db.clone(), Goals::open(&db).unwrap()), local, Arc::new(Nobody), Arc::new(|_: &str| ())).unwrap().crew(dir.path(), None).unwrap()
         };
         let c = crew("http://127.0.0.1:1/v1", &[]);
         assert!(!c.planner.paid && c.planner.service.is_none() && c.planner.local);

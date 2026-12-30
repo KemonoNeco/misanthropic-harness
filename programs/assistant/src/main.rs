@@ -5,6 +5,7 @@ use misan_assistant::bounds::Reviewers;
 use misan_assistant::cloud::{self, Cloud};
 use misan_assistant::connect::{Kind, OLLAMA};
 use misan_assistant::{requests, search, Assistant, Base, Choices, Part};
+use misan_harness::decisions::To;
 use misan_harness::guard::{Answer, Approver, Question};
 use misan_harness::local::Reach;
 use misan_harness::model::{Asker, Model};
@@ -535,6 +536,7 @@ impl Program for Window {
             all.push(misan_tui::Command::new("goal", "[what]", "goals that agents work on until they are reached. /goal help shows all"));
             all.push(misan_tui::Command::new("targets", "[what]", "what of yours may be tested for weaknesses, and such tests. /targets help shows all"));
         }
+        all.push(misan_tui::own::DECISIONS);
         all
     }
     fn command(&self, name: &str, rest: &str) -> BoxFuture<'_, Result<String, String>> {
@@ -554,6 +556,10 @@ impl Program for Window {
                 ("traffic", _) => assistant.show_traffic(&rest),
                 ("learned", _) => Ok(assistant.learned()),
                 ("undo-learned", _) => assistant.undo_learned(&rest),
+                ("decisions", _) => {
+                    let here = std::env::current_dir().map_err(|e| e.to_string())?;
+                    assistant.show_decisions("/decisions", &rest, To::Anywhere(&here))
+                }
                 _ => Err(format!("This program does not offer /{name}.")),
             };
             tokio::task::spawn_blocking(work).await.unwrap_or_else(|_| Err("It stopped unexpectedly.".into()))
@@ -1099,7 +1105,7 @@ mod tests {
         let c = Choices { url: Some("http://127.0.0.1:1/v1".into()), model: Some("m".into()), ..Choices::default() };
         let window = |c: &Choices| Window(Assistant::open(&base, c.clone(), None, c.model(None, None).unwrap(), None, Reviews::default()).unwrap(), c.clone(), None, None);
         let w = window(&c);
-        assert_eq!(w.commands().iter().map(|c| c.name).collect::<Vec<_>>(), ["tools", "mcp", "traffic", "learned", "undo-learned"]);
+        assert_eq!(w.commands().iter().map(|c| c.name).collect::<Vec<_>>(), ["tools", "mcp", "traffic", "learned", "undo-learned", "decisions"]);
         assert_eq!(w.command("learned", "").await.unwrap(), "It has learned nothing yet.");
         let learned = Learned::new(&home.path().join("agents/assistant"), 0);
         let why = Why { by: By::Review, reason: "You like it.".into(), evidence: String::new(), session: "s".into(), others: false, batch: None, draft: None };
@@ -1111,9 +1117,33 @@ mod tests {
         assert_eq!(learned.read(SELF), None);
         // With nothing that it could learn, there is no command for it. The same goes for tools.
         let names = |off| window(&Choices { off, ..c.clone() }).commands().iter().map(|c| c.name).collect::<Vec<_>>();
-        assert_eq!(names(vec![Part::Character, Part::Skills, Part::Tools]), ["traffic"]);
-        assert_eq!(names(vec![Part::Character, Part::Skills]), ["tools", "mcp", "traffic"]);
-        assert_eq!(names(vec![Part::Tools]), ["traffic", "learned", "undo-learned"]);
+        assert_eq!(names(vec![Part::Character, Part::Skills, Part::Tools]), ["traffic", "decisions"]);
+        assert_eq!(names(vec![Part::Character, Part::Skills]), ["tools", "mcp", "traffic", "decisions"]);
+        assert_eq!(names(vec![Part::Tools]), ["traffic", "learned", "undo-learned", "decisions"]);
+    }
+
+    /// 6.2 in this program. The files go where the user is.
+    #[tokio::test]
+    async fn the_window_shows_and_exports_who_decided() {
+        let home = tempfile::tempdir().unwrap();
+        let base = Base::at(home.path(), misan_database::testing::place(&home.path().join("sessions"))).unwrap();
+        let project = home.path().join("project");
+        std::fs::create_dir(&project).unwrap();
+        misan_testkit::decided_by_all(base.store(), &project).await;
+        let c = Choices { url: Some("http://127.0.0.1:1/v1".into()), model: Some("m".into()), ..Choices::default() };
+        let w = Window(Assistant::open(&base, c.clone(), None, c.model(None, None).unwrap(), None, Reviews::default()).unwrap(), c.clone(), None, None);
+        assert!(w.commands().iter().any(|c| c.name == "decisions"));
+        let shown = w.command("decisions", "").await.unwrap();
+        for (by, line) in [("person", "by person: Bash echo by-person"), ("rule", "by rule (only reads, or stays in the harness): Read"), ("model", "by model (judge-1): Bash echo by-model"), ("time", "by time limit (user): Bash echo by-time")] {
+            assert!(shown.contains(line), "{shown}");
+            let one = w.command("decisions", &format!("by:{by}")).await.unwrap();
+            assert!(one.contains(line) && one.lines().count() == 2, "{one}");
+        }
+        let file = home.path().join("who.csv");
+        assert!(w.command("decisions", &format!("export {}", file.display())).await.unwrap().starts_with("4 decisions are in "));
+        let table = std::fs::read_to_string(&file).unwrap();
+        assert!(["person", "rule", "model", "time limit"].iter().all(|by| table.contains(&format!(",\"{by}\","))), "{table}");
+        assert!(w.command("decisions", &format!("export {}", file.display())).await.unwrap_err().contains("can't be written"));
     }
 
     #[test]

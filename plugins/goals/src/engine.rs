@@ -29,6 +29,7 @@ use misan_harness::agent::{Agent, Ended};
 use misan_plugin_failover::{Known, Next, Order};
 use misan_harness::features::Feature;
 use misan_harness::guard::{Answer, Approver, Choice, Question, Refusals, Secret, SecretAsk};
+use misan_harness::decisions::PartOf;
 use misan_harness::local::Reach;
 use misan_harness::model::{ErrorKind, Heard, Model, ModelError, Reply, Request};
 use misan_harness::plugin::{Called, Ending, Hooks, Look, Plugin, Registry, Then};
@@ -40,7 +41,6 @@ use misan_harness::tools::jobs::Notices;
 use misan_harness::tools::Access;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::future::Future;
 use std::io;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
@@ -257,6 +257,8 @@ impl Hall {
         let me = self.clone();
         let written = aside(move || me.task().written(me.care.project())).await;
         c.written.extend(written.map_err(crate::planner::fault)?);
+        // Of its own, since the others of the task have the same configuration.
+        c.part_of = PartOf::new(&crate::work(self.task().id()), &p.who);
         c.approver = Arc::new(Named { user: c.approver, who: p.who.clone(), turn: self.turn.clone(), slot: Some(slot.clone()) });
         (p.change)(&mut c);
         (c.resume, c.counts_as) = (p.resume, p.counts);
@@ -567,7 +569,8 @@ impl Goals {
                 return crate::wrong(format!("{} is not on this computer, and you allow only models that are.", h.name));
             }
         }
-        let (project, run) = (PathBuf::from(run.task().view().info()?.project), Arc::new(run));
+        let info = run.task().view().info()?;
+        let (crew, project, run) = (crew.of(&info), PathBuf::from(info.project), Arc::new(run));
         let project = project.canonicalize().unwrap_or(project);
         let has = run.clone();
         let meter = Arc::new(Meter::new(run.task().clone(), Box::new(move |w| has.held.check(w)))?);

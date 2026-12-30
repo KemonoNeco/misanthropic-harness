@@ -57,6 +57,7 @@ plugin, which `crates/harness/tests/layers.rs` checks.
 | `layers` | The system prompt, from the files of an agent and of the project |
 | `memory` | What agents know from one session to the next |
 | `history` | Searches the saved sessions for the agent |
+| `decisions` | Who decided about each call, to search and to export |
 | `origin` | Notices text that was copied from connectors and the web, before it gets into the memory |
 | `features` | Switches for parts of the harness |
 | `review` | A ready reviewer that is a model |
@@ -357,6 +358,25 @@ Don't use both versions side by side: they don't see each other's locks, counts 
 **Outcomes** lie in `outcomes/conversations` and `outcomes/case-keys`. Those of earlier versions in `sessions` and `keys` are read and
 not written, so an earlier version can't delete new ones. They are deleted only with a session that the table `deleted` names, never
 because a session is missing in the database. As long as a `sessions.db` waits to be taken over, none are deleted.
+
+## Who decided
+
+Each step of deciding about a call has a line in the table `decisions`: whether a person, a rule, a model or a time limit decided, which one, why, and how long it took. A
+call that a model passed on to the user has two lines with the same `call`. The line is saved in the same step as the call, before that starts. It is a record: the guard
+writes it and never reads it, so nothing in it allows a call, and agents have no tool for it. It goes with its session. A copy of a session has none of the original's lines.
+
+- **No call passes without saying who decided.** What lets one pass inside of the guard needs a `decisions::Passes`, so a new way that names nobody doesn't compile. If the
+  user agreed to just this before, such as to the check of a goal or to a tool that an agent made, the line says "user, before: ..." with what they agreed to.
+- **Whoever answers in the user's place** calls `guard::decided_by` in `Approver::ask` or `Reviewer::review`, or it counts as a person. A test reads the source for new ones.
+- **The larger work.** `Config::part_of` names it, such as "goal 7", and which agent of it a session is. So all decisions of a goal are found together.
+- **Gaps.** While the database is away, calls wait. If it refuses a line, the session goes on, marked as not saved, and a small file in the folder `gaps` of the store says which
+  session lacks how many decisions, and from when to when. It goes once they are saved after all, and stays if the program ends before. Each list and export says so.
+
+- **Outside of a session**, whoever does what the user says calls `Store::note_decision` with an `Outside`, or `decisions::note_beside` if it has the database and not the store.
+  Such a line has no session. The bridge, `keep`, `goals`, `clearance` and the assistant do that. What a program can cause as often as it likes sets `counts_up`, or the table
+  would grow without end. If the yes to the checks of a goal can't be noted, it doesn't count, and each run of a check asks.
+
+`Store::decisions_command` is the command `/decisions` for all programs. It is for the user alone: never make it a tool of an agent.
 
 ## Memory
 

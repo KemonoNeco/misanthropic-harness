@@ -161,11 +161,13 @@ async fn each_result_of_many_is_looked_at_once_before_it_counts() {
 async fn an_item_that_is_turned_down_again_and_again_needs_another_plan() {
     let t = T::new(&[("Make it", check("test -f made"))], Budget::default());
     let task = t.task();
-    let (inner, planned) = (manager(&["the hard way"], |_, told| told.contains("the hard way").then_some("Nothing is there.")), AtomicUsize::new(0));
+    let (inner, planned) = (manager(&["the hard way"], |_, told| told.contains("the hard way").then_some("Nothing is there.")), Arc::new(AtomicUsize::new(0)));
+    let has_planned = planned.clone();
     let m = Does::new(move |r, n| {
         let blocked = || task.view().graph().unwrap().nodes.into_iter().any(|n| n.kind == Kind::Item && n.state == State::Blocked);
-        if item_of(r).is_none() && replies(r) == 0 && all(r).contains("Nothing is there") && blocked() && planned.fetch_add(1, SeqCst) == 0 {
-            return Ok(item("the easy way"));
+        if item_of(r).is_none() && replies(r) == 0 && all(r).contains("Nothing is there") && blocked() && has_planned.fetch_add(1, SeqCst) == 0 {
+            let hard = task.view().graph().unwrap().nodes.into_iter().find(|n| n.kind == Kind::Item).unwrap().id;
+            return Ok(calls(&[("GoalPlan", json!({"action": "item", "text": "the easy way"})), ("GoalPlan", json!({"action": "drop", "id": hard.0, "why": "It can't be done."}))]));
         }
         (inner.react)(r, n)
     });
@@ -176,8 +178,7 @@ async fn an_item_that_is_turned_down_again_and_again_needs_another_plan() {
         _ => says("ok"),
     }));
     let r = ends(&t.engine(led(&t, m, worker))).await;
-    let hard = t.nodes(Kind::Item).remove(0);
-    assert!(hard.state == State::Blocked && hard.why.contains("Nothing is there."), "{hard:?}");
+    assert_eq!((t.nodes(Kind::Item).remove(0).state, planned.load(SeqCst)), (State::Dropped, 1));
     assert_eq!((r.task.state, r.items.0), (TaskState::Done, 1), "{r}");
     assert_eq!(ask(&t.place, "SELECT count(*)::text FROM goal_events WHERE what = 'turned down'"), ["3"]);
 }

@@ -13,6 +13,10 @@ misan-plugin-clearance = { path = "../clearance" }
 misan-plugin-containers = { path = "../containers" }
 misan-plugin-engine = { path = "../engine" }
 misan-plugin-goals = { path = "../goals" }
+misan-plugin-keep = { path = "../keep" }
+misan-plugin-scripts = { path = "../scripts" }
+misan-plugin-security = { path = "../security" }
+misan-plugin-terminal = { path = "../terminal" }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 tokio = { version = "1.55.0", features = ["rt"] }

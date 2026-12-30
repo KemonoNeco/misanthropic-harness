@@ -108,6 +108,19 @@ impl Ask {
         })
     }
 
+    /// Its tool, and what the history of decisions keeps of the arguments.
+    pub fn shown(&self, clean: &dyn Fn(&str) -> String) -> (&'static str, Value) {
+        match self {
+            Ask::List { .. } => ("list_goals", json!({})),
+            Ask::Read { goal, number, call, .. } => ("read_goal", json!({"goal": goal, "number": number, "call": call})),
+            Ask::Search { words, goal, .. } => ("search_results", json!({"words": clean(words), "goal": goal})),
+            Ask::Coverage { goal } => ("read_coverage", json!({ "goal": goal })),
+            Ask::Items { goal, .. } => ("list_items", json!({ "goal": goal })),
+            Ask::Hint { goal, text } => ("add_hint", json!({"goal": goal, "text": clean(text)})),
+            Ask::Withdraw { goal, item, why } => ("withdraw_item", json!({"goal": goal, "item": item, "why": clean(why)})),
+        }
+    }
+
     pub fn changes(&self) -> bool {
         matches!(self, Ask::Hint { .. } | Ask::Withdraw { .. })
     }
