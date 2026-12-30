@@ -404,7 +404,23 @@ fn part(part: &str, found: &mut Found) -> String {
 }
 
 fn is_json(t: &str) -> bool {
-    t.trim_start().starts_with(['{', '[', '"']) && serde_json::from_str::<IgnoredAny>(t.trim()).is_ok()
+    !too_deep(t) && t.trim_start().starts_with(['{', '[', '"']) && serde_json::from_str::<IgnoredAny>(t.trim()).is_ok()
+}
+
+/// Deeper than serde_json reads a `Value`.
+fn too_deep(t: &str) -> bool {
+    let (mut deep, mut quoted, mut escaped) = (0_usize, false, false);
+    t.bytes().any(|b| {
+        match b {
+            _ if escaped => escaped = false,
+            b'\\' if quoted => escaped = true,
+            b'"' => quoted = !quoted,
+            b'{' | b'[' if !quoted => deep += 1,
+            b'}' | b']' if !quoted => deep = deep.saturating_sub(1),
+            _ => {}
+        }
+        deep > 127
+    })
 }
 
 /// Whether it is `a=1&b=2`, also with signs in it that should have been escaped.
@@ -424,7 +440,8 @@ fn text(t: &str, found: &mut Found, depth: usize) -> String {
     let short = t.trim();
     let is_one = !short.is_empty() && !short.contains(|c: char| c.is_whitespace() || "<>\"'{}".contains(c));
     if (is_one || short.contains('&')) && is_form(short) {
-        return form(short, found, depth, false);
+        let from = t.len() - t.trim_start().len();
+        return format!("{}{}{}", &t[..from], form(short, found, depth, false), &t[from + short.len()..]);
     }
     // Each line can be JSON by itself, also with a word before it.
     let scanned = scan(&tags(t, found), found, depth);
@@ -543,12 +560,16 @@ fn look(t: &str, n: &Node, found: &mut Found, depth: usize, cuts: &mut Cuts) {
             let names = ["name", "key", "id", "field", "header", "param", "label", "type", "k", "n"];
             let is_name = |k: &str| names.contains(&k.to_lowercase().as_str());
             let is_secret = all.iter().any(|(k, v)| k.text().is_some_and(is_name) && v.text().is_some_and(names_a_secret));
-            let is_sign_in = all.iter().any(|(k, _)| k.text() == Some("grant_type"));
+            let is_sign_in = all.iter().any(|(k, _)| k.text().is_some_and(|k| ["grant_type", "redirect_uri", "client_id"].contains(&k)));
             for (key, v) in all {
                 let k = key.text().unwrap_or_default();
-                let is_value = ["value", "val", "v", "content", "data", "text", "string"].iter().any(|n| k.to_lowercase().ends_with(n));
+                let is_value = ["value", "values", "val", "v", "content", "data", "text", "string", "default"].iter().any(|n| k.to_lowercase().ends_with(n));
                 look(t, key, found, depth, cuts);
-                if (names_a_secret(k) && !(is_secret && is_name(k))) || (is_secret && is_value) || (is_sign_in && k == "code") {
+                // How many tokens a model took is no secret.
+                if matches!(v.kind, Kind::Number) && k.to_lowercase().ends_with("tokens") {
+                    continue;
+                }
+                if (names_a_secret(k) && !(is_secret && is_name(k) && v.text().is_some_and(names_a_secret))) || (is_secret && is_value) || (is_sign_in && k == "code") {
                     hide(t, v, found, cuts);
                 } else {
                     look(t, v, found, depth, cuts);
@@ -633,6 +654,7 @@ fn address(t: &str, found: &mut Found, depth: usize) -> String {
 
 /// `a=1&b=2`, as in an address or a form.
 fn form(t: &str, found: &mut Found, depth: usize, is_address: bool) -> String {
+    let is_sign_in = t.contains("grant_type=");
     let value = |v: &str| decoded(&v.replace('+', " ")).into_owned();
     let one = |pair: &str, found: &mut Found| {
         let split = pair.split_once('=').filter(|(n, _)| !n.contains(['?', '"', '\'', '{', '<', ':', '\n']));
@@ -642,7 +664,7 @@ fn form(t: &str, found: &mut Found, depth: usize, is_address: bool) -> String {
         };
         let plain = value(v);
         // What a sign-in sends back in the address opens the account once.
-        let once = ["code", "ticket"].iter().any(|n| name.eq_ignore_ascii_case(n)) && (is_address || t.contains("grant_type=") || name != "code");
+        let once = ["code", "ticket"].iter().any(|n| name.eq_ignore_ascii_case(n)) && (is_address || is_sign_in || name != "code");
         if !v.is_empty() && (names_a_secret(&name.replace('+', " ")) || once) {
             found.add(&plain);
             found.add(v);
@@ -655,15 +677,24 @@ fn form(t: &str, found: &mut Found, depth: usize, is_address: bool) -> String {
     t.split('&').map(|p| one(p, found)).collect::<Vec<_>>().join("&")
 }
 
+/// Tags of a page whose text is for people.
+const PROSE: [&str; 20] = [
+    "h1", "h2", "h3", "h4", "h5", "h6", "a", "p", "li", "button", "title", "label", "option", "span", "b", "strong", "em", "div", "legend", "summary",
+];
+
 /// Goes through a page or XML from tag to tag. What a tag or an element with the name of a secret holds goes.
 fn tags(t: &str, found: &mut Found) -> String {
     const LONG_TAG: usize = 4_000;
     let Some(end_of_all) = t.rfind('>') else { return t.into() };
+    let closes = |(at, _): (usize, &str)| t[at + 2..].split(|c: char| c == '>' || c.is_whitespace()).next();
+    let closed: HashSet<&str> = t.match_indices("</").filter_map(closes).collect();
     let mut cuts: Cuts = vec![];
+    // The last tag that opened something.
+    let mut opened = "";
     let (mut at, mut last) = (0, 0);
     // The element that is a secret, and whether the last text was the name of one.
     let (mut inside, mut follows): (Option<String>, bool) = (None, false);
-    let words = |from: usize, to: usize, inside: &Option<String>, follows: &mut bool, found: &mut Found, cuts: &mut Cuts| {
+    let words = |from: usize, to: usize, inside: &Option<String>, follows: &mut bool, opened: &str, found: &mut Found, cuts: &mut Cuts| {
         let whole = &t[from..to];
         let short = whole.trim();
         if short.is_empty() {
@@ -675,7 +706,8 @@ fn tags(t: &str, found: &mut Found) -> String {
             found.add(short);
             cuts.push((from, from + short.len(), HIDDEN.into()));
         }
-        *follows = is_name && !*follows;
+        // A heading is no name of what is below it.
+        *follows = is_name && !*follows && !PROSE.iter().any(|p| opened.eq_ignore_ascii_case(p));
     };
     while let Some(start) = t[at..].find('<').map(|n| at + n) {
         if start > end_of_all {
@@ -685,7 +717,7 @@ fn tags(t: &str, found: &mut Found) -> String {
         if let Some(text) = tag.strip_prefix("![CDATA[") {
             let from = t.len() - text.len();
             let end = text.find("]]>").map_or(t.len(), |n| from + n);
-            words(from, end, &inside, &mut follows, found, &mut cuts);
+            words(from, end, &inside, &mut follows, opened, found, &mut cuts);
             (at, last) = ((end + 3).min(t.len()), (end + 3).min(t.len()));
             continue;
         }
@@ -707,7 +739,7 @@ fn tags(t: &str, found: &mut Found) -> String {
             continue;
         };
         if at <= start && last < start && (last > 0 || inside.is_some()) {
-            words(last, start, &inside, &mut follows, found, &mut cuts);
+            words(last, start, &inside, &mut follows, opened, found, &mut cuts);
         }
         let tag = &t[start + 1..end];
         let name = tag.trim_start_matches('/');
@@ -717,22 +749,26 @@ fn tags(t: &str, found: &mut Found) -> String {
                 inside = None;
             }
         } else {
+            opened = name;
             let all = attributes(tag);
-            let of = ["name", "id", "type", "property", "key", "autocomplete", "itemprop"];
-            let is_secret = all.iter().any(|(n, v)| of.contains(&n.to_lowercase().as_str()) && names_a_secret(&tag[v.clone()]));
+            let of = ["name", "type", "property", "key", "autocomplete", "itemprop"];
+            // Whole parts of a page have an id such as `session`.
+            let is_field = ["input", "textarea", "select", "meta", "output"].iter().any(|f| name.eq_ignore_ascii_case(f));
+            let is_secret = all.iter().any(|(n, v)| (of.contains(&n.to_lowercase().as_str()) || (is_field && n.eq_ignore_ascii_case("id"))) && names_a_secret(&tag[v.clone()]));
             for (_, v) in all.iter().filter(|(n, v)| is_secret && !v.is_empty() && ["value", "content"].iter().any(|w| n.eq_ignore_ascii_case(w))) {
                 found.add(&tag[v.clone()]);
                 cuts.push((start + 1 + v.start, start + 1 + v.end, HIDDEN.into()));
             }
             let empty = tag.ends_with('/') || ["input", "meta", "link", "br", "img", "hr"].iter().any(|v| name.eq_ignore_ascii_case(v));
-            if !empty && inside.is_none() && (is_secret || names_a_secret(name.rsplit(':').next().unwrap_or(name))) {
+            // `Vec<Key>` in code is never closed.
+            if !empty && closed.contains(name) && inside.is_none() && (is_secret || names_a_secret(name.rsplit(':').next().unwrap_or(name))) {
                 inside = Some(name.into());
             }
         }
         (at, last) = (end + 1, end + 1);
     }
     if last > 0 && inside.is_some() {
-        words(last, t.len(), &inside, &mut follows, found, &mut cuts);
+        words(last, t.len(), &inside, &mut follows, opened, found, &mut cuts);
     }
     cut_out(t, cuts)
 }
@@ -742,7 +778,7 @@ fn attributes(tag: &str) -> Vec<(&str, std::ops::Range<usize>)> {
     let (mut all, mut at) = (vec![], 0);
     while let Some(sign) = tag[at..].find('=').map(|n| at + n) {
         let name = tag[at..sign].trim_end();
-        let name = &name[name.rfind(|c: char| c.is_whitespace() || "\"'/".contains(c)).map_or(0, |n| n + 1)..];
+        let name = &name[name.rfind(|c: char| c.is_whitespace() || "\"'/".contains(c)).map_or(0, |n| name.ceil_char_boundary(n + 1))..];
         let from = sign + 1 + tag[sign + 1..].len() - tag[sign + 1..].trim_start().len();
         let quote = tag[from..].chars().next().filter(|c| matches!(c, '"' | '\''));
         let from = from + usize::from(quote.is_some());
@@ -827,7 +863,11 @@ fn value(t: &str, to_line_end: bool, left: usize) -> (usize, usize) {
     if SCHEMES.iter().any(|s| t[..first].eq_ignore_ascii_case(s)) && t[first..].starts_with(' ') {
         return (0, first + 1 + end(&t[first + 1..]));
     }
-    (0, first)
+    let mut all = first;
+    while t[all..].starts_with("; ") && t[all + 2..][..end(&t[all + 2..])].contains('=') {
+        all += 2 + end(&t[all + 2..]);
+    }
+    (0, all)
 }
 
 /// Looks for names of secrets in any text, and takes out what stands beside them.
@@ -911,6 +951,14 @@ fn beside(before: &str, is_whole: bool, name: &str, rest: &str) -> Option<(usize
         }
     }
     let mut at = quoted.map_or(0, str::len);
+    // **Password**: secret
+    if quoted.is_none() {
+        at += rest.len() - rest.trim_start_matches('*').len();
+    }
+    // setPassword("secret")
+    if rest.starts_with('(') && quote(&rest[1..]).is_some() {
+        return of(1, false);
+    }
     // $c['password'] = 'secret'
     if quoted.is_some() && rest[at..].starts_with(']') {
         at += 1;
@@ -946,7 +994,7 @@ fn beside(before: &str, is_whole: bool, name: &str, rest: &str) -> Option<(usize
         }
     }
     at += skip(&rest[at..]);
-    let sign = [":=", "=>", "==", "=", ":", "%3D", "%3d", "%3A", "%3a"].into_iter().find(|s| rest[at..].starts_with(s))?;
+    let sign = [":=", "=>", "===", "!==", "!=", "==", "=", ":", "%3D", "%3d", "%3A", "%3a", "\\u003d", "\\u003D", "\\x3d", "&#61;", "&#x3D;"].into_iter().find(|s| rest[at..].starts_with(s))?;
     // A line break before the sign belongs to something else, unless the name was in quotes.
     if quoted.is_none() && rest[..at].contains('\n') {
         return None;

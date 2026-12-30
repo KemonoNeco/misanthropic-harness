@@ -12,6 +12,7 @@
 mod certificates;
 mod exchange;
 mod pass;
+mod strangers;
 
 pub use certificates::pem;
 pub use exchange::{Outcome, Passed};
@@ -24,13 +25,14 @@ use hyper::Response;
 use hyper_util::rt::TokioIo;
 use pass::{Pass, Stream};
 use rustls::pki_types::CertificateDer;
+use strangers::Strangers;
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::sync::{mpsc, oneshot, Semaphore};
+use tokio::sync::{mpsc, oneshot};
 
 /// What a program wants to send, before anything of it goes out.
 #[derive(Clone, Debug, PartialEq)]
@@ -124,8 +126,6 @@ pub struct Proxy {
 }
 
 const USER: &str = "misan";
-/// How many connections may wait for their first request with the password.
-const STRANGERS: usize = 64;
 
 /// A password that nobody can guess.
 fn password() -> io::Result<String> {
@@ -199,14 +199,12 @@ impl Drop for Proxy {
 
 async fn accept(listener: std::net::TcpListener, mut brought: mpsc::UnboundedReceiver<Box<dyn Stream>>, pass: Arc<Pass>) {
     let Ok(listener) = tokio::net::TcpListener::from_std(listener) else { return };
-    // Whoever has not shown the password yet takes a place, so that others on this computer can't use up all open files.
-    let places = Arc::new(Semaphore::new(STRANGERS));
+    let strangers = Strangers::default();
     loop {
-        let Ok(place) = places.clone().acquire_owned().await else { return };
         let came = tokio::select! {
             came = listener.accept() => came,
             Some(stream) = brought.recv() => {
-                tokio::spawn(pass.clone().serve(TokioIo::new(stream), place));
+                tokio::spawn(pass.clone().serve(TokioIo::new(stream), strangers.place()));
                 continue;
             }
         };
@@ -216,6 +214,6 @@ async fn accept(listener: std::net::TcpListener, mut brought: mpsc::UnboundedRec
             continue;
         };
         let _ = stream.set_nodelay(true);
-        tokio::spawn(pass.clone().serve(TokioIo::new(stream), place));
+        tokio::spawn(pass.clone().serve(TokioIo::new(stream), strangers.place()));
     }
 }

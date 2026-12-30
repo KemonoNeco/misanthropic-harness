@@ -111,7 +111,10 @@ fn these_secrets_go_too() {
         "\r\n--b1\r\nContent-Disposition: form-data; name=\"password\"\r\n\r\nSECRET\r\n--b1--\r\n", "Preamble\r\n--b1\r\nContent-Disposition: form-data; name=\"password\"\r\n\r\nSECRET\r\n--b1--\r\n",
         "env:\n  - name: DB_PASSWORD\n    value: SECRET\n", "machine a.example login me password SECRET\n", "ALTER USER me WITH PASSWORD 'SECRET';",
         r#"xhr.setRequestHeader("X-Api-Key", "SECRET");"#, "{'password': b'SECRET'}", "$c['password'] = 'SECRET';", "PASSWORD='ab''SECRET'", "password = 'ab''SECRET'", r#"{"type":"password","value":"SECRET"}"#,
-        "DATABASE_URL=postgres://app:x/SECRET@db.example/x", r#"f({"tokens":["a]b","SECRET"]})"#,
+        "DATABASE_URL=postgres://app:x/SECRET@db.example/x",
+        r#"{"type":"api_key","key":"SECRET"}"#, r#"{"id":"key_123","name":"prod key","key":"SECRET"}"#, r#"{"key":"SECRET","label":"My API key"}"#, "if (password === \"SECRET\")",
+        "**Password**: SECRET", "setPassword(\"SECRET\")", "token\\u003dSECRET", "token&#61;SECRET", r#"{"name":"password","default":"SECRET"}"#, r#"{"code":"SECRET","redirect_uri":"x"}"#,
+        "abc<password>SECRET</password>", r#"f({"tokens":["a]b","SECRET"]})"#,
     ] {
         let Body::Text(c) = clean("https://a.example/", half(&[], &t.replace("SECRET", S)), Half::default()).sent.body else { panic!("{t}") };
         if c.contains(S) { left.push(t.chars().take(110).collect::<String>()) }
@@ -131,14 +134,16 @@ fn these_secrets_go_too() {
 #[test]
 fn cleaning_takes_no_longer_than_the_text_is() {
     let settings = misan_harness::settings::Settings::new(&std::env::temp_dir()).unwrap();
-    for (name, piece) in [("key", "key "), ("tag", "<key/>"), ("block", "PRIVATE KEY-----"), ("open tag", "<a "), ("brace", "token={"), ("escaped", "%3Dkey"), ("quote", "<input name=password a=\"")] {
+    for (name, piece) in [("key", "key "), ("tag", "<key/>"), ("block", "PRIVATE KEY-----"), ("open tag", "<a "), ("brace", "token={"), ("escaped", "%3Dkey"), ("quote", "<input name=password a=\""), ("code", "code=1&")] {
         let time = |n: usize| {
             let (p, start) = (half(&[], &piece.repeat(n / piece.len())), Instant::now());
             Cleaner::default().clean(Passed { at: SystemTime::now(), took: Duration::ZERO, method: "GET".into(), address: "https://a.example/".into(), status: None, outcome: Outcome::Read, sent: p, got: Half::default() }, &|t| settings.without_keys(t));
             start.elapsed()
         };
-        let (one, four) = (time(30_000), time(120_000));
-        assert!(four < one * 8, "{name}: {one:?} for 30 kB, {four:?} for 120 kB");
+        // This one takes long enough only with more of it.
+        let size = if name == "code" { 100_000 } else { 30_000 };
+        let (one, four) = (time(size), time(4 * size));
+        assert!(four < one * 8, "{name}: {one:?} for {size} bytes, {four:?} for four times as many");
     }
 }
 
@@ -262,4 +267,63 @@ fn a_request_that_can_not_be_read_is_told() {
     way.curl(&["-g", "http://localhost:1/query?a={b=\"x\"}"]);
     until(|| way.heard.news().len() == 2);
     assert_eq!(way.heard.news().len(), 2);
+}
+
+/// More than any reader that calls itself has room for on its stack.
+#[test]
+fn deep_nesting_does_not_end_the_program() {
+    for t in [format!("{}{}", "[".repeat(100_000), "]".repeat(100_000)), format!("{}1{}", "{\"a\":".repeat(100_000), "}".repeat(100_000))] {
+        assert!(matches!(clean("https://a.example/", half(&[], &t), Half::default()).sent.body, Body::Text(_)));
+    }
+}
+
+#[test]
+fn a_page_with_odd_spaces_and_ordinary_text_stays_readable() {
+    let code = "fn all(some: Vec<Key>) -> usize {\n    let x = a < b;\n    some.len()\n}\nfn b() -> Promise<Session> { 1 }\n";
+    for t in [
+        "<a\u{a0}b=1>", "<a\u{3000}b=1>x</a>", code, "a=1\n", r#"{"usage":{"input_tokens":12,"output_tokens":3}}"#, "<h2 id=\"api-keys\">API keys</h2><p>How to use them.</p>",
+        "<section id=\"authentication\"><p>Read this.</p></section>",
+    ] {
+        assert_eq!(clean("https://a.example/", half(&[], t), Half::default()).sent.body, Body::Text(t.into()));
+    }
+}
+
+#[test]
+fn strangers_do_not_keep_commands_from_getting_through() {
+    let (server, way) = (Server::plain(hello), Way::new(&[], |_| {}));
+    let mut all: Vec<_> = (0..300).map(|_| TcpStream::connect(way.proxy.at()).unwrap()).collect();
+    // One that asks without a password is not kept either.
+    all[299].write_all(b"GET http://a/ HTTP/1.1\r\nHost: a\r\n\r\n").unwrap();
+    all[299].set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let mut said = String::new();
+    all[299].read_to_string(&mut said).unwrap();
+    assert!(said.starts_with("HTTP/1.1 407"), "{said}");
+    let start = Instant::now();
+    assert_eq!(text(&way.curl(&[&format!("http://127.0.0.1:{}/", server.port())]).stdout), "hello");
+    assert!(start.elapsed() < Duration::from_secs(5), "{:?}", start.elapsed());
+}
+
+/// Somebody on the way breaks off the start of the encryption, to have the host pass unread, and then has a certificate of their own.
+#[test]
+fn nobody_can_bring_about_that_a_bad_certificate_passes() {
+    let (trusted, other) = (Authority::new(), Authority::new());
+    let bad = Server::tls(other.server("localhost", 2090), hello);
+    let (l, first) = (TcpListener::bind("127.0.0.1:0").unwrap(), AtomicUsize::new(0));
+    let (port, to) = (l.local_addr().unwrap().port(), bad.at);
+    std::thread::spawn(move || l.incoming().flatten().for_each(|mut s| {
+        if first.fetch_add(1, Ordering::SeqCst) == 0 {
+            let _ = s.read(&mut [0; 2000]);
+            let _ = s.write_all(&[0x15, 3, 3, 0, 2, 2, 40]);
+            return;
+        }
+        let mut server = TcpStream::connect(to).unwrap();
+        let (mut a, mut b) = (s.try_clone().unwrap(), server.try_clone().unwrap());
+        std::thread::spawn(move || std::io::copy(&mut a, &mut b));
+        std::thread::spawn(move || std::io::copy(&mut server, &mut s));
+    }));
+    let way = Way::new(&[&trusted], |_| {});
+    for _ in 0..3 {
+        assert!(!way.curl(&["-k", "-d", "secret", &format!("https://localhost:{port}/")]).status.success());
+    }
+    assert_eq!(bad.heard(), Vec::<String>::new());
 }

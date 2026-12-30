@@ -2,6 +2,7 @@
 
 use super::certificates::{Certificates, Fault};
 use super::exchange::{Open, Outcome, Tee, Way};
+use super::strangers::Place;
 use super::{Ear, Gate, News, To, Wanted};
 use base64::prelude::{Engine, BASE64_STANDARD};
 use bytes::Bytes;
@@ -22,7 +23,6 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
-use tokio::sync::OwnedSemaphorePermit;
 use tokio::time::timeout;
 use tokio_rustls::rustls::server::Acceptor;
 use tokio_rustls::LazyConfigAcceptor;
@@ -36,8 +36,7 @@ const ENCRYPTS: Duration = Duration::from_secs(30);
 const SPEAKS: Duration = Duration::from_secs(3);
 /// Why a host passes unread, for the user.
 const DECLINED: &str = "for a program that does not take the certificate of the proxy";
-/// How long a program may take to send the head of a request, before it showed the password and after.
-const STRANGER_WAITS: Duration = Duration::from_secs(10);
+/// How long a program may take to send the head of a request.
 const IDLE: Duration = Duration::from_secs(300);
 /// More headers than any program sends.
 const HEADERS: usize = 2000;
@@ -173,18 +172,19 @@ impl Pass {
     }
 
     /// Serves one connection of a program.
-    /// `place` is given back once the program showed the password.
-    pub async fn serve(self: Arc<Self>, stream: TokioIo<impl Stream>, place: OwnedSemaphorePermit) {
-        let (last, place, this) = (Last::default(), Arc::new(Mutex::new(Some(place))), self.clone());
+    /// `place` ends it unless the program showed the password.
+    pub async fn serve(self: Arc<Self>, stream: TokioIo<impl Stream>, place: Place) {
+        let (last, place, this) = (Last::default(), Arc::new(place), self.clone());
+        let stranger = place.clone();
         let answer = service_fn(move |q| {
             let knows = this.knows(&q);
             if knows {
-                place.lock().unwrap_or_else(PoisonError::into_inner).take();
+                place.is_known();
             }
             this.clone().front(q, last.clone(), knows)
         });
-        let done = as_server(STRANGER_WAITS).serve_connection(stream, answer).with_upgrades().await;
-        self.ended(done, None);
+        let serves = as_server(IDLE).serve_connection(stream, answer).with_upgrades();
+        tokio::select! { done = serves => self.ended(done, None), _ = stranger.is_over() => {} }
     }
 
     fn knows(&self, q: &Request<Incoming>) -> bool {
@@ -205,6 +205,8 @@ impl Pass {
     async fn front(self: Arc<Self>, q: Request<Incoming>, last: Last, knows: bool) -> Answer {
         if !knows {
             let mut no = says(StatusCode::PROXY_AUTHENTICATION_REQUIRED, "This proxy only serves the commands of one session.");
+            // Else somebody could keep it open without a password.
+            no.headers_mut().insert(CONNECTION, HeaderValue::from_static("close"));
             no.headers_mut().insert(PROXY_AUTHENTICATE, HeaderValue::from_static("Basic realm=\"misan\""));
             return Ok(no);
         }
@@ -263,8 +265,15 @@ impl Pass {
     }
 
     /// A server that we can't come to terms with is left to the program. Behind a gate it just fails.
-    fn needs_unread(&self, target: &Target, why: &str) {
-        if self.gate.is_none() {
+    /// Only one with a good certificate, or anybody on the way could bring that about, and a program that checks nothing would then talk to
+    /// them.
+    async fn needs_unread(&self, target: &Target, why: &str, at: SocketAddr, mut good: bool) {
+        if self.gate.is_none() && !good {
+            if let Ok(Ok(stream)) = timeout(CONNECTS, TcpStream::connect(at)).await {
+                good = timeout(CONNECTS, self.certificates.is_good(target.name.as_deref().unwrap_or(target.plain()), stream)).await.unwrap_or(false);
+            }
+        }
+        if self.gate.is_none() && good {
             self.unread.lock().unwrap_or_else(PoisonError::into_inner).insert((target.host.clone(), target.port));
             self.ear.news(News::NeedsUnread(target.at(), why.into()));
         }
@@ -386,9 +395,9 @@ impl Pass {
                             self.ear.news(News::BadCertificate(target.at(), why.clone()));
                             (format!("The certificate of the server was refused: {why}."), 42)
                         }
-                        Fault::Unlike(why) => {
-                            self.needs_unread(&target, &why);
-                            (format!("There is no encrypted connection to the server: {why}. The next try passes unread."), 80)
+                        Fault::Unlike(why, good) => {
+                            self.needs_unread(&encrypted, &why, at, good).await;
+                            (format!("There is no encrypted connection to the server: {why}."), 80)
                         }
                         Fault::Other(why) => (format!("There is no encrypted connection to the server: {why}."), 80),
                     };
@@ -449,8 +458,8 @@ impl Pass {
                     self.ear.news(News::BadCertificate(target.at(), why.clone()));
                     return Err(Fault::Certificate(format!("The certificate of the server was refused: {why}.")));
                 }
-                Ok(Err(Fault::Unlike(why))) => {
-                    self.needs_unread(target, &why);
+                Ok(Err(Fault::Unlike(why, good))) => {
+                    self.needs_unread(target, &why, at, good).await;
                     return Err(Fault::Other(failed(why)));
                 }
                 Ok(Err(Fault::Other(why))) => return Err(Fault::Other(failed(why))),
@@ -527,7 +536,7 @@ impl Pass {
                 Some(l) => l,
                 None => match self.line(&target, to.clone()).await {
                     Ok(l) => l,
-                    Err(Fault::Other(why) | Fault::Unlike(why)) => {
+                    Err(Fault::Other(why) | Fault::Unlike(why, _)) => {
                         open.became(Outcome::Failed(why.clone()));
                         return Ok(says(StatusCode::BAD_GATEWAY, &why));
                     }
@@ -545,7 +554,7 @@ impl Pass {
                 Err(e) => {
                     let e = e.into_error();
                     if target.name.is_some() && wants_certificate(&e) {
-                        self.needs_unread(&target, "the server wants a certificate of the program");
+                        self.needs_unread(&target, "the server wants a certificate of the program", l.at, true).await;
                     }
                     open.became(Outcome::Failed("The server broke off the connection without an answer.".into()));
                     return Err(Broke(e.to_string()));

@@ -3,11 +3,13 @@
 use base64::prelude::{Engine, BASE64_STANDARD};
 use rcgen::{BasicConstraints, CertificateParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair, KeyUsagePurpose, SerialNumber};
 use rustls::crypto::{aws_lc_rs, CryptoProvider};
-use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName};
-use rustls::{CertificateError, ClientConfig, ServerConfig};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime};
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::{CertificateError, ClientConfig, DigitallySignedStruct, ServerConfig, SignatureScheme};
 use rustls_platform_verifier::Verifier;
 use std::collections::HashMap;
 use std::io;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 use tokio_rustls::TlsConnector;
@@ -26,7 +28,36 @@ pub struct Certificates {
     key: KeyPair,
     made: Mutex<HashMap<String, (Instant, Arc<ServerConfig>)>>,
     provider: Arc<CryptoProvider>,
-    to_servers: TlsConnector,
+    checks: Arc<Verifier>,
+    to_servers: ClientConfig,
+}
+
+/// The check of the system, unchanged, which also notes that it said yes.
+#[derive(Debug)]
+struct Notes {
+    checks: Arc<Verifier>,
+    good: Arc<AtomicBool>,
+}
+
+impl ServerCertVerifier for Notes {
+    fn verify_server_cert(
+        &self, own: &CertificateDer, others: &[CertificateDer], name: &ServerName, ocsp: &[u8], now: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        self.checks.verify_server_cert(own, others, name, ocsp, now)
+    }
+
+    // These come last, and only show that the server has the key of the certificate.
+    fn verify_tls12_signature(&self, message: &[u8], c: &CertificateDer, s: &DigitallySignedStruct) -> Result<HandshakeSignatureValid, rustls::Error> {
+        self.checks.verify_tls12_signature(message, c, s).inspect(|_| self.good.store(true, Ordering::SeqCst))
+    }
+
+    fn verify_tls13_signature(&self, message: &[u8], c: &CertificateDer, s: &DigitallySignedStruct) -> Result<HandshakeSignatureValid, rustls::Error> {
+        self.checks.verify_tls13_signature(message, c, s).inspect(|_| self.good.store(true, Ordering::SeqCst))
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.checks.supported_verify_schemes()
+    }
 }
 
 /// A certificate as text, as programs read it from a file.
@@ -71,13 +102,13 @@ impl Certificates {
         valid(&mut p, 397);
         let key = KeyPair::generate().map_err(wrong)?;
         let authority = pem(p.self_signed(&key).map_err(wrong)?.der());
-        let checks = Verifier::new_with_extra_roots(roots, provider.clone()).map_err(|e| format!("The certificates of servers can't be checked: {e}"))?;
+        let checks = Verifier::new_with_extra_roots(roots, provider.clone()).map(Arc::new).map_err(|e| format!("The certificates of servers can't be checked: {e}"))?;
         let versions = ClientConfig::builder_with_provider(provider.clone()).with_safe_default_protocol_versions().map_err(|e| e.to_string())?;
         // Not "dangerous": this is the check that the system has.
-        let mut config = versions.dangerous().with_custom_certificate_verifier(Arc::new(checks)).with_no_client_auth();
+        let mut config = versions.dangerous().with_custom_certificate_verifier(checks.clone()).with_no_client_auth();
         config.alpn_protocols = vec![HTTP1.into()];
         let (issuer, own) = (Issuer::new(p, key), KeyPair::generate().map_err(wrong)?);
-        Ok(Certificates { authority, issuer, key: own, made: Mutex::default(), provider, to_servers: Arc::new(config).into() })
+        Ok(Certificates { authority, issuer, key: own, made: Mutex::default(), provider, checks, to_servers: config })
     }
 
     pub fn authority(&self) -> &str {
@@ -118,26 +149,47 @@ impl Certificates {
         S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
     {
         let server = ServerName::try_from(name.to_string()).map_err(|_| Fault::Other("its name can't stand in a certificate".into()))?;
-        self.to_servers.connect(server, stream).await.map_err(|e| fault(&e))
+        let good = Arc::new(AtomicBool::new(false));
+        self.with(HTTP1, &good).connect(server, stream).await.map_err(|e| fault(&e, good.load(Ordering::SeqCst)))
+    }
+
+    /// Whether a server that did not come to terms with us has a good certificate for this name. Some only show it to those who speak
+    /// HTTP/2. Nothing is sent to it.
+    pub async fn is_good<S>(&self, name: &str, stream: S) -> bool
+    where
+        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    {
+        let Ok(server) = ServerName::try_from(name.to_string()) else { return false };
+        let good = Arc::new(AtomicBool::new(false));
+        let _ = self.with(b"h2", &good).connect(server, stream).await;
+        good.load(Ordering::SeqCst)
+    }
+
+    /// For one connection. `good` becomes true once the certificate passed the check.
+    fn with(&self, protocol: &[u8], good: &Arc<AtomicBool>) -> TlsConnector {
+        let mut config = self.to_servers.clone();
+        config.alpn_protocols = vec![protocol.into()];
+        config.dangerous().set_certificate_verifier(Arc::new(Notes { checks: self.checks.clone(), good: good.clone() }));
+        Arc::new(config).into()
     }
 }
 
 /// Why there is no encrypted connection to a server.
 pub enum Fault {
     Certificate(String),
-    /// It answered, but we can't come to terms with it. The program itself perhaps can.
-    Unlike(String),
+    /// We can't come to terms with it, but the program itself perhaps can. Whether its certificate was found good before that.
+    Unlike(String, bool),
     Other(String),
 }
 
 /// In our own words, since the server can write what it likes into its certificate.
-fn fault(e: &io::Error) -> Fault {
+fn fault(e: &io::Error, good: bool) -> Fault {
     use CertificateError::*;
     let why = match e.get_ref().and_then(|e| e.downcast_ref::<rustls::Error>()) {
         Some(rustls::Error::InvalidCertificate(e)) => e,
         Some(rustls::Error::NoCertificatesPresented) => return Fault::Certificate("it has none".into()),
-        Some(rustls::Error::AlertReceived(_)) => return Fault::Unlike("the server ended the start of the encryption".into()),
-        Some(_) => return Fault::Unlike("the encryption could not start".into()),
+        Some(rustls::Error::AlertReceived(_)) => return Fault::Unlike("the server ended the start of the encryption".into(), good),
+        Some(_) => return Fault::Unlike("the encryption could not start".into(), good),
         None => return Fault::Other(format!("the connection broke off while the encryption started ({:?})", e.kind())),
     };
     Fault::Certificate(match why {
