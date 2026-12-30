@@ -139,7 +139,7 @@ pub struct SecretAsk {
     pub program: String,
     /// All that went to this shell since it was opened. Whoever wants to steal a password would have to start something for it here.
     pub sent: Vec<String>,
-    /// Files that agents of this session wrote and that this may run.
+    /// Files that this may run and that agents of this session wrote, or may have written. A tool can add those that it finds itself.
     pub agent_wrote: Vec<PathBuf>,
     /// It can't be told whether the program shows what is typed.
     pub may_show: bool,
@@ -751,11 +751,15 @@ impl Job {
     pub fn keeper(&self) -> Keeper {
         self.shared.outputs.keeper(&self.settings.env.hidden)
     }
-    /// Lets the user type a password for a program that this tool runs. This fills in what the harness knows itself: the files that
+    /// Lets the user type a password for a program that this tool runs. This adds what the harness knows itself: the files that
     /// agents wrote, and whether there was text by others. `None` if nobody typed one.
     pub fn secret(&self, mut ask: SecretAsk) -> BoxFuture<'static, Option<Secret>> {
         let wrote = self.shared.would_run(&format!("{}\n{}", ask.sent.join("\n"), ask.program));
-        ask.agent_wrote = wrote.into_iter().map(|w| w.path).collect();
+        for w in wrote {
+            if !ask.agent_wrote.contains(&w.path) {
+                ask.agent_wrote.push(w.path);
+            }
+        }
         ask.heard_others = self.heard_others();
         for text in ask.sent.iter_mut().chain([&mut ask.what, &mut ask.program]) {
             *text = self.settings.env.hidden.hide(std::mem::take(text));
@@ -2203,7 +2207,7 @@ impl std::fmt::Display for SecretAsk {
         }
         if !self.agent_wrote.is_empty() {
             let files: Vec<_> = self.agent_wrote.iter().map(|p| display(p)).collect();
-            exact(&format!("\nCareful: this may run what the agent wrote itself, and that would get the password: {}", files.join(", ")), f)?;
+            exact(&format!("\nCareful: this may run what the agent wrote or could have written itself, and that would get the password: {}", files.join(", ")), f)?;
         }
         if self.heard_others {
             write!(f, "\nCareful: the agent read text from outside before, which can have led it here.")?;

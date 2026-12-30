@@ -12,6 +12,11 @@ pub use windows::*;
 /// The variable with which all that a shell started can be found again.
 pub const MARK: &str = "MISAN_TERMINAL";
 
+/// What the shell says if it has to be asked again to wait for commands, by a line in the terminal.
+pub const AGAIN: &str = "again";
+/// What this program says when the shell is gone.
+pub const OVER: &str = "over";
+
 /// Whether what is typed can be seen.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Shows {

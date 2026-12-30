@@ -89,6 +89,7 @@ impl Ender {
     }
 }
 
+#[derive(Clone)]
 pub struct Tty;
 
 impl Tty {
@@ -97,6 +98,10 @@ impl Tty {
     }
     /// The shell does it itself before each command.
     pub fn forget(&self) {}
+    /// The console takes all that is typed, and nobody else can tell what was read.
+    pub fn has_unread(&self) -> bool {
+        false
+    }
     /// Windows tells this only to the programs in the console.
     pub fn shows(&self) -> Shows {
         Shows::Unknown

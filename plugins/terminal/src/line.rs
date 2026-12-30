@@ -79,25 +79,28 @@ pub fn refused(text: &str, program: bool) -> Option<String> {
         };
         return Some(format!("The text holds the control character {what}, which can do more than it shows. Leave it out. For Ctrl-C and Ctrl-D there is key."));
     }
+    if text.contains("histchars") {
+        return Some("With histchars, a shell takes other signs than ! for its history, so that it can't be told any more what a line does. Leave it out.".into());
+    }
     if !program {
         return None;
     }
     if text.len() > most {
         return Some(format!("A line for a program can have {most} bytes. Put a long text into a file."));
     }
-    let after = |c: char| c.is_alphanumeric() || "!?#$*^-:%{".contains(c);
-    let history = text.starts_with('^') || text.match_indices('!').any(|(i, _)| text[i + 1..].starts_with(after));
+    let harmless = |c: char| c.is_whitespace() || "=(".contains(c);
+    let history = text.starts_with('^') || text.match_indices('!').any(|(i, _)| !text[i + 1..].is_empty() && !text[i + 1..].starts_with(harmless));
     history.then(|| {
-        "A shell reads a ! before a word, or a ^ at the start, as an earlier command to run again, and pagers as a command. It can't be told which one, so \
-         nothing was typed. Write the command out, or put a space behind the !."
+        "A shell reads a ! before a word or sign, or a ^ at the start, as an earlier command to run again, and pagers as a command. It can't be told which \
+         one, so nothing was typed. Write the command out, or put a space behind the !."
             .into()
     })
 }
 
 /// Commands of bash that can change what a later line means, and its keywords.
 const BASH_KEEPS: &[&str] = &[
-    ".", ":", "alias", "bind", "builtin", "command", "compgen", "complete", "compopt", "coproc", "declare", "enable", "eval", "exec", "export",
-    "fc", "getopts", "hash", "history", "let", "local", "mapfile", "printf", "read", "readarray", "readonly", "return", "set", "shift", "shopt",
+    ".", ":", "alias", "bg", "bind", "builtin", "command", "compgen", "complete", "compopt", "coproc", "declare", "enable", "eval", "exec", "export",
+    "fc", "fg", "getopts", "hash", "history", "jobs", "let", "local", "mapfile", "printf", "read", "readarray", "readonly", "return", "set", "shift", "shopt",
     "source", "suspend", "trap", "typeset", "ulimit", "umask", "unalias", "unset", "wait", "if", "then", "else", "elif", "fi", "case", "esac",
     "for", "select", "while", "until", "do", "done", "in", "function", "time",
 ];
@@ -112,7 +115,10 @@ const POWERSHELL_LEAVES: &[&str] = &[
 pub fn leaves_nothing(shell: ShellKind, command: &str, kept: &[String]) -> bool {
     // An `@` is a list in PowerShell.
     let at = matches!(shell, ShellKind::PowerShell) && command.contains('@');
-    if at || opens(command) || command.contains(['`', '(', ')', '{', '}', '\n', '\r']) {
+    // What runs in the background can be a shell, which goes on where it was once it is called back. And in /proc are the pipes by which this
+    // shell gets its commands.
+    let behind = command.replace("&&", "").replace(">&", "").replace("&>", "").contains('&') || command.contains("/proc/");
+    if at || behind || opens(command) || command.contains(['`', '(', ')', '{', '}', '\n', '\r']) {
         return false;
     }
     // Such as `$'..'` and `$[X=1]`.
@@ -356,13 +362,13 @@ mod tests {
 
     #[test]
     fn only_what_surely_leaves_nothing_is_forgotten() {
-        for c in ["ls -la", "cargo test | tail -5", "git status && git diff", "npm test 2>&1", "cd ../x && make", "echo $HOME; ls > out", "./run.sh &", ""] {
+        for c in ["ls -la", "cargo test | tail -5", "git status && git diff", "npm test 2>&1", "cd ../x && make", "echo $HOME; ls > out", "ls &> out", ""] {
             assert!(leaves_nothing(Bash, c, &[]), "{c}");
         }
         for c in [
             "X=1", "X=1 ls", "export X", "ls; X=1", "alias z=ls", "f() { ls; }", "source a.sh", ". a.sh", "read X", "printf -v X a", "set -- a", "true && read X",
             "echo ${X:=a}", "echo $((X=1))", "echo $[X=1]", "> f read X", "for x in a", "eval ls", "exec bash", "ls\nX=1", "echo 'a", "\\read X", "'read' X", "$X a",
-            "command read X", "builtin cd", "time read X", "! read X", "trap ls DEBUG", "bash <<< a",
+            "command read X", "builtin cd", "time read X", "./run.sh &", "cd a && bash &", "jobs -x read X", "fg", "sh -c 'cat a > /proc/$PPID/fd/11'", "! read X", "trap ls DEBUG", "bash <<< a",
         ] {
             assert!(!leaves_nothing(Bash, c, &[]), "{c}");
         }
@@ -374,13 +380,14 @@ mod tests {
 
     #[test]
     fn what_can_do_more_than_it_shows_is_refused() {
-        for t in ["a\tb", "\x1b[A", "a\x03", "a\nb", "a\rb", "!rm", "!!", "echo !-2", "^echo^rm^", &"a".repeat(5000)] {
+        for t in ["a\tb", "\x1b[A", "a\x03", "a\nb", "a\rb", "!rm", "!!", "echo !-2", "^echo^rm^", "!/:s/ls/rm/", "!'a", "!.", "histchars=@^#", &"a".repeat(5000)] {
             assert!(refused(t, true).is_some(), "{t:?}");
         }
         for t in ["yes", "Hello!", "a != b", "! ls", "", "[ ! -f x ]", "größer"] {
             assert_eq!(refused(t, true), None, "{t:?}");
         }
         assert!(refused("a\x1bb", false).is_some() && refused("a\rb", false).is_some());
+        assert!(refused("export histchars=@^#", false).is_some());
         assert_eq!(refused("if true; then\n\tls\nfi\n!!", false), None);
     }
 }

@@ -8,6 +8,7 @@
 //!
 //! As with Bash, a program that the user let run can do anything, and the look at a line is a guess from its text.
 
+mod files;
 mod line;
 mod os;
 mod screen;
@@ -24,8 +25,8 @@ use std::collections::BTreeMap;
 use std::io;
 use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::{Duration, Instant};
-use terminal::{Terminal, Then};
+use std::time::{Duration, Instant, SystemTime};
+use terminal::{Secrets, Terminal, Then};
 
 /// Open at once.
 const MOST: usize = 8;
@@ -42,7 +43,7 @@ impl Plugin for Terminals {
         "terminal"
     }
     fn register(&self, to: &mut Registry) -> io::Result<()> {
-        let all = Open { all: Arc::default(), jobs: to.jobs() };
+        let all = Open { all: Arc::default(), jobs: to.jobs(), secrets: Arc::default(), since: SystemTime::now() };
         for what in [What::Open, What::Send, What::Read, What::Password, What::List, What::Close] {
             to.main_tool(TerminalTool { spec: what.spec(), what, open: all.clone() });
         }
@@ -55,6 +56,9 @@ impl Plugin for Terminals {
 struct Open {
     all: Arc<Mutex<BTreeMap<u64, Arc<Terminal>>>>,
     jobs: Arc<Jobs>,
+    secrets: Secrets,
+    /// When the session began.
+    since: SystemTime,
 }
 
 impl Open {
@@ -279,7 +283,7 @@ async fn run(what: What, open: Open, name: &str, job: Job) -> Result<Output, Str
             let all_gone = tokio::task::spawn_blocking(move || ended.end()).await.unwrap_or(false);
             open.jobs.stop(terminal.id);
             open.lock().remove(&terminal.id);
-            let gone = if all_gone { "All that ran in it has ended." } else { "Something that ran in it did not end. Tell the user." };
+            let gone = if all_gone { "All that ran in it has ended, as far as it can be found." } else { "Something that ran in it did not end. Tell the user." };
             Ok(gives(&terminal, &job, &format!("Terminal {} is closed. {gone}", terminal.id)))
         }
         What::Read => {
@@ -296,16 +300,19 @@ async fn run(what: What, open: Open, name: &str, job: Job) -> Result<Output, Str
         What::Password => {
             let a: SecretArgs = args(name, &input)?;
             let terminal = open.get(a.terminal)?;
-            let (program, sent, may_show, step) = terminal.wants_secret()?;
-            let ask = SecretAsk { what: a.what, program, sent, agent_wrote: vec![], may_show, heard_others: false };
+            let wants = terminal.wants_secret()?;
+            let agent_wrote = files::may_run(&wants.runs, &wants.folder, job.settings().project(), open.since);
+            let ask = SecretAsk { what: a.what, program: wants.program, sent: wants.sent, agent_wrote, may_show: wants.may_show, heard_others: false };
             let Some(secret) = job.secret(ask).await else {
                 return Err("No password was typed: the user didn't want to, or nobody is there who could. Don't ask for it in another way. Press ctrl_c or \
                             close the terminal, and tell the user what is left for them to do."
                     .into());
             };
             // Also for whatever shows it elsewhere, if it is long enough to be told from other words.
-            job.settings().hide_key("password", secret.reveal());
-            terminal.type_secret(secret.reveal(), step)?;
+            for text in [secret.reveal(), secret.reveal().trim()] {
+                job.settings().hide_key("password", text);
+            }
+            terminal.type_secret(secret.reveal(), wants.step)?;
             drop(secret);
             terminal.settles(Instant::now() + Duration::from_millis(WAIT_MS), false).await;
             Ok(gives(&terminal, &job, &format!("The user typed the password. {}", terminal.stands())))
@@ -357,8 +364,8 @@ async fn start(open: Open, job: Job) -> Result<Output, String> {
     if open.lock().len() >= MOST {
         return Err(format!("{MOST} terminals are open, which is the most. Close one first."));
     }
-    let (id, settings) = (open.jobs.number(), job.shared_settings());
-    let opened = tokio::task::spawn_blocking(move || Terminal::open(id, &settings)).await;
+    let (id, settings, secrets) = (open.jobs.number(), job.shared_settings(), open.secrets.clone());
+    let opened = tokio::task::spawn_blocking(move || Terminal::open(id, &settings, secrets)).await;
     let terminal = opened.map_err(|_| io::Error::other("it stopped unexpectedly")).flatten().map_err(|e| format!("The terminal could not be opened: {e}."))?;
     let terminal = Arc::new(terminal);
     // If the turn is stopped here, dropping it ends the shell.

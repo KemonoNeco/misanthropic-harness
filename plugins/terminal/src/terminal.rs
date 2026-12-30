@@ -21,6 +21,11 @@ const ASKS: Duration = Duration::from_millis(500);
 const SILENT: Duration = Duration::from_secs(2);
 /// Output can come a little after the news that the command ended.
 const LATE: Duration = Duration::from_millis(60);
+/// How long output from the background can hold back the news that a command ended.
+const NOISE: Duration = Duration::from_secs(1);
+/// What can wait in the terminal for a program that doesn't read, in bytes. With more, not even Ctrl-C gets through, and what is left
+/// would go to the next program.
+const WAITS: usize = if cfg!(any(target_os = "linux", target_os = "android", windows)) { 4050 } else { 1010 };
 const STARTS: Duration = Duration::from_secs(20);
 
 #[derive(Default)]
@@ -51,17 +56,36 @@ struct State {
     last: Option<Instant>,
     /// Something came since the last line was typed.
     came: bool,
-    secrets: Vec<String>,
+    /// Since when the shell waits.
+    idle: Option<Instant>,
+    /// Bytes that were typed since the program had read everything.
+    waits: usize,
 }
+
+/// The passwords that the user typed in any terminal of the session.
+pub type Secrets = Arc<Mutex<Vec<String>>>;
 
 pub struct Terminal {
     pub id: u64,
     state: Arc<Mutex<State>>,
     to: Mutex<Sender<Typed>>,
     tty: Tty,
+    secrets: Secrets,
     /// `None` once it was ended.
     holds: Mutex<Option<(Ender, Box<dyn MasterPty + Send>)>>,
     pub over: Arc<Notify>,
+}
+
+/// A program that asks for a password.
+pub struct Wants {
+    pub program: String,
+    /// All that was sent to the terminal.
+    pub sent: Vec<String>,
+    /// What can have to do with what runs now: that, and what the shell remembers.
+    pub runs: Vec<String>,
+    pub folder: PathBuf,
+    pub may_show: bool,
+    pub step: u64,
 }
 
 /// What goes to the shell, in the order in which it was sent.
@@ -92,7 +116,10 @@ impl State {
         self.unread.extend_from_slice(bytes);
         // In larger steps, since each one moves all that is left.
         if self.unread.len() > UNREAD * 2 {
-            let over = self.unread.len() - UNREAD;
+            let mut over = self.unread.len() - UNREAD;
+            // From the start of a line, so that no half of anything is left.
+            let next = &self.unread[over..self.unread.len().min(over + 8192)];
+            over += next.iter().position(|b| *b == b'\n').map_or_else(|| next.iter().take_while(|b| **b & 0xc0 == 0x80).count(), |at| at + 1);
             self.unread.drain(..over);
             self.dropped += over;
         }
@@ -102,11 +129,13 @@ impl State {
     fn is_idle(&mut self, status: i32, folder: PathBuf) {
         // Also each line that went to a program, since the shell itself can have read it, as for `read X`.
         if let Some(ran) = self.running.take() {
-            if !ran.iter().all(|l| line::leaves_nothing(KIND, l, &self.kept)) {
+            // Stopped and not ended, so it can go on with all that it knows. The numbers of these signals differ between systems.
+            let stopped = (145..=150).contains(&status);
+            if stopped || !ran.iter().all(|l| line::leaves_nothing(KIND, l, &self.kept)) {
                 self.kept.push(ran.join("\n"));
             }
         }
-        (self.ready, self.status, self.folder) = (true, status, folder);
+        (self.ready, self.status, self.folder, self.idle) = (true, status, folder, Some(Instant::now()));
         self.step += 1;
     }
 
@@ -131,7 +160,7 @@ impl State {
 
 impl Terminal {
     /// Opens a shell in the project folder. It gets no keys, as commands do.
-    pub fn open(id: u64, settings: &Settings) -> io::Result<Terminal> {
+    pub fn open(id: u64, settings: &Settings, secrets: Secrets) -> io::Result<Terminal> {
         let way = Way::new()?;
         let mut c = way.shell()?;
         c.env_clear();
@@ -173,6 +202,8 @@ impl Terminal {
         let (mut commands, mut status, stop) = (ways.commands, ways.status, ways.over);
         let folder = Mutex::new(ways._folder);
         let heard = state.clone();
+        let (to, typed) = channel();
+        let enter = to.clone();
         std::thread::spawn(move || {
             let (mut all, mut piece) = (vec![], [0; 4096]);
             while let Ok(n @ 1..) = status.read(&mut piece) {
@@ -180,19 +211,32 @@ impl Terminal {
                 while let Some(end) = all.iter().position(|b| *b == 0) {
                     let message: Vec<u8> = all.drain(..=end).collect();
                     let message = String::from_utf8_lossy(&message[..end]).into_owned();
-                    let Some((status, folder_named)) = os::idle(&message) else { return };
+                    if message == os::AGAIN {
+                        let _ = enter.send(Typed::Keys(b"\r".to_vec()));
+                    }
+                    let Some((status, folder_named)) = os::idle(&message) else {
+                        if message == os::OVER {
+                            return;
+                        }
+                        // Not from the shell: a command found the pipe.
+                        continue;
+                    };
                     // Both sides have the pipes open now.
                     lock(&folder).take();
                     lock(&heard).is_idle(status, os::folder_of(shell).unwrap_or_else(|| folder_named.into()));
                 }
             }
         });
-        let (to, typed) = channel();
+        let keys = tty.clone();
         std::thread::spawn(move || {
             // A program that doesn't read can hold this up, but nothing else.
             for t in typed {
                 let done = match t {
-                    Typed::Command(bytes) => commands.write_all(&bytes).and_then(|()| commands.flush()),
+                    Typed::Command(bytes) => {
+                        // What was typed for the last program and not read is not for this one.
+                        keys.forget();
+                        commands.write_all(&bytes).and_then(|()| commands.flush())
+                    }
                     Typed::Keys(bytes) => writer.write_all(&bytes).and_then(|()| writer.flush()),
                 };
                 if done.is_err() {
@@ -210,11 +254,11 @@ impl Terminal {
                 s.step += 1;
             }
             if let Some(mut stop) = stop {
-                let _ = stop.write_all(b"over\0");
+                let _ = stop.write_all(format!("{}\0", os::OVER).as_bytes());
             }
             tell.notify_one();
         });
-        Ok(Terminal { id, state, to: Mutex::new(to), tty, holds: Mutex::new(Some((ender, pair.master))), over })
+        Ok(Terminal { id, state, to: Mutex::new(to), tty, secrets, holds: Mutex::new(Some((ender, pair.master))), over })
     }
 
     /// Waits until the shell takes commands.
@@ -271,7 +315,12 @@ impl Terminal {
             says += &format!("\n\nSent there before, and it can change what this does:\n{}", earlier.join("\n"));
         }
         s.planned = Some((input.into(), s.step));
-        Ok((checked, says))
+        Ok((checked, self.hide(&says)))
+    }
+
+    /// Without the passwords, which can also stand in the name of a folder.
+    fn hide(&self, text: &str) -> String {
+        screen::without(text, &lock(&self.secrets), false).0
     }
 
     /// Types a checked line, if the shell and what runs there are still as they were then.
@@ -299,8 +348,7 @@ impl Terminal {
             return Err("The shell has ended, so nothing was typed.".into());
         }
         if s.running.is_none() {
-            // What was typed for the last program and not read is not for this one.
-            self.tty.forget();
+            s.waits = 0;
             s.running = Some(vec![text.into()]);
             self.put(Typed::Command(os::command(text)));
         } else {
@@ -310,10 +358,27 @@ impl Terminal {
             if self.tty.changes_text() {
                 return Err("This terminal was set up to change what is typed, as stty can do, so nothing was typed. Press ctrl_c, or close it and open a new one.".into());
             }
+            self.has_room(s, text)?;
             s.running.iter_mut().for_each(|r| r.push(text.into()));
             self.put(Typed::Keys(format!("{text}\r").into_bytes()));
         }
         s.typed(text);
+        Ok(())
+    }
+
+    /// Whether the program can still get this, with all that waits for it already.
+    fn has_room(&self, s: &mut State, text: &str) -> Result<(), String> {
+        // What was typed a moment ago may not have got there yet.
+        if s.last.is_none_or(|l| l.elapsed() >= LATE) && !self.tty.has_unread() {
+            s.waits = 0;
+        }
+        if s.waits + text.len() >= WAITS {
+            return Err(format!(
+                "The program has not read yet what was typed before, and no more than {WAITS} bytes can wait for it, so this was not typed. Look with \
+                 TerminalRead whether it goes on, or press ctrl_c."
+            ));
+        }
+        s.waits += text.len() + 1;
         Ok(())
     }
 
@@ -333,15 +398,18 @@ impl Terminal {
         Ok(())
     }
 
-    /// Whether a program waits that a password can be typed for: what runs, all that was sent, whether it may show, and the state.
-    pub fn wants_secret(&self) -> Result<(String, Vec<String>, bool, u64), String> {
+    /// Whether a program waits that a password can be typed for.
+    pub fn wants_secret(&self) -> Result<Wants, String> {
         let s = lock(&self.state);
         let Some(program) = s.running.as_ref().map(|r| r[0].clone()) else {
             return Err("No program runs there that could ask for a password.".into());
         };
         match self.tty.shows() {
             Shows::Yes => Err("The program shows what is typed, so it asks for no password now, and one would be seen. Look with TerminalRead what it asks.".into()),
-            shows => Ok((program, s.sent.clone(), shows == Shows::Unknown, s.step)),
+            shows => {
+                let runs = s.kept.iter().chain(s.running.iter().flatten()).cloned().collect();
+                Ok(Wants { program, sent: s.sent.clone(), runs, folder: native(&s.folder), may_show: shows == Shows::Unknown, step: s.step })
+            }
         }
     }
 
@@ -354,8 +422,15 @@ impl Terminal {
         if secret.chars().any(char::is_control) {
             return Err("What the user typed holds a control character, so it was not handed over. Ask them to try again.".into());
         }
-        if !secret.is_empty() && !s.secrets.iter().any(|known| known == secret) {
-            s.secrets.push(secret.into());
+        self.has_room(&mut s, secret)?;
+        {
+            let mut all = lock(&self.secrets);
+            // Programs often leave out the spaces around it.
+            for one in [secret, secret.trim()] {
+                if !one.is_empty() && !all.iter().any(|known| known == one) {
+                    all.push(one.into());
+                }
+            }
         }
         self.put(Typed::Keys(format!("{secret}\r").into_bytes()));
         s.typed("(a password, typed by the user)");
@@ -367,7 +442,7 @@ impl Terminal {
         loop {
             {
                 let s = lock(&self.state);
-                let quiet = s.last.is_none_or(|l| l.elapsed() >= LATE);
+                let quiet = s.last.is_none_or(|l| l.elapsed() >= LATE) || s.idle.is_some_and(|i| i.elapsed() >= NOISE);
                 if s.running.is_none() && quiet {
                     return Then::Done;
                 }
@@ -395,10 +470,14 @@ impl Terminal {
         if !rests {
             s.unread = raw[raw.len() - left..].to_vec();
         }
-        let (mut text, begun) = screen::without(&(std::mem::take(&mut s.held) + &text), &s.secrets);
-        if !rests && begun > 0 {
-            s.held = text.split_off(text.len() - begun);
+        let secrets = lock(&self.secrets).clone();
+        let text = std::mem::take(&mut s.held) + if s.dropped > 0 { screen::without_end(&text, &secrets) } else { &text };
+        // Something in the background can go on also while the shell waits.
+        let (mut text, held) = screen::without(&text, &secrets, s.over.is_none());
+        if rests && !held.is_empty() {
+            text += "[The end is held back, since it can be the start of a password.]";
         }
+        s.held = held;
         if s.dropped > 0 {
             text = format!("[{} bytes before this were too much to keep]\n{text}", std::mem::take(&mut s.dropped));
         }
@@ -408,7 +487,7 @@ impl Terminal {
     /// How it stands, for the model.
     pub fn stands(&self) -> String {
         let s = lock(&self.state);
-        match (&s.over, &s.running) {
+        let text = match (&s.over, &s.running) {
             (Some(how), _) => format!("The shell has ended with {how}, so this terminal is over."),
             (None, None) => format!("The shell waits for a command. The last one ended with exit code {}. Folder: {}.", s.status, display(&s.folder)),
             (None, Some(r)) => {
@@ -418,7 +497,8 @@ impl Terminal {
                 };
                 format!("{:?} still runs. What you send now goes to it.{password}", misan_harness::tools::cut(&r[0], 200))
             }
-        }
+        };
+        self.hide(&text)
     }
 
     pub fn is_over(&self) -> bool {

@@ -3,11 +3,13 @@
 use super::{Shows, MARK};
 use misan_harness::tools::ShellKind;
 use nix::fcntl::OFlag;
+use nix::poll::{poll, PollFd, PollFlags, PollTimeout};
 use nix::sys::stat::Mode;
 use nix::sys::termios::{tcflush, tcgetattr, FlushArg, InputFlags, LocalFlags, SpecialCharacterIndices::*};
 use portable_pty::{Child, CommandBuilder, MasterPty};
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
+use std::os::fd::AsFd;
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -187,6 +189,7 @@ impl Ender {
 }
 
 /// The terminal as its programs have it.
+#[derive(Clone)]
 pub struct Tty(Option<PathBuf>);
 
 impl Tty {
@@ -206,6 +209,14 @@ impl Tty {
         }
     }
 
+    /// Whether something that was typed still waits to be read.
+    pub fn has_unread(&self) -> bool {
+        self.open().is_some_and(|f| {
+            let mut one = [PollFd::new(f.as_fd(), PollFlags::POLLIN)];
+            poll(&mut one, PollTimeout::ZERO).is_ok() && one[0].revents().is_some_and(|r| r.contains(PollFlags::POLLIN))
+        })
+    }
+
     pub fn shows(&self) -> Shows {
         let Some(t) = self.open().and_then(|f| tcgetattr(&f).ok()) else { return Shows::Unknown };
         let has = |flag| t.local_flags.contains(flag);
@@ -218,7 +229,7 @@ impl Tty {
     }
 
     /// Whether the terminal hands a program other text than was typed, since a sign that can be typed was made one that deletes, as
-    /// `stty erase x` does.
+    /// `stty erase x` does, or since it drops the Enter between two lines.
     pub fn changes_text(&self) -> bool {
         let Some(t) = self.open().and_then(|f| tcgetattr(&f).ok()) else { return true };
         let keys = [VEOF, VEOL, VERASE, VINTR, VKILL, VQUIT, VSUSP, VSTART, VSTOP, VEOL2, VWERASE, VREPRINT, VLNEXT, VDISCARD];
@@ -227,7 +238,9 @@ impl Tty {
         let lower = t.input_flags.bits() & nix::libc::IUCLC != 0;
         #[cfg(not(any(target_os = "linux", target_os = "android")))]
         let lower = false;
-        lower || t.input_flags.contains(InputFlags::ISTRIP) || keys.into_iter().any(|k| typed(t.control_chars[k as usize]))
+        let enter = |flag| t.input_flags.contains(flag);
+        let drops = enter(InputFlags::IGNCR) || t.local_flags.contains(LocalFlags::ICANON) && !enter(InputFlags::ICRNL);
+        lower || drops || t.input_flags.contains(InputFlags::ISTRIP) || keys.into_iter().any(|k| typed(t.control_chars[k as usize]))
     }
 }
 

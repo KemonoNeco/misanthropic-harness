@@ -17,7 +17,7 @@ tokio = { version = "1.55.0", features = ["rt", "sync", "time"] }
 
 [target.'cfg(unix)'.dependencies]
 # The one that portable-pty has, for the state of a terminal and for named pipes.
-nix = { version = "0.28.0", default-features = false, features = ["fs", "term"] }
+nix = { version = "0.28.0", default-features = false, features = ["fs", "poll", "term"] }
 
 [target.'cfg(windows)'.dependencies]
 base64 = "0.22.1"

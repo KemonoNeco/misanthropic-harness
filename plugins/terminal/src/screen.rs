@@ -49,10 +49,12 @@ pub fn plain(bytes: &[u8]) -> (String, usize) {
                         _ => {}
                     }
                 }
-                // A title and such, up to a bell or `ESC \`.
+                // A title and such, up to a bell or `ESC \`. If its line has no end of one, it is text, and none of that must be missing.
                 Some(']' | 'P' | '_' | '^' | 'X') => {
-                    while let Some(c) = chars.next() {
-                        if c == '\x07' || c == '\x1b' && chars.next_if_eq(&'\\').is_some() {
+                    let mut title = chars.clone();
+                    while let Some(c) = title.next_if(|c| *c != '\n') {
+                        if c == '\x07' || c == '\x1b' && title.next_if_eq(&'\\').is_some() {
+                            chars = title;
                             break;
                         }
                     }
@@ -92,7 +94,7 @@ fn unfinished(bytes: &[u8]) -> usize {
         let ends = match rest.first() {
             None => false,
             Some(b'[') => rest[1..].iter().any(|b| (0x40..=0x7e).contains(b)),
-            Some(b']' | b'P' | b'_' | b'^' | b'X') => rest.contains(&7),
+            Some(b']' | b'P' | b'_' | b'^' | b'X') => rest.contains(&7) || rest.contains(&b'\n'),
             Some(b'(' | b')' | b'#' | b'%') => rest.len() > 1,
             Some(_) => true,
         };
@@ -114,14 +116,19 @@ fn unfinished(bytes: &[u8]) -> usize {
 /// Stands where a password was.
 pub const HIDDEN: &str = "[hidden: password]";
 
-/// The text without these, however short they are. The second part is how many bytes at the end can be the start of one.
-pub fn without(text: &str, secrets: &[String]) -> (String, usize) {
+/// The text without these, however short they are. With `goes_on`, the second part is what is left at the end because it can be the start
+/// of one, for the next time.
+pub fn without(text: &str, secrets: &[String], goes_on: bool) -> (String, String) {
     let mut sorted: Vec<&String> = secrets.iter().filter(|s| !s.is_empty()).collect();
     // The longest first, since one can be a part of another.
     sorted.sort_by_key(|s| std::cmp::Reverse(s.len()));
     let mut out = String::new();
     let mut rest = text;
     'text: while let Some(c) = rest.chars().next() {
+        // First, since a shorter one can be the start of a longer.
+        if goes_on && sorted.iter().any(|s| s.len() > rest.len() && s.starts_with(rest)) {
+            return (out, rest.into());
+        }
         for s in &sorted {
             if let Some(after) = rest.strip_prefix(s.as_str()) {
                 out.push_str(HIDDEN);
@@ -132,9 +139,13 @@ pub fn without(text: &str, secrets: &[String]) -> (String, usize) {
         out.push(c);
         rest = &rest[c.len_utf8()..];
     }
-    let begun = |s: &&String| (1..s.len()).rev().find(|n| s.is_char_boundary(*n) && out.ends_with(&s[..*n]));
-    let begun = sorted.iter().filter_map(begun).max().unwrap_or(0);
-    (out, begun)
+    (out, String::new())
+}
+
+/// The text without the end of one of these at its start, for a text whose start is missing.
+pub fn without_end<'a>(text: &'a str, secrets: &[String]) -> &'a str {
+    let end = |s: &String| s.char_indices().skip(1).map(|(i, _)| s.len() - i).find(|n| text.starts_with(&s[s.len() - n..]));
+    &text[secrets.iter().filter_map(end).max().unwrap_or(0)..]
 }
 
 #[cfg(test)]
@@ -155,6 +166,7 @@ mod tests {
         assert_eq!(shows("a\x1b[3Cb\x1b[5;1Hc"), "a   b\nc");
         assert_eq!(shows("a\x07\x00b\x1b(Bc"), "abc");
         assert_eq!(shows("grün 日本\t."), "grün 日本\t.");
+        assert_eq!(shows("a\x1b_no end\r\nb"), "ano end\nb");
         assert_eq!(shows("a\x1b[99999999999999999999Cb\x1b[0G"), "a b");
     }
 
@@ -174,8 +186,12 @@ mod tests {
     #[test]
     fn a_password_is_taken_out_however_short() {
         let secrets = ["1234".to_string(), "12".into(), String::new()];
-        assert_eq!(without("a 1234 b 12", &secrets), (format!("a {HIDDEN} b {HIDDEN}"), 0));
-        assert_eq!(without("a 123", &secrets[..1]), ("a 123".into(), 3));
-        assert_eq!(without("x", &["ä!".to_string()]), ("x".into(), 0));
+        let both = |out: &str, left: &str| (out.to_string(), left.to_string());
+        assert_eq!(without("a 1234 b 12.", &secrets, true), both(&format!("a {HIDDEN} b {HIDDEN}."), ""));
+        assert_eq!(without("a 123", &secrets[..1], true), both("a ", "123"));
+        assert_eq!(without("a 12", &secrets, true), both("a ", "12"), "it can become the longer one");
+        assert_eq!(without("a 12", &secrets, false), both(&format!("a {HIDDEN}"), ""));
+        assert_eq!(without("x", &["ä!".to_string()], true), both("x", ""));
+        assert_eq!((without_end("34 b", &secrets), without_end("ab", &secrets), without_end("ä!", &["xä!".into()])), (" b", "ab", ""));
     }
 }
