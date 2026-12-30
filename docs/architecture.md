@@ -248,6 +248,12 @@ and instructions of its own. `host::Stage` is the side of the front in one open 
 So another way to talk is a program with a `Front` of its own. `programs/discord/tests/layers.rs` fails if the assistant needs Discord, or if the bot takes
 in the plugins that learn. Both run in one process.
 
+**`programs/bridge`** shows goals to Claude Code and Codex over MCP, on its standard input and output. It joins the database of the home, asks no
+model and starts no work. For each text, it asks the clearance about the folders that this came from, and once more right before the answer goes
+out. A text of unknown origin is held back. Which service it is says the command line, never the client. A hint from there is saved as a text by
+others, from the folder `bridge/from-claude` or `bridge/from-codex` in the home, so no other service gets it unless you clear that folder. It lets
+go of the database two seconds after a call, since Claude Code kills its servers half a second after it asks them to end.
+
 ## What keeps the work in bounds
 
 These are plugins too, on top of the guard, which stays the one that decides:

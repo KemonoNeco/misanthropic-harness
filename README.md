@@ -37,6 +37,7 @@ still changing.
 | [plugins](plugins) | Features built on the base, one crate each. [plugins/example](plugins/example) is there to copy, [plugins/keyed-requests](plugins/keyed-requests) lets an agent use web services without getting their keys, and [plugins/phrase-check](plugins/phrase-check) holds back text such as "ignore previous instructions" until you agree |
 | [programs/assistant](programs/assistant) | Optional: a personal assistant in the terminal that [learns](#an-assistant-that-learns), put together from the plugins `growth`, `upkeep`, `outcomes` and `handover`. Its [host](programs/assistant/src/host) runs it for people who talk with it from elsewhere |
 | [programs/discord](programs/discord) | Optional: a [Discord bot](programs/discord/README.md) as a way to talk with the assistant. Anyone in a channel can, and it trusts its owner alone |
+| [programs/bridge](programs/bridge) | Optional: shows your goals to [Claude Code and Codex](#goals-in-claude-code-and-codex), which start it as an MCP server |
 | [spec](spec) | The [rules](spec/tool_rules.rs), [what they cover](spec/COVERAGE.md), and [what is to be built next](spec/NEXT_PHASE.md) |
 | [docs](docs) | [How it fits together](docs/architecture.md), and [how to build on the base](docs/plugins.md) |
 
@@ -314,6 +315,23 @@ The parts are crates of their own, for use in other programs:
 
 How well this works with real models is measured by [eval/growth](eval/growth). What was measured and what was not is in
 [COVERAGE.md](spec/COVERAGE.md#agents-that-learn).
+
+### Goals in Claude Code and Codex
+
+`misan-bridge` shows them your goals, what was found and tried for each, and how much of the project was looked at. They start it themselves:
+
+```sh
+claude mcp add --scope user misan -- /path/to/misan-bridge --home /home/me/.misan-assistant --for claude
+codex mcp add misan -- /path/to/misan-bridge --home /home/me/.misan-assistant --for codex
+```
+
+- **`--home`** is the home of the assistant. For the goals of `misan`, give `--sessions DIR` in its place, with the same folder as there.
+- **Both are cloud services**, so they only see what came from folders that you cleared for them. If something is held back, the
+  answer says so, and names the command that clears a folder: `misan-assistant clear Anthropic "/home/me/shop" --home "/home/me/.misan-assistant"`, or `OpenAI` for Codex.
+  What was saved under `--local-only` stays hidden until you lift that.
+- **It only reads.** To let them add hints and withdraw work items too, write `{"changes": true}` into `bridge/settings.json` in the home. They
+  can never set or close a goal, and no agent of the harness can write that file. What they add counts as a text by others.
+- **What was asked and shown** is in the record in the home.
 
 ## Features of the crate
 
