@@ -24,7 +24,7 @@ const BODY: usize = 4000;
 const SWITCHES: [&str; 4] = ["misan *--traffic*", "misan.exe *--traffic*", "misan-assistant traffic *", "misan-assistant.exe traffic *"];
 
 /// A password that the user types in a terminal must be in no record, and a browser can be signed in to their accounts.
-const MISSING: &str = "Not recorded is what runs in a terminal of the agent, in its browser and in MCP servers. This is no protection: a \
+const MISSING: &str = "Not recorded is what runs in a terminal of the agent, in its browser, in containers and in MCP servers. This is no protection: a \
     program that ignores the proxy is not recorded either, and nothing says so.";
 
 #[derive(Deserialize, Serialize)]

@@ -272,6 +272,6 @@ fn requests_of_a_worker_and_its_helper_are_found_by_their_goal() {
 
     let later = store(Duration::from_secs(25 * 60 * 60));
     later.tidy().unwrap();
-    assert_eq!(later.newest(None, 100).unwrap().into_iter().map(|k| k.id).collect::<Vec<_>>(), [id.clone()]);
+    assert_eq!(later.newest(None, 100).unwrap().iter().map(|k| &k.id).collect::<Vec<_>>(), [id]);
     assert!(Evidence::check(&later, id, "task 1").unwrap().line.contains("command: POST"));
 }
