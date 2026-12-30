@@ -64,6 +64,8 @@ pub trait House: Send + Sync {
 pub enum Order {
     List,
     Show(Option<TaskId>),
+    /// What the goal and its facts rest on, or all that was saved of one call.
+    Evidence(Option<TaskId>, Option<i64>),
     /// A goal that begins as it is.
     Set(Wanted),
     /// A model first suggests what it needs to be reached.
@@ -294,12 +296,13 @@ fn more(text: &str) -> Result<(More, String), String> {
 
 impl Order {
     /// What the user can type, with what it does.
-    pub const ALL: [(&'static str, &'static str); 15] = [
+    pub const ALL: [(&'static str, &'static str); 16] = [
         ("", "all goals"),
         ("set TEXT", "a new goal. Lines below it can say more: check: COMMAND, criterion: TEXT, freeze: PATH, rounds: 30"),
         ("suggest TEXT", "the same, but a model first suggests how to tell that it is reached"),
         ("start [1 3]", "begin with what was shown, or with only these of what was suggested. 0 is none of them"),
         ("show [N]", "how a goal stands"),
+        ("evidence [N] [call C]", "what its checks printed and what the facts rest on, or all of one call"),
         ("pause [N]", "take a break"),
         ("go [N] [more]", "go on, also with one that has ended. More is a budget such as rounds: 60, or an answer"),
         ("stop [N]", "end it"),
@@ -322,6 +325,11 @@ impl Order {
         Ok(match word {
             "" => Order::List,
             "show" => alone(Order::Show(id))?,
+            "evidence" if said.is_empty() => Order::Evidence(id, None),
+            "evidence" => {
+                let call = said.strip_prefix("call").and_then(|c| c.trim().parse().ok());
+                Order::Evidence(id, Some(call.ok_or("After evidence comes the number of a goal, and perhaps a call, such as: evidence 1 call 17.")?))
+            }
             "pause" => alone(Order::Pause(id))?,
             "stop" | "end" => alone(Order::Stop(id))?,
             "freeze" => alone(Order::Freeze(id))?,
@@ -501,6 +509,15 @@ impl Desk {
             Order::Show(id) => {
                 let task = self.one(id, |_| true)?;
                 self.report(&task)
+            }
+            Order::Evidence(id, call) => {
+                let task = self.one(id, |_| true)?;
+                let Some(call) = call else {
+                    let all = task.view().evidence_for_user().map_err(failed)?;
+                    return Ok(format!("{all}\n{}evidence {} call NUMBER shows all that was saved of a call.", me.before, task.id()));
+                };
+                let found = task.view().call(call).map_err(failed)?;
+                found.map(|c| crate::report::whole(&c)).ok_or(format!("Goal {} has no call {call}.", task.id()))
             }
             Order::Pause(id) => {
                 let task = self.one(id, is_open)?;

@@ -19,6 +19,9 @@ const SAME: usize = 200;
 const STUCK: usize = 5;
 /// Files that are named under each heading.
 const FILES: usize = 100;
+/// Facts whose evidence is shown, and bytes of what each call was given.
+const FACTS: usize = 50;
+const LINE: usize = 200;
 
 /// How a task stands, for the user. No model gets it, since nothing says where its texts come from.
 #[derive(Clone, Debug, PartialEq)]
@@ -45,6 +48,8 @@ pub struct Report {
     /// Commands that the agent started and that still run in its session, as of the end of [`Mode::work`](crate::Mode::work).
     /// Nobody else knows of them, so a report that is read from the database names none.
     pub runs: Vec<String>,
+    /// What facts rest on beside calls, a line for each with how it stands now.
+    pub brought: Vec<String>,
     /// What nobody may change while the task is worked on, and what an agent only suggests for that. The user can drop each, or let one
     /// hold that is only suggested ([`Task::drop_limit`](crate::Task::drop_limit), [`Task::hold_limit`](crate::Task::hold_limit)).
     pub limits: Vec<Limit>,
@@ -85,6 +90,12 @@ impl View {
         Ok(all.into_iter().map(of_one).collect())
     }
 
+    /// What was withdrawn rests on nothing.
+    fn brought(&self, graph: &Graph) -> Vec<String> {
+        let counts = |id: &NodeId| graph.nodes.iter().any(|n| n.id == *id && matches!(n.state, State::Reported | State::Counts));
+        graph.brought.iter().filter(|(id, _)| counts(id)).map(|(id, b)| in_one_line(&format!("fact {id}: {}", self.stands(b)))).collect()
+    }
+
     /// How the task stands. A program shows it when the user sets a goal, since it names the budget and how each goal is
     /// proven, and when the work has ended.
     pub fn report(&self) -> Result<Report, Error> {
@@ -111,6 +122,7 @@ impl View {
             said: last.remove("said").unwrap_or_default(),
             session: last.remove("session"),
             runs: vec![],
+            brought: self.brought(&graph),
             limits: self.limits()?.into_iter().filter(|l| l.state != LimitState::Dropped).collect(),
             broken: self.broken_limits()?.iter().map(|l| in_one_line(l)).collect(),
             tests: last.remove("tests").unwrap_or_default().lines().map(String::from).collect(),
@@ -125,6 +137,62 @@ fn proof(p: &Proof) -> String {
         Proof::Measure { pattern, percent } => format!("{percent}% of the files that fit {pattern} are checked"),
         Proof::Look => "you look at it".into(),
         Proof::Judged => "another agent judges it, or you look at it".into(),
+    }
+}
+
+/// In lines, without signs that would do something in a terminal.
+fn plain(text: &str, before: &str) -> String {
+    text.trim_end().lines().map(|l| format!("\n{before}{}", in_one_line(l))).collect()
+}
+
+/// All that was saved of a call, for the user.
+pub(crate) fn whole(c: &Call) -> String {
+    let who = if c.by_harness { "by the harness, for a proof" } else { "by an agent" };
+    let how = if !c.ran { "It did not run." } else if c.error { "It failed." } else { "It ran without an error." };
+    format!("Call {}, {}, {who}. {how}\nIt was given:{}\nIt brought:{}", c.id, in_one_line(&c.tool), plain(&c.input, "  "), plain(&c.output, "  "))
+}
+
+impl View {
+    /// What each goal and each fact rests on, for the user, who can open each call. No model gets it.
+    pub(crate) fn evidence_for_user(&self) -> Result<String, Error> {
+        let (graph, mut out) = (self.graph()?, format!("What goal {} rests on:", self.id()));
+        for n in graph.nodes.iter().filter(|n| n.kind.is_aim() && n.state != State::Dropped) {
+            let state = if n.state == State::Proven { "reached" } else { "open" };
+            out += &format!("\n- [{state}] {}", short(&in_one_line(n.text.trim()), GOAL));
+            let tries = self.tries(n.id)?;
+            // The last of each kind, since a judge can have looked after the harness.
+            for by in Looks::ALL {
+                let Some(t) = tries.iter().rev().find(|t| t.by == *by) else { continue };
+                let who = match by {
+                    Looks::Harness => "The harness tested it",
+                    Looks::Judge => "Another agent judged it",
+                    Looks::User => "You looked at it",
+                    Looks::Fact => "What it rested on was withdrawn",
+                };
+                let how = if t.passed { "and it was reached" } else { "and it was not reached" };
+                out += &format!("\n  {who}, {how}.{}", plain(&without_middle(t.said.trim(), LOOK), "    "));
+                if let Some(c) = t.call.map(|id| self.call(id)).transpose()?.flatten() {
+                    out += &format!("\n    Call {} was: {}\n    It printed:{}", c.id, short(&in_one_line(&c.input), GOAL), plain(&without_middle(c.output.trim(), LOOK), "      "));
+                }
+            }
+        }
+        let facts: Vec<_> = graph.nodes.iter().rev().filter(|n| n.kind == Kind::Fact && matches!(n.state, State::Reported | State::Counts)).collect();
+        if !facts.is_empty() {
+            out += "\nFacts that agents recorded, the newest first:";
+        }
+        for n in facts.iter().take(FACTS) {
+            out += &format!("\n- {}: {}", n.id, short(&in_one_line(n.text.trim()), GOAL));
+            for c in self.calls_of(&self.evidence(n.id)?)? {
+                out += &format!("\n    call {}, {}: {}", c.id, in_one_line(&c.tool), short(&in_one_line(&c.input), LINE));
+            }
+            for (_, b) in graph.brought.iter().filter(|(id, _)| *id == n.id) {
+                out += &format!("\n    {}", in_one_line(&self.stands(b)));
+            }
+        }
+        if facts.len() > FACTS {
+            out += &format!("\n- and {} more", facts.len() - FACTS);
+        }
+        Ok(out)
     }
 }
 
@@ -211,6 +279,7 @@ impl fmt::Display for Report {
                 _ => writeln!(f, "Suggested: nobody may change {path}, \"{words}\". You can let this limit ({}) hold, or drop it.", l.id)?,
             }
         }
+        listed(f, "Kept with what was found:", &self.brought)?;
         listed(f, "Changed though nobody may change it. Nobody can tell who did it, so it may have been you:", &self.broken)?;
         listed(f, "Look at these. They look like tests, were not frozen, and are different since the goal was set:", &self.tests)?;
         // The reason says it if that was the money.

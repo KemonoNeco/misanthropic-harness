@@ -672,7 +672,7 @@ async fn two_programs_on_one_task_do_not_both_close_it_and_their_tokens_add_up()
         // The line of the first is gone for a moment.
         let goals = open(&place);
         for _ in 0..50 {
-            misan_database::testing::beside(&place, "SELECT pg_terminate_backend(pid) FROM pg_locks WHERE locktype = 'advisory' AND pid <> pg_backend_pid()");
+            cut_holders(&place);
             let Ok(Some(task)) = goals.task(id, "user") else { continue };
             drop(open(&place));
             if task.view().info().unwrap().state == TaskState::Paused {

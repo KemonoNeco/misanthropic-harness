@@ -151,13 +151,22 @@ impl<'a> Sight<'a> {
     fn sees_node(&mut self, n: &Node) -> bool {
         self.sees_texts(&n.folders, &[&n.text, &n.why])
     }
+
+    /// What a goal or a criterion says is by the user, for all who work on it. Only the reason for its state can be from elsewhere, so that is
+    /// left out if the session may not see it.
+    fn of_aim(&mut self, n: &mut Node) {
+        if n.kind.is_aim() && !self.sees_node(n) {
+            (n.why, n.from_others, n.folders) = ("[in a text from folders that you may not see]".into(), false, vec![]);
+        }
+    }
 }
 
 /// The task in short, in at most this many bytes. The words say where the text is from, which holds for whoever hands it on.
 ///
 /// A worker, who is at `own`, only hears how many other items there are: what they say is for whoever does them.
 pub(crate) fn overview(view: &View, most: usize, own: Option<NodeId>, sight: &mut Sight) -> Result<Words, Error> {
-    let (info, graph, limits) = (view.info()?, view.graph()?, view.in_force()?);
+    let (info, mut graph, limits) = (view.info()?, view.graph()?, view.in_force()?);
+    graph.nodes.iter_mut().for_each(|n| sight.of_aim(n));
     let mut p = Page { out: Words::default(), left: most.saturating_sub(END), left_out: vec![] };
     let title = within(&info.title);
     let short = if title.len() > PART { format!("{}...", cut(&title, PART)) } else { title };
@@ -202,6 +211,11 @@ pub(crate) fn overview(view: &View, most: usize, own: Option<NodeId>, sight: &mu
         let parts: String = graph.criteria(n.id).iter().map(part).collect();
         format!("#{}: {}{how}{}{parts}", n.id, within(&n.text), why(n))
     });
+    // They stand with their goals.
+    for c in goals.iter().flat_map(|g| graph.criteria(g.id)) {
+        p.out.from_others |= c.from_others;
+        c.folders.iter().for_each(|f| if !p.out.folders.contains(f) { p.out.folders.push(f.clone()) });
+    }
     if !limits.is_empty() {
         let (mut shown, mut others) = (0, 0);
         p.line("\nNobody may change these, since the user said so:");
@@ -224,6 +238,33 @@ pub(crate) fn overview(view: &View, most: usize, own: Option<NodeId>, sight: &mu
     }
     p.section("Items to do or under way", &of(Kind::Item, &[State::Open, State::Claimed, State::Reported]), true, plain);
     p.section("Items that stopped and need a decision", &of(Kind::Item, &[State::Blocked, State::OutOfSteps, State::Stopped]), true, plain);
+    // Right behind the items, since this is work that is still open. What is shortened counts here too: a lead stays one, however old it is.
+    // Names come from where they were found, so they are the words of others.
+    let is_seen = |t: &&Thing| t.by.iter().any(|(id, _)| all_seen.contains(id));
+    let place = |t: &Thing| {
+        // One that the session may not hear of is not named by another either.
+        let is_told = |(_, what, name): &&(Tie, String, String)| graph.things.iter().any(|o| (&o.what, &o.name) == (what, name) && is_seen(&o));
+        let from = t.ties.iter().filter(is_told).map(|(tie, _, name)| format!("{} {name}", if *tie == Tie::PartOf { "of" } else { "found by" }));
+        let from = from.take(3).collect::<Vec<_>>().join(", ");
+        within(&format!("{} {}{}", t.what, t.name, if from.is_empty() { from } else { format!(" ({from})") }))
+    };
+    let covered: Vec<_> = graph.coverage().iter().map(|c| within(&c.to_string())).collect();
+    if own.is_none() && !covered.is_empty() {
+        p.line(&format!("\nHow far the map was gone through: {}.", covered.join("; ")));
+    }
+    let outside = graph.things.iter().filter(|t| t.outside).collect();
+    for (title, all) in [("Leads that nobody looked at and no item is about", graph.leads()), ("Found outside of what the user allowed. It waits for them", outside)] {
+        let all: Vec<&Thing> = all.into_iter().filter(is_seen).collect();
+        if own.is_some() || all.is_empty() {
+            continue;
+        }
+        p.out.from_others = true;
+        let has_room = p.line(&format!("\n{title}:"));
+        let shown = all.iter().take(LEADS).take_while(|t| has_room && p.line(&format!("- {}", place(t)))).count();
+        if shown < all.len() {
+            p.left_out.push((format!("{} more of what was found and {}", all.len() - shown, if all[0].outside { "waits for the user" } else { "nobody looked at" }), String::new()));
+        }
+    }
     if !info.todo.text.trim().is_empty() {
         if !sight.sees_texts(&info.todo.folders, &[&info.todo.text]) {
             p.left_out.push(("the to-do list, from a folder that you may not see".into(), String::new()));
@@ -243,22 +284,29 @@ pub(crate) fn overview(view: &View, most: usize, own: Option<NodeId>, sight: &mu
     p.section("Hints", &of(Kind::Hint, &[State::Open]), false, plain);
     let digest = |n: &Node| match short.contains_key(&n.id) {
         true => says(&graph, &short, n),
-        false => plain(n),
+        false => {
+            let with: Vec<_> = graph.brought.iter().filter(|(id, _)| *id == n.id).map(|(_, b)| format!("{} {}", b.what, b.id)).collect();
+            if with.is_empty() { plain(n) } else { format!("{} [with {}]", plain(n), within(&with.join(", "))) }
+        }
     };
     // One whose nodes all stand for themselves again says nothing more.
     let is_empty = |n: &Node| graph.links.iter().any(|l| l.from == n.id && l.what == What::Digests) && !short.contains_key(&n.id);
+    let stands_with_goal = |n: &Node| n.kind == Kind::Criterion && goals.iter().any(|g| graph.criteria(g.id).iter().any(|c| c.id == n.id));
     let mut later = |title: &str, all: Vec<&Node>| {
         let all = newest(all);
         p.section(title, &all.iter().filter(|n| !is_empty(n)).collect::<Vec<_>>(), false, digest);
     };
     later("Facts, the newest first", of(Kind::Fact, &[State::Reported, State::Counts]));
     later("Digests, the newest first", of(Kind::Digest, &[State::Kept]));
-    later("Closed goals and items, the newest first", seen.iter().copied().filter(|n| n.kind != Kind::Criterion && matches!(n.state, State::Proven | State::Done)).collect());
+    later("Closed goals and items, the newest first", seen.iter().copied().filter(|n| matches!(n.state, State::Proven | State::Done) && !stands_with_goal(n)).collect());
     later("Withdrawn, turned down, used or dropped", seen.iter().copied().filter(|n| {
         matches!(n.state, State::Withdrawn | State::TurnedDown | State::Dropped | State::Used)
     }).collect());
     if others > 0 {
-        p.line(&format!("\nThere are {others} other items, which are for others."));
+        let there = p.line(&format!("\nThere are {others} other items, which are for others."));
+        if !there {
+            p.left_out.push((format!("{others} other items, which are for others"), String::new()));
+        }
     }
     // Names come from where they were found, so they are the words of others.
     let is_seen = |t: &&Thing| t.by.iter().any(|(id, _)| all_seen.contains(id));
@@ -341,7 +389,8 @@ pub(crate) fn limits(view: &View, sight: &mut Sight) -> Result<Words, Error> {
 
 /// All of a node. `Err` says for the model why it can't have it.
 pub(crate) fn one(view: &View, id: NodeId, sight: &mut Sight) -> Result<Result<Words, String>, Error> {
-    let graph = view.graph()?;
+    let mut graph = view.graph()?;
+    graph.nodes.iter_mut().filter(|n| n.id == id).for_each(|n| sight.of_aim(n));
     let Some(n) = graph.nodes.iter().find(|n| n.id == id) else {
         return Ok(Err(format!("There is nothing with the number {id} in task {}. Without a number, GoalLook shows what there is.", view.id())));
     };
@@ -374,6 +423,10 @@ pub(crate) fn one(view: &View, id: NodeId, sight: &mut Sight) -> Result<Result<W
     let calls = view.evidence(id)?;
     if !calls.is_empty() {
         text += &format!("\nRests on the calls {}", calls.iter().map(i64::to_string).collect::<Vec<_>>().join(", "));
+    }
+    // What is told of it can be in the words of others.
+    for (_, b) in graph.brought.iter().filter(|(node, _)| whole && *node == id) {
+        text += &format!("\nRests on the {}", within(&view.stands(b)));
     }
     let about = graph.things.iter().filter(|_| whole).filter_map(|t| Some((t, &t.by.iter().find(|(node, _)| *node == id)?.1)));
     let (first, rest): (Vec<_>, Vec<_>) = about.enumerate().partition(|(i, _)| *i < ABOUT);

@@ -27,7 +27,7 @@ use misan_harness::agent::{Agent, Ended};
 use misan_harness::features::Feature;
 use misan_harness::guard::{Answer, Approver, Choice, Question, Refusals, Secret, SecretAsk};
 use misan_harness::model::{ErrorKind, Heard, Model, ModelError, Reply, Request};
-use misan_harness::plugin::{Called, Ending, Events, Hooks, Look, Plugin, Registry, Then};
+use misan_harness::plugin::{Called, Ending, Hooks, Look, Plugin, Registry, Then};
 use misan_harness::review::Review;
 use misan_harness::session::{self, Config};
 use misan_harness::steer::{Address, Steer};
@@ -104,7 +104,7 @@ pub(crate) struct Hall {
     /// What the user set, from before any agent of this program could change it.
     wanted: Arc<Mutex<Wanted>>,
     /// What the looks at the proofs told the user.
-    told: Mutex<HashSet<String>>,
+    pub told: Mutex<HashSet<String>>,
     refused: Mutex<Refusals>,
     /// One question at a time, whoever asks.
     turn: Arc<tokio::sync::Mutex<()>>,
@@ -314,7 +314,7 @@ impl Plugin for Sits {
     }
 
     fn register(&self, to: &mut Registry) -> io::Result<()> {
-        self.hall.meter.counts(to.used());
+        if self.looks.is_some() { self.hall.meter.counts_helpers(to.used()) } else { self.hall.meter.counts(to.used()) }
         let mut proofs: Proofs = self.hall.goals.proofs(self.hall.task().id()).map_err(io::Error::other)?;
         let hall = self.hall.clone();
         // Each look is a session of its own, and what one of them told is not told again by the next.
@@ -327,11 +327,14 @@ impl Plugin for Sits {
             proofs = looks.shows.clone().into_iter().fold(proofs, Proofs::shows);
         }
         let prover = proofs.watch(to)?;
+        if let Some(looks) = &self.looks {
+            prover.hears(&looks.said);
+        }
         if let Some(tools) = &self.tools {
             tools.register(to)?;
         }
         *locked(&self.given) = Some((to.notices(), to.settings().clone()));
-        to.hooks(Watch { hall: self.hall.clone(), address: to.address(), events: to.events(), slot: self.slot.clone(), looks: self.looks.clone().map(|l| (l, prover)) });
+        to.hooks(Watch { hall: self.hall.clone(), address: to.address(), slot: self.slot.clone(), looks: self.looks.clone().map(|l| (l, prover)) });
         let (hall, slot) = (self.hall.clone(), self.slot.clone());
         to.rule(move |call| {
             slot.is_busy(&hall.meter.clock, call.agent.id, false);
@@ -345,6 +348,8 @@ impl Plugin for Sits {
 pub(crate) struct AtLook {
     /// What the planner says that it needs from the user.
     needs: Option<String>,
+    /// What the planner said, for where that is from.
+    said: Words,
     shows: Option<Shows>,
     found: Mutex<Option<Looked>>,
 }
@@ -352,7 +357,6 @@ pub(crate) struct AtLook {
 struct Watch {
     hall: Arc<Hall>,
     address: Address,
-    events: Events,
     slot: Arc<Slot>,
     looks: Option<(Arc<AtLook>, crate::Prover)>,
 }
@@ -413,9 +417,12 @@ impl Hooks for Watch {
 /// Answers with what the planner said, for a session that only looks for the proofs. No service is asked.
 struct Repeats(String);
 
+/// Its name, by which the budget knows that it costs nothing.
+pub(crate) const NOBODY: &str = "[the words of the planner]";
+
 impl Model for Repeats {
     fn name(&self) -> &str {
-        "none"
+        NOBODY
     }
     fn is_local(&self) -> bool {
         true
@@ -1100,6 +1107,7 @@ async fn looks(hall: &Arc<Hall>, said: &Words) -> Looked {
         let tools = h.goals.tools(h.task().id(), Role::Checks, model)?;
         Ok(shows.into_iter().fold(tools, Tools::shows).may_see(&folders))
     });
+    let words = said;
     let said = match sees.await {
         Ok(true) => said.text.clone(),
         // The user hears the words themselves. That it says to need them has to be judged all the same.
@@ -1108,7 +1116,7 @@ async fn looks(hall: &Arc<Hall>, said: &Words) -> Looked {
         Err(e) => return Looked::Unknown(e.to_string()),
     };
     let said = said.as_str();
-    let looks = Arc::new(AtLook { needs: mode::needs(said).map(String::from), shows: ready.shows.clone(), found: Mutex::default() });
+    let looks = Arc::new(AtLook { needs: mode::needs(said).map(String::from), said: words.clone(), shows: ready.shows.clone(), found: Mutex::default() });
     if judge.local {
         slot.has_place().await;
     }

@@ -117,6 +117,15 @@ fn told(hall: &Hall, tools: &Tools, item: NodeId, most: usize) -> Result<Words, 
             }
         }
     }
+    // What was said for the item that this one took the place of, or for what it is a part of, holds for it too.
+    let mut for_it: Vec<NodeId> = of.iter().map(|n| n.id).chain([item]).collect();
+    let mut at = 0;
+    while let Some(id) = for_it.get(at).copied() {
+        let old = graph.links.iter().filter(|l| l.from == id && l.what == What::Replaces && !for_it.contains(&l.to)).map(|l| l.to);
+        let old: Vec<_> = old.collect();
+        for_it.extend(old);
+        at += 1;
+    }
     of.retain(|n| n.kind.is_aim());
     let open = || graph.nodes.iter().filter(|n| n.kind == Kind::Goal && n.state == State::Open);
     let of: Vec<&Node> = if of.is_empty() { open().collect() } else { of };
@@ -127,7 +136,7 @@ fn told(hall: &Hall, tools: &Tools, item: NodeId, most: usize) -> Result<Words, 
         out.text += &format!("\n#{}: {}\n    Proof: {how}", g.id, overview::within(&without_middle(g.text.trim(), each)));
     }
     let (mut hints, mut hidden) = (String::new(), 0);
-    let is_about = |n: &Node| graph.links.iter().any(|l| l.from == n.id && l.to == item) || !graph.links.iter().any(|l| l.from == n.id);
+    let is_about = |n: &Node| graph.links.iter().any(|l| l.from == n.id && for_it.contains(&l.to)) || !graph.links.iter().any(|l| l.from == n.id);
     for h in graph.nodes.iter().filter(|n| n.kind == Kind::Hint && n.state == State::Open && is_about(n)) {
         if tools.may_see(&h.folders) {
             out.from_others |= h.from_others;

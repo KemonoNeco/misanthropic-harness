@@ -4,6 +4,7 @@ use crate::care::aside;
 use crate::digest::by_program;
 use crate::engine::{Fault, Hall, Place};
 use crate::frozen::in_one_line;
+use crate::meter::locked;
 use crate::overview::room;
 use crate::pool::Slot;
 use crate::proof::without_middle;
@@ -11,6 +12,7 @@ use crate::types::*;
 use crate::{Error, Tools};
 use misan_harness::agent::{Ended, WRAP_UP};
 use misan_harness::features::Feature;
+use serde_json::json;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
@@ -119,7 +121,13 @@ pub(crate) async fn plans(hall: &Arc<Hall>, round: Round, missing: Option<Words>
         let task = h.task();
         let tools = h.goals.tools(task.id(), Role::Planner, model)?;
         let tools = shows.into_iter().fold(tools, Tools::shows);
-        by_program(task)?;
+        // The record is only longer without it, so nothing has to wait for that.
+        if let Err(e) = by_program(task) {
+            let text = format!("Finished work could not be shortened for the planner, which gets it as it is. {e}");
+            if locked(&h.told).insert(text.clone()) {
+                h.care.tell(&text, json!({}));
+            }
+        }
         let (all, graph) = (task.news()?, task.view().graph()?);
         let overview = tools.overview()?;
         let last = all.last().map(|c| c.id);

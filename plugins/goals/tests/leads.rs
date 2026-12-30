@@ -69,7 +69,7 @@ fn a_lead_stays_one_until_somebody_follows_it() {
 async fn work_grows_with_what_it_finds() {
     let t = T::new(&[("See all pages", check("test -f p4"))], Budget::default());
     let task = t.task();
-    let found = task.add(&NewNode { from_others: true, ..node("found", Kind::Fact, "The pages") }).unwrap();
+    let found = task.add(&NewNode { from_others: true, folders: vec![t.project()], ..node("found", Kind::Fact, "The pages") }).unwrap();
     task.finds(found, &[find("p1", None, false), find("secret", Some("p1"), true)]).unwrap();
     let planner = Does::new(|r, _| {
         let told = all(r);

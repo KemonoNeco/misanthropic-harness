@@ -293,3 +293,31 @@ fn what_is_typed_is_read_as_it_is_meant() {
         assert!(Order::read(bad).is_err(), "{bad}");
     }
 }
+
+/// 3.14. The user opens what a goal rests on: what its check printed, what the facts name, and one call whole.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_user_opens_what_a_goal_rests_on() {
+    let d = d("echo LONG-OUTPUT; touch made", |_| ());
+    d.says("set Make the file\ncheck: test -f made && printf 'CHECK-\\033[2J-PRINTED'").await;
+    d.over().await;
+    assert_eq!(d.state(1), TaskState::Done, "{}", d.told());
+    let view = open(&d.place).earlier(TaskId(1)).unwrap().unwrap();
+    let call = view.calls(0).unwrap().into_iter().find(|c| c.output.contains("LONG-OUTPUT")).unwrap().id;
+    let task = open(&d.place).task(TaskId(1), "test").unwrap().unwrap();
+    task.go_on().unwrap();
+    task.add(&NewNode { calls: vec![call], ..node("f", Kind::Fact, "The file was made") }).unwrap();
+    let shown = d.says("evidence").await;
+    for words in ["] Make the file", "The harness tested it, and it was reached.", "PRINTED", "Another agent judged it, and it was reached.", "The file was made"] {
+        assert!(shown.contains(words), "{words}: {shown}");
+    }
+    assert!(shown.contains(&format!("call {call}, Bash:")) && shown.contains("/goal evidence 1 call NUMBER"), "{shown}");
+    // Nothing in it does something in a terminal.
+    assert!(!shown.contains('\u{1b}'), "{shown}");
+    let one = d.says(&format!("evidence 1 call {call}")).await;
+    assert!(one.contains("by an agent. It ran without an error.") && one.contains("It brought:\n  LONG-OUTPUT"), "{one}");
+    assert!(d.desk.command("evidence 1 call 99999").await.unwrap_err().contains("has no call 99999"));
+    assert!(d.desk.command("evidence 1 all").await.is_err());
+    // A chat shows how a goal stands, but not the output of commands.
+    let chat = Desk::new(open(&d.place), Path::new("/"), "!goal ", None);
+    assert!(chat.command("evidence 1").await.is_err());
+}

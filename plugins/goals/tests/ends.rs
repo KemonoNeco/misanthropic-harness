@@ -10,7 +10,7 @@ mod line;
 use common::*;
 use futures::future::BoxFuture;
 use line::{Between, COMMIT};
-use misan_database::testing::{beside, Own};
+use misan_database::testing::Own;
 use misan_database::{Database, Place};
 use misan_harness::agent::Agent;
 use misan_harness::guard::{Answer, Approver, Case, Reviewer, Verdict};
@@ -445,7 +445,9 @@ async fn agents_that_ask_at_the_same_time_do_not_pass_the_budget_together() {
     });
     let r = s.work(model.clone(), User::new(Answer::Yes)).await;
     assert_eq!(r.task.state, TaskState::OutOfBudget, "{r}");
-    assert_eq!(r.task.used.tokens, model.took.load(SeqCst));
+    // Each token counts, once. What a helper was cut off from at the end counts with what it may have taken.
+    let (used, took, cut) = (r.task.used.tokens, model.took.load(SeqCst), model.cut.load(SeqCst));
+    assert!(if cut == 0 { used == took } else { used > took }, "{used} {took} {cut}");
     assert!(r.task.used.tokens <= budget.tokens + wrap_up_tokens(&budget), "{r}");
 }
 
@@ -647,7 +649,7 @@ impl Plugin for Takes {
             let take = move || {
                 let mut held = held.lock().unwrap();
                 while held.is_none() {
-                    beside(&place, "SELECT pg_terminate_backend(pid) FROM pg_locks WHERE locktype = 'advisory' AND pid <> pg_backend_pid()");
+                    cut_holders(&place);
                     *held = db.hold(&format!("goal {id}")).unwrap();
                 }
             };
