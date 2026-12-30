@@ -780,9 +780,13 @@ impl Tools {
         if names.is_empty() {
             return Ok(vec![]);
         }
-        let (all, mut out) = (self.view().graph().map_err(say)?.things, vec![]);
+        let (graph, mut out) = (self.view().graph().map_err(say)?, vec![]);
+        let told: BTreeSet<NodeId> = graph.nodes.iter().filter(|n| self.seen.may(&n.folders).is_ok()).map(|n| n.id).collect();
+        let all = graph.things;
         for name in names {
-            let mut found = all.iter().filter(|t| t.name == name.trim()).peekable();
+            // One that only stands where the session may not look is as good as not there.
+            let is_told = |t: &&crate::Thing| t.name == name.trim() && t.by.iter().any(|(id, _)| told.contains(id));
+            let mut found = all.iter().filter(is_told).peekable();
             match found.peek() {
                 None => return Err(format!("The map has nothing with the name {name:?}. Take it exactly as the record has it, without what it is.")),
                 Some(t) if t.outside => return Err(format!("{name} lies outside of what the user allowed, so nobody can follow it. It waits for them.")),

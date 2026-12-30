@@ -293,7 +293,7 @@ impl Plugin for Sits {
     }
 
     fn register(&self, to: &mut Registry) -> io::Result<()> {
-        self.hall.meter.counts(to.used());
+        if self.looks.is_some() { self.hall.meter.counts_helpers(to.used()) } else { self.hall.meter.counts(to.used()) }
         let mut proofs: Proofs = self.hall.goals.proofs(self.hall.task().id()).map_err(io::Error::other)?;
         let hall = self.hall.clone();
         // Each look is a session of its own, and what one of them told is not told again by the next.
@@ -306,6 +306,9 @@ impl Plugin for Sits {
             proofs = looks.shows.clone().into_iter().fold(proofs, Proofs::shows);
         }
         let prover = proofs.watch(to)?;
+        if let Some(looks) = &self.looks {
+            prover.hears(&looks.said);
+        }
         if let Some(tools) = &self.tools {
             tools.register(to)?;
         }
@@ -324,6 +327,8 @@ impl Plugin for Sits {
 pub(crate) struct AtLook {
     /// What the planner says that it needs from the user.
     needs: Option<String>,
+    /// What the planner said, for where that is from.
+    said: Words,
     shows: Option<Shows>,
     found: Mutex<Option<Looked>>,
 }
@@ -386,9 +391,12 @@ impl Hooks for Watch {
 /// Answers with what the planner said, for a session that only looks for the proofs. No service is asked.
 struct Repeats(String);
 
+/// Its name, by which the budget knows that it costs nothing.
+pub(crate) const NOBODY: &str = "[the words of the planner]";
+
 impl Model for Repeats {
     fn name(&self) -> &str {
-        "none"
+        NOBODY
     }
     fn is_local(&self) -> bool {
         true
@@ -963,6 +971,7 @@ async fn looks(hall: &Arc<Hall>, said: &Words) -> Looked {
         let tools = h.goals.tools(h.task().id(), Role::Checks, model)?;
         Ok(shows.into_iter().fold(tools, Tools::shows).may_see(&folders))
     });
+    let words = said;
     let said = match sees.await {
         Ok(true) => said.text.clone(),
         // The user hears the words themselves. That it says to need them has to be judged all the same.
@@ -971,7 +980,7 @@ async fn looks(hall: &Arc<Hall>, said: &Words) -> Looked {
         Err(e) => return Looked::Unknown(e.to_string()),
     };
     let said = said.as_str();
-    let looks = Arc::new(AtLook { needs: mode::needs(said).map(String::from), shows: ready.shows.clone(), found: Mutex::default() });
+    let looks = Arc::new(AtLook { needs: mode::needs(said).map(String::from), said: words.clone(), shows: ready.shows.clone(), found: Mutex::default() });
     let _room = if judge.local { hall.local.clone().acquire_owned().await.ok() } else { None };
     let said = said.to_string();
     let place = Place {

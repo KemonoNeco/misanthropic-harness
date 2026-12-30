@@ -435,7 +435,7 @@ pub struct Pointer {
 
 /// Something new for the map, which work can follow.
 #[derive(Clone, Debug, PartialEq)]
-pub struct NewThing {
+pub struct Lead {
     pub thing: Pointer,
     /// To others that are in the map already or come before this one, by what they are and their names.
     pub ties: Vec<(Tie, String, String)>,
@@ -501,7 +501,7 @@ pub struct Thing {
     pub by: Vec<(NodeId, Option<String>)>,
     /// What it belongs to and what led to it, each by what that is and its name.
     pub ties: Vec<(Tie, String, String)>,
-    /// See [`NewThing::outside`].
+    /// See [`Lead::outside`].
     pub outside: bool,
 }
 
