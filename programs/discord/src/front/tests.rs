@@ -470,7 +470,7 @@ async fn the_owners_own_work_can_ask_without_a_limit() {
         async move {
             // Until the background work is over.
             let told = async {
-                while lock(&t.model.replies).len() > 0 {
+                while !lock(&t.model.replies).is_empty() {
                     t.rooms.news(THREAD).await;
                     tokio::time::sleep(Duration::from_millis(5)).await;
                 }
