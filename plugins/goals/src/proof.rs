@@ -1043,7 +1043,7 @@ impl Prover {
                 let (check, path, read) = (Some((goal, came.when.changes)), None, None);
                 let (mark, tool, folders) = (mark.as_str(), tool.as_str(), folders.as_slice());
                 let (error, ran, inner) = (*error, *ran, true);
-                let call = Saved { mark, tool, input, output, error, ran, inner, check, path, read, from_others, folders };
+                let call = Saved { mark, tool, input, output, error, ran, inner, check, path, read, from_others, folders, since: None };
                 call.insert(w, &seen.task, &seen.session)
             });
             let call = call.transpose()?;

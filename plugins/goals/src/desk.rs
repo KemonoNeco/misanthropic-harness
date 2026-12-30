@@ -57,8 +57,9 @@ pub trait House: Send + Sync {
     fn holds_money(&self, _project: &Path, _most: Limited) -> Result<(String, Arc<dyn Money>), String> {
         Err("So it suggests nothing before there is a goal.".into())
     }
-    /// What was held under this name counts for this goal now, which has its own limit already. Twice is the same as once.
-    fn moves_money(&self, _held: &str, _goal: TaskId) -> Result<(), String> {
+    /// [`House::allows_money`] for a goal that comes of a suggestion: what was held under this name counts for it too. Both or nothing, so
+    /// that it never draws from a limit that doesn't know yet what was spent. Twice is the same as once.
+    fn moves_money(&self, _held: &str, _goal: TaskId, _most: Limited) -> Result<(), String> {
         Ok(())
     }
     /// How the money of this goal stands, for the user. Nothing if it has none.
@@ -948,9 +949,9 @@ impl Desk {
         });
         let (id, waits) = added.await.map_err(failed)?;
         if let (Some(most), Some(house)) = (money, self.0.house.clone()) {
-            if let Err(why) = tokio::task::spawn_blocking(move || {
-                house.allows_money(id, most)?;
-                held.map_or(Ok(()), |h| house.moves_money(&h, id))
+            if let Err(why) = tokio::task::spawn_blocking(move || match held {
+                Some(h) => house.moves_money(&h, id, most),
+                None => house.allows_money(id, most),
             }).await.unwrap_or_else(|e| Err(e.to_string())) {
                 // Else it would stand there and could never begin.
                 let me = self.clone();

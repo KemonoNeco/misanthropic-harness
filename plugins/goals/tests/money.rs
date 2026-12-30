@@ -176,8 +176,8 @@ impl House for Pays {
         self.budget.limit_for(&name, dollars(most))?;
         Ok((name.clone(), Arc::new(Purse(self.budget.clone(), name))))
     }
-    fn moves_money(&self, held: &str, goal: TaskId) -> Result<(), String> {
-        self.budget.moves(held, &format!("goal {goal}"))
+    fn moves_money(&self, held: &str, goal: TaskId, most: Limited) -> Result<(), String> {
+        self.budget.moves(held, &format!("goal {goal}"), dollars(most))
     }
     fn tell(&self, _: &str) {}
 }

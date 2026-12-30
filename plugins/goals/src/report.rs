@@ -3,7 +3,7 @@
 
 use crate::frozen::in_one_line;
 use crate::meter::{short, NO_MONEY};
-use crate::overview;
+use crate::{desk, overview};
 use crate::proof::without_middle;
 use crate::types::*;
 use crate::{Error, View};
@@ -110,10 +110,12 @@ impl View {
                 Some(false) => "FAILED",
                 None => "went on in the background, so nobody saw how it ended",
             };
-            let after = run.after(|c| short(&in_one_line(&c.command), LINE));
-            format!("call {} {how}: {}. {after}", run.call, short(&in_one_line(&run.command), LINE))
+            let after = run.after(|c| short(&desk::plain(&c.command), LINE));
+            format!("call {} {how}: {}. {after}", run.call, short(&desk::plain(&run.command), LINE))
         };
-        Ok(self.test_runs(RUNS)?.into_iter().map(one).collect())
+        let runs = self.test_runs(RUNS)?;
+        let left = runs.left_out();
+        Ok(runs.some.into_iter().map(one).chain(left).collect())
     }
 
     /// What was withdrawn rests on nothing.

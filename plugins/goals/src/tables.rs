@@ -288,4 +288,7 @@ pub(crate) const STEPS: &[&str] = &["
 ", "
     -- Where the workers of a goal work, if they could have containers: on the computer itself, or in some with a network.
     ALTER TABLE goal_tasks ADD COLUMN outside BOOLEAN NOT NULL DEFAULT FALSE, ADD COLUMN network BOOLEAN NOT NULL DEFAULT FALSE;
+", "
+    -- How long a call ran until it was saved, in milliseconds, so that what happened meanwhile is known. Nothing if nobody saw it begin.
+    ALTER TABLE goal_calls ADD COLUMN took BIGINT;
 "];

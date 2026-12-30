@@ -437,8 +437,8 @@ impl House for Rooms {
         Ok((held.clone(), Arc::new(Purse { budget, goal: held, own, price })))
     }
 
-    fn moves_money(&self, held: &str, goal: TaskId) -> Result<(), String> {
-        (self.parts.budget)()?.moves(held, &purpose(goal))
+    fn moves_money(&self, held: &str, goal: TaskId, limit: Limited) -> Result<(), String> {
+        (self.parts.budget)()?.moves(held, &purpose(goal), dollars(limit))
     }
 
     fn crew(&self, project: &Path, goal: Option<TaskId>) -> Result<Crew, String> {

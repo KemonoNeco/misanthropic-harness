@@ -414,9 +414,7 @@ async fn what_was_spent_before_a_goal_counts_for_it_once() {
     b.limit_for("before", Money::cents(3)).unwrap();
     assert_eq!(asks(&paid(&b, &service, "before"), 2).await.0, 2);
     // Nothing is lost if there is no goal, or nothing to move.
-    assert!(b.moves("before", GOAL).unwrap_err().contains("No limit is set for goal 7"));
-    b.limit_for(GOAL, Money::cents(4)).unwrap();
-    assert!(b.moves("nothing", GOAL).is_err() && b.moves(GOAL, GOAL).is_err());
+    assert!(b.moves("nothing", GOAL, MONTH).is_err() && b.moves("before", "before", MONTH).is_err() && b.purpose(GOAL) == Ok(None));
     assert_eq!(b.purpose("before").unwrap().unwrap().spent(), Money::cents(2));
     // One is still under way. It stays at its highest price, whatever comes of it.
     let late = paid(&b, &service, "before");
@@ -425,7 +423,7 @@ async fn what_was_spent_before_a_goal_counts_for_it_once() {
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
     for _ in 0..2 {
-        budget(home.path()).moves("before", GOAL).unwrap();
+        budget(home.path()).moves("before", GOAL, Money::cents(4)).unwrap();
         assert_eq!(of(&b).spent(), Money::cents(3));
     }
     under_way.await.unwrap().unwrap();

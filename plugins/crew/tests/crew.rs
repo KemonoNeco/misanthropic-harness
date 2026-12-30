@@ -303,9 +303,8 @@ async fn a_suggestion_has_a_limit_before_there_is_a_goal() {
         let rooms = Rooms::new(parts);
         let (one, two) = (rooms.holds_money(&project, Limited::To(2_000_000)).unwrap(), rooms.holds_money(&project, Limited::To(1_000_000)).unwrap());
         assert!(one.0 != two.0 && one.1.say().contains("of $2.00") && two.1.say().contains("of $1.00"), "{} {}", one.1.say(), two.1.say());
-        assert!(rooms.moves_money(&one.0, TaskId(1)).is_err(), "there is no such goal");
-        rooms.allows_money(TaskId(1), Limited::To(2_000_000)).unwrap();
-        rooms.moves_money(&one.0, TaskId(1)).unwrap();
+        // The goal gets its limit in the same step.
+        rooms.moves_money(&one.0, TaskId(1), Limited::To(2_000_000)).unwrap();
         assert!(one.1.say().contains("of $0.00") && rooms.out_of_month(TaskId(1)).is_none());
     })
     .await
