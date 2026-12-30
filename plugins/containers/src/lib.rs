@@ -23,11 +23,13 @@ mod tools;
 
 use engine::{Engine, Way};
 use misan_harness::plugin::{Look, Plugin, Registry};
-use misan_harness::settings::{display, Decision, Subject};
-use misan_harness::tools::Access;
+use misan_harness::settings::{display, Decision, Settings, Subject};
+use misan_harness::tools::{Access, Output};
+pub use room::{Beside, Talk};
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 /// The tools that run inside, for [`Config::tools`](misan_harness::session::Config::tools). All others that touch files, run
 /// commands or reach out are refused in such a session anyway, so the worker should not be offered them.
@@ -93,7 +95,7 @@ impl Containers {
     /// The container of one worker. It is made when the first tool runs, for the project folder of the session, and removed with the
     /// session. `network` is for the user to turn on in the settings of the task, never for a model.
     pub fn room(&self, task: &str, network: bool) -> Room {
-        let way = Way { task: task.into(), network, limits: Limits::default() };
+        let way = Way { task: task.into(), network, limits: Limits::default(), shown: vec![], env: vec![] };
         Room { engine: self.0.clone(), way }
     }
 }
@@ -110,14 +112,9 @@ impl Room {
         self.way.limits = limits;
         self
     }
-}
 
-impl Plugin for Room {
-    fn name(&self) -> &str {
-        "containers"
-    }
-
-    fn register(&self, to: &mut Registry) -> io::Result<()> {
+    /// Checks that the project folder of this session can be a task folder, and tells the agent what earlier commands left there.
+    fn joins(&self, to: &mut Registry) -> io::Result<()> {
         let settings = to.settings().clone();
         let (folder, own) = (settings.project().to_path_buf(), self.engine.own());
         let is_home = std::env::home_dir().and_then(|h| h.canonicalize().ok()).is_some_and(|h| h.starts_with(&folder));
@@ -135,7 +132,47 @@ impl Plugin for Room {
         }
         to.guard(own);
         self.engine.told(folder.to_str(), |all| all.into_iter().for_each(|(_, text)| to.notices().send(text)));
+        Ok(())
+    }
 
+    /// A container for a plugin that has a tool of its own for commands, and brings what they may talk to. It has no network, whatever
+    /// this room says. `shown` are files of this computer that can be read inside, with their place there, and `env` variables for all in it.
+    /// Such a plugin calls this in its `register`, for the session that is about to start.
+    pub fn runner(&self, to: &mut Registry, shown: Vec<(PathBuf, String)>, env: Vec<(String, String)>) -> io::Result<Runner> {
+        self.joins(to)?;
+        let way = Way { network: false, shown, env, ..self.way.clone() };
+        Ok(Runner(room::Inner::new(self.engine.clone(), way)))
+    }
+}
+
+/// Runs the commands of another plugin, each in the container of the session. That is made at the first one and removed with this.
+pub struct Runner(room::Inner);
+
+impl Runner {
+    /// How long a command may run if nobody says so, and at most, in seconds.
+    pub const SECONDS: (u64, u64) = tools::SECONDS;
+
+    /// Runs a command with the shell of the image. The guard must have let it through already.
+    pub async fn command(&self, settings: &Arc<Settings>, command: &str, seconds: u64, beside: Beside<'_>) -> Output {
+        let most = Duration::from_secs(seconds.clamp(1, tools::SECONDS.1));
+        let done = self.0.command(settings, command, most, tools::SAID, Some(beside)).await;
+        done.map_or_else(Output::error, |done| tools::shown(done, most.as_secs()))
+    }
+}
+
+/// What the user's rules for `Bash` say about this command, for a tool of another name that runs it.
+pub fn by_rules(settings: &Settings, command: &str) -> Decision {
+    settings.decide("Bash", &Subject::Command(command), &[])
+}
+
+impl Plugin for Room {
+    fn name(&self) -> &str {
+        "containers"
+    }
+
+    fn register(&self, to: &mut Registry) -> io::Result<()> {
+        let (settings, folder) = (to.settings().clone(), to.settings().project().to_path_buf());
+        self.joins(to)?;
         let mut text = format!(
             "You work in a container. It has the folder {} as {}, and nothing else of this computer. Paths are relative to it. The files that \
              hold keys, or that only the user may change, such as .git, are closed or can only be read there, and the \
