@@ -144,6 +144,26 @@ async fn all_that_was_changed_after_one_message_comes_back_when_the_user_says_so
     assert!(run.asked.is_empty() && run.results.iter().all(|r| r.error && r.text.contains("for the user alone")), "{:?}", run.results);
 }
 
+#[tokio::test]
+async fn a_search_from_above_leaves_out_the_old_states() {
+    let kit_place = tempfile::tempdir().unwrap();
+    let above = kit_place.path().canonicalize().unwrap();
+    std::fs::write(above.join("plain.txt"), "KEY=SECRET").unwrap();
+    let undo = Undo::new(&above.join("undo")).unwrap();
+    let copy = undo.clone();
+    let kit = Kit::new(move || Arc::new(copy.clone()));
+    let env = kit.project().join(".env");
+    kit.file(".env", "KEY=SECRET");
+    undo.store().before("s", &[env]).unwrap();
+    let grep = json!({"pattern": "KEY=", "path": display(&above), "output_mode": "content"});
+    let glob = json!({"pattern": "**/*", "path": display(&above)});
+    let run = kit.run([calls(&[("Grep", grep), ("Glob", glob)])], [Answer::Yes, Answer::Yes]).await;
+    assert_eq!(run.results.len(), 2);
+    for r in &run.results {
+        assert!(r.text.contains("plain.txt") && !r.text.contains("/undo/") && r.text.contains("left out"), "{}", r.text);
+    }
+}
+
 struct Rig(#[allow(dead_code)] tempfile::TempDir, tempfile::TempDir, PathBuf, Store);
 
 fn rig() -> Rig {
@@ -193,6 +213,78 @@ fn large_files_that_only_have_a_second_name_do_not_push_out_older_steps() {
     let last = r.script(|root| std::fs::remove_file(root.join("film.mp4")).unwrap());
     let left = Store::open(r.1.path()).unwrap().steps().unwrap();
     assert!(left.len() == 2 && left[0].id == last.id && left.iter().all(|s| s.changed()[0].ends_with("film.mp4")), "{left:?}");
+}
+
+#[test]
+fn a_script_that_was_cut_off_pushes_out_no_older_steps() {
+    let r = rig();
+    std::fs::write(r.2.join("small.txt"), "s").unwrap();
+    let first = r.script(|root| std::fs::remove_file(root.join("small.txt")).unwrap());
+    std::fs::File::create(r.2.join("video.mp4")).unwrap().set_len(600_000_000).unwrap();
+    let watched = r.3.watch("A script", std::slice::from_ref(&r.2), never).unwrap();
+    drop(watched);
+    let left = Store::open(r.1.path()).unwrap().steps().unwrap();
+    assert!(left.iter().any(|s| s.id == first.id), "{left:?}");
+}
+
+#[test]
+fn an_old_step_that_can_not_be_removed_holds_up_nothing() {
+    let r = rig();
+    std::fs::write(r.2.join("a"), "a").unwrap();
+    let step = r.script(|root| std::fs::write(root.join("a"), "b").unwrap());
+    // By its name an old step, which can't be removed as one, since it is no folder.
+    std::fs::write(r.3.folder().join("1"), "").unwrap();
+    std::fs::create_dir(r.3.folder().join("2")).unwrap();
+    let store = Store::open(r.1.path()).unwrap();
+    assert_eq!(store.steps().unwrap()[0].id, step.id);
+    assert!(!r.3.folder().join("2").exists(), "others are still removed");
+}
+
+#[test]
+fn after_a_cut_the_work_of_the_user_does_not_count_as_that_of_the_script() {
+    let r = rig();
+    let at = |name: &str| r.2.join(name);
+    let write = |name: &str, text: &str| std::fs::write(at(name), text).unwrap();
+    for name in ["by script", "moved", "both", "edited", "replaced", "gone"] {
+        write(name, name);
+    }
+    let elsewhere = tempfile::tempdir().unwrap();
+    for name in ["old", "old too"] {
+        std::fs::write(elsewhere.path().join(name), "from elsewhere").unwrap();
+    }
+    let wait = || std::thread::sleep(std::time::Duration::from_millis(50));
+    wait();
+    let id = r.3.watch("A script", std::slice::from_ref(&r.2), never).unwrap().id();
+    wait();
+    write("by script", "changed");
+    write("both", "changed");
+    write("new", "new");
+    std::fs::rename(at("moved"), at("moved to")).unwrap();
+    std::fs::remove_file(at("gone")).unwrap();
+    wait();
+    let until = std::time::SystemTime::now();
+    wait();
+    // Now the user, before the next start.
+    write("both", "and by the user");
+    write("edited", "by the user");
+    std::fs::create_dir(at("theirs")).unwrap();
+    write("theirs/a", "by the user");
+    write("their file", "by the user");
+    let bring = |name: &str, to: &str| std::fs::rename(elsewhere.path().join(name), at(to)).unwrap();
+    bring("old", "replaced");
+    bring("old too", "brought");
+    let step = r.3.cut_off(id).unwrap().unwrap().done_by(Some(until)).unwrap().unwrap();
+    let names: Vec<_> = step.changed().iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect();
+    assert!(!names.iter().any(|n| n == "theirs" || n == "a" || n == "their file"), "{names:?}");
+    let back = r.3.back(id, None, false).unwrap();
+    let left: Vec<_> = back.left.iter().map(|(p, _)| p.clone()).collect();
+    assert_eq!(left, ["both", "brought", "edited", "replaced"].map(at), "{back:?}");
+    let read = |name: &str| std::fs::read_to_string(at(name)).unwrap_or_default();
+    for (name, text) in [("both", "and by the user"), ("edited", "by the user"), ("theirs/a", "by the user"), ("their file", "by the user"),
+        ("replaced", "from elsewhere"), ("brought", "from elsewhere"), ("by script", "by script"), ("moved", "moved"), ("gone", "gone")] {
+        assert_eq!(read(name), text, "{name}");
+    }
+    assert!(!at("new").exists() && !at("moved to").exists());
 }
 
 #[test]

@@ -65,8 +65,10 @@ impl Step {
     /// The room that the kept files take. A second name takes none as long as the file is somewhere.
     fn bytes(&self) -> u64 {
         let is_there = |old: &State| self.files.values().any(|e| matches!(e.after, Some(State::File { .. })) && e.after.as_ref().is_some_and(|a| a.same(old)));
+        // Without an end, it is not known whether the file is gone. The usual case is that it is still there.
+        let is_gone = |e: &Entry| e.after.is_some() && !is_there(&e.before);
         let size = |e: &Entry| match (&e.before, &e.kept) {
-            (State::File { size, .. }, Some((_, copied))) if *copied || !is_there(&e.before) => *size,
+            (State::File { size, .. }, Some((_, copied))) if *copied || is_gone(e) => *size,
             _ => 0,
         };
         self.files.values().map(size).sum()
@@ -127,6 +129,8 @@ impl Store {
 
     /// Removes a step, but not what was taken away in it: that is someone's only copy.
     fn drop_step(&self, place: &Path) -> io::Result<()> {
+        // The list first: if a file can't be removed, what is left is no step any more that could be put back in part.
+        remove(&place.join("step.json"))?;
         if !place.join(TAKEN).exists() {
             return std::fs::remove_dir_all(place);
         }
@@ -136,6 +140,7 @@ impl Store {
         Ok(())
     }
 
+    /// What can't be removed now, such as a file that another program has open, is tried again the next time. Nothing waits for that.
     fn tidy(&self) -> io::Result<()> {
         let oldest = number().saturating_sub(Duration::from_secs(DAYS * 24 * 60 * 60).as_millis() as u64);
         let mut room = ROOM;
@@ -143,7 +148,7 @@ impl Store {
             let left = room.checked_sub(step.bytes());
             // The newest one stays, however large it is.
             if step.id < oldest || (left.is_none() && i > 0) {
-                self.drop_step(&self.place(step.id))?;
+                let _ = self.drop_step(&self.place(step.id));
             } else {
                 room = left.unwrap_or(0);
             }
@@ -152,7 +157,7 @@ impl Store {
         for e in std::fs::read_dir(&self.folder)? {
             let e = e?;
             if e.file_name().to_string_lossy().parse().is_ok_and(|id: u64| id < oldest) {
-                self.drop_step(&e.path())?;
+                let _ = self.drop_step(&e.path());
             }
         }
         Ok(())
@@ -186,8 +191,8 @@ impl Store {
         std::fs::rename(new, place.join("step.json"))
     }
 
-    /// Notes the state of a file in a step, if it is not in there yet.
-    fn note(&self, step: &mut Step, path: &Path, only_copies: bool) -> io::Result<()> {
+    /// Notes the state of a file in a step, if it is not in there yet. Fails before it copies more than `most`.
+    fn note(&self, step: &mut Step, path: &Path, only_copies: bool, most: u64) -> io::Result<()> {
         if let Some(e) = step.files.get_mut(path) {
             e.after = None;
             return Ok(());
@@ -198,7 +203,8 @@ impl Store {
             let name = step.files.len().to_string();
             let place = self.place(step.id);
             std::fs::create_dir_all(&place)?;
-            kept = Some((name.clone(), keep(path, &place.join(name), size, only_copies)?));
+            let copied = keep(path, &place.join(&name), size, only_copies, most)?;
+            kept = Some((name, copied.ok_or_else(|| io::Error::other(format!("More than {} MB would have to be copied first. Name a smaller folder.", MOST_COPIED / 1_000_000)))?));
         }
         step.files.insert(path.into(), Entry { before, kept, after: None });
         Ok(())
@@ -229,7 +235,7 @@ impl Store {
                 let missing: Vec<_> = path.ancestors().skip(1).take_while(|p| !p.exists()).collect();
                 missing.into_iter().rev().chain([path.as_path()]).try_for_each(|p| {
                     noted.files.push(p.into());
-                    self.note(step, p, true)
+                    self.note(step, p, true, u64::MAX)
                 })?;
             }
             Ok(noted)
@@ -297,15 +303,12 @@ impl Store {
                     if step.files.len() >= MOST_FILES {
                         return Err(io::Error::other(format!("There are more than {MOST_FILES} files. Name a smaller folder.")));
                     }
-                    self.note(&mut step, &path, false)?;
+                    self.note(&mut step, &path, false, MOST_COPIED - copied)?;
                     let entry = &step.files[&path];
                     if entry.before == State::Dir {
                         left.push(path);
                     } else if let (State::File { size, .. }, Some((_, true))) = (&entry.before, &entry.kept) {
                         copied += size;
-                        if copied > MOST_COPIED {
-                            return Err(io::Error::other(format!("More than {} MB would have to be copied first. Name a smaller folder.", MOST_COPIED / 1_000_000)));
-                        }
                     }
                 }
             }
@@ -364,7 +367,7 @@ impl Store {
         }
         let mut undone = Step::new(&format!("Undo: {}", step.what), step.session.clone());
         // One that can't be kept, such as one that a program has open for itself alone, stays as it is.
-        files.retain(|(path, ..)| match self.note(&mut undone, path, false) {
+        files.retain(|(path, ..)| match self.note(&mut undone, path, false, u64::MAX) {
             Ok(()) => true,
             Err(e) => {
                 back.left.push((path.to_path_buf(), e.to_string()));
@@ -523,16 +526,53 @@ impl Watched {
         found
     }
 
+    /// Where a file is not as the script can have left it, how it did is not known.
+    fn forget_others(&mut self, until: SystemTime) {
+        let since = SystemTime::UNIX_EPOCH + Duration::from_millis(self.step.id);
+        let old: Vec<_> = self.step.files.values().map(|e| e.before.clone()).filter(|b| matches!(b, State::File { .. })).collect();
+        let is_from_it = |path: &Path, now: &State| {
+            let Ok(m) = std::fs::symlink_metadata(path) else { return false };
+            let times: Vec<_> = [m.created(), m.modified()].into_iter().flatten().collect();
+            // Neither time changes if a file is moved. One from before the script is from it only if it was in the folder: it reaches no other.
+            times.iter().all(|t| *t <= until) && (times.iter().any(|t| *t >= since) || old.iter().any(|o| o.same(now)))
+        };
+        for (path, e) in &mut self.step.files {
+            let is_other = |now: &State| matches!(now, State::File { .. }) && !now.same(&e.before) && !is_from_it(path, now);
+            if e.after.as_ref().is_some_and(is_other) {
+                e.after = None;
+            }
+        }
+    }
+
     /// Notes what the script did, and lets go of all files that are as they were. Gives the step if there was a change. What
     /// was left out before still is, and nothing else.
-    pub fn done(mut self) -> io::Result<Option<Step>> {
+    pub fn done(self) -> io::Result<Option<Step>> {
+        self.done_by(None)
+    }
+
+    /// The same if nobody looked right after the script, which was over by `until`. Work that others began after that is left out. Where it
+    /// can't be told who changed a file, the step says that it is not known, so an undo leaves it as it is unless the user insists.
+    pub fn done_by(mut self, until: Option<SystemTime>) -> io::Result<Option<Step>> {
         let place = self.store.place(self.step.id);
-        for path in self.found() {
-            self.step.files.entry(path).or_insert(Entry { before: State::None, kept: None, after: None });
+        let mut later: Vec<PathBuf> = vec![];
+        // A folder comes before what is in it.
+        for path in self.found().into_iter().collect::<BTreeSet<_>>() {
+            if self.step.files.contains_key(&path) || later.last().is_some_and(|l| path.starts_with(l)) {
+                continue;
+            }
+            let made = std::fs::symlink_metadata(&path).and_then(|m| m.created()).ok();
+            if until.zip(made).is_some_and(|(until, made)| made > until) {
+                later.push(path);
+                continue;
+            }
+            self.step.files.insert(path, Entry { before: State::None, kept: None, after: None });
         }
         self.step.watched = None;
         for (path, e) in &mut self.step.files {
             e.after = State::of(path).ok();
+        }
+        if let Some(until) = until {
+            self.forget_others(until);
         }
         let mut dropped = vec![];
         self.step.files.retain(|_, e| {

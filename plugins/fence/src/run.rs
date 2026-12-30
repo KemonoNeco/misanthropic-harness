@@ -285,7 +285,7 @@ fn sum_up(watched: Watched, stays: impl Fn(&Path) -> bool, until: Option<SystemT
     for (path, e) in left {
         text += &format!("\n\n{} appeared since it began. Only the user may allow such a file, and it is still there: {e}. Tell the user.", display(&path));
     }
-    match watched.done() {
+    match watched.done_by(until) {
         Ok(Some(step)) => text += &format!("\n\nIt changed {} files. Step {id} for an undo.", step.changed().len()),
         Ok(None) => {}
         Err(e) => text += &format!("\n\nWhat it changed could not be noted, so there is no undo: {e}."),
