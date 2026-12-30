@@ -105,7 +105,7 @@ impl Tools {
 
     /// The tool that shows the record, for an agent that only judges.
     pub(crate) fn looker(&self) -> Arc<dyn Tool> {
-        Arc::new(GoalTool { which: Which::Look, spec: Which::Look.spec(self.who), with: self.clone() })
+        Arc::new(GoalTool { which: Which::Look, spec: Which::Look.spec(self.who), with: self.clone(), marks: None })
     }
 
     /// Whether the session may get a text from these folders. If so, it counts as having read there.
@@ -134,11 +134,14 @@ impl Plugin for Tools {
         self.seen.register(to);
         self.held.register(to)?;
         to.hooks(Watch { seen: self.seen.clone(), held: self.held.clone(), session: to.session().into() });
-        to.hooks(Marks::new(self.task.clone(), self.seen.clone(), to.session()));
-        to.main_tool(Search::new(self.task.clone(), self.seen.clone()));
+        let marks = Marks::new(self.task.clone(), self.seen.clone(), to.session(), to.settings().project());
+        // What the session begins with counts too.
+        marks.save().map_err(io::Error::other)?;
+        to.hooks(marks.clone());
+        to.main_tool(Search::new(self.task.clone(), self.seen.clone(), marks.clone()));
         for which in Which::ALL {
             if which.is_for(self.who) {
-                to.main_tool(GoalTool { which, spec: which.spec(self.who), with: self.clone() });
+                to.main_tool(GoalTool { which, spec: which.spec(self.who), with: self.clone(), marks: Some(marks.clone()) });
                 if !matches!(which, Which::Look | Which::Suggest) {
                     to.saves(which.name());
                 }
@@ -631,6 +634,8 @@ struct GoalTool {
     which: Which,
     spec: Spec,
     with: Tools,
+    /// None for an agent that only judges, whose calls aren't kept.
+    marks: Option<Marks>,
 }
 
 impl Tool for GoalTool {
@@ -658,14 +663,14 @@ impl Tool for GoalTool {
     }
 
     fn run(&self, job: Job) -> BoxFuture<'static, Output> {
-        let (ask, with) = (self.which.ask(job.input()), self.with.clone());
+        let (ask, with, marks) = (self.which.ask(job.input()), self.with.clone(), self.marks.clone());
         blocking(move || {
             let done = ask.and_then(|ask| match ask {
                 Ask::Plan(a) => with.plan(a, &job).map(Output::ok),
                 Ask::Note(a) => with.note(a, &job).map(Output::ok),
                 Ask::Done(a) => with.done(a, &job).map(Output::ok),
                 Ask::Suggest(a) => with.suggest(a, &job).map(Output::ok),
-                Ask::Look(a) => with.look(a, &job),
+                Ask::Look(a) => with.look(a, &job).and_then(|out| marks.map_or(Ok(()), |m| m.save()).map(|()| out).map_err(say)),
                 Ask::Withdraw(a) => with.withdraw(a, &job).map(Output::ok),
             });
             done.unwrap_or_else(Output::error)

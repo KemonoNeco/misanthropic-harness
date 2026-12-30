@@ -60,7 +60,7 @@ async fn a_planner_and_a_worker_bring_a_task_to_its_end() {
     // Nothing that it heard was the word of the user (R2), and the planner can't do the work itself.
     assert!(sent.iter().chain(planner.sent.lock().unwrap().iter()).all(|(_, _, m)| !m.iter().any(|m| matches!(m, Message::User(_)))));
     let tools: Vec<String> = planner.sent.lock().unwrap()[0].1.iter().map(|t| t.split(' ').next().unwrap().into()).collect();
-    assert_eq!(tools, ["Read", "Glob", "Grep", "GoalPlan", "GoalNote", "GoalSuggest", "GoalLook", "GoalWithdraw"]);
+    assert_eq!(tools, ["Read", "Glob", "Grep", "GoalPlan", "GoalNote", "GoalSuggest", "GoalLook", "GoalWithdraw", "ToolSearch"]);
     // What the worker handed in is there for the planner.
     assert!(format!("{:?}", planner.sent.lock().unwrap().last().unwrap().2).contains("I wrote the file."));
     assert_eq!(r, t.report());

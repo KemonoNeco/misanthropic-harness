@@ -54,6 +54,7 @@ pub use meter::{wrap_up_most, wrap_up_tokens};
 pub use mode::{Looked, Mode, Proves};
 pub use queue::Running;
 pub use report::Report;
+pub use search::{Find, Found, Step};
 pub use suggest::{suggest_criteria, Suggested};
 pub use tools::Tools;
 pub use types::*;

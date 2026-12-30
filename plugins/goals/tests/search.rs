@@ -406,3 +406,47 @@ async fn a_deleted_task_leaves_no_names_of_folders() {
     let file = files.join(&misan_database::testing::ask(&w.place, sql)[0]);
     assert!(file.exists() && !holds(&file), "{file:?}");
 }
+
+/// As another program asks, with its own look at each step.
+#[test]
+fn a_program_finds_steps_by_words_kind_and_state_and_decides_what_is_seen() {
+    let (_dir, place) = place();
+    let goals = open(&place);
+    let id = goals.add(&new("a")).unwrap();
+    let _running = goals.start_next(1).unwrap().unwrap();
+    let task = goals.task(id, "x").unwrap().unwrap();
+    let nodes: Vec<NodeId> = (0..6).map(|i| {
+        let (kind, folder) = if i % 2 == 0 { (Kind::Fact, "/open") } else { (Kind::Hint, "/closed") };
+        task.add(&NewNode { folders: vec![folder.into()], ..node(&format!("n{i}"), kind, &format!("A crane {i}")) }).unwrap()
+    }).collect();
+    task.set(nodes[2], State::Withdrawn, "no crane").unwrap();
+    for (by, ran) in [("ran", true), ("declined", false)] {
+        beside(&place, &format!("INSERT INTO goal_calls(task, by, session, tool, input, output, ran) VALUES({id}, '{by}', 's', 'Bash', '{{}}', 'crane {by}', {ran})"));
+    }
+    let view = task.view();
+    let find = |words: &[&str], kind, state, calls, most| {
+        let what = Find { words: words.iter().map(|w| w.to_string()).collect(), kind, state, calls };
+        let mut asked = vec![];
+        let mut sees = |s: &Step, is_shown: bool| {
+            asked.push(is_shown);
+            !s.folders().iter().any(|f| f.starts_with("/closed"))
+        };
+        let found = view.find(&what, &mut sees, most).unwrap();
+        let ids = found.steps.iter().map(|s| match s { Step::Node(n) => n.id.0, Step::Call(c) => -c.id }).collect::<Vec<_>>();
+        (ids, found.more, asked)
+    };
+    let call = view.calls(0).unwrap()[0].id;
+    let [n0, n2, n4] = [nodes[0].0, nodes[2].0, nodes[4].0];
+    assert_eq!(find(&["CRANE"], None, None, true, 9).0, [-call, n4, n2, n0]);
+    assert_eq!(find(&["crane"], None, None, false, 9).0, [n4, n2, n0]);
+    // Without words, by kind and state.
+    assert_eq!(find(&[], Some(Kind::Fact), None, false, 9).0, [n4, n2, n0]);
+    assert_eq!(find(&[], Some(Kind::Fact), Some(State::Withdrawn), false, 9).0, [n2]);
+    assert_eq!(find(&["no", "crane"], None, None, true, 9).0, [n2]);
+    assert!(find(&[], Some(Kind::Hint), None, false, 9).0.is_empty());
+    // What is only asked for to tell whether there are more is named as such, and one is enough.
+    assert_eq!(find(&["crane"], None, None, true, 1), (vec![-call], true, vec![true, false, false]));
+    assert_eq!(find(&["crane", "0"], None, None, true, 1), (vec![n0], false, vec![true]));
+    let all: Vec<_> = view.calls_of(&[call, call + 1, 999]).unwrap().iter().map(|c| c.ran).collect();
+    assert!(all == [true, false] && view.call(call + 1).unwrap().is_some() && view.call(999).unwrap().is_none());
+}
