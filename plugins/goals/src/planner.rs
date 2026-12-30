@@ -1,9 +1,11 @@
 //! One round of the planner: a fresh session that gets the state of the task in short, with what changed since its last round, and changes the plan.
 
 use crate::care::aside;
+use crate::digest::by_program;
 use crate::engine::{Fault, Hall, Place};
 use crate::frozen::in_one_line;
 use crate::overview::room;
+use crate::pool::Slot;
 use crate::proof::without_middle;
 use crate::types::*;
 use crate::{Error, Tools};
@@ -18,7 +20,9 @@ const STEPS: u32 = 40;
 const CHANGES: usize = 40;
 const WHY: usize = 600;
 /// What it may do: look, and change the plan. The work is for others, who are at one item each.
-const TOOLS: &[&str] = &["Read", "Glob", "Grep", "GoalPlan", "GoalNote", "GoalSuggest", "GoalLook", "GoalWithdraw"];
+const TOOLS: &[&str] = &["Read", "Glob", "Grep", "GoalPlan", "GoalNote", "GoalSuggest", "GoalLook", "GoalWithdraw", "GoalSearch",
+    // It loads the one before.
+    "ToolSearch"];
 
 const TASK: &str = "You plan the work on a task of a user. You don't do the work: workers do, each in a conversation of its own, one item after another. Each \
     round you begin with nothing but the record below, and your to-do list in it.\n\
@@ -28,6 +32,8 @@ const TASK: &str = "You plan the work on a task of a user. You don't do the work
     What an item finds comes back as new leads. Set those aside with the action leave that are not worth it. \
     What lies outside of what the user allowed is not for you to follow.\n\
     - Look at what the last items brought. If one stopped, change it, open it again with a better text, or drop it. Withdraw a fact that turned out wrong.\n\
+    - What is finished for a while stands in the record in short, as a digest. GoalLook opens each part of it by its number, and GoalSearch, which you \
+    load with ToolSearch, finds words in all that the agents did.\n\
     - Keep what you have in mind for later with the action todo.\n\
     - If nothing is left to do, end your turn without a new item. Then the harness looks at the proofs, and another agent judges whether the work is \
     complete. Only that closes a goal, not what you say. If something is missing, you hear what.\n\
@@ -102,7 +108,10 @@ fn news(all: &[Change], graph: &Graph, tools: &Tools) -> Words {
 pub(crate) async fn plans(hall: &Arc<Hall>, round: Round, missing: Option<Words>) -> Result<Planned, Fault> {
     let hand = &hall.crew.planner;
     // First, since what it is told should be from then.
-    let _room = if hand.local { hall.local.clone().acquire_owned().await.ok() } else { None };
+    let slot = Slot::new(&hall.pool, None);
+    if hand.local {
+        slot.has_place().await;
+    }
     let ready = hall.ready(hand).await?;
     let window = hand.model.window();
     let (h, model, shows) = (hall.clone(), hand.model.clone(), ready.shows.clone());
@@ -110,6 +119,7 @@ pub(crate) async fn plans(hall: &Arc<Hall>, round: Round, missing: Option<Words>
         let task = h.task();
         let tools = h.goals.tools(task.id(), Role::Planner, model)?;
         let tools = shows.into_iter().fold(tools, Tools::shows);
+        by_program(task)?;
         let (all, graph) = (task.news()?, task.view().graph()?);
         let overview = tools.overview()?;
         let last = all.last().map(|c| c.id);
@@ -136,6 +146,8 @@ pub(crate) async fn plans(hall: &Arc<Hall>, round: Round, missing: Option<Words>
             };
         }),
         ready,
+        is_here: hand.local,
+        slot,
     };
     let mut seat = hall.seat(place).await?;
     // From here on it knows all of these.

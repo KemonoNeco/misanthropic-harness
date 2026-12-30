@@ -5,7 +5,7 @@ use crate::gate::Gate;
 use crate::findings::hash;
 use crate::store::{Map, Records};
 use crate::targets::{is_name, Host, Target};
-use misan_plugin_goals::{Find, Pointer, Tie};
+use misan_plugin_goals::{Lead, Pointer, Tie};
 use serde_json::Value;
 use std::net::IpAddr;
 use url::Url;
@@ -29,10 +29,10 @@ pub struct Asset {
 
 impl Asset {
     /// As the map of the goal takes it. A service is a part of its host, and a name in a record only led to the next one.
-    pub fn find(&self) -> Find {
+    pub fn find(&self) -> Lead {
         let tie = if matches!(self.kind, NAME | ADDRESS) { Tie::FoundBy } else { Tie::PartOf };
         let ties = self.parent.iter().map(|(kind, name)| (tie, kind.to_string(), name.clone())).collect();
-        Find { thing: Pointer { what: self.kind.into(), name: self.name.clone(), sum: self.seen.clone() }, ties, outside: !self.is_target }
+        Lead { thing: Pointer { what: self.kind.into(), name: self.name.clone(), sum: self.seen.clone() }, ties, outside: !self.is_target }
     }
 }
 
@@ -69,7 +69,7 @@ pub fn begins(records: &Records, map: &Map, gate: &Gate) -> Result<(), misan_dat
     let ours = known.into_iter().filter(|t| [NAME, ADDRESS, SERVICE, ENDPOINT].contains(&t.what.as_str()));
     let changed = ours.filter_map(|t| {
         let outside = !is_target(gate, &t.what, &t.name);
-        (outside != t.outside).then(|| Find { thing: Pointer { what: t.what, name: t.name, sum: None }, ties: vec![], outside })
+        (outside != t.outside).then(|| Lead { thing: Pointer { what: t.what, name: t.name, sum: None }, ties: vec![], outside })
     });
     map.task.finds(map.node, &changed.collect::<Vec<_>>()).map(|_| ())
 }

@@ -4,6 +4,7 @@ use futures::future::BoxFuture;
 use misan_assistant::bounds::Reviewers;
 use misan_assistant::cloud::{self, Cloud};
 use misan_assistant::{requests, search, Assistant, Base, Choices, Part};
+use misan_harness::guard::{Answer, Approver, Question};
 use misan_harness::local::Reach;
 use misan_harness::model::http::{Api, Http};
 use misan_harness::model::{Asker, Model};
@@ -11,10 +12,11 @@ use misan_harness::record::Summary;
 use misan_harness::requests::Requests;
 use misan_harness::session::Config;
 use misan_harness::store::Which;
+use misan_plugin_goals::{Desk, Order, Wanted};
 use misan_plugin_growth::Reviews;
 use misan_plugin_habits::Habits;
 use misan_plugin_outcomes::{log::Log, report::Report};
-use misan_tui::{Beside, Program};
+use misan_tui::{Apart, AtTerminal, Beside, Program};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -23,9 +25,13 @@ use std::time::Duration;
 
 /// How long the end of the program waits for work beside it. A conversation takes ten seconds at most to save its last step.
 const ENDS: Duration = Duration::from_secs(15);
+/// How long it waits before that until a goal is paused in order.
+const PAUSES: Duration = Duration::from_secs(10);
 
 const HELP: &str = "\
 misan-assistant [options]          talk with your assistant
+misan-assistant goal WHAT          a goal that agents work on until it is reached, without a window. In the window, /goal does the same.
+                                   goal help shows what there is
 misan-assistant upkeep --due       go over what is due, and end
 misan-assistant upkeep --retry     try again what failed too often
 misan-assistant upkeep --hourly on|off
@@ -55,6 +61,10 @@ It remembers these, so you give them once:
   --claude          Claude again, after another service
   --key-env NAME    the environment variable that holds the key for the service. Another --url forgets it
   --window TOKENS   how much the model can hold (default: what the service says, which llama.cpp does)
+  --price IN,CACHED,OUT
+                    what a million tokens of the model cost in dollars, such as 0.28,0.03,0.42, with those from its cache in the
+                    middle, or left out. A goal needs it if the model costs money, and a limit such as goal set ... --money 5.
+                    Another model or --url forgets it
   --clear DIR       the service of a model that is not on this computer may see what is in this folder, and go over the
                     conversations there later. For others, you are asked. Can be repeated
   --unclear DIR     takes that back
@@ -112,6 +122,8 @@ enum What {
     Finish(PathBuf),
     /// The user wants to go on with this database.
     Accept,
+    /// What the user wants with their goals, with the parts of a goal that are options.
+    Goal(String, Vec<(String, String)>),
 }
 
 #[derive(Debug, Default)]
@@ -137,12 +149,13 @@ struct Changes {
     clearing: Vec<(PathBuf, Option<PathBuf>)>,
     trusts: bool,
     names_key: bool,
+    names_price: bool,
 }
 
 /// Reads the options. Needs neither the choices nor the database, so that this works whatever is wrong with those.
 fn read(all: &[String]) -> Result<(Args, PathBuf, Changes), Failure> {
     let (mut args, mut changes) = (Args::default(), Changes::default());
-    let Changes { remembered, clearing, trusts, names_key } = &mut changes;
+    let Changes { remembered, clearing, trusts, names_key, names_price } = &mut changes;
     let mut from = all.iter().cloned().peekable();
     match from.peek().map(String::as_str) {
         Some("upkeep") => {
@@ -153,6 +166,11 @@ fn read(all: &[String]) -> Result<(Args, PathBuf, Changes), Failure> {
                 (Some("--hourly"), Some(on)) => What::Hourly(on == "on"),
                 _ => return Err("After upkeep comes --due, --retry, or --hourly with on or off.".into()),
             };
+        }
+        Some("goal") => {
+            from.next();
+            let words: Vec<_> = std::iter::from_fn(|| from.next_if(|w| !w.starts_with("--") && w != "-h")).collect();
+            args.what = What::Goal(words.join(" "), vec![]);
         }
         Some("try") => {
             from.next();
@@ -206,6 +224,12 @@ fn read(all: &[String]) -> Result<(Args, PathBuf, Changes), Failure> {
         _ => {}
     }
     while let Some(name) = from.next() {
+        if let (What::Goal(_, parts), Some((part, takes, _))) = (&mut args.what, Wanted::PARTS.iter().find(|(p, _, _)| name.strip_prefix("--") == Some(p))) {
+            // A command can begin with anything.
+            let value = if takes.is_empty() { String::new() } else { from.next().ok_or(format!("{name} needs a value."))? };
+            parts.push((part.to_string(), value));
+            continue;
+        }
         // An option in the place of a value means that the value was forgotten.
         let mut value = || from.next_if(|v| !v.starts_with("--")).ok_or(format!("{name} needs a value."));
         let part = |name: String| {
@@ -219,6 +243,11 @@ fn read(all: &[String]) -> Result<(Args, PathBuf, Changes), Failure> {
             "--window" => {
                 let v = value()?.parse().map_err(|_| "--window needs a number of tokens.")?;
                 remembered.push(Box::new(move |c| c.window = Some(v)));
+            }
+            "--price" => {
+                let v = misan_plugin_budget::Price::dollars(&value()?)?;
+                *names_price = true;
+                remembered.push(Box::new(move |c| c.price = Some(v)));
             }
             "--clear" => {
                 // The whole path, since the next start can be in another folder.
@@ -278,7 +307,7 @@ fn read(all: &[String]) -> Result<(Args, PathBuf, Changes), Failure> {
             "--command" => args.commands.push(value()?),
             "--continue" => args.newest = true,
             "-h" | "--help" => args.help = true,
-            "upkeep" | "try" | "finish" | "report" | "stats" | "costs" | "requests" | "clear" | "unclear" | "rules" => {
+            "upkeep" | "goal" | "try" | "finish" | "report" | "stats" | "costs" | "requests" | "clear" | "unclear" | "rules" => {
                 return Err(format!("{name} has to stand before all options, as in: misan-assistant {name} --home DIR").into());
             }
             _ => return Err(format!("There is no option {name}. --help shows them all.").into()),
@@ -298,6 +327,9 @@ fn changed(before: &Choices, changes: &Changes) -> Choices {
     // A model that was trusted is not the one that comes after it.
     if (&chosen.model, &chosen.url) != (&before.model, &before.url) && !changes.trusts {
         chosen.passed = false;
+    }
+    if (&chosen.model, &chosen.url) != (&before.model, &before.url) && !changes.names_price {
+        chosen.price = None;
     }
     // The key of one service is not for another.
     if chosen.url != before.url && !changes.names_key {
@@ -370,7 +402,35 @@ fn is_same(a: &Path, b: &Path) -> bool {
 }
 
 /// The commands of the window that need more than one conversation.
-struct Window(Assistant, Choices, Option<String>);
+struct Window(Assistant, Choices, Option<String>, Option<OwnGoals>);
+
+/// The goals in the window, and the way from their work to the user.
+struct OwnGoals(Desk, Arc<Apart>);
+
+/// Lets a goal ask in the conversation that the window shows, beside what that has anyway.
+struct Asks(Arc<Apart>, Arc<dyn Beside>);
+
+impl Beside for Asks {
+    fn user(&self, user: Arc<dyn Approver>) -> Arc<dyn Approver> {
+        self.0.shows(user.clone());
+        self.1.user(user)
+    }
+    fn model(&self, model: Arc<dyn Model>) -> Arc<dyn Model> {
+        self.1.model(model)
+    }
+    fn ended(&self, how: &misan_harness::agent::Ended) {
+        self.1.ended(how);
+    }
+}
+
+/// Nobody sits at the terminal.
+struct Nobody;
+
+impl Approver for Nobody {
+    fn ask<'a>(&'a self, _: &'a Question) -> BoxFuture<'a, Answer> {
+        Box::pin(async { Answer::Nobody })
+    }
+}
 
 impl Program for Window {
     fn config(&self, resume: Option<&str>) -> Result<Config, String> {
@@ -386,18 +446,37 @@ impl Program for Window {
         self.0.take_back(folder)
     }
     fn beside(&self) -> Arc<dyn Beside> {
-        self.0.beside()
+        match &self.3 {
+            Some(OwnGoals(_, apart)) => Arc::new(Asks(apart.clone(), self.0.beside())),
+            None => self.0.beside(),
+        }
+    }
+    fn news(&self) -> BoxFuture<'_, String> {
+        match &self.3 {
+            Some(OwnGoals(_, apart)) => Box::pin(apart.next()),
+            None => Box::pin(std::future::pending()),
+        }
     }
     fn commands(&self) -> &'static [misan_tui::Command] {
         const OWN: &[misan_tui::Command] = &[
             misan_tui::Command::new("learned", "", "what the assistant learned lately"),
             misan_tui::Command::new("undo-learned", "number", "take back something that it learned"),
+            misan_tui::Command::new("goal", "[what]", "goals that agents work on until they are reached. /goal help shows all"),
         ];
-        if self.0.grows() { OWN } else { &[] }
+        match (self.0.grows(), self.3.is_some()) {
+            (true, true) => OWN,
+            (true, false) => &OWN[..2],
+            (false, true) => &OWN[2..],
+            (false, false) => &[],
+        }
     }
     fn command(&self, name: &str, rest: &str) -> BoxFuture<'_, Result<String, String>> {
         let (assistant, name, rest) = (self.0.clone(), name.to_string(), rest.to_string());
+        let goals = self.3.as_ref().filter(|_| name == "goal").map(|g| g.0.clone());
         Box::pin(async move {
+            if let Some(goals) = goals {
+                return goals.command(&rest).await;
+            }
             // A review may hold the lock on the files.
             let work = move || if name == "learned" { Ok(assistant.learned()) } else { assistant.undo_learned(&rest) };
             tokio::task::spawn_blocking(work).await.unwrap_or_else(|_| Err("It stopped unexpectedly.".into()))
@@ -454,6 +533,30 @@ fn cleared(assistant: Assistant, resume: Option<&str>) -> Result<Assistant, Fail
     Ok(assistant.apart())
 }
 
+/// Does this one thing with the goals, and stays until what it began is over.
+async fn goal(assistant: Assistant, order: Order) -> Result<(), Failure> {
+    let says = |t: &str| println!("{}", misan_tui::clean(t));
+    let terminal = AtTerminal::new().map(Arc::new);
+    let user: Arc<dyn Approver> = terminal.clone().map_or_else(|| Arc::new(Nobody) as _, |t| t as _);
+    let desk = assistant.goals("misan-assistant goal ", user, says).await?;
+    let asks = async |text: &str| match &terminal {
+        Some(t) => t.line(text).await,
+        None => None,
+    };
+    tokio::select! {
+        done = desk.alone(order, asks, says) => if done? { Ok(()) } else { Err("The goal is not reached.".into()) },
+        _ = tokio::signal::ctrl_c() => {
+            desk.closes(PAUSES).await;
+            Err("Stopped. A goal that was worked on is paused, and misan-assistant goal go goes on with it.".into())
+        }
+    }
+}
+
+fn goal_help() -> String {
+    let parts: Vec<_> = Wanted::PARTS.iter().map(|(name, takes, about)| format!("  --{:<20} {about}", format!("{name} {takes}"))).collect();
+    format!("{}\n\nWith set and suggest:\n{}", Order::help("misan-assistant goal "), parts.join("\n"))
+}
+
 async fn talk(assistant: Assistant, choices: Choices, key: Option<String>, newest: bool) -> Result<(), Failure> {
     let resume = match newest {
         true => Some(assistant.store().list(&Which { most: 1, ..Which::default() })?.pop().ok_or("There is no conversation yet.")?.id),
@@ -477,7 +580,17 @@ async fn talk(assistant: Assistant, choices: Choices, key: Option<String>, newes
             u.keep_up().await;
         }
     });
-    let closed = misan_tui::run_with(config, Arc::new(Window(assistant, choices, key))).await;
+    let apart = Arc::<Apart>::default();
+    let to = apart.clone();
+    let desk = assistant.goals("/goal ", apart.clone(), move |t| to.say(t)).await?;
+    let waits = desk.clone();
+    if let Some(text) = tokio::task::spawn_blocking(move || waits.waits()).await?? {
+        apart.say(&text);
+    }
+    let closed = misan_tui::run_with(config, Arc::new(Window(assistant, choices, key, Some(OwnGoals(desk.clone(), apart))))).await;
+    if desk.closes(PAUSES).await {
+        println!("The goal that was worked on is paused. /goal go in the window goes on with it.");
+    }
     works.abort();
     closed?;
     Ok(())
@@ -493,7 +606,7 @@ fn needs_database(home: &Path, args: &Args, before: &Choices, chosen: &Choices, 
         false => Ok(was.is_some() && was != is && !before.cleared.is_empty()),
     };
     Ok(match args.what {
-        What::Talk | What::Due | What::Retry | What::Clear(Some(_)) | What::Accept => true,
+        What::Talk | What::Due | What::Retry | What::Clear(Some(_)) | What::Goal(..) | What::Accept => true,
         // Only a service has to be cleared for what it gets.
         What::Try(_) => (is.is_some() && !chosen.off.contains(&Part::Clearance)) || lists()?,
         What::Report => Base::has_old(home) || Base::is_there(home, args.database.as_deref())? || lists()?,
@@ -514,6 +627,14 @@ fn start() -> Result<(), Failure> {
     if args.help {
         println!("{HELP}");
         return Ok(());
+    }
+    if let What::Goal(text, parts) = &args.what {
+        if text == "help" {
+            println!("{}", goal_help());
+            return Ok(());
+        }
+        // What can't be meant is told before anything is remembered or started.
+        Order::of(text, parts)?;
     }
     let alone = Choices::alone(&home)?;
     let before = Choices::read(&home)?;
@@ -546,7 +667,7 @@ fn start() -> Result<(), Failure> {
     let is_changed = !is_same_but_cleared(&before, &choices) || !changes.clearing.is_empty();
     let forgets = |e: Failure| if is_changed { format!("{e}\nNothing was remembered, so give the options again.").into() } else { e };
     let keys = match args.what {
-        What::Talk | What::Due | What::Retry | What::Try(_) => Some(Keys::take(&home, &choices).map_err(forgets)?),
+        What::Talk | What::Due | What::Retry | What::Try(_) | What::Goal(..) => Some(Keys::take(&home, &choices).map_err(forgets)?),
         _ => None,
     };
     let base = database(&home, &args).map_err(forgets)?;
@@ -633,7 +754,7 @@ fn without_database(args: &Args, home: &Path, choices: &Choices) -> Result<(), F
         What::Try(proof) => try_proof(proof, args.commands.clone(), choices, Keys::take(home, choices)?, home, None)?,
         // The start of the database did it.
         What::Accept => {}
-        What::Talk | What::Due | What::Retry => return Err("This needs the database.".into()),
+        What::Talk | What::Due | What::Retry | What::Goal(..) => return Err("This needs the database.".into()),
     }
     Ok(())
 }
@@ -746,7 +867,7 @@ fn with_model(args: Args, base: &Base, choices: Choices, keys: Keys, is_new: boo
     }
     let runtime = runtime()?;
     // What works by itself only asks once something is due.
-    if args.what == What::Talk {
+    if matches!(args.what, What::Talk | What::Goal(..)) {
         runtime.block_on(choices.find_size(key.as_deref()));
     }
     let assistant = Assistant::open(base, choices.clone(), key.clone(), model, args.project.as_deref(), Reviews::default())?;
@@ -773,6 +894,9 @@ fn with_model(args: Args, base: &Base, choices: Choices, keys: Keys, is_new: boo
     let done = runtime.block_on(async {
         if args.what == What::Talk {
             return talk(assistant, choices, key, args.newest).await;
+        }
+        if let What::Goal(text, parts) = &args.what {
+            return goal(assistant, Order::of(text, parts)?).await;
         }
         let Some(upkeep) = assistant.upkeep() else { return Ok(()) };
         if upkeep.is_due().await {
@@ -841,7 +965,7 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let base = Base::at(home.path(), misan_database::testing::place(&home.path().join("sessions"))).unwrap();
         let c = Choices { url: Some("http://127.0.0.1:1/v1".into()), model: Some("m".into()), ..Choices::default() };
-        let window = |c: &Choices| Window(Assistant::open(&base, c.clone(), None, c.model(None, None).unwrap(), None, Reviews::default()).unwrap(), c.clone(), None);
+        let window = |c: &Choices| Window(Assistant::open(&base, c.clone(), None, c.model(None, None).unwrap(), None, Reviews::default()).unwrap(), c.clone(), None, None);
         let w = window(&c);
         assert_eq!(w.commands().iter().map(|c| c.name).collect::<Vec<_>>(), ["learned", "undo-learned"]);
         assert_eq!(w.command("learned", "").await.unwrap(), "It has learned nothing yet.");
@@ -855,6 +979,15 @@ mod tests {
         assert_eq!(learned.read(SELF), None);
         // With nothing that it could learn, there is no command for it.
         assert!(window(&Choices { off: vec![Part::Character, Part::Skills], ..c }).commands().is_empty());
+    }
+
+    #[test]
+    fn a_goal_is_read_with_its_parts_in_their_order() {
+        let read = |all: &[&str]| given(all, Choices::default()).map(|(a, _, _)| a.what).map_err(|e| e.to_string());
+        let What::Goal(text, parts) = read(&["goal", "set", "Make it", "--criterion", "It is fast", "--check", "--weird", "--look", "--home", "h"]).unwrap() else { panic!() };
+        assert_eq!(text, "set Make it");
+        assert_eq!(parts.iter().map(|(a, b)| format!("{a}={b}")).collect::<Vec<_>>(), ["criterion=It is fast", "check=--weird", "look="]);
+        assert!(read(&["--rounds", "5"]).is_err() && read(&["goal", "--check"]).is_err() && read(&["--home", "h", "goal"]).is_err());
     }
 
     #[test]

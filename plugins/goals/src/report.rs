@@ -2,7 +2,7 @@
 //! in another program, and before the work begins.
 
 use crate::frozen::in_one_line;
-use crate::meter::short;
+use crate::meter::{short, NO_MONEY};
 use crate::proof::without_middle;
 use crate::types::*;
 use crate::{Error, View};
@@ -213,7 +213,8 @@ impl fmt::Display for Report {
         }
         listed(f, "Changed though nobody may change it. Nobody can tell who did it, so it may have been you:", &self.broken)?;
         listed(f, "Look at these. They look like tests, were not frozen, and are different since the goal was set:", &self.tests)?;
-        if t.state == TaskState::OutOfBudget {
+        // The reason says it if that was the money.
+        if t.state == TaskState::OutOfBudget && !t.why.contains(NO_MONEY) {
             // One that is not at its limit had no room for the next request.
             let (u, b) = (&t.used, &t.budget);
             let over = [(u.rounds >= b.rounds, "rounds"), (u.time >= b.time, "time")];

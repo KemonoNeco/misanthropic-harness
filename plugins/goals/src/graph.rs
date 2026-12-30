@@ -610,7 +610,7 @@ impl Task {
     /// Puts what was found into the map, with what it belongs to and what led there. `node` says where it is from, as in [`Task::about`]. Gives
     /// the places in `finds` of those that were not known before. Said again, it adds what is missing, and whether something lies outside is
     /// as it was said last.
-    pub fn finds(&self, node: NodeId, finds: &[Find]) -> Result<Vec<usize>, Error> {
+    pub fn finds(&self, node: NodeId, finds: &[Lead]) -> Result<Vec<usize>, Error> {
         let things: Vec<Pointer> = finds.iter().map(|f| f.thing.clone()).collect();
         check_things(&things)?;
         self.db().work(|w| {

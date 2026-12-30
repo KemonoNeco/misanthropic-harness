@@ -31,7 +31,7 @@ fn there(test: &str, image: &str) -> bool {
 
 async fn kit(h: &Home, image: &str, make: impl Fn(Security) -> Security + 'static) -> Kit {
     let own = h.dir.path().canonicalize().unwrap().join("containers");
-    let room = Containers::find(&own, image).await.unwrap().room("test", false);
+    let room = Containers::find_in(&own, image).await.unwrap().room("test", false);
     h.kit_in(Some(room), make, allowed(&["TargetRun"]))
 }
 

@@ -32,7 +32,7 @@ fn there(test: &str) -> bool {
 
 async fn kit(h: &Home, make: impl Fn(misan_plugin_security::Security) -> misan_plugin_security::Security + 'static) -> Kit {
     let own = h.dir.path().canonicalize().unwrap().join("containers");
-    let room = Containers::find(&own, "python:3-alpine").await.unwrap().room("test", false);
+    let room = Containers::find_in(&own, "python:3-alpine").await.unwrap().room("test", false);
     h.kit_in(Some(room), make, allowed(ALL))
 }
 fn add(url: String, more: Value, check: Value) -> misan_harness::model::Reply {

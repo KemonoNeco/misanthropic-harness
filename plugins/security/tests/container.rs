@@ -45,7 +45,7 @@ fn none_left(own: &Path) {
 /// A kit whose tests have a container, and the folder that belongs to those.
 async fn kit(h: &Home, make: impl Fn(misan_plugin_security::Security) -> misan_plugin_security::Security + 'static) -> (Kit, PathBuf) {
     let own = h.dir.path().canonicalize().unwrap().join("containers");
-    let room = Containers::find(&own, &IMAGE).await.unwrap().room("test", false);
+    let room = Containers::find_in(&own, &IMAGE).await.unwrap().room("test", false);
     (h.kit_in(Some(room), make, allowed(&["TargetRun"])), own)
 }
 
@@ -234,7 +234,7 @@ async fn a_command_that_changes_something_always_asks() {
     let run = kit.run(call(true), [Answer::Yes]).await;
     assert!(run.asked.len() == 1 && run.results[0].text.contains("POST x=1"), "{}", run.results[0].text);
     // Without a rule that allows it, each command asks, and a rule against it holds.
-    let room = Containers::find(&own, &IMAGE).await.unwrap().room("test", false);
+    let room = Containers::find_in(&own, &IMAGE).await.unwrap().room("test", false);
     h.kit_in(Some(room.clone()), |s| s, |c| c).asks_and_respects_no("TargetRun", json!({"command": "touch made"})).await;
     let no_curl = h.kit_in(Some(room), |s| s, |mut c| {
         c.settings = c.settings.allow("TargetRun").unwrap().deny("Bash(touch *)").unwrap();
@@ -306,7 +306,7 @@ async fn an_image_without_python_runs_nothing() {
     }
     let h = Home::new(&["http://127.0.0.1:9"]);
     let own = h.dir.path().canonicalize().unwrap().join("containers");
-    let room = Containers::find(&own, "alpine:3").await.unwrap().room("test", false);
+    let room = Containers::find_in(&own, "alpine:3").await.unwrap().room("test", false);
     let kit = h.kit_in(Some(room), |s| s, allowed(&["TargetRun", "Bash"]));
     let run = kit.run([calls(&[("TargetRun", json!({"command": "touch made"}))])], []).await;
     assert!(run.results[0].error && run.results[0].text.contains("needs python3"), "{}", run.results[0].text);
@@ -348,7 +348,7 @@ async fn after_a_crash_nothing_is_left() {
 async fn helper_that_is_killed() {
     let Ok(place) = std::env::var("MISAN_CRASH") else { return };
     let h = Home::new(&["http://127.0.0.1:9"]);
-    let room = Containers::find(&Path::new(&place).join("containers"), &IMAGE).await.unwrap().room("test", false);
+    let room = Containers::find_in(&Path::new(&place).join("containers"), &IMAGE).await.unwrap().room("test", false);
     let kit = h.kit_in(Some(room), |s| s, allowed(&["TargetRun"]));
     let sign = Path::new(&place).join("begun");
     let begun = kit.project().join("begun");

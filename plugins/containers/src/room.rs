@@ -98,7 +98,7 @@ impl Inner {
         if live.is_none() {
             self.engine.sweep().await;
         }
-        let turn = self.engine.turn(settings.project()).await?;
+        let turn = self.engine.turn(settings.project(), &self.way.limits).await?;
         let look = look_at(settings).await?;
         if !live.as_ref().is_some_and(|l| l.look.covers(&look)) {
             *live = None;

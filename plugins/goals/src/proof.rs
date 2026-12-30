@@ -949,7 +949,7 @@ impl Prover {
     /// Saves what came of a test, and proves the goal or criterion if it lacks nothing more, all in one step.
     fn save(&self, goal: NodeId, tool: String, came: Outcome) -> Result<Stands, Error> {
         let (seen, mark) = (&self.seen, mark()?);
-        let (from_others, folders) = seen.heard()?;
+        let (from_others, folders) = seen.heard_of_all()?;
         let call = came.call.as_ref().map(|(input, output, error, ran)| (input.to_string(), shorter(output), *error, *ran));
         let changed = came.changed.as_deref().map(clean);
         let said = clean(&came.said);

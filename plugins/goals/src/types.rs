@@ -2,6 +2,7 @@
 
 use misan_database::Error;
 use misan_harness::model::Model;
+use misan_harness::plugin::Plugin;
 use misan_harness::session::Config;
 use std::fmt::Display;
 use std::path::PathBuf;
@@ -313,9 +314,10 @@ impl Hand {
 /// The limit in money of one goal. It is the fourth part of the budget, and nothing passes it at all: a request goes out only if the most that
 /// it can cost is still left. Who keeps the prices and the sum is up to the program.
 pub trait Money: Send + Sync {
-    /// Puts the limit around a model that costs money.
-    fn around(&self, model: Arc<dyn Model>) -> Arc<dyn Model>;
-    /// Whether there is no room for a request any more.
+    /// Puts the limit around a model that costs money, for one session. The plugin, if there is one, goes into that session, such as to tell the
+    /// user what they should know of the costs.
+    fn around(&self, model: Arc<dyn Model>) -> (Arc<dyn Model>, Option<Arc<dyn Plugin>>);
+    /// Whether there is no room for a request any more. This and the next can wait for the database.
     fn is_used_up(&self) -> bool;
     /// How it stands, for the user, such as `1.20 of 5.00 EUR`.
     fn say(&self) -> String;
@@ -353,14 +355,18 @@ impl Crew {
         Crew { make, planner, workers, judge: None, at_once: 1, local_at_once: 1, quiet: Duration::from_secs(600), waits, money: None }
     }
 
+    /// The name of one that costs money, if there is one.
+    pub fn pays(&self) -> Option<&str> {
+        [&self.planner].into_iter().chain(&self.workers).chain(&self.judge).find(|h| h.paid).map(|h| h.name.as_str())
+    }
+
     /// Whether it can work at all. Without a limit in money, none that costs any may.
     pub(crate) fn is_allowed(&self) -> Result<(), crate::Error> {
         if self.workers.is_empty() || self.at_once == 0 || self.local_at_once == 0 {
             return crate::wrong("A task needs at least one worker, and room for it.");
         }
-        let paid = [&self.planner].into_iter().chain(&self.workers).chain(&self.judge).find(|h| h.paid);
-        if let (Some(h), None) = (paid, &self.money) {
-            return crate::wrong(format!("{} costs money, and this goal has no limit for that. Set one, or use other models.", h.name));
+        if let (Some(name), None) = (self.pays(), &self.money) {
+            return crate::wrong(format!("{name} costs money, and this goal has no limit for that. Set one, or use other models."));
         }
         Ok(())
     }
@@ -426,7 +432,7 @@ pub struct Pointer {
 
 /// Something new for the map, which work can follow.
 #[derive(Clone, Debug, PartialEq)]
-pub struct Find {
+pub struct Lead {
     pub thing: Pointer,
     /// To others that are in the map already or come before this one, by what they are and their names.
     pub ties: Vec<(Tie, String, String)>,
@@ -491,7 +497,7 @@ pub struct Thing {
     pub by: Vec<(NodeId, Option<String>)>,
     /// What it belongs to and what led to it, each by what that is and its name.
     pub ties: Vec<(Tie, String, String)>,
-    /// See [`Find::outside`].
+    /// See [`Lead::outside`].
     pub outside: bool,
 }
 
@@ -577,6 +583,13 @@ pub struct Change {
     /// Where they come from is kept with the node. Without one, they are for the user only, see [`End`].
     pub words: String,
     pub at: SystemTime,
+}
+
+impl Change {
+    /// Whether it only adds a digest ([`shorten`](crate::shorten)). It says nothing new, so nobody has to be woken by it.
+    pub fn is_digest(&self) -> bool {
+        self.what == "added" && self.words == Kind::Digest.name()
+    }
 }
 
 /// A file or folder that nobody may change while the task is worked on, since the user said so in their own words.

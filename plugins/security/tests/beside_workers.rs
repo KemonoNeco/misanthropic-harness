@@ -56,7 +56,7 @@ async fn tests_and_workers_share_containers_without_harm() {
     }
     let h = Home::new(&["http://127.0.0.1:9"]);
     let own = h.dir.path().canonicalize().unwrap().join("containers");
-    let (workers, tests) = (Containers::find(&own, WORKERS).await.unwrap(), Containers::find(&own, TESTS).await.unwrap());
+    let (workers, tests) = (Containers::find_in(&own, WORKERS).await.unwrap(), Containers::find_in(&own, TESTS).await.unwrap());
     let shared = h.dir.path().canonicalize().unwrap().join("shared");
     std::fs::create_dir(&shared).unwrap();
     // Somebody else's, which only looks a little like ours.
@@ -77,7 +77,7 @@ async fn tests_and_workers_share_containers_without_harm() {
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
             let before = ours(&own);
-            Containers::find(&own, WORKERS).await.unwrap();
+            Containers::find_in(&own, WORKERS).await.unwrap();
             let after = ours(&own);
             assert!(before.iter().all(|c| after.contains(c)), "one in use is gone: {before:?} {after:?}");
         };

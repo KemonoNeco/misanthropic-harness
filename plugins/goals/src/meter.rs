@@ -272,10 +272,10 @@ impl Clock {
 }
 
 /// While a question waits. The second says whether it is about a call that ran.
-struct Waits<'a>(&'a Clock, bool);
+pub(crate) struct Waits<'a>(&'a Clock, bool);
 
 impl<'a> Waits<'a> {
-    fn new(clock: &'a Clock, in_call: bool) -> Waits<'a> {
+    pub fn new(clock: &'a Clock, in_call: bool) -> Waits<'a> {
         clock.change(|t| (t.waits, t.waits_in_call) = (t.waits + 1, t.waits_in_call + usize::from(in_call)));
         Waits(clock, in_call)
     }
@@ -357,6 +357,11 @@ pub(crate) struct Meter {
     freed: Notify,
     /// Somebody changed the budget past the program, and the user hasn't heard of it.
     was_changed: AtomicBool,
+    /// The fourth part of the budget, if a model of this task costs money, and whether it is used up, as of the last save.
+    money: Mutex<Option<Arc<dyn Money>>>,
+    no_money: AtomicBool,
+    /// What a request was told that the limit didn't let out.
+    refused: Mutex<String>,
 }
 
 impl Meter {
@@ -379,7 +384,32 @@ impl Meter {
             unwraps: false,
         };
         let (clock, now, saving, freed) = (Clock::default(), Mutex::new(now), Mutex::default(), Notify::new());
-        Ok(Meter { task, right, id, clock, now, saving, freed, was_changed: AtomicBool::new(false) })
+        Ok(Meter { task, right, id, clock, now, saving, freed, was_changed: AtomicBool::new(false), money: Mutex::default(), no_money: AtomicBool::new(false), refused: Mutex::default() })
+    }
+
+    pub fn draws_from(&self, money: Arc<dyn Money>) {
+        *locked(&self.money) = Some(money);
+    }
+
+    /// A session came to its end with this. If the limit in money kept its request back, the work is over, though a smaller one may still fit:
+    /// else the same is tried again and again.
+    pub fn hears(&self, e: &ModelError) {
+        if locked(&self.money).is_some() && matches!(e.kind, ErrorKind::Rejected | ErrorKind::NotAllowed) && e.message.starts_with("Nothing was sent: ") {
+            *locked(&self.refused) = e.message.clone();
+            self.no_money.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// Whether no request that costs money goes out any more, as of the last save.
+    pub fn has_no_money(&self) -> bool {
+        self.no_money.load(Ordering::SeqCst)
+    }
+
+    /// What more the user should know about this end, with the money first if that ended the work. It waits for the database.
+    pub fn with_money(&self, end: &Option<End>, more: String) -> String {
+        let is_it = *end == Some(End::OutOfBudget) && self.has_no_money();
+        let money = locked(&self.money).clone().filter(|_| is_it).map(|m| format!("{NO_MONEY} {}. {}", m.say(), locked(&self.refused)).trim_end().to_string());
+        money.into_iter().chain([more]).filter(|t| !t.is_empty()).collect::<Vec<_>>().join("\n")
     }
 
     /// One more session works on the task. All of them share the budget.
@@ -454,14 +484,14 @@ impl Meter {
     pub fn is_used_up(&self) -> bool {
         let used = self.used();
         let now = locked(&self.now);
-        now.is_used_up || used.rounds >= now.budget.rounds || used.tokens >= now.budget.tokens || used.time >= now.budget.time
+        now.is_used_up || self.has_no_money() || used.rounds >= now.budget.rounds || used.tokens >= now.budget.tokens || used.time >= now.budget.time
     }
 
     /// Whether only rounds are used up. Then what has begun can come to its end.
     pub fn lacks_only_rounds(&self) -> bool {
         let used = self.used();
         let now = locked(&self.now);
-        !now.is_used_up && used.rounds >= now.budget.rounds && used.tokens < now.budget.tokens && used.time < now.budget.time
+        !now.is_used_up && !self.has_no_money() && used.rounds >= now.budget.rounds && used.tokens < now.budget.tokens && used.time < now.budget.time
     }
 
     /// Returns once the time is over.
@@ -482,6 +512,8 @@ impl Meter {
         let me = self.clone();
         let save = move || {
             let _alone = locked(&me.saving);
+            let money = locked(&me.money).clone().filter(|_| matches!(want, Want::Nothing));
+            money.iter().for_each(|m| _ = me.no_money.fetch_or(m.is_used_up(), Ordering::SeqCst));
             let (mine, wrapped, ours, known) = {
                 let now = locked(&me.now);
                 let time = me.clock.worked();
@@ -566,6 +598,9 @@ impl Meter {
         }
     }
 }
+
+/// How the reason begins if the money ended the work.
+pub(crate) const NO_MONEY: &str = "The money for this goal is used up:";
 
 /// Whether this meter sent nothing, and not the model, a limit in money or the switch for local models, which say no in the same way.
 pub(crate) fn is_no_room(e: &ModelError) -> bool {

@@ -13,9 +13,9 @@ use misan_testkit::says;
 use serde_json::json;
 use working::*;
 
-fn find(name: &str, from: Option<&str>, outside: bool) -> Find {
+fn find(name: &str, from: Option<&str>, outside: bool) -> Lead {
     let ties = from.map(|f| (Tie::FoundBy, "page".to_string(), f.to_string())).into_iter().collect();
-    Find { thing: Pointer { what: "page".into(), name: name.into(), sum: None }, ties, outside }
+    Lead { thing: Pointer { what: "page".into(), name: name.into(), sum: None }, ties, outside }
 }
 
 fn names(g: &Graph) -> Vec<String> {

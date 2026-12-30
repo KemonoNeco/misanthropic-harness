@@ -7,7 +7,7 @@ For the session that goes on with this branch. Material, not instructions; the c
 ### state
 - **Part 1, the second agent**: built and attacked twice, what the attacks found is repaired, each fault with a test that failed before.
 - **Part 2, the engine**: built and attacked twice, what the attacks found is repaired, each fault with a test that failed before (tests/engine_runs.rs, tests/engine_cheats.rs).
-- **Part 3, what the programs need**: begun. The one place for all programs is there (`Desk`, tests/desk.rs), and `misan` uses it.
+- **Part 3, what the programs need**: built with its tests. Its two attacks are under way.
 
 Commits on `claude/plan-step-3`, from 146fe1c on. The start of the branch ran 2,179 tests with one failure: `recording_takes_less_than_five_milliseconds_of_a_turn` in the plugin outcomes, which measures time and failed while other work ran beside it.
 
@@ -16,6 +16,10 @@ Commits on `claude/plan-step-3`, from 146fe1c on. The start of the branch ran 2,
 - A deed that always asks (one that can't be undone, or that leaves the computer) asks inside a goal's check too, each time.
 - A "no" of the user to a goal (`Task::looked`) holds against the second agent until something changed.
 - An item that a worker hands in counts as done at once. Nobody looks over it before the look at the whole goal. A manager (W5) can come between.
+- The program `misan` moved from `crates/tui` to `programs/misan`, since nothing in `crates/` may depend on a plugin. The window stays where it was.
+- A model that is neither on this computer nor on the list of `--local-only` counts as one that costs money, since nobody knows what a service asks. It works on a goal only with a price (`--price`) and a limit of that goal (`money: 5`, or `money: month` for only that of the month). It suggests no criteria, since the limit belongs to a goal and there is none yet.
+- All agents of a goal use the model of the program. Which model plans, works or judges can't be chosen yet, though the engine can do it.
+- A goal from the window or the command line always has a planner and a worker. Goal mode for one agent is there for programs of others.
 - The rounds of the budget count each round of the planner and each item.
 - A claimed need of the user ("NEEDS THE USER") ends the task only if the second agent agrees or a question really went unanswered.
 
@@ -80,7 +84,9 @@ A check can change files itself, such as a formatter. If another goal could rest
 - **Pausing** stops each session before its next call. The item goes on in the same session later.
 - **One worker at a time**, and one model on this computer at a time (`Crew::at_once`, `Crew::local_at_once`).
 
-**One budget for all** (`meter.rs`). All agents of a task draw from the same tokens, rounds and time: the agent or the planner and workers, their helpers, and the one that judges. It is added up in the database, a sum for each program that works on the task, so it holds in several programs and after a restart. Before a request goes out, room for it with its longest answer is taken in the same step in which it is looked up what is left, so two can't take the same. A program that is gone gives its room back after a minute; what it had under way counts as used. Two programs that work side by side count their time twice, two agents in one program once. **Money** is the fourth part, through the interface `Money`: a model that costs money (`Hand::paid`) is refused at the start if the goal has no limit for that.
+**One budget for all** (`meter.rs`). All agents of a task draw from the same tokens, rounds and time: the agent or the planner and workers, their helpers, and the one that judges. It is added up in the database, a sum for each program that works on the task, so it holds in several programs and after a restart. Before a request goes out, room for it with its longest answer is taken in the same step in which it is looked up what is left, so two can't take the same. A program that is gone gives its room back after a minute; what it had under way counts as used. Two programs that work side by side count their time twice, two agents in one program once. **Money** is the fourth part, through the interface `Money`, which the programs fill with `plugins/budget`: every request for a goal, whoever asks, goes through `Paid::for_purpose("goal 7")` and counts for the month as well. A model that costs money (`Hand::paid`) is refused at the start if the goal has no limit for that. Once a request doesn't fit any more, the goal ends as out of budget and says so, though a smaller request might still fit. `Mode::pays` does the same for one agent.
+
+**What the user types** (`desk.rs`). `Desk` is the one place for that in all programs: each only passes on the text (`Desk::command`) and shows what comes back. A program that works on goals brings a `House`: who works in a project, and a way to tell the user something. Without one, goals can only be shown, paused and stopped. What runs without a question is shown first: your own command counts as you typed it, but one that a model suggested, one from before a restart, and a service on another computer are shown in full, and nothing begins before you say so after that. After a start of the program nothing begins by itself, also no goal that still waited for its turn. One goal is worked on at a time, in all programs on the same database. Questions of the agents come in the session that the window shows (`misan_tui::Apart`), one at a time, with the name of who asks (`Question::by`). When the program ends, the goal is paused.
 
 === docs/plugins.md, plugin goals ===
 
@@ -107,6 +113,24 @@ For a program that runs workers with other roles: `Goals::tools(id, role, model)
 
 === README ===
 
+In the table: `crates/tui` is "Optional: the window in the terminal", and `programs/misan` is new: "`misan`: a session in the terminal, and goals". All commands `cargo run -p misan-tui -- ...` become `cargo run -p misan -- ...`.
+
+**Goals.** In the window of `misan` (with `--sessions`) or of the assistant:
+
+```
+/goal set Make the parser twice as fast
+check: ./bench.sh
+criterion: No public function changed
+freeze: tests
+/goal                    all goals
+/goal show 1             how it stands
+/goal pause 1            and go, stop, tell, budget, yes, no: /goal help shows all
+/goal suggest TEXT       a model first suggests how to tell that it is reached. /goal start 1 3 takes only these
+```
+
+On the command line, the same without a window: `misan goal set "Make the parser twice as fast" --check ./bench.sh --freeze tests --model NAME --sessions DIR`, or `misan-assistant goal set ...`. It stays until the goal is over, and ends with an error if it was not reached. Ctrl+C pauses it. In Discord, `!goal` shows your goals, and `!goal pause 1` and `!goal stop 1` do that. All else is for your computer.
+
+
 You set a goal, and if you want, criteria and the command that proves each. Setting it is your yes to these runs of exactly this command. When the agent stops, the harness runs them, and then another agent looks at the work and judges whether it is complete. Both have to say yes, else the agent is sent back with what is missing. If one check changes files that another goal rests on, that goal's check runs again. After a pause or a crash the checks run again too, and after a restart you are asked first. If the agent left a server or another process running, no check runs until it is stopped, and you are told which one it is. You can let one run that has to stay. On Windows and macOS the harness only sees its own background tasks, and says so. If a check writes files into a folder that you froze, it doesn't count, and you are told how to set the goal so that it does.
 
 === spec, N17 ===
@@ -125,15 +149,16 @@ You set a goal, and if you want, criteria and the command that proves each. Sett
 - **3.6**: tests/engine.rs, a_finished_item_wakes_the_planner_soon, a_planner_that_adds_nothing_leads_to_a_question_and_not_to_a_loop, a_quiet_goal_costs_one_request_for_each_quiet_time (with a shorter quiet time than the 10 minutes of the default).
 - **3.7** and **3.8**: tests/engine.rs, a_killed_worker_is_taken_over_once_and_nothing_goes_on_before_the_user_says_so (a real second program that is killed).
 - **3.10**: tests/engine.rs, each_service_gets_only_the_items_of_its_own_worker. **3.12**: a_withdrawn_fact_opens_its_goal_and_the_planner_hears_why.
-- **3.15**: tests/engine.rs, all_agents_draw_from_one_budget (tokens, rounds, time); a_paid_model_needs_a_limit_and_never_passes_it with a stand-in for the money.
+- **3.15**: tests/engine.rs, all_agents_draw_from_one_budget (tokens, rounds, time); for the money tests/money.rs, whoever_works_for_a_goal_draws_from_its_money (planner, worker, helper and judge, and one agent with its helper and judge), a_goal_whose_money_is_gone_ends_and_goes_on_with_more; programs/assistant/tests/goals.rs, a_model_elsewhere_works_on_a_goal_within_its_limit_in_money, a_goal_goes_on_once_its_money_was_raised; programs/misan/tests/program.rs, a_model_that_costs_money_works_on_a_goal_within_its_limit; all_agents_of_a_purpose_share_its_money in plugins/budget.
 - **4.1**, the half on changes: tests/engine.rs, changes_close_together_make_one_round_and_none_is_missed.
+- G7, what the user sees: plugins/goals/tests/desk.rs (all eight); programs/misan/tests/program.rs, a_goal_is_set_on_the_command_line_and_worked_on_until_it_is_reached (the real program, only the service is made up); programs/assistant/tests/goals.rs, a_goal_is_worked_on_beside_the_conversations_and_a_chat_only_shows_it, a_model_elsewhere_works_on_no_goal_without_a_limit; crates/tui/src/tests.rs, work_beside_the_session_speaks_and_asks_in_the_window, two_questions_at_once_are_shown_one_after_the_other.
 - **3.9**: skipped, it needs a real local model.
 - 3.4: a_number_is_measured_by_the_harness; tests/whole.rs, files_that_the_agent_made_or_emptied_bring_a_number_no_nearer_unseen.
 - Windows, macOS and a real model: skipped.
 
 === NEXT_PHASE ===
 
-N10, N17, N50 and N51 are built as a library in the plugin goals, for one agent or for a planner with one worker at a time. There is no command or surface yet (G7), so nobody can answer hold_limit, drop_limit, let_run, looked or freeze except through a program.
+N10, N17, N50 and N51 are built as a library in the plugin goals, for one agent or for a planner with one worker at a time. They can be used in the assistant and in `misan`, and seen, paused and stopped in Discord (G7).
 
 Notes for later packages:
 - A new change that isn't the same when it is done later, such as a new state, goes through `Task::once`. After `Error::Away` from set, about, pause, go_on or end, look at the state before you say it again.
@@ -141,12 +166,11 @@ Notes for later packages:
 - A program call that changes what the user set (a proof, what is frozen, the budget) has to note an event, or a running session takes it for a change past the program.
 - The limit in money is only around the model of a `Hand`. Other models that `Crew::make` puts into a session need it from the program.
 - W3 (several workers): `Crew::at_once` can be more than one, but all work in the same folder and nothing keeps them apart in it yet. Commands of workers that run at the same time count as processes of the task.
-- After a restart a program shows the checks and calls `Goals::agree` with the ones that the user said yes to, else each run asks.
-- A surface should show the messages of the plugin with their data: `limit` and `offers` for limits, `goal` for proofs, `running` for background tasks that stop a check, and `processes` with `offers: ["let_run"]` for processes that a command left behind.
-- G7: deleting a task doesn't delete the saved sessions of its workers.
+- A new surface for goals uses `Desk`, and nothing else of the plugin. A new command goes into `Order`, and so into all programs.
+- There is no command to delete a goal yet: `Goals::delete` is there, but deleting a task doesn't delete the saved sessions of its workers.
 
 ### open
-- Money: only the interface with a stand-in (`Money`). The real one is built on `claude/plan-goal-money-and-search`. Goal mode for one agent takes no money interface yet.
+- What the agent of the conversation in the same window changes while a goal is worked on is not among the calls of the goal, so it opens no goal again, like what the user does.
 - Not in a table yet: which worker has which model (`goal_workers`). The program names the crew at each start.
 - Holes that stay, all named in the document text: a process that clears its environment, belongs to another user or runs in a container; all cut-loose processes on Windows and macOS; an agent that writes to the database with full knowledge of it (such as the event too, or the state of a goal); a file that a command makes and hides in .gitignore at once; a file that the agent emptied before reading it still counts for a number of 100% and is only named.
 - A command that was left running by a crash, and a build server such as Gradle that a check leaves behind, stop the next check until they end or the user lets them run.
@@ -154,10 +178,6 @@ Notes for later packages:
 - Not done, though a review suggested considering it: telling the user at the start that no limit was taken from their words.
 - The tables changed inside the single step in tables.rs, which is not released yet. A development database made before has to be made anew.
 - Skipped: Windows, macOS and a real model.
-
-## Task: what the programs need
-
-package G7: one clear interface to set, see, pause, end and go on with a goal, to agree to suggested criteria and to answer questions, so that the assistant, `misan` (crates/tui) and Discord can offer it. Goals are started in the window and on the command line. Discord can only show, pause and stop them.
 
 ## Design of steps 3 and 4 (a proposal; what the task says counts before it)
 

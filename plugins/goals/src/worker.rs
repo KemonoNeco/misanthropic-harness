@@ -6,10 +6,11 @@
 
 use crate::care::aside;
 use crate::claims::Claim;
-use crate::engine::{Fault, Hall, Place};
+use crate::engine::{Fault, Hall, Kept, Place};
 use crate::frozen::in_one_line;
 use crate::overview;
 use crate::planner::fault;
+use crate::pool::{Post, Slot};
 use crate::proof::without_middle;
 use crate::types::*;
 use crate::{Error, Tools};
@@ -28,6 +29,7 @@ const WHY: usize = 4_000;
 const TASK: &str = "You are a worker on a task of a user. The user set the goals below, and another agent planned the work and wrote your item. Do just this item, \
     and leave the rest to others.\n\
     - Look at what is there before you change it, and check what you did.\n\
+    - Another worker may have looked at the same before. GoalSearch, which you load with ToolSearch, finds words in all that the agents of this task did.\n\
     - Record with GoalNote what others need to know, with the numbers of the calls that show it.\n\
     - When the item is done, hand it in with GoalDone: what you did, and what is still open. Then end your turn.\n\
     - If you can't do it, don't hand it in. End your turn and say why, so that the plan can be changed.\n\
@@ -35,9 +37,7 @@ const TASK: &str = "You are a worker on a task of a user. The user set the goals
     - If the user forbids something, say so with GoalSuggest. You can't change the goals, their proofs or the budget.";
 
 pub(crate) enum Took {
-    One(Hand, Arc<Claim>, Box<Prepared>),
-    /// There was one, but no worker may do it. It is blocked now, with the reason.
-    Blocked,
+    One { post: Arc<Post>, hand: Hand, claim: Arc<Claim>, ready: Box<Prepared>, slot: Arc<Slot> },
     None,
 }
 
@@ -49,37 +49,41 @@ pub(crate) enum Worked {
     Lost,
 }
 
-/// The claim is from before the session, which can only begin once it is known who does the item.
-pub(crate) async fn takes(hall: &Arc<Hall>, turn: &mut usize, not: Vec<NodeId>) -> Result<Took, Error> {
-    let (h, first) = (hall.clone(), *turn);
+/// Finds an item for one of these workers, the first of them first. The claim is from before the session, which can only begin once it is known who
+/// does the item. What none of them may do, but one that is busy could, is left for that one.
+pub(crate) async fn takes(hall: &Arc<Hall>, free: Vec<Arc<Post>>, busy: &[NodeId], kept: &mut Kept) -> Result<Took, Error> {
+    let (h, busy, mut all) = (hall.clone(), busy.to_vec(), kept.clone());
     let took = aside(move || {
-        let all = &h.crew.workers;
-        let hand = &all[first % all.len()];
-        let Some(claim) = h.task().worker(&hand.name)?.take(LEASE, &not)? else { return Ok(Took::None) };
-        let folders = h.task().view().node(claim.item())?.map(|n| n.folders).unwrap_or_default();
-        // One that may not see where the text of the item comes from leaves it to the next.
-        for i in 0..all.len() {
-            let hand = &all[(first + i) % all.len()];
-            let tools = h.goals.tools(h.task().id(), Role::Worker(claim.item()), hand.model.clone())?;
-            let may = || {
-                let ready = h.made(hand, &folders)?;
-                let tools = ready.shows.clone().into_iter().fold(tools, Tools::shows);
-                if tools.may_see(&folders) { Ok(ready) } else { Err("its text rests on folders that this model may not see".to_string()) }
-            };
-            match may() {
-                Ok(ready) => return Ok(Took::One(hand.clone(), Arc::new(claim), Box::new(ready))),
-                Err(why) if i + 1 == all.len() => {
-                    claim.end(Left::Blocked, format!("No worker may do this item: {why}."))?;
-                }
-                Err(_) => {}
+        for post in free {
+            let hand = &h.crew.workers[post.hand];
+            let worker = h.task().worker(&hand.name)?;
+            loop {
+                let not: Vec<_> = all.iter().filter(|(_, k)| k.contains_key(&post.hand)).map(|(i, _)| *i).chain(busy.iter().copied()).collect();
+                let Some(claim) = worker.take(LEASE, &not)? else { break };
+                let folders = h.task().view().node(claim.item())?.map(|n| n.folders).unwrap_or_default();
+                let tools = h.goals.tools(h.task().id(), Role::Worker(claim.item()), hand.model.clone())?;
+                let may = || {
+                    let ready = h.made(hand, &folders)?;
+                    let tools = ready.shows.clone().into_iter().fold(tools, Tools::shows);
+                    if tools.may_see(&folders) { Ok(ready) } else { Err("its text rests on folders that this model may not see".to_string()) }
+                };
+                let why = match may() {
+                    Ok(ready) => {
+                        let slot = Slot::new(&h.pool, Some(post.clone()));
+                        return Ok((Took::One { post, hand: hand.clone(), claim: Arc::new(claim), ready: Box::new(ready), slot }, all));
+                    }
+                    Err(why) => why,
+                };
+                all.entry(claim.item()).or_default().insert(post.hand, why);
+                claim.end(Left::Open, "")?;
             }
         }
-        Ok(Took::Blocked)
+        Ok((Took::None, all))
     })
     .await;
     match took {
-        Ok(took) => {
-            *turn = turn.wrapping_add(1);
+        Ok((took, all)) => {
+            *kept = all;
             Ok(took)
         }
         Err(Error::Away(_) | Error::Busy(_)) => Ok(Took::None),
@@ -162,13 +166,14 @@ async fn keeps(claim: Arc<Claim>) {
 }
 
 /// Does the item to its end. A fault gives it back, so that it can be tried again.
-pub(crate) async fn works(hall: &Arc<Hall>, hand: &Hand, claim: Arc<Claim>, ready: Prepared) -> Result<Worked, Fault> {
+pub(crate) async fn works(hall: &Arc<Hall>, post: &Arc<Post>, hand: &Hand, claim: Arc<Claim>, ready: Prepared, slot: Arc<Slot>) -> Result<Worked, Fault> {
     let done = {
-        let work = does(hall, hand, &claim, ready);
+        let work = does(hall, post, hand, &claim, ready, slot);
         tokio::pin!(work);
         tokio::select! {
             done = &mut work => Some(done),
             () = keeps(claim.clone()) => None,
+            () = post.is_stopped_early() => Some(Err(Fault::Stopped)),
         }
     };
     // Dropping the work stopped it, before any call that had not begun.
@@ -180,14 +185,10 @@ pub(crate) async fn works(hall: &Arc<Hall>, hand: &Hand, claim: Arc<Claim>, read
         return gone(hall, claim.item()).await;
     }
     let done = done.map_err(|f| f.of(&hand.name));
-    if let Err(fault) = &done {
-        let (claim, how) = (claim.clone(), match fault {
-            // Whoever stopped it will say when it goes on.
-            Fault::Kept(why) => (Left::Blocked, why.clone()),
-            _ => (Left::Open, String::new()),
-        });
-        // If it is handed in already, that stays.
-        let _ = aside(move || claim.end(how.0, how.1)).await;
+    if done.is_err() {
+        // Nothing is wrong with the item, so others can do it. If it is handed in already, that stays.
+        let claim = claim.clone();
+        let _ = aside(move || claim.end(Left::Open, "")).await;
     }
     done
 }
@@ -210,8 +211,11 @@ async fn counts(hall: &Arc<Hall>, item: NodeId) -> Result<bool, Fault> {
     aside(set).await.map_err(fault)
 }
 
-async fn does(hall: &Arc<Hall>, hand: &Hand, claim: &Arc<Claim>, ready: Prepared) -> Result<Worked, Fault> {
-    let _room = if hand.local { hall.local.clone().acquire_owned().await.ok() } else { None };
+async fn does(hall: &Arc<Hall>, post: &Post, hand: &Hand, claim: &Arc<Claim>, ready: Prepared, slot: Arc<Slot>) -> Result<Worked, Fault> {
+    slot.passes(&hall.meter.clock).await;
+    if hand.local {
+        slot.has_place().await;
+    }
     let item = claim.item();
     let h = hall.clone();
     let folders = aside(move || Ok(h.task().view().node(item)?.map(|n| n.folders).unwrap_or_default())).await.map_err(fault)?;
@@ -242,8 +246,11 @@ async fn does(hall: &Arc<Hall>, hand: &Hand, claim: &Arc<Claim>, ready: Prepared
         looks: None,
         change: Box::new(|c| (c.options.max_steps, c.options.wrap_up) = (STEPS.min(c.options.max_steps), WRAP_UP)),
         ready,
+        is_here: hand.local,
+        slot,
     };
     let mut seat = hall.seat(place).await?;
+    post.sits(seat.agent.steer());
     // Saved before the first request, so that another worker can go on in it after a crash.
     let (c, session) = (claim.clone(), seat.agent.address().session().to_string());
     aside(move || c.begin(&session)).await.map_err(fault)?;

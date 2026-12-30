@@ -21,6 +21,7 @@ mod calls;
 mod care;
 mod claims;
 mod desk;
+mod digest;
 mod engine;
 mod forbids;
 mod frozen;
@@ -30,9 +31,11 @@ mod meter;
 mod mode;
 mod overview;
 mod planner;
+mod pool;
 mod proof;
 mod queue;
 mod report;
+mod search;
 mod suggest;
 mod tables;
 mod tools;
@@ -41,7 +44,8 @@ mod worker;
 
 pub use care::Tells;
 pub use claims::{Claim, Worker};
-pub use desk::{Desk, House, More, Order, Wanted};
+pub use desk::{Desk, House, Limited, More, Order, Wanted};
+pub use digest::{shorten, Part, Writer, QUIET};
 pub use measure::Counted;
 pub use proof::{Came, Proofs, Prover, Tried};
 pub use engine::Engine;
@@ -49,8 +53,10 @@ pub use graph::{Earlier, Task, View, CHANNEL};
 pub use misan_database::Error;
 pub use meter::{wrap_up_most, wrap_up_tokens};
 pub use mode::{Looked, Mode, Proves};
+pub use pool::{WorkerInfo, WorkerState};
 pub use queue::Running;
 pub use report::Report;
+pub use search::{Find, Found, Step};
 pub use suggest::{suggest_criteria, Suggested};
 pub use tools::Tools;
 pub use types::*;
@@ -69,6 +75,8 @@ pub struct Goals {
     db: Database,
     /// The checks that the user agreed to in this program. Kept nowhere else, so that nobody can write a yes for them.
     agreed: Arc<Mutex<HashMap<TaskId, Agreed>>>,
+    /// The workers that the user paused or stopped in this program.
+    held: pool::HeldWorkers,
 }
 
 /// What the user agreed to for a task: each a tool with a command. It holds as long as the task has not ended since.
@@ -83,7 +91,7 @@ impl Goals {
     /// says so.
     pub fn open(db: &Database) -> Result<Goals, Error> {
         db.migrate("goals", tables::STEPS)?;
-        let goals = Goals { db: db.clone(), agreed: Arc::default() };
+        let goals = Goals { db: db.clone(), agreed: Arc::default(), held: Arc::default() };
         goals.pause_left_behind()?;
         Ok(goals)
     }

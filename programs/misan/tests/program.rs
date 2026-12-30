@@ -12,7 +12,17 @@ const OLD: &[u8] = include_bytes!("../../../crates/import/tests/old-sessions.db"
 
 /// A service whose model always says "fine", and what was sent to it.
 fn service() -> (String, Receiver<String>) {
-    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    service_that(|_| "data: {\"choices\":[{\"delta\":{\"content\":\"fine\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n".into())
+}
+
+/// One that says this to the body of each request.
+fn service_that(says: impl Fn(&str) -> String + Send + 'static) -> (String, Receiver<String>) {
+    service_at("127.0.0.1".parse().unwrap(), says)
+}
+
+/// At this address of the computer.
+fn service_at(ip: std::net::IpAddr, says: impl Fn(&str) -> String + Send + 'static) -> (String, Receiver<String>) {
+    let l = TcpListener::bind((ip, 0)).unwrap();
     let url = format!("http://{}/v1", l.local_addr().unwrap());
     let (to, sent) = channel();
     std::thread::spawn(move || {
@@ -30,10 +40,11 @@ fn service() -> (String, Receiver<String>) {
                 }
             };
             let body = if text.starts_with("POST") {
+                let body = says(text.split_once("\r\n\r\n").map_or("", |(_, b)| b));
                 let _ = to.send(text);
-                "data: {\"choices\":[{\"delta\":{\"content\":\"fine\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
+                body
             } else {
-                "{\"data\":[]}"
+                "{\"data\":[]}".into()
             };
             let kind = if body.starts_with('{') { "application/json" } else { "text/event-stream" };
             let _ = write!(s, "HTTP/1.1 200 OK\r\ncontent-type: {kind}\r\nconnection: close\r\ncontent-length: {}\r\n\r\n{body}", body.len());
@@ -129,4 +140,90 @@ fn a_database_that_can_not_be_started_says_how_to_name_another_folder() {
     let (out, _, told) = misan(dir.path(), &["--model", "m", "--window", "9000", "--sessions", sessions.to_str().unwrap(), "-p", "hello"]);
     assert!(!out.status.success() && told.contains("Name another folder") && told.contains("--database"), "{told}");
     assert_eq!(names(dir.path()), ["project"]);
+}
+
+/// What a model says to a request, as a piece of its stream: a call of a tool, or a text.
+fn answer(body: &str) -> serde_json::Value {
+    let r: serde_json::Value = serde_json::from_str(body).unwrap();
+    let all: String = r["messages"].as_array().unwrap().iter().map(|m| format!("{}\n{}\n", m["content"].as_str().unwrap_or_default(), m["tool_calls"])).collect();
+    let call = |name: &str, input: serde_json::Value| {
+        let f = serde_json::json!({"name": name, "arguments": input.to_string()});
+        serde_json::json!({"tool_calls": [{"index": 0, "id": format!("c{}", all.len()), "type": "function", "function": f}]})
+    };
+    let says = |t: &str| serde_json::json!({"content": t});
+    if let Some(form) = all.split("in this form and with this code:\n").nth(1) {
+        // Who judges fills in the form.
+        let form = form.lines().next().unwrap().replace("\"yes\" or \"no\"", "\"yes\"").replace("\"met\" or \"not met\"", "\"met\"");
+        return says(&form);
+    }
+    match () {
+        () if all.contains("You are a worker on a task") && !all.contains("touch made") => call("Bash", serde_json::json!({"command": "touch made"})),
+        () if all.contains("You are a worker on a task") && !all.contains("I made it") => call("GoalDone", serde_json::json!({"text": "I made it"})),
+        () if all.contains("You plan the work") && !all.contains("Make the file") => call("GoalPlan", serde_json::json!({"action": "item", "text": "Make the file"})),
+        () => says("fine"),
+    }
+}
+
+/// Plays all agents of a goal.
+#[cfg(unix)]
+fn everybody(body: &str) -> String {
+    let delta = answer(body);
+    let end = if delta["tool_calls"].is_null() { "stop" } else { "tool_calls" };
+    let usage = serde_json::json!({"prompt_tokens": 1_000, "completion_tokens": 100});
+    let piece = serde_json::json!({"choices": [{"delta": delta, "finish_reason": end}], "usage": usage});
+    format!("data: {piece}\n\ndata: [DONE]\n\n")
+}
+
+/// A model on another computer works on a goal once its price and a limit are named, and not before.
+#[test]
+#[cfg(unix)]
+fn a_model_that_costs_money_works_on_a_goal_within_its_limit() {
+    // Sends nothing, and only tells the address of this computer in its network, which counts as elsewhere.
+    let me = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+    me.connect("192.0.2.1:9").expect("this test needs a computer with a network");
+    let home = home();
+    let (url, sent) = service_at(me.local_addr().unwrap().ip(), everybody);
+    let sessions = home.path().join("sessions");
+    let run = |more: &[&str]| {
+        let all = [more, &["--model", "m", "--url", &url, "--api", "chat", "--window", "60000", "--allow", "Bash(touch made)", "--sessions", sessions.to_str().unwrap()][..]].concat();
+        misan(home.path(), &all)
+    };
+    let set = ["goal", "set", "Have a file", "--check", "test -f made"];
+    let (out, _, told) = run(&set);
+    assert!(!out.status.success() && told.contains("costs money") && told.contains("--price"), "{told}");
+    let (out, _, told) = run(&[&set[..], &["--price", "1,2"]].concat());
+    assert!(!out.status.success() && told.contains("costs money") && told.contains("money: 5"), "{told}");
+    // The service gets what the goal needs of the project, so that is shown first, and nobody is there to say yes.
+    let (out, _, told) = run(&[&set[..], &["--price", "1,2", "--money", "0.50"]].concat());
+    assert!(!out.status.success() && told.contains("at most $0.50") && told.contains("Nobody is there to say yes"), "{told}");
+    assert_eq!(sent.try_iter().count(), 0);
+}
+
+/// A goal from the command line to its end, with all agents, over the same service as any session. Nobody sits at the terminal.
+#[test]
+#[cfg(unix)]
+fn a_goal_is_set_on_the_command_line_and_worked_on_until_it_is_reached() {
+    let home = home();
+    let (url, sent) = service_that(everybody);
+    let sessions = home.path().join("sessions");
+    let run = |more: &[&str]| {
+        let all = [more, &["--model", "m", "--url", &url, "--api", "chat", "--window", "60000", "--sessions", sessions.to_str().unwrap()][..]].concat();
+        misan(home.path(), &all)
+    };
+    let (out, said, told) = run(&["goal", "set", "Have a file", "--check", "test -f made", "--rounds", "9", "--allow", "Bash(touch made)"]);
+    assert!(out.status.success(), "{said}\n{told}");
+    assert!(said.contains("It begins now.") && said.contains("Goal 1, Have a file, is done.") && said.contains("9 rounds"), "{said}\n{told}");
+    assert!(home.path().join("project/made").exists());
+    let asked = sent.try_iter().count();
+    let (out, said, told) = run(&["goal"]);
+    assert!(out.status.success() && said.contains("1  is done: Have a file"), "{said} {told}");
+
+    // What was agreed to is gone with the program, and nobody is there to say yes again.
+    let (out, said, told) = run(&["goal", "no", "1", "it is the wrong one"]);
+    assert!(!out.status.success() && told.contains("test -f made") && told.contains("Nobody is there to say yes"), "{said} {told}");
+    let (out, _, told) = misan(home.path(), &["goal", "set", "More", "--model", "m", "--window", "9000", "--url", "https://api.example.com/v1", "--sessions", sessions.to_str().unwrap()]);
+    assert!(!out.status.success() && told.contains("costs money"), "{told}");
+    assert_eq!(sent.try_iter().count(), 0, "after {asked} requests nothing more was asked");
+    let (out, said, _) = run(&["goal", "help"]);
+    assert!(out.status.success() && said.contains("misan goal set TEXT") && said.contains("--freeze PATH"), "{said}");
 }

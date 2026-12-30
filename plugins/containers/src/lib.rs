@@ -5,12 +5,15 @@
 //! Nothing of ours is put into the image. The tools use the shell of the image and a few programs that every small Linux has, such as
 //! `cat`, `find` and `grep`. The user names the image, and none is ever fetched here.
 //!
+//! All containers of a user on this computer are in one line, whatever program and plugin starts them ([`place`]): commands in one folder take
+//! turns, and all that run at once take no more memory and processors than the computer has.
+//!
 //! The program joins it like this. Where [`Containers::find`] fails, the worker gets the usual tools instead, which ask.
 //!
 //! ```no_run
 //! # use misan_plugin_containers::{Containers, TOOLS}; use std::sync::Arc;
 //! # async fn join(mut config: misan_harness::session::Config) -> Result<(), String> {
-//! let containers = Containers::find(std::path::Path::new("/home/me/.misan/containers"), "alpine:3").await?;
+//! let containers = Containers::find("alpine:3").await?;
 //! config.tools = Some(TOOLS.iter().map(|t| t.to_string()).collect());
 //! config.plugins.push(Arc::new(containers.room("task-7", false)));
 //! # Ok(()) }
@@ -41,7 +44,14 @@ const GLOB: &str = "ContainerGlob";
 const GREP: &str = "ContainerGrep";
 const RUN: &str = "ContainerRun";
 
-/// What a container may use at most.
+/// Where all programs of this user keep what they have to know of each other's containers. It is the same for each of them, whatever home of its
+/// own a program has. Two places would not know of each other, and commands of both could run in one task folder at once.
+pub fn place() -> Result<PathBuf, String> {
+    let home = std::env::home_dir().filter(|h| h.is_absolute()).ok_or("Nobody knows where your own folder is, so there is no place for containers.")?;
+    Ok(home.join(".misan").join("containers"))
+}
+
+/// What a container may use at most. All that run at once share what the computer has, so on a small one each gets less.
 #[derive(Clone, Debug)]
 pub struct Limits {
     pub memory_mb: u32,
@@ -62,15 +72,21 @@ impl Default for Limits {
 pub struct Containers(Arc<Engine>);
 
 impl Containers {
-    /// Looks for Docker, then for Podman, and tries the image out. `folder` is for its own files, and must be outside all projects.
-    /// Containers that a program left which used the same folder and was cut off are removed here.
+    /// Looks for Docker, then for Podman, and tries the image out. Containers of programs that were cut off are removed here.
     ///
     /// An error means that no worker can have a container here, and says why.
-    pub async fn find(folder: &Path, image: &str) -> Result<Containers, String> {
+    pub async fn find(image: &str) -> Result<Containers, String> {
+        Self::find_in(&place()?, image).await
+    }
+
+    /// The same with another place than [`place`]. Only for tests, since those who use different places don't take turns.
+    #[doc(hidden)]
+    pub async fn find_in(folder: &Path, image: &str) -> Result<Containers, String> {
         Self::find_by(&["docker", "podman"], folder, image).await
     }
 
-    /// The same with these programs, of which the first that works is taken.
+    /// The same with these programs, of which the first that works is taken. Only for tests too.
+    #[doc(hidden)]
     pub async fn find_by(programs: &[&str], folder: &Path, image: &str) -> Result<Containers, String> {
         let made = std::fs::create_dir_all(folder).and_then(|()| folder.canonicalize());
         let own = made.map_err(|e| format!("The folder {} can't be used for containers: {e}", display(folder)))?;
