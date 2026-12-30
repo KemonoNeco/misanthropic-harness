@@ -635,6 +635,12 @@ impl Disk {
             if rest.starts_with(JOINS) && !rest[1..].is_empty() && !is_end(rest) {
                 self.found(folder);
             }
+            // `"/a"/b` is one path. PowerShell takes it for two.
+            let plain = rest.trim_start_matches(['"', '\'']);
+            let rest = if plain.starts_with('/') { plain } else { rest };
+            if rest.len() < text.len() - len && cfg!(windows) {
+                self.found(&path);
+            }
             // Only the last one that is there is meant, and not all that lead to it.
             let goes_on = rest.starts_with('/') && path.is_dir() && self.follow(&path, rest, deep + 1);
             is_found |= goes_on || is_program(&path) || self.found(&path);
@@ -893,6 +899,24 @@ mod tests {
         assert!(of("cat $UNHEARD_OF/a \"$1\" $? ${x%/*} $((1 + 2)) \"$@\"").iter().all(|f| f.starts_with(&p)));
         // It gets no longer without an end.
         of(&format!("a={}; {}", "x".repeat(1_000), "b=$a$a; a=$b$b; ".repeat(500)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_path_goes_on_behind_a_quote() {
+        let (_dir, at) = place(&["p/src/b", "home/shop/a", "home/my shop/a", "home/other/a"]);
+        let (p, home) = (at.join("p"), at.join("home"));
+        let of = |text: &str| folders_from(text, &p, Some(&home)).into_iter().filter(|f| !f.starts_with(&p)).collect::<Vec<_>>();
+        for text in ["cat \"$HOME\"/shop/a", "cat '../home'/shop/a", "cat \"$HOME\"'/shop/a'", "S=\"$HOME\"/shop; cat \"$S\"/a", "cat ../home'/shop'/a",
+                     "sh -c \"cat '$HOME'/shop/a\""] {
+            assert_eq!(of(text), [home.join("shop")], "{text}");
+        }
+        assert_eq!(of("cat \"$HOME/my shop\"/a"), [home.join("my shop")]);
+        assert_eq!(of("cat \"$HOME\"/shop/../other/a"), [home.join("other")]);
+        assert_eq!(of(&format!("scp h:\"{}\"/shop/a .", home.display())), [home.join("shop")]);
+        for text in ["ls \"$HOME\"/", "ls \"$HOME\"", "ls '../home'/ x", "cat \"$HOME\"/gone", "ls \"$HOME\" /x", "ls \"$HOME\"/'x y'"] {
+            assert!(of(text).contains(&home), "{text}: {:?}", of(text));
+        }
     }
 
     #[test]
