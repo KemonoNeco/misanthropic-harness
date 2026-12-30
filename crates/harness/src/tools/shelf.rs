@@ -50,12 +50,14 @@ impl Tool for Held {
 /// Whether the program and the agent's settings let the session have a tool of this name.
 type May = dyn Fn(&str) -> bool + Send + Sync;
 
+/// A tool here, with the plugin that brought it, and what says to calls under way that it is gone.
+type Shelved = (Arc<str>, Arc<dyn Tool>, Arc<AtomicBool>);
+
 #[derive(Default)]
 struct Stock {
     /// The names that the session began with, in small letters, and which others it may have. Nothing before it began.
     begun: Option<(HashSet<String>, Box<May>)>,
-    /// Each with the plugin that brought it, and what says to calls under way that it is gone.
-    tools: Vec<(Arc<str>, Arc<dyn Tool>, Arc<AtomicBool>)>,
+    tools: Vec<Shelved>,
     /// What each name stood for so far, also of tools that are gone. The model may have loaded it, and what it has must not change.
     known: HashMap<String, Spec>,
     /// The MCP servers that were added, as the user agreed to them.
@@ -115,7 +117,7 @@ impl Shelves {
             return false;
         }
         let begin = format!("mcp__{name}__");
-        let is_its = |(owner, t, _): &(Arc<str>, Arc<dyn Tool>, Arc<AtomicBool>)| &**owner == HARNESS && t.spec().name.starts_with(&begin);
+        let is_its = |(owner, t, _): &Shelved| &**owner == HARNESS && t.spec().name.starts_with(&begin);
         let (gone, left) = std::mem::take(&mut stock.tools).into_iter().partition::<Vec<_>, _>(is_its);
         stock.tools = left;
         gone.iter().for_each(|(.., gone)| gone.store(true, Ordering::SeqCst));

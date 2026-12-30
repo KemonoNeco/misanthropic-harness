@@ -302,7 +302,8 @@ downloads are for the user alone.
 | Kept servers | `plugins/keep/tests/keep.rs` `a_kept_server_starts_as_it_was_agreed_to_and_its_tools_still_ask`, `a_kept_server_that_became_another_or_is_denied_does_not_start`, `what_an_agent_could_change_or_what_is_another_each_time_can_not_be_kept` | passed |
 | The programs | `programs/assistant/tests/assistant.rs` `a_conversation_has_a_browser_and_proposed_servers_as_the_user_chose`, `a_tool_of_its_own_is_kept_by_the_user_in_the_window_and_by_no_agent`; `programs/misan` `a_browser_is_there_only_if_the_user_says_so_and_what_agents_bring_has_its_commands`, `it_works_in_the_folder_of_the_user_without_tools_by_agents`; `programs/discord/src/front/tests.rs` `a_tool_of_its_own_needs_the_owners_yes_to_its_whole_text` | passed |
 
-**Two tests were changed**, since the behaviour that they held changed: in `mcp_add.rs`, `the_question_names_the_rules_that_let_the_tools_of_the_server_run`
+**Three tests were changed**. In `programs/assistant/src/main.rs`, `the_window_shows_what_was_learned_and_takes_it_back` lists the new commands `tools` and `mcp`
+beside the others. The other two, since the behaviour that they held changed: in `mcp_add.rs`, `the_question_names_the_rules_that_let_the_tools_of_the_server_run`
 and `a_server_that_changed_what_it_says_since_another_session_asks_though_a_rule_allows_it` had rules that went by the name of a proposed server. They
 have the exact program or address now, and the first also checks that the name alone does not count.
 
@@ -327,6 +328,11 @@ lets nothing in `crates/` depend on one. Git follows the files as renamed, so ch
 ### What the independent attack found
 17 faults, each shown by a failing test first and repaired. The gravest: a kept server could run a file of the project that was named inside a longer argument, a
 folder, or a line for a shell; and a file that the browser tools wrote to `node_modules/.bin` could be a program of the browser's next start.
+
+### Suites, on Linux, compared with `cbc88c3`
+All tests of the workspace pass but four, which fail on `cbc88c3` in the same way here: `output_that_arrives_in_pieces_stays_readable`, and, since the folder for test
+databases lies in the repository when the tests run as root in a clone there, `the_line_that_windows_starts_each_hour_does_what_is_due`,
+`of_programs_that_look_at_once_each_due_round_is_done_by_one` and `the_server_gets_no_key`. No test of `cbc88c3` is missing. Windows, macOS and a real model: skipped.
 
 ### Limits
 - Whoever reads the files of a tool with Read, and not with `ToolVersions`, gets them without the note on text by others. `NAME.json` has it.
