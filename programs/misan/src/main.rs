@@ -239,6 +239,10 @@ impl Args {
         if let Some(tokens) = self.window {
             model = model.context(tokens);
         }
+        // Else its requests would wait here for each other.
+        if let Some(most) = self.setup.local_at_once() {
+            model = model.parallel(most);
+        }
         if let Some(level) = effort {
             model = model.effort(level);
         }

@@ -584,7 +584,7 @@ B4 was dropped by the user: the agent is meant to remember what the user says ab
 
 ## Goals
 
-What holds of N10, N17 and N50 to N52 in [NEXT_PHASE.md](NEXT_PHASE.md), and what shows it. Tests without a folder are in
+What holds of N10, N17 and N50 to N56 in [NEXT_PHASE.md](NEXT_PHASE.md), and what shows it. Tests without a folder are in
 [plugins/goals/tests](../plugins/goals/tests). All models in them are stand-ins, and what needs Windows, macOS or a real model was skipped.
 **No test shows** how well a real model plans or judges: a weak one can be wrong both ways, so what must be so should have a command.
 
@@ -604,7 +604,16 @@ What holds of N10, N17 and N50 to N52 in [NEXT_PHASE.md](NEXT_PHASE.md), and wha
 | 3.13 | holds | queue.rs `many_programs_start_no_task_twice_and_no_more_than_there_is_room_for`, `the_graph_of_an_earlier_task_can_be_read_and_never_changed` |
 | 3.14, another agent judges | holds | judged.rs, cheats.rs, runs.rs; sentence.rs, a goal that is one sentence about a plan; leads.rs `the_judge_hears_of_what_nobody_followed` |
 | 3.15, one budget for all | holds | engine.rs `all_agents_draw_from_one_budget`; sight.rs `the_look_at_the_proofs_costs_nothing_and_the_judge_knows_where_the_words_of_the_planner_are_from`; the money: money.rs, programs/assistant/tests/goals.rs, programs/misan/tests/program.rs `a_model_that_costs_money_needs_a_price_a_limit_and_a_yes` |
-| 4.1, the half on changes | holds | engine.rs `changes_close_together_make_one_round_and_none_is_missed` |
+| 4.1, changes | holds | engine.rs `changes_close_together_make_one_round_and_none_is_missed` |
+| 4.1 | holds | claims.rs `no_item_is_taken_twice` and the two like it with a broken line and a crashed server; pool.rs `eight_workers_do_each_item_once_while_the_lines_break` |
+| 4.2 | holds, with the user's own words in the program that works on the goal | pool.rs `one_of_three_workers_is_stopped_and_the_others_finish`, `a_paused_worker_goes_on_where_it_was_and_the_others_do_not_wait`; attack_pool.rs; desk_runs.rs `one_worker_is_paused_and_stopped_by_its_number_and_the_other_goes_on` |
+| 4.4, the scripted part | holds | manager.rs `each_result_of_many_is_looked_at_once_before_it_counts`, `a_result_that_was_turned_down_goes_back_with_the_reason_and_does_not_count`, `no_clear_answer_is_no_yes`. With a real manager: skipped |
+| 4.5 | holds | manager.rs `a_cloud_worker_gets_only_what_is_cleared`; money.rs |
+| 4.6 | holds on Linux with Docker. On Windows: skipped | plugins/containers/tests/containers.rs `from_inside_no_other_folder_database_key_or_network_is_reached`, `after_a_crash_no_container_is_left`; inside.rs `a_worker_and_the_check_of_its_work_run_in_a_container` |
+| 4.7 | holds | order.rs; plugins/failover/tests |
+| 4.9 | holds without Docker, but for the fence, which needs Windows: skipped | plugins/containers/tests/containers.rs `without_containers_every_command_asks_and_with_nobody_there_none_runs`; inside.rs `without_a_container_a_command_of_a_worker_asks` |
+| Who works, from one file | the same for both programs, and nothing changes without it | plugins/crew/tests/crew.rs; programs/misan/tests/goal_crew.rs; programs/assistant/tests/goals.rs `several_workers_and_a_manager_work_on_a_goal_as_the_file_says` |
+| Containers of several programs | one folder at a time, and never more memory than is there | plugins/containers/tests/attack_line.rs and the tests in its src/engine.rs |
 | 4.3 | holds | digest.rs `the_overview_of_a_large_graph_stays_small`; together.rs `the_planner_gets_old_work_in_short` |
 | 4.8 | holds | search.rs `a_worker_finds_the_steps_of_another`; together.rs `a_worker_and_the_planner_of_an_engine_find_what_a_worker_did`; the map: leads.rs |
 | The yes to a check | counts for just its tool, words and folder, in the foreground, for the harness and the agents of the goal | agreed.rs, attack_agreed.rs; crates/harness/tests/ending_calls.rs `a_call_that_the_user_agreed_to_beforehand_is_no_way_around_the_guard`, `an_agent_runs_just_what_the_user_agreed_to_and_the_rules_count_more` |

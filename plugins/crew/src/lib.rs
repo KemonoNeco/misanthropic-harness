@@ -212,6 +212,11 @@ impl Setup {
         [self.lead()].into_iter().chain(self.workers()).chain(&self.judge).flat_map(Names::all).map(String::as_str).collect()
     }
 
+    /// How many models on this computer work at once, if the user said so.
+    pub fn local_at_once(&self) -> Option<usize> {
+        self.local_at_once
+    }
+
     /// The variables that held keys, with these. A program keeps them from commands and out of what is saved.
     pub fn keys(&self) -> &BTreeMap<String, String> {
         &self.keys
