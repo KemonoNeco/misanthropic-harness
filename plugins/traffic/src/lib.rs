@@ -284,6 +284,13 @@ impl Ear for Commands {
                 self.recorder.shared.tell(&text, "unreadable");
                 lock(&self.notes).push(format!("{text} If a command failed because of that, run it again."));
             }
+            News::NotReached(host, why) => {
+                let text = format!("{host} can't be reached while traffic is recorded: {why}. A program could reach it without the recording.");
+                if lock(&self.refused).insert(text.clone()) {
+                    self.recorder.shared.tell(&text, "unreachable");
+                }
+                lock(&self.notes).push(text);
+            }
             News::NotUnderstood(host) => {
                 let text = format!(
                     "A request to {host} was turned away by the traffic recording, since it is no HTTP that can be read here. An address must have \
@@ -342,8 +349,13 @@ impl Hooks for Runs {
 fn named() -> (Vec<CertificateDer<'static>>, Vec<String>) {
     let (mut all, mut wrong) = (vec![], vec![]);
     for (name, file) in AUTHORITIES[1..].iter().filter_map(|n| Some((n, std::env::var_os(n).filter(|f| !f.is_empty())?))) {
+        if !std::fs::metadata(&file).is_ok_and(|m| m.is_file() && m.len() < 32 << 20) {
+            wrong.push(format!("{name} names no file that can be read as certificates, so commands don't trust what is there while traffic is recorded."));
+            continue;
+        }
         match CertificateDer::pem_file_iter(&file).and_then(|some| some.collect::<Result<Vec<_>, _>>()) {
-            Ok(some) => all.extend(some),
+            // One that nobody can use must not keep the session from starting.
+            Ok(some) => all.extend(some.into_iter().filter(|c| rustls::RootCertStore::empty().add(c.clone()).is_ok())),
             Err(e) => wrong.push(format!("The certificates that {name} names can't be read, so commands don't trust them while traffic is recorded: {e}.")),
         }
     }

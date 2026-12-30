@@ -10,7 +10,7 @@ use misan_database::{testing, Database};
 use misan_harness::guard::Answer;
 use misan_harness::wire::{Exchange, Half, Part};
 use misan_plugin_traffic::clean::{Body, Clean, Cleaner};
-use misan_plugin_traffic::proxy::{pem, Gate, Outcome, Passed, To, Wanted};
+use misan_plugin_traffic::proxy::{pem, Gate, News, Outcome, Passed, To, Wanted};
 use misan_plugin_traffic::{Limits, Store, Traffic};
 use misan_testkit::{calls, Kit};
 use serde_json::json;
@@ -114,7 +114,9 @@ fn these_secrets_go_too() {
         "DATABASE_URL=postgres://app:x/SECRET@db.example/x",
         r#"{"type":"api_key","key":"SECRET"}"#, r#"{"id":"key_123","name":"prod key","key":"SECRET"}"#, r#"{"key":"SECRET","label":"My API key"}"#, "if (password === \"SECRET\")",
         "**Password**: SECRET", "setPassword(\"SECRET\")", "token\\u003dSECRET", "token&#61;SECRET", r#"{"name":"password","default":"SECRET"}"#, r#"{"code":"SECRET","redirect_uri":"x"}"#,
-        "abc<password>SECRET</password>", r#"f({"tokens":["a]b","SECRET"]})"#,
+        "abc<password>SECRET</password>", "<OFX><SONRQ><USERID>me<USERPASS>SECRET<LANGUAGE>ENG</SONRQ></OFX>", "&lt;x> <password>SECRET", r#"<code id="access-token">SECRET</code>"#,
+        r#"<property id="apiKey"><value>SECRET</value></property>"#, r#"<param id="password" value="SECRET"/>"#, "<label>API key</label><span>SECRET</span>", "<tr><td><b>Password</b></td><td>SECRET</td></tr>",
+        "<li><b>Password</b> SECRET</li>", r#"f({"tokens":["a]b","SECRET"]})"#,
     ] {
         let Body::Text(c) = clean("https://a.example/", half(&[], &t.replace("SECRET", S)), Half::default()).sent.body else { panic!("{t}") };
         if c.contains(S) { left.push(t.chars().take(110).collect::<String>()) }
@@ -134,10 +136,10 @@ fn these_secrets_go_too() {
 #[test]
 fn cleaning_takes_no_longer_than_the_text_is() {
     let settings = misan_harness::settings::Settings::new(&std::env::temp_dir()).unwrap();
-    for (name, piece) in [("key", "key "), ("tag", "<key/>"), ("block", "PRIVATE KEY-----"), ("open tag", "<a "), ("brace", "token={"), ("escaped", "%3Dkey"), ("quote", "<input name=password a=\""), ("code", "code=1&")] {
+    for (name, piece) in [("key", "key "), ("tag", "<key/>"), ("block", "PRIVATE KEY-----"), ("open tag", "<a "), ("brace", "token={"), ("escaped", "%3Dkey"), ("quote", "<input name=password a=\""), ("code", "code=1&"), ("close", "</")] {
         let form = &[("content-type", "application/x-www-form-urlencoded")][..];
         let time = |n: usize| {
-            let (p, start) = (half(if name == "code" { form } else { &[] }, &piece.repeat(n / piece.len())), Instant::now());
+            let (p, start) = (half(if name == "code" { form } else { &[] }, &(piece.repeat(n / piece.len()) + ">")), Instant::now());
             Cleaner::default().clean(Passed { at: SystemTime::now(), took: Duration::ZERO, method: "GET".into(), address: "https://a.example/".into(), status: None, outcome: Outcome::Read, sent: p, got: Half::default() }, &|t| settings.for_saving(&t));
             start.elapsed()
         };
@@ -284,6 +286,7 @@ fn a_page_with_odd_spaces_and_ordinary_text_stays_readable() {
     for t in [
         "<a\u{a0}b=1>", "<a\u{3000}b=1>x</a>", code, "a=1\n", r#"{"usage":{"input_tokens":12,"output_tokens":3}}"#, "<h2 id=\"api-keys\">API keys</h2><p>How to use them.</p>",
         "<section id=\"authentication\"><p>Read this.</p></section>",
+        "if (token !== null) { go(); }", r#"{"client_id":"a","code":"US"}"#,
     ] {
         assert_eq!(clean("https://a.example/", half(&[], t), Half::default()).sent.body, Body::Text(t.into()));
     }
@@ -302,6 +305,42 @@ fn strangers_do_not_keep_commands_from_getting_through() {
     let start = Instant::now();
     assert_eq!(text(&way.curl(&[&format!("http://127.0.0.1:{}/", server.port())]).stdout), "hello");
     assert!(start.elapsed() < Duration::from_secs(5), "{:?}", start.elapsed());
+}
+
+/// As many as a build or a package manager starts.
+#[test]
+fn many_commands_at_once_all_get_through() {
+    let (server, way) = (Server::plain(hello), Way::new(&[], |_| {}));
+    let done = way.curl(&["-Z", "--parallel-immediate", "--parallel-max", "200", "-w", "\\n", &format!("http://127.0.0.1:{}/[1-200]", server.port())]);
+    assert_eq!(text(&done.stdout).matches("hello").count(), 200, "{}", text(&done.stderr));
+}
+
+/// A certificate that is good for one name says nothing about another host.
+#[test]
+fn a_host_does_not_pass_unread_for_the_certificate_of_another_name() {
+    let (trusted, other) = (Authority::new(), Authority::new());
+    let mut c = (*trusted.server("localhost", 2090)).clone();
+    c.alpn_protocols = vec![b"h2".to_vec()];
+    for (config, ours) in [(Arc::new(c), true), (trusted.server("localhost", 2090), false)] {
+        let (good, bad) = (Server::tls(config, hello), Server::tls(other.server("127.0.0.1", 2090), hello));
+        let (l, swapped) = (TcpListener::bind("127.0.0.1:0").unwrap(), Arc::new(AtomicUsize::new(0)));
+        let (port, to, now) = (l.local_addr().unwrap().port(), [good.at, bad.at], swapped.clone());
+        std::thread::spawn(move || l.incoming().flatten().for_each(|mut s| {
+            let mut server = TcpStream::connect(to[now.load(Ordering::SeqCst)]).unwrap();
+            let (mut a, mut b) = (s.try_clone().unwrap(), server.try_clone().unwrap());
+            std::thread::spawn(move || std::io::copy(&mut a, &mut b));
+            std::thread::spawn(move || std::io::copy(&mut server, &mut s));
+        }));
+        let way = Way::new(&[&trusted], |_| {});
+        let args = ["--http2", "--connect-to", &format!("localhost:{port}:127.0.0.1:{port}"), &format!("https://localhost:{port}/")];
+        let done = if ours { way.curl(&args) } else { curl(&way.proxy.address(), "/dev/null", &args) };
+        assert!(!done.status.success());
+        until(|| !way.heard.news().is_empty());
+        assert!(matches!(&way.heard.news()[..], [News::NotReached(..)]), "{:?}", way.heard.news());
+        swapped.store(1, Ordering::SeqCst);
+        assert!(!way.curl(&["-k", "-d", "secret", &format!("https://127.0.0.1:{port}/")]).status.success());
+        assert_eq!(bad.heard(), Vec::<String>::new());
+    }
 }
 
 /// Somebody on the way breaks off the start of the encryption, to have the host pass unread, and then has a certificate of their own.

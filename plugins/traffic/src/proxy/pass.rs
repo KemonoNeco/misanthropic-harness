@@ -265,17 +265,22 @@ impl Pass {
     }
 
     /// A server that we can't come to terms with is left to the program. Behind a gate it just fails.
-    /// Only one with a good certificate, or anybody on the way could bring that about, and a program that checks nothing would then talk to
-    /// them.
+    /// Only one whose certificate was good for this host just now. That makes it harder to bring this about from somewhere on the way, but
+    /// not impossible for somebody who lets one connection through and not the next. From then on, all depends on the check of the
+    /// program itself, as without us.
     async fn needs_unread(&self, target: &Target, why: &str, at: SocketAddr, mut good: bool) {
+        // It passes by the host that the program asked for, so the certificate has to be for that one.
+        good &= target.name.as_deref().is_none_or(|n| n == target.plain());
         if self.gate.is_none() && !good {
             if let Ok(Ok(stream)) = timeout(CONNECTS, TcpStream::connect(at)).await {
-                good = timeout(CONNECTS, self.certificates.is_good(target.name.as_deref().unwrap_or(target.plain()), stream)).await.unwrap_or(false);
+                good = timeout(CONNECTS, self.certificates.is_good(target.plain(), stream)).await.unwrap_or(false);
             }
         }
         if self.gate.is_none() && good {
             self.unread.lock().unwrap_or_else(PoisonError::into_inner).insert((target.host.clone(), target.port));
             self.ear.news(News::NeedsUnread(target.at(), why.into()));
+        } else if self.gate.is_none() {
+            self.ear.news(News::NotReached(target.at(), why.into()));
         }
     }
 
@@ -423,6 +428,12 @@ impl Pass {
                 let wanted = Wanted { host, port, method: "CONNECT".into(), scheme: None, sni, address: target.at(), names, is_readable: false };
                 if self.may_pass_unread(&wanted, DECLINED, &open).is_err() {
                     return;
+                }
+                // The certificate was good for that name, and nobody knows about this host.
+                if name != target.plain() {
+                    let why = "a program did not take the certificate of the recording, and asked by another name";
+                    self.ear.news(News::NotReached(target.at(), why.into()));
+                    return open.became(Outcome::Failed("A program did not take the certificate of the recording.".into()));
                 }
                 self.unread.lock().unwrap_or_else(PoisonError::into_inner).insert((target.host.clone(), target.port));
                 self.ear.news(News::PassesUnread(target.at()));

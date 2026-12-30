@@ -92,6 +92,8 @@ pub enum News {
     /// The server wants something that only the program itself can do, such as another protocol or a certificate of the program. So this
     /// host and port pass unread from now on, and why.
     NeedsUnread(String, String),
+    /// We can't come to terms with this host, and it doesn't pass unread either, since nobody knows whether its certificate is good. And why.
+    NotReached(String, String),
     /// A program sent something to this host that is no HTTP as we know it, so it was turned away.
     NotUnderstood(String),
     /// Something for this host was ended, since the gate lets nothing pass unread, and what it was.
@@ -204,7 +206,7 @@ async fn accept(listener: std::net::TcpListener, mut brought: mpsc::UnboundedRec
         let came = tokio::select! {
             came = listener.accept() => came,
             Some(stream) = brought.recv() => {
-                tokio::spawn(pass.clone().serve(TokioIo::new(stream), strangers.place()));
+                tokio::spawn(pass.clone().serve(TokioIo::new(stream), strangers.place().await));
                 continue;
             }
         };
@@ -214,6 +216,6 @@ async fn accept(listener: std::net::TcpListener, mut brought: mpsc::UnboundedRec
             continue;
         };
         let _ = stream.set_nodelay(true);
-        tokio::spawn(pass.clone().serve(TokioIo::new(stream), strangers.place()));
+        tokio::spawn(pass.clone().serve(TokioIo::new(stream), strangers.place().await));
     }
 }

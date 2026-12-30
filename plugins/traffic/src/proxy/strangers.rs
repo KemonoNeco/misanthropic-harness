@@ -3,15 +3,17 @@
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::Notify;
 use tokio::time::sleep;
 
 const WAITS: Duration = Duration::from_secs(10);
-const MOST: usize = 64;
+const MOST: usize = 256;
+/// A program shows the password sooner than this, so nobody goes before.
+const YOUNG: Duration = Duration::from_millis(500);
 
 #[derive(Clone, Default)]
-pub struct Strangers(Arc<Mutex<VecDeque<Arc<Notify>>>>);
+pub struct Strangers(Arc<Mutex<VecDeque<(Instant, Arc<Notify>)>>>);
 
 /// The place of one connection, for as long as it is a stranger.
 pub struct Place {
@@ -20,25 +22,35 @@ pub struct Place {
 }
 
 impl Strangers {
-    fn all(&self) -> MutexGuard<'_, VecDeque<Arc<Notify>>> {
+    fn all(&self) -> MutexGuard<'_, VecDeque<(Instant, Arc<Notify>)>> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    pub fn place(&self) -> Place {
-        let ends = Arc::new(Notify::new());
-        let mut all = self.all();
-        all.push_back(ends.clone());
-        if all.len() > MOST {
-            all.pop_front().into_iter().for_each(|oldest| oldest.notify_one());
+    pub async fn place(&self) -> Place {
+        loop {
+            let waits = {
+                let mut all = self.all();
+                let waits = all.front().filter(|_| all.len() >= MOST).map_or(Duration::ZERO, |(since, _)| YOUNG.saturating_sub(since.elapsed()));
+                if waits.is_zero() {
+                    if all.len() >= MOST {
+                        all.pop_front().into_iter().for_each(|(_, oldest)| oldest.notify_one());
+                    }
+                    let ends = Arc::new(Notify::new());
+                    all.push_back((Instant::now(), ends.clone()));
+                    return Place { all: self.clone(), ends };
+                }
+                waits
+            };
+            // One that shows the password makes room at once.
+            sleep(waits.min(Duration::from_millis(5))).await;
         }
-        Place { all: self.clone(), ends }
     }
 }
 
 impl Place {
     /// It showed the password.
     pub fn is_known(&self) {
-        self.all.all().retain(|p| !Arc::ptr_eq(p, &self.ends));
+        self.all.all().retain(|(_, p)| !Arc::ptr_eq(p, &self.ends));
     }
 
     /// Waits until this connection has to go, which never comes once it is known.
@@ -47,7 +59,7 @@ impl Place {
             _ = self.ends.notified() => return,
             _ = sleep(WAITS) => {}
         }
-        if self.all.all().iter().any(|p| Arc::ptr_eq(p, &self.ends)) {
+        if self.all.all().iter().any(|(_, p)| Arc::ptr_eq(p, &self.ends)) {
             return;
         }
         std::future::pending().await

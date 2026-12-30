@@ -271,6 +271,11 @@ async fn commands_go_on_trusting_what_the_user_named() {
         let server = Server::tls(a.server("localhost", 2090), hello);
         let file = dir.path().join("company.pem");
         std::fs::write(&file, misan_plugin_traffic::proxy::pem(&a.root)).unwrap();
+        // An odd one among them must not keep the session from starting, nor may something that is no file.
+        let odd = misan_plugin_traffic::proxy::pem(&a.root) + "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n";
+        std::fs::write(&file, odd).unwrap();
+        #[cfg(unix)]
+        assert!(std::process::Command::new("mkfifo").arg(dir.path().join("missing.pem")).status().unwrap().success());
         for variable in ["REQUESTS_CA_BUNDLE", "NOT_KNOWN"] {
             let mut again = std::process::Command::new(std::env::current_exe().unwrap());
             again.args(["commands_go_on_trusting_what_the_user_named", "--exact"]).env("TRAFFIC_COMPANY", server.port().to_string());

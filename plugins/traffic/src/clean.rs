@@ -560,7 +560,8 @@ fn look(t: &str, n: &Node, found: &mut Found, depth: usize, cuts: &mut Cuts) {
             let names = ["name", "key", "id", "field", "header", "param", "label", "type", "k", "n"];
             let is_name = |k: &str| names.contains(&k.to_lowercase().as_str());
             let is_secret = all.iter().any(|(k, v)| k.text().is_some_and(is_name) && v.text().is_some_and(names_a_secret));
-            let is_sign_in = all.iter().any(|(k, _)| k.text().is_some_and(|k| ["grant_type", "redirect_uri", "client_id"].contains(&k)));
+            let has = |names: &[&str]| all.iter().any(|(k, _)| k.text().is_some_and(|k| names.contains(&k)));
+            let (is_sign_in, may_be) = (has(&["grant_type"]), has(&["redirect_uri", "client_id"]));
             for (key, v) in all {
                 let k = key.text().unwrap_or_default();
                 let is_value = ["value", "values", "val", "v", "content", "data", "text", "string", "default"].iter().any(|n| k.to_lowercase().ends_with(n));
@@ -569,7 +570,7 @@ fn look(t: &str, n: &Node, found: &mut Found, depth: usize, cuts: &mut Cuts) {
                 if matches!(v.kind, Kind::Number) && k.to_lowercase().ends_with("tokens") {
                     continue;
                 }
-                if (names_a_secret(k) && !(is_secret && is_name(k) && v.text().is_some_and(names_a_secret))) || (is_secret && is_value) || (is_sign_in && k == "code") {
+                if (names_a_secret(k) && !(is_secret && is_name(k) && v.text().is_some_and(names_a_secret))) || (is_secret && is_value) || (k == "code" && (is_sign_in || (may_be && v.text().is_some_and(|t| t.len() >= 8)))) {
                     hide(t, v, found, cuts);
                 } else {
                     look(t, v, found, depth, cuts);
@@ -686,7 +687,7 @@ const PROSE: [&str; 20] = [
 fn tags(t: &str, found: &mut Found) -> String {
     const LONG_TAG: usize = 4_000;
     let Some(end_of_all) = t.rfind('>') else { return t.into() };
-    let closes = |(at, _): (usize, &str)| t[at + 2..].split(|c: char| c == '>' || c.is_whitespace()).next();
+    let closes = |(at, _): (usize, &str)| t[at + 2..t.floor_char_boundary(at + 200)].split(|c: char| c == '>' || c.is_whitespace()).next();
     let closed: HashSet<&str> = t.match_indices("</").filter_map(closes).collect();
     let mut cuts: Cuts = vec![];
     // The last tag that opened something.
@@ -694,7 +695,9 @@ fn tags(t: &str, found: &mut Found) -> String {
     let (mut at, mut last) = (0, 0);
     // The element that is a secret, and whether the last text was the name of one.
     let (mut inside, mut follows): (Option<String>, bool) = (None, false);
-    let words = |from: usize, to: usize, inside: &Option<String>, follows: &mut bool, opened: &str, found: &mut Found, cuts: &mut Cuts| {
+    // Whether the next text only goes if it looks like a secret.
+    let mut perhaps = false;
+    let words = |from: usize, to: usize, inside: &Option<String>, follows: &mut bool, perhaps: &mut bool, opened: &str, found: &mut Found, cuts: &mut Cuts| {
         let whole = &t[from..to];
         let short = whole.trim();
         if short.is_empty() {
@@ -702,12 +705,15 @@ fn tags(t: &str, found: &mut Found) -> String {
         }
         let from = from + whole.len() - whole.trim_start().len();
         let is_name = short.len() < 60 && names_a_secret(short);
-        if *follows || (inside.is_some() && !is_name) {
+        let looks = std::mem::take(perhaps) && !short.contains(char::is_whitespace) && like_a_secret(short);
+        if *follows || looks || (inside.is_some() && !is_name) {
             found.add(short);
             cuts.push((from, from + short.len(), HIDDEN.into()));
         }
         // A heading is no name of what is below it.
-        *follows = is_name && !*follows && !PROSE.iter().any(|p| opened.eq_ignore_ascii_case(p));
+        let is_prose = PROSE.iter().any(|p| opened.eq_ignore_ascii_case(p));
+        *perhaps = is_name && !*follows && is_prose;
+        *follows = is_name && !*follows && !is_prose;
     };
     while let Some(start) = t[at..].find('<').map(|n| at + n) {
         if start > end_of_all {
@@ -717,7 +723,7 @@ fn tags(t: &str, found: &mut Found) -> String {
         if let Some(text) = tag.strip_prefix("![CDATA[") {
             let from = t.len() - text.len();
             let end = text.find("]]>").map_or(t.len(), |n| from + n);
-            words(from, end, &inside, &mut follows, opened, found, &mut cuts);
+            words(from, end, &inside, &mut follows, &mut perhaps, opened, found, &mut cuts);
             (at, last) = ((end + 3).min(t.len()), (end + 3).min(t.len()));
             continue;
         }
@@ -739,7 +745,7 @@ fn tags(t: &str, found: &mut Found) -> String {
             continue;
         };
         if at <= start && last < start && (last > 0 || inside.is_some()) {
-            words(last, start, &inside, &mut follows, opened, found, &mut cuts);
+            words(last, start, &inside, &mut follows, &mut perhaps, opened, found, &mut cuts);
         }
         let tag = &t[start + 1..end];
         let name = tag.trim_start_matches('/');
@@ -755,20 +761,21 @@ fn tags(t: &str, found: &mut Found) -> String {
             // Whole parts of a page have an id such as `session`.
             let is_field = ["input", "textarea", "select", "meta", "output"].iter().any(|f| name.eq_ignore_ascii_case(f));
             let is_secret = all.iter().any(|(n, v)| (of.contains(&n.to_lowercase().as_str()) || (is_field && n.eq_ignore_ascii_case("id"))) && names_a_secret(&tag[v.clone()]));
-            for (_, v) in all.iter().filter(|(n, v)| is_secret && !v.is_empty() && ["value", "content"].iter().any(|w| n.eq_ignore_ascii_case(w))) {
+            let has_id = all.iter().any(|(n, v)| n.eq_ignore_ascii_case("id") && names_a_secret(&tag[v.clone()]));
+            for (_, v) in all.iter().filter(|(n, v)| (is_secret || has_id) && !v.is_empty() && ["value", "content"].iter().any(|w| n.eq_ignore_ascii_case(w))) {
                 found.add(&tag[v.clone()]);
                 cuts.push((start + 1 + v.start, start + 1 + v.end, HIDDEN.into()));
             }
             let empty = tag.ends_with('/') || ["input", "meta", "link", "br", "img", "hr"].iter().any(|v| name.eq_ignore_ascii_case(v));
             // `Vec<Key>` in code is never closed.
-            if !empty && closed.contains(name) && inside.is_none() && (is_secret || names_a_secret(name.rsplit(':').next().unwrap_or(name))) {
-                inside = Some(name.into());
+            if !empty && inside.is_none() && (is_secret || has_id || names_a_secret(name.rsplit(':').next().unwrap_or(name))) {
+                if closed.contains(name) && (is_secret || !has_id) { inside = Some(name.into()) } else { perhaps = true }
             }
         }
         (at, last) = (end + 1, end + 1);
     }
-    if last > 0 && inside.is_some() {
-        words(last, t.len(), &inside, &mut follows, opened, found, &mut cuts);
+    if last > 0 && (inside.is_some() || perhaps) {
+        words(last, t.len(), &inside, &mut follows, &mut perhaps, opened, found, &mut cuts);
     }
     cut_out(t, cuts)
 }
@@ -1000,6 +1007,10 @@ fn beside(before: &str, is_whole: bool, name: &str, rest: &str) -> Option<(usize
         return None;
     }
     at += sign.len();
+    // In code, a comparison with something that is no text says nothing.
+    if ["===", "!==", "!="].contains(&sign) && quote(rest[at..].trim_start()).is_none() {
+        return None;
+    }
     let spaces = &rest[at..at + skip(&rest[at..])];
     // One in quotes is JSON or the like, where the value can stand in the next line.
     at += if quoted.is_some() { spaces.len() } else { spaces.find('\n').unwrap_or(spaces.len()) };
