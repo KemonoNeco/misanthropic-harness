@@ -27,6 +27,7 @@ mod reads;
 mod schema;
 pub mod retry;
 pub mod review;
+pub mod named;
 pub mod secrets;
 pub mod session;
 pub mod settings;
