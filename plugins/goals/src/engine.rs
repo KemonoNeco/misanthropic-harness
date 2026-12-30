@@ -33,7 +33,7 @@ use misan_harness::steer::{Address, Steer};
 use misan_harness::tools::jobs::Notices;
 use misan_harness::tools::Access;
 use serde_json::json;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
@@ -109,6 +109,9 @@ pub(crate) struct Hall {
     /// The planner was told of all changes up to this one. What it did not come to the end of is told again.
     pub given: AtomicI64,
     steers: Mutex<BTreeMap<u64, Steer>>,
+    /// The sessions that run, and the files that any of them wrote. Each has to know what another one put into a script.
+    addresses: Mutex<BTreeMap<u64, Address>>,
+    wrote: Mutex<BTreeSet<PathBuf>>,
     next: AtomicU64,
     wish: Mutex<Option<Wish>>,
     wished: Notify,
@@ -137,6 +140,7 @@ impl Seat {
 impl Drop for Seat {
     fn drop(&mut self) {
         locked(&self.hall.steers).remove(&self.id);
+        locked(&self.hall.addresses).remove(&self.id);
     }
 }
 
@@ -196,6 +200,9 @@ impl Hall {
         let (notices, settings) = locked(&given).take().ok_or_else(|| Fault::Kept("The session began without its part.".into()))?;
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         locked(&self.steers).insert(id, agent.steer());
+        // First that it hears of new ones, then those from before.
+        locked(&self.addresses).insert(id, agent.address());
+        agent.address().knows_written(&locked(&self.wrote).iter().cloned().collect::<Vec<_>>());
         // It can have ended while this started.
         if self.is_over() {
             agent.steer().stop();
@@ -344,6 +351,12 @@ impl Hooks for Watch {
         if !matches!(call.access, Access::Own) {
             self.hall.meter.clock.is_busy(call.agent.id, true);
         }
+        // Before it is written, so that nobody runs it unasked in between.
+        if let Access::Change(files) = call.access {
+            let files = files.real().to_vec();
+            locked(&self.hall.wrote).extend(files.iter().cloned());
+            locked(&self.hall.addresses).values().for_each(|a| a.knows_written(&files));
+        }
         Box::pin(async { Ok(()) })
     }
 
@@ -442,6 +455,8 @@ impl Goals {
             missed: Arc::default(),
             turn: Arc::default(),
             steers: Mutex::default(),
+            addresses: Mutex::default(),
+            wrote: Mutex::default(),
             next: AtomicU64::new(0),
             wish: Mutex::default(),
             wished: Notify::new(),

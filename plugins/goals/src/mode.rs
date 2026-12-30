@@ -209,6 +209,8 @@ struct Inner {
     /// What was refused in earlier sessions of the task.
     refused: Refusals,
     address: Mutex<Option<Address>>,
+    /// The last word of the user to the work that the agent heard, by its node.
+    heard: Mutex<i64>,
 }
 
 /// Goal mode for one task that this program runs. Copies are the same. The task stays with this program until the last copy and
@@ -376,6 +378,7 @@ impl Mode {
             waits: Mutex::new([60, 300, 900].map(Duration::from_secs).into()),
             refused: run.task().refused()?,
             address: Mutex::default(),
+            heard: Mutex::default(),
             run,
         })))
     }
@@ -580,6 +583,22 @@ impl Inner {
         }
     }
 
+    /// What the user said about the work since, such as an answer or why it is not done yet. With a planner that one gets it with the record.
+    async fn passes_on_words(self: &Arc<Self>) {
+        let (me, after) = (self.clone(), *locked(&self.heard));
+        match aside(move || me.task().view().words_of_user(after)).await {
+            Ok(all) => {
+                for (id, text) in all {
+                    *locked(&self.heard) = id;
+                    self.tell(&text);
+                }
+            }
+            // The next round looks again.
+            Err(Error::Away(_) | Error::Busy(_)) => {}
+            Err(e) => self.tells_user(&format!("What you said about the goal could not be passed on: {e}"), json!({})),
+        }
+    }
+
     /// Tells the user, and not the agent.
     fn tells_user(&self, text: &str, data: Value) {
         if let Some(p) = &*locked(&self.place) {
@@ -747,6 +766,7 @@ impl Inner {
         if !self.helpers_work() {
             self.meter.clock.all_rest();
         }
+        self.passes_on_words().await;
         let steer = agent.steer();
         let (ended, broken) = {
             let mut turn = Box::pin(agent.go_on(heard));

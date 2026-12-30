@@ -336,7 +336,8 @@ impl Order {
         let (id, said) = which(rest);
         let alone = |order: Order| if said.is_empty() { Ok(order) } else { Err(format!("After {word} only comes the number of a goal, not {said:?}.")) };
         let limit = |holds| rest.trim_start_matches('#').parse().map(|id| Order::Limit(id, holds)).map_err(|_| format!("After {word} comes the number of a limit."));
-        Ok(match word {
+        // A phone writes the first letter large.
+        Ok(match word.to_lowercase().as_str() {
             "" => Order::List,
             // A number with a # behind the goal, or alone, is of a part of it.
             "show" if rest.starts_with('#') && said.is_empty() => Order::Open(None, id.map(|n| NodeId(n.0))),
@@ -1332,7 +1333,7 @@ fn state(s: TaskState) -> &'static str {
 }
 
 /// In one line, and with the signs written out that nobody would see.
-fn plain(text: &str) -> String {
+pub(crate) fn plain(text: &str) -> String {
     let one = |c: char| if misan_harness::guard::hides(c) { c.escape_unicode().to_string() } else { c.to_string() };
     in_one_line(&text.chars().map(one).collect::<String>())
 }

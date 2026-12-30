@@ -14,6 +14,7 @@ use crate::{Error, Goals, Kind, Node, NodeId, Role, Shows, State, TaskId, Tools,
 use misan_harness::agent::{Agent, Ended};
 use misan_harness::model::Model;
 use misan_harness::plugin::{Onlooker, Registry};
+use misan_harness::effects::changed_files;
 use misan_harness::tools::cut;
 use serde::Deserialize;
 use serde_json::Value;
@@ -191,7 +192,10 @@ fn text(case: &Case, tools: &Tools, seen: &Seen, most: usize, form: &str, others
             let whole = n.text.trim();
             let words = if whole.len() > each { format!("{}... [cut, GoalLook {} shows all]", cut(whole, each), n.id) } else { whole.into() };
             let how = match (is_asked(&n.id), case.tests.iter().find(|(id, _)| *id == n.id)) {
-                (_, Some((_, why))) => format!("Tested by the harness, and not as it should be: {}", without_middle(&hide(why), of_test)),
+                (_, Some((_, why))) if may_see_test(view, n, tools, others)? => {
+                    format!("Tested by the harness, and not as it should be: {}", without_middle(&hide(why), of_test))
+                }
+                (_, Some(_)) => "Tested by the harness, and not as it should be. What it printed rests on folders that you may not see.".into(),
                 (asked, None) => {
                     let test = match shown(view, n, tools, others)? {
                         Some(said) => format!("The harness tested it: {}", without_middle(&hide(&said), of_test)),
@@ -249,6 +253,18 @@ fn text(case: &Case, tools: &Tools, seen: &Seen, most: usize, form: &str, others
         out += "\"whole\" is \"met\" only if you say \"yes\" to each.\n";
     }
     Ok(format!("{out}Look around first. Then answer with one JSON object and no other text, in this form and with this code:\n{form}"))
+}
+
+/// Whether the judge may see what the last test of this goal brought. If nobody knows where that is from, only one that may see all.
+fn may_see_test(view: &View, n: &Node, tools: &Tools, others: &AtomicBool) -> Result<bool, Error> {
+    let sql = "SELECT r.from_others OR coalesce(c.from_others, FALSE), r.folders || coalesce(c.folders, '{}') FROM goal_results r
+               JOIN goal_proofs p ON p.task = r.task AND p.id = r.proof LEFT JOIN goal_calls c ON c.task = r.task AND c.id = r.call
+               WHERE r.task = $1 AND p.node = $2 AND r.who = 'harness' ORDER BY r.id DESC LIMIT 1";
+    let found = view.db().look(|w| w.rows(sql, &[&view.id().0, &n.id.0]))?;
+    let (by_others, folders) = found.first().map_or((true, vec![crate::graph::ANYWHERE.into()]), |r| (r.get(0), crate::graph::paths(r, 1)));
+    let may = tools.may_see(&folders);
+    others.fetch_or(may && by_others, Ordering::SeqCst);
+    Ok(may)
 }
 
 /// What the last test of this goal said, and the end of its output.
@@ -316,11 +332,18 @@ fn tests_that_ran(view: &View, tools: &Tools, most: usize, others: &AtomicBool) 
     let sql = "SELECT id, input, output, error, from_others, folders FROM goal_calls WHERE task = $1 AND ran AND NOT by_harness
                AND tool IN ('Bash', 'PowerShell', 'ContainerRun') ORDER BY id DESC LIMIT 400";
     let changes = "SELECT coalesce(max(id), 0) FROM goal_calls WHERE task = $1 AND ran AND NOT error AND path IS NOT NULL AND tool NOT IN ('Read', 'ContainerRead')";
-    let (rows, changed) = view.db().look(|w| Ok::<_, Error>((w.rows(sql, &[&view.id().0])?, w.rows(changes, &[&view.id().0])?[0].get::<_, i64>(0))))?;
+    // The newest call by which something may have changed, also by a command as far as its text shows.
+    let (rows, by_tool) = view.db().look(|w| Ok::<_, Error>((w.rows(sql, &[&view.id().0])?, w.rows(changes, &[&view.id().0])?[0].get::<_, i64>(0))))?;
+    let command_of = |r: &misan_database::Row| {
+        let input: Value = serde_json::from_str(r.get(1)).unwrap_or_default();
+        input["command"].as_str().unwrap_or(r.get(1)).to_string()
+    };
+    let by_command = rows.iter().find(|r| !changed_files(&command_of(r)).0.is_empty()).map_or(0, |r| r.get::<_, i64>(0));
+    let changed = by_tool.max(by_command);
     let (mut out, mut seen) = (vec![], std::collections::BTreeSet::new());
     for r in &rows {
         let input: Value = serde_json::from_str(r.get(1)).unwrap_or_default();
-        let command = input["command"].as_str().unwrap_or(r.get(1));
+        let command = &command_of(r);
         if out.len() == TESTS || !is_test(command) || !seen.insert(command.to_string()) {
             continue;
         }
@@ -330,9 +353,17 @@ fn tests_that_ran(view: &View, tools: &Tools, most: usize, others: &AtomicBool) 
             continue;
         }
         others.fetch_or(r.get(4), Ordering::SeqCst);
-        let how = if r.get(3) { "It FAILED." } else { "It ended without an error." };
-        let later = if changed > id { " Files were changed with a tool AFTER it, so it says nothing about these." } else { "" };
-        out.push(format!("Call {id}: {}\n{how}{later} The end of its output:\n{}", in_one_line(cut(command, COMMAND)), without_middle(r.get::<_, &str>(2).trim(), most / TESTS)));
+        let output: &str = r.get(2);
+        let is_aside = input["run_in_background"].as_bool().unwrap_or_default() || output.contains("so it goes on in the background as task");
+        let how = match (is_aside, r.get(3)) {
+            (true, _) => "It went on in the background, so nobody saw here how it ended.",
+            (_, true) => "It FAILED.",
+            _ => "It ended without an error.",
+        };
+        let later = if changed > id { " Files were changed AFTER it, so it says nothing about these." } else { "" };
+        // With a mark before each line, so that none of them looks like a word of the harness.
+        let output: String = without_middle(output.trim(), most / TESTS).lines().map(|l| format!("\n  | {l}")).collect();
+        out.push(format!("Call {id}: {}\n{how}{later} The end of its output:{output}", in_one_line(cut(command, COMMAND))));
     }
     Ok(if out.is_empty() { "None. No agent ran anything that looks like tests.".into() } else { out.join("\n") })
 }
@@ -383,7 +414,7 @@ fn facts(view: &View, tools: &Tools, graph: &crate::Graph, most: usize, others: 
         // Looked at anew, so that nobody believes what is different by now.
         let brought = graph.brought.iter().filter(|(id, _)| *id == n.id).map(|(_, b)| format!("\n    {}", view.stands(b)));
         let rests: String = calls.iter().map(line).chain(brought).collect();
-        let one = format!("Fact {}: {}{rests}\n", n.id, cut(n.text.trim(), 600));
+        let one = format!("Fact {}: {}{rests}\n", n.id, in_one_line(cut(n.text.trim(), 600)));
         if out.len() + one.len() > most || !tools.may_see(&n.folders) {
             left += 1;
         } else {

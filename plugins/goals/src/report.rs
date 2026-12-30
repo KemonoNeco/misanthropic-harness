@@ -153,7 +153,7 @@ fn proof(p: &Proof) -> String {
 
 /// In lines, without signs that would do something in a terminal.
 fn plain(text: &str, before: &str) -> String {
-    text.trim_end().lines().map(|l| format!("\n{before}{}", in_one_line(l))).collect()
+    text.trim_end().lines().map(|l| format!("\n{before}{}", crate::desk::plain(l))).collect()
 }
 
 /// What came of one look at a goal.
@@ -311,6 +311,10 @@ impl fmt::Display for Report {
             self.work.iter().filter(is_told).take(2 * ITEMS).try_for_each(|(id, state, text)| writeln!(f, "- #{id} [{state}] {text}"))?;
             if skip > 0 {
                 writeln!(f, "- and {skip} more that are done")?;
+            }
+            let more = (self.work.len() - skip).saturating_sub(2 * ITEMS);
+            if more > 0 {
+                writeln!(f, "- and {more} more")?;
             }
         }
         if !self.covered.is_empty() {
