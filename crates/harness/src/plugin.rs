@@ -155,6 +155,7 @@ pub struct Registry {
     pub(crate) instructions: String,
     pub(crate) guarded: Vec<PathBuf>,
     pub(crate) closed: Vec<PathBuf>,
+    pub(crate) hidden: Vec<PathBuf>,
     pub(crate) denied: Vec<String>,
     pub(crate) sections: Vec<Section>,
     pub(crate) skills: Vec<Skills>,
@@ -197,6 +198,7 @@ impl Registry {
             instructions: String::new(),
             guarded: vec![],
             closed: vec![],
+            hidden: vec![],
             denied: vec![],
             sections: vec![],
             skills: vec![],
@@ -242,6 +244,12 @@ impl Registry {
     /// Closes the settings of a program that the user starts beside the harness, with all that they name. See [`Settings::close`].
     pub fn close(&mut self, file: &Path) {
         self.closed.push(file.into());
+    }
+
+    /// Keeps a folder out of searches and scripts that work in a folder above it. See [`Settings::hide`]. For calls that name the
+    /// folder itself, add a [rule](Registry::rule).
+    pub fn hide(&mut self, folder: &Path) {
+        self.hidden.push(folder.into());
     }
 
     /// Refuses calls by a rule such as the user has them: `Bash(some-program *)`. It holds whatever the user allows.

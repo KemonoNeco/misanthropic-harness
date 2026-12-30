@@ -71,6 +71,7 @@ impl Plugin for Undo {
 
     fn register(&self, to: &mut Registry) -> io::Result<()> {
         to.guard(self.store.folder());
+        to.hide(self.store.folder());
         // Kept files can hold keys, and have names that don't tell.
         let folder = display(self.store.folder()).to_lowercase();
         to.rule(move |call: &Look| {
