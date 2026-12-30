@@ -436,13 +436,16 @@ The parts are crates of their own, for use in other programs:
 | [plugins/handover](plugins/handover) | Hands a task to the installed Claude Code, in a copy of the project |
 | [plugins/folders](plugins/folders) | Lets the agent ask for more folders to work in |
 | [plugins/fence](plugins/fence) | Runs scripts where they reach one folder and no network. Only on Windows so far |
-| [plugins/terminal](plugins/terminal) | A shell that stays open, for programs that ask questions. No program uses it yet. Tried on Linux only |
+| [plugins/terminal](plugins/terminal) | A shell that stays open, for programs that ask questions. Tried on Linux only |
 | [plugins/undo](plugins/undo) | Keeps files as they were before a change, and puts them back. Can give new folders Git |
 | [plugins/habits](plugins/habits) | Offers once to make a rule of what you allowed several times |
 | [plugins/clearance](plugins/clearance) | Keeps what is in a folder from services that you have not cleared for it |
 | [plugins/engine](plugins/engine) | [`misan-engine`](#make-a-local-model-faster) for the settings of the model server, and a guard that keeps agents away from them |
 | [plugins/search](plugins/search) | Searches the web with Brave Search or a SearXNG server |
-| [plugins/containers](plugins/containers) | Runs the tool calls of a worker in a container of Docker or Podman. No program uses it yet |
+| [plugins/containers](plugins/containers) | Runs the tool calls of a worker in a container of Docker or Podman |
+| [plugins/failover](plugins/failover) | Asks the next model in an order of yours when one can't be asked |
+| [plugins/goals](plugins/goals) | Works on a [goal](#goals) with a planner, workers and a judge until it is proven |
+| [plugins/crew](plugins/crew) | Reads from one file who works on goals, with which limits and where, for all programs |
 | [plugins/budget](plugins/budget) | Keeps a limit on what a model costs in a month |
 | [plugins/gpu-pause](plugins/gpu-pause) | Has a local model give way while a game or the like needs the graphics card |
 | [plugins/discord-server](plugins/discord-server) | Tools for moderating and looking after Discord servers, which the Discord bot has for its owner |

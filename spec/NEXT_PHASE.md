@@ -100,10 +100,10 @@ come after [Order of work](#order-of-work), with an order of their own. Size and
 | N58 | Adding MCP servers while running | | medium | base | yes |
 | N59 | Browser setup | N58 | small | programs | yes, 5.4 is left for the developer's computer |
 | N60 | Interactive terminal | | medium | plugin | yes, not run on Windows and macOS |
-| N61 | Coding-agent integration | N50 | medium | a program of its own | |
-| N62 | Traffic recording | N50, N65 | large | plugin | |
+| N61 | Coding-agent integration | N50 | medium | a program of its own | yes, not run with the real Claude Code and Codex (5.6). Pi comes later |
+| N62 | Traffic recording | N50, N65 | large | plugin | yes, not what a container sends over a network of its own |
 | N63 | Approval history | N44, N65 | small | base | yes, not run on Windows and macOS |
-| N64 | Security testing | N55, N62 | large | plugin, normally off | |
+| N64 | Security testing | N55, N62 | large | plugin, normally off | yes, not run on Windows and macOS |
 | N65 | PostgreSQL, **comes first** | N01, N15 | large | base, and `crates/database` and `crates/import` | yes, not yet run on Windows and macOS |
 
 ## Base and plugins
