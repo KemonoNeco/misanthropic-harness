@@ -14,7 +14,7 @@ use misan_harness::requests::Requests;
 use misan_harness::settings::{display, Settings};
 use misan_harness::store::{Store, Which};
 use misan_import::{has_home, option_name, Opened, Wanted};
-use misan_search::{settings, Service};
+use misan_plugin_search::{settings, Service};
 use std::future::Future;
 use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};

@@ -350,7 +350,7 @@ struct Parts {
     /// Only there if the user set it up.
     cloud: OnceLock<cloud::Cloud>,
     /// The same for searching the web.
-    search: OnceLock<misan_search::Service>,
+    search: OnceLock<misan_plugin_search::Service>,
     /// The folder of the program around it, which keeps more there, such as the homes of others.
     around: OnceLock<PathBuf>,
 }
@@ -508,7 +508,7 @@ impl Assistant {
     }
 
     /// Lets it search the web with this service.
-    pub fn with_search(self, service: misan_search::Service) -> Assistant {
+    pub fn with_search(self, service: misan_plugin_search::Service) -> Assistant {
         let _ = self.parts.search.set(service);
         self
     }
