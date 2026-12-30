@@ -186,11 +186,13 @@ pub(crate) struct Found<'a> {
     pub when: Option<When>,
     pub passed: bool,
     pub said: &'a str,
+    /// Whether others had a part in what is said, and the folders that it can come from.
+    pub from: (bool, Vec<String>),
 }
 
 impl<'a> Found<'a> {
     pub fn new(mark: &'a str, passed: bool, said: &'a str) -> Found<'a> {
-        Found { mark, by: Looks::Harness, call: None, when: None, passed, said }
+        Found { mark, by: Looks::Harness, call: None, when: None, passed, said, from: (false, vec![]) }
     }
 }
 
@@ -586,7 +588,7 @@ impl Prover {
 
     /// Saves what the other agent said, closes what is reached by it, and gives what came of each goal.
     fn judged(&self, ready: &[assess::Ask], judged: &Judged, when: When) -> Result<Vec<(NodeId, Came)>, Error> {
-        let (task, mut all) = (&self.seen.task, vec![]);
+        let (task, mut all, from) = (&self.seen.task, vec![], self.heard());
         for ask in ready {
             let (mut whys, mut lacks) = (vec![], None);
             for id in ask.criteria.iter().chain([&ask.goal]) {
@@ -597,7 +599,7 @@ impl Prover {
                     lock_graph(w, task.id())?;
                     // Saved already, and only the answer got lost.
                     if w.rows("SELECT 1 FROM goal_results WHERE task = $1 AND by = $2", &[&task.id().0, &mark])?.is_empty() {
-                        let found = Found { by: Looks::Judge, when: Some(when), ..Found::new(&mark, *is_met, &said) };
+                        let found = Found { by: Looks::Judge, when: Some(when), from: from.clone(), ..Found::new(&mark, *is_met, &said) };
                         result(w, task, *id, &found)?;
                     }
                     left = if *is_met { close(w, task, *id)? } else { None };
@@ -969,7 +971,7 @@ impl Prover {
                 call.insert(w, &seen.task, &seen.session)
             });
             let call = call.transpose()?;
-            let found = Found { call, when: Some(came.when), ..Found::new(&mark, came.passed, &said) };
+            let found = Found { call, when: Some(came.when), from: (from_others, folders.clone()), ..Found::new(&mark, came.passed, &said) };
             let id = result(w, &seen.task, goal, &found)?;
             stands = Stands::Failed;
             let refused = match (came.passed, call) {
@@ -1056,6 +1058,15 @@ impl Proves for Prover {
 }
 
 impl Prover {
+    /// Whether this session or who judges heard others, and the folders that they had to do with. Without an answer of the database, nobody knows.
+    fn heard(&self) -> (bool, Vec<String>) {
+        let (by_session, folders) = self.seen.heard().unwrap_or((true, vec![crate::graph::ANYWHERE.into()]));
+        // Its reasons can repeat what it saw.
+        let (by_judge, seen) = self.judge.heard();
+        let seen = crate::graph::folders(&seen).unwrap_or_default();
+        (by_session || by_judge, folders.into_iter().chain(seen).collect::<BTreeSet<_>>().into_iter().collect())
+    }
+
     fn sum_up(&self, tried: &[Tried]) -> Looked {
         let is_failed = |t: &&Tried| matches!(t.came, Came::Failed { .. });
         let each = (ALL / tried.iter().filter(is_failed).count().max(1)).max(EACH);
@@ -1076,13 +1087,8 @@ impl Prover {
         if !work.is_empty() {
             // The agent goes on, so nobody else would tell them now.
             unknown.into_iter().chain(user).for_each(|t| self.tells_once(t, json!({})));
-            let (from_others, folders) = {
-                let (from_others, folders) = self.seen.heard().unwrap_or((true, vec![]));
-                // Its reasons can repeat what it saw.
-                let (by_judge, seen) = self.judge.heard();
-                (from_others || by_judge, folders.into_iter().map(PathBuf::from).chain(seen).collect::<BTreeSet<_>>().into_iter().collect())
-            };
-            let words = Words { text: work.join("\n\n"), from_others, folders };
+            let (from_others, folders) = self.heard();
+            let words = Words { text: work.join("\n\n"), from_others, folders: folders.into_iter().map(PathBuf::from).collect() };
             return if is_again { Looked::NotAgain(words) } else { Looked::Not(words) };
         }
         if !unknown.is_empty() {
@@ -1095,10 +1101,10 @@ impl Prover {
 
 /// Puts down what came of a look at a goal, and gives its number.
 pub(crate) fn result(w: &mut Work, task: &Task, goal: NodeId, f: &Found) -> Result<i64, Error> {
-    let sql = "INSERT INTO goal_results(task, by, proof, call, passed, said, changes, done, who)
-               SELECT $1, $2, id, $4, $5, $6, $7, $8, $9 FROM goal_proofs WHERE task = $1 AND node = $3 RETURNING id";
+    let sql = "INSERT INTO goal_results(task, by, proof, call, passed, said, changes, done, who, from_others, folders)
+               SELECT $1, $2, id, $4, $5, $6, $7, $8, $9, $10, $11 FROM goal_proofs WHERE task = $1 AND node = $3 RETURNING id";
     let (changes, done) = f.when.map(|t| (t.changes, t.done)).unzip();
-    let added = w.rows(sql, &[&task.id().0, &f.mark, &goal.0, &f.call, &f.passed, &f.said, &changes, &done, &f.by.name()])?;
+    let added = w.rows(sql, &[&task.id().0, &f.mark, &goal.0, &f.call, &f.passed, &f.said, &changes, &done, &f.by.name(), &f.from.0, &f.from.1])?;
     added.first().map_or_else(|| wrong(format!("There is no goal with the number {goal} in task {}.", task.id())), |r| Ok(r.get(0)))
 }
 
@@ -1212,9 +1218,9 @@ impl Task {
 impl View {
     /// All looks at whether this goal is reached, the oldest first.
     pub fn tries(&self, goal: NodeId) -> Result<Vec<Try>, Error> {
-        let sql = "SELECT r.passed, r.said, r.call, r.at, r.who FROM goal_results r JOIN goal_proofs p ON p.task = r.task AND p.id = r.proof
+        let sql = "SELECT r.passed, r.said, r.call, r.at, r.who, r.from_others, r.folders FROM goal_results r JOIN goal_proofs p ON p.task = r.task AND p.id = r.proof
                    WHERE r.task = $1 AND p.node = $2 ORDER BY r.id";
-        let one = |r: &Row| Ok(Try { passed: r.get(0), by: Looks::of(r.get(4))?, said: r.get(1), call: r.get(2), at: r.get(3) });
+        let one = |r: &Row| Ok(Try { passed: r.get(0), by: Looks::of(r.get(4))?, said: r.get(1), call: r.get(2), at: r.get(3), from_others: r.get(5), folders: crate::graph::paths(r, 6) });
         self.db().look(|w| w.rows(sql, &[&self.id().0, &goal.0]))?.iter().map(one).collect()
     }
 }

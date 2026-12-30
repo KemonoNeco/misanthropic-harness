@@ -428,7 +428,8 @@ pub struct TaskInfo {
     pub project: String,
     pub title: String,
     pub state: TaskState,
-    /// Why it is in this state, if there is something to say. For the user only, see [`End`].
+    /// Why it is in this state, if there is something to say. For the user only, see [`End`]. Where it can come from says
+    /// [`View::origin`](crate::View::origin).
     pub why: String,
     pub frozen: Vec<PathBuf>,
     pub budget: Budget,
@@ -572,8 +573,11 @@ pub struct Call {
 pub struct Try {
     pub passed: bool,
     pub by: Looks,
-    /// What came of it. A part of it can be the output of a command.
+    /// What came of it. A part of it can be the output of a command, or the words of the agent that judged.
     pub said: String,
+    /// This and the next as in [`Words`].
+    pub from_others: bool,
+    pub folders: Vec<PathBuf>,
     /// The call of the harness, for a check.
     pub call: Option<i64>,
     pub at: SystemTime,

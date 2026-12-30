@@ -102,6 +102,7 @@ pub(crate) const STEPS: &[&str] = &["
         by TEXT NOT NULL CHECK (octet_length(by) BETWEEN 1 AND 200), proof BIGINT NOT NULL, call BIGINT,
         who TEXT NOT NULL DEFAULT 'harness' CHECK (who IN ('harness', 'judge', 'user', 'fact')),
         passed BOOLEAN NOT NULL, said TEXT NOT NULL DEFAULT '', changes BIGINT, done BIGINT,
+        from_others BOOLEAN NOT NULL DEFAULT FALSE, folders TEXT[] NOT NULL DEFAULT '{}',
         at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(), UNIQUE(task, by),
         FOREIGN KEY(task, proof) REFERENCES goal_proofs(task, id) ON DELETE CASCADE,
         FOREIGN KEY(task, call) REFERENCES goal_calls(task, id) ON DELETE CASCADE
