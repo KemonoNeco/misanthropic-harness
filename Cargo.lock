@@ -2155,6 +2155,7 @@ dependencies = [
  "misan-plugin-handover",
  "misan-plugin-heartbeat",
  "misan-plugin-outcomes",
+ "misan-plugin-search",
  "misan-plugin-undo",
  "misan-plugin-upkeep",
  "misan-testkit",
@@ -2282,6 +2283,21 @@ version = "0.1.0"
 dependencies = [
  "futures",
  "misan-database",
+ "misan-harness",
+ "misan-testkit",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
+name = "misan-plugin-containers"
+version = "0.1.0"
+dependencies = [
+ "futures",
+ "globset",
+ "misan-gate",
  "misan-harness",
  "misan-testkit",
  "serde",
@@ -2465,6 +2481,20 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
+]
+
+[[package]]
+name = "misan-plugin-search"
+version = "0.1.0"
+dependencies = [
+ "futures",
+ "misan-harness",
+ "misan-testkit",
+ "reqwest 0.13.5",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "url",
 ]
 
 [[package]]

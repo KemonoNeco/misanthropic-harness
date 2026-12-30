@@ -42,6 +42,7 @@ impl<F: Front> Host<F> {
         let alone = async {
             loop {
                 tokio::time::sleep(ALONE).await;
+                self.tell_of_requests();
                 if !rests() {
                     // A review that only waits would run into its time limit. One that is dropped is done over later.
                     tokio::select! {

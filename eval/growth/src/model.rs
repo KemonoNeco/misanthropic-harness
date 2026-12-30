@@ -62,6 +62,12 @@ impl Model for Watched {
     fn window(&self) -> Option<u64> {
         self.model.window()
     }
+    fn is_local(&self) -> bool {
+        self.model.is_local()
+    }
+    fn address(&self) -> Option<String> {
+        self.model.address()
+    }
     fn reply<'a>(&'a self, r: Request<'a>, heard: &'a mut Heard<'a>) -> BoxFuture<'a, Result<Reply, ModelError>> {
         Box::pin(async move {
             let reply = self.model.reply(r, heard).await;

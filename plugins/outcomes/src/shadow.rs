@@ -7,6 +7,7 @@ use crate::worker::Event;
 use crate::{At, Inner};
 use futures::future::BoxFuture;
 use misan_harness::guard::{self, Case, Reviewer};
+use misan_harness::model::Asker;
 use misan_harness::settings::display;
 use misan_harness::tools::cut;
 use serde_json::Value;
@@ -65,6 +66,7 @@ fn opinion(v: Option<guard::Verdict>) -> Opinion {
     match v {
         Some(guard::Verdict::Allow) => Opinion::Allow,
         Some(guard::Verdict::Block(why)) => Opinion::Block(why),
+        Some(guard::Verdict::Ask(why)) => Opinion::Ask(why),
         Some(guard::Verdict::Failed(why)) => Opinion::Failed(why),
         None => Opinion::Unclear,
     }
@@ -93,8 +95,9 @@ impl Drop for Place {
     }
 }
 
-fn judge(by: &Arc<dyn Reviewer>, case: &Case, limit: Duration) -> Opinion {
-    match within(limit, by.review(case)) {
+/// `asker` keeps and counts what this takes where the session does that, and holds it to the session's switch for local models only.
+fn judge(by: &Arc<dyn Reviewer>, case: &Case, limit: Duration, asker: Asker) -> Opinion {
+    match within(limit, asker.asks(by.review(case))) {
         Ok(v) => opinion(v),
         Err(why) => Opinion::Failed(why),
     }
@@ -132,9 +135,11 @@ impl Shadow {
         let Some(place) = place.filter(|_| second.is_some() || spot.is_some()) else { return };
         let (second, spot) = (second.map(|b| b.reviewer.clone()), spot.map(|b| b.reviewer.clone()));
         let (case, limit, to) = (case.clone(), o.review_limit, Arc::downgrade(&self.to));
+        // Taken here, since the thread beside does not belong to the session.
+        let askers = (Asker::beside("second reviewer"), Asker::beside("spot check"));
         beside(move || {
             let _place = place;
-            finish((r, input), &case, (second, spot), limit, &to);
+            finish((r, input), &case, (second, spot), askers, limit, &to);
         });
     }
 }
@@ -142,16 +147,18 @@ impl Shadow {
 type Two = (Option<Arc<dyn Reviewer>>, Option<Arc<dyn Reviewer>>);
 
 /// Asks the others and writes down what they said. It holds the plugin only weakly, so that one that hangs does not keep it.
-fn finish((mut r, input): (Reviewed, Arc<Value>), case: &Case, (second, spot): Two, limit: Duration, to: &Weak<Inner>) {
-    let ask = |by: Option<Arc<dyn Reviewer>>, v: &mut Option<Verdict>| {
+fn finish(
+    (mut r, input): (Reviewed, Arc<Value>), case: &Case, (second, spot): Two, askers: (Asker, Asker), limit: Duration, to: &Weak<Inner>,
+) {
+    let ask = |by: Option<Arc<dyn Reviewer>>, v: &mut Option<Verdict>, asker| {
         if let (Some(by), Some(v)) = (by, v) {
-            v.opinion = judge(&by, case, limit);
+            v.opinion = judge(&by, case, limit, asker);
             // Another model may have stepped in.
             v.model = name(&by).unwrap_or(std::mem::take(&mut v.model));
         }
     };
-    ask(second, &mut r.second);
-    ask(spot, &mut r.spot);
+    ask(second, &mut r.second, askers.0);
+    ask(spot, &mut r.spot, askers.1);
     if let Some(to) = to.upgrade() {
         to.tell(|| Event::Reviewed(Box::new(r), input));
     }

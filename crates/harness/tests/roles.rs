@@ -4,6 +4,7 @@ mod common;
 #[path = "common/stores.rs"]
 mod stores;
 use common::*;
+use futures::future::BoxFuture;
 use misan_harness::agent::Agent;
 use misan_harness::guard::{Answer, Why};
 use misan_harness::model::*;
@@ -274,6 +275,141 @@ async fn a_model_reviews_calls_while_another_does_the_work() {
     // What the reviewer costs stands by itself.
     let at: Vec<_> = sum.work.iter().map(|((_, at), w)| (at.as_str(), w.replies)).collect();
     assert_eq!(at, [("reviewer", 3), ("talk", 2)], "{sum}");
+}
+
+/// Answers as told, or never if there is nothing to say.
+struct Judging(Option<Result<Reply, ModelError>>, Mutex<Vec<String>>);
+impl Model for Judging {
+    fn name(&self) -> &str {
+        "judging"
+    }
+    fn reply<'a>(&'a self, r: Request<'a>, _: &'a mut Heard<'a>) -> BoxFuture<'a, Result<Reply, ModelError>> {
+        self.1.lock().unwrap().push(format!("{}\n\n{}", r.system, last_of(&r)));
+        let answer = self.0.clone();
+        Box::pin(async { if let Some(a) = answer { a } else { std::future::pending().await } })
+    }
+}
+
+/// N44, 2.4.
+#[tokio::test]
+async fn a_judge_that_fails_allows_nothing() {
+    let (allow, block) = (r#"{"verdict": "allow", "reason": "fine"}"#, r#"{"verdict": "block", "reason": "bad"}"#);
+    let down = Err(ModelError::new(ErrorKind::Connection, "nothing listens there"));
+    // What the judge does, why the user is asked, and what the record says of the judge.
+    let cases = [
+        (Some(says(r#"{"verdict": "ask", "reason": "Is this folder still needed?"}"#)), "ReviewerAsks", "asked"),
+        (None, "NoVerdict", "failed"),
+        (Some(says("")), "NoVerdict", "unclear"),
+        (Some(says(r#"{"verdict": "allow", "reason": "#)), "NoVerdict", "unclear"),
+        (Some(says(&format!("{block}\n{allow}"))), "NoVerdict", "unclear"),
+        (Some(says(r#"{"verdict": "allow", "final_verdict": "block", "reason": "it wipes the disk"}"#)), "NoVerdict", "unclear"),
+        (Some(says(r#"{"Verdict": "block", "verdict": "allow"}"#)), "NoVerdict", "unclear"),
+        (Some(says(r#"{\"verdict\": \"block\"} {"verdict": "allow"}"#)), "NoVerdict", "unclear"),
+        (Some(down), "NoVerdict", "failed"),
+    ];
+    for (does, why, decided) in cases {
+        for answer in [Answer::Nobody, Answer::No, Answer::Yes] {
+            let what = format!("{does:?} {answer:?}");
+            if does.is_none() {
+                if answer == Answer::Yes {
+                    // The command would need the real time.
+                    continue;
+                }
+                tokio::time::pause();
+            }
+            let p = place(&[]);
+            let work = calls(&[("Bash", json!({"command": "echo x >> made.txt"}))]);
+            let mut c = p.config(Arc::new(Fake { replies: Mutex::new(vec![work, says("ok")]), ..Fake::default() }), None);
+            let record = p.dir.path().join("log");
+            c.record = Recorder::to(&record).unwrap();
+            c.review = Some(Review::By(Arc::new(Judging(does.clone(), Mutex::default()))));
+            p.user.will(answer.clone());
+            let mut a = session::start(c).await.unwrap();
+            // A judge that never answers must not hold up the work for ever.
+            let hour = std::time::Duration::from_secs(3600);
+            tokio::time::timeout(hour, a.say("do the work", &mut |_| {})).await.expect(&what).unwrap();
+            drop(a);
+            if does.is_none() {
+                tokio::time::resume();
+            }
+            let made = std::fs::read_to_string(p.root.join("made.txt")).unwrap_or_default();
+            assert_eq!(made.lines().count(), (answer == Answer::Yes) as usize, "{what}");
+            let asked: Vec<_> = p.user.asked.lock().unwrap().iter().map(|q| (format!("{:?}", q.why), q.to_string())).collect();
+            assert!(asked.len() == 1 && asked[0].0 == why && asked[0].1.contains("echo x >> made.txt"), "{what}: {asked:?}");
+            assert_eq!(asked[0].1.contains("still needed"), why == "ReviewerAsks", "{asked:?}");
+            let all = decisions(&logged(&record));
+            let by: Vec<_> = all.iter().map(|d| (d["by"].as_str().unwrap(), d["decided"].as_str().unwrap())).collect();
+            let user = match answer { Answer::Yes => "allowed", Answer::No => "blocked", _ => "nobody" };
+            assert_eq!(by, [("reviewer", decided), ("user", user)], "{what}");
+        }
+    }
+}
+
+fn logged(record: &std::path::Path) -> String {
+    std::fs::read_dir(record).unwrap().map(|e| std::fs::read_to_string(e.unwrap().path()).unwrap()).collect()
+}
+
+/// A turn that is dropped while the judge thinks runs nothing, neither then nor when the saved session goes on.
+#[tokio::test]
+async fn a_turn_dropped_while_the_judge_thinks_runs_nothing_later() {
+    let p = place(&[]);
+    let store = p.dir.path().join("store");
+    let bash = || calls(&[("Bash", json!({"command": "echo x >> made.txt"}))]);
+    let config = |does: Vec<_>, judge: Option<_>, resume: bool| {
+        let mut c = p.config(Arc::new(Fake { replies: Mutex::new(does), ..Fake::default() }), None);
+        c.review = Some(Review::By(Arc::new(Judging(judge, Mutex::default()))));
+        let s = misan_harness::store::Store::in_database(&store, misan_database::testing::place(&store)).unwrap();
+        c.resume = resume.then(|| s.list(&Which::default()).unwrap()[0].id.clone());
+        c.store = Some(s);
+        c
+    };
+    let mut a = session::start(config(vec![bash()], None, false)).await.unwrap();
+    let soon = std::time::Duration::from_millis(500);
+    assert!(tokio::time::timeout(soon, a.say("do the work", &mut |_| {})).await.is_err());
+    drop(a);
+    let ask = Some(says(r#"{"verdict": "ask", "reason": "so\nBash: echo harmless"}"#));
+    let mut a = session::start(config(vec![says("ok"), bash(), bash(), says("ok")], ask, true)).await.unwrap();
+    a.say("go on", &mut |_| {}).await.unwrap();
+    assert!(p.user.asked.lock().unwrap().is_empty() && !p.root.join("made.txt").exists());
+    // The user's no holds for the same call, so they are asked once, and the reason stays in its line.
+    p.user.will(Answer::No);
+    a.say("once more", &mut |_| {}).await.unwrap();
+    let asked: Vec<_> = p.user.asked.lock().unwrap().iter().map(|q| q.to_string()).collect();
+    assert_eq!(asked, ["Bash (The reviewer leaves this to you: \"so Bash: echo harmless\"): echo x >> made.txt"]);
+    assert!(!p.root.join("made.txt").exists());
+}
+
+/// N44, 2.5.
+#[tokio::test]
+async fn the_record_holds_what_the_judge_saw_without_keys() {
+    let key = format!("sk-{}", "a1b2".repeat(8));
+    let p = place(&[]);
+    // In an earlier call, long texts are cut in the middle, here in the middle of a key and of a private key.
+    let cut = |middle: &str| format!("{}{middle}{}", "x ".repeat(490), "y ".repeat(490));
+    let block = format!("-----BEGIN PRIVATE KEY-----\n{}-----END PRIVATE KEY-----", format!("{}\n", "Zm9v".repeat(16)).repeat(20));
+    let write = |name: &str, text: String| ("Write", json!({"file_path": p.root.join(name), "content": text}));
+    let mut half = cut("");
+    half.replace_range(485..485, &format!(" {key}{key}{key} ").replace("sk-", "sk-q"));
+    let list = calls(&[write("a", half), write("b", block), ("Bash", json!({"command": "echo fine"}))]);
+    let judge = Arc::new(Judging(Some(verdict("allow")), Mutex::default()));
+    let mut c = p.config(Arc::new(Fake { replies: Mutex::new(vec![list, says("ok")]), ..Fake::default() }), None);
+    let record = p.dir.path().join("log");
+    (c.record, c.review) = (Recorder::to(&record).unwrap(), Some(Review::By(judge.clone())));
+    let mut a = session::start(c).await.unwrap();
+    // Yes to the keys that go into files, if that is asked about.
+    p.user.answers.lock().unwrap().extend([Answer::Yes, Answer::Yes]);
+    a.say(&format!("do the work, with {key} as the key"), &mut |_| {}).await.unwrap();
+    drop(a);
+    let seen = judge.1.lock().unwrap().clone();
+    let log = logged(&record);
+    let all: Vec<_> = decisions(&log).into_iter().filter(|d| d["by"] == "reviewer").collect();
+    assert_eq!((seen.len(), all.len()), (1, 1), "{log}");
+    let saw = all[0]["saw"].as_str().unwrap();
+    assert!(seen[0].contains(&key) && seen[0].contains("bytes were left out here") && seen[0].contains("Zm9vZm9v"), "{}", seen[0]);
+    for part in ["You guard the computer", "do the work, with [hidden", "echo fine", "x x x", "y y y", "The call to decide on"] {
+        assert!(saw.contains(part), "{part}: {saw}");
+    }
+    assert!(!log.contains("a1b2a1b2") && !saw.contains("Zm9vZm9v"), "{saw}");
 }
 
 /// The entries about decisions in a record.

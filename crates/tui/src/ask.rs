@@ -86,6 +86,7 @@ impl Open {
             (_, Why::DeclinedBefore) => "Allow this now? You declined it before",
             (_, Why::AskRule) => "Allow this? One of your rules says to ask",
             (_, Why::ReviewerStuck) => "Allow this? The reviewer blocked too much",
+            (_, Why::ReviewerAsks) => "Allow this? The reviewer leaves it to you",
             (_, Why::NoVerdict) => "Allow this? The reviewer gave no clear answer",
             _ => "Allow this?",
         };

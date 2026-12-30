@@ -179,7 +179,11 @@ impl Reviewer for Auto {
     fn review<'a>(&'a self, case: &'a Case) -> BoxFuture<'a, Option<Verdict>> {
         Box::pin(async move {
             let by_owner = lock(&self.known).speaker == self.owner;
-            self.verdict(&self.judge, case).await.filter(|v| !(by_owner && matches!(v, Verdict::Block(_))))
+            match self.verdict(&self.judge, case).await {
+                // Then the owner decides, and hears why they are asked.
+                Some(Verdict::Block(why)) if by_owner => Some(Verdict::Ask(format!("Auto mode takes this for dangerous: {why}"))),
+                other => other,
+            }
         })
     }
 }
@@ -221,15 +225,17 @@ impl Approver for Judged {
                 Some(case) => self.auto.verdict(if plainly_dangerous(q) { &self.auto.allowed } else { &self.auto.judge }, case).await,
                 None => None,
             };
+            let says = |more: String| {
+                let says = format!("{}\n{more}", q.says.as_deref().unwrap_or_default());
+                Question { says: Some(says.trim_start().into()), ..q.clone() }
+            };
             let answer = match verdict {
                 Some(Verdict::Allow) => {
                     eprintln!("Auto mode said yes to {} with {:?}.", q.tool, q.effects);
                     Answer::Yes
                 }
-                Some(Verdict::Block(why)) => {
-                    let says = format!("{}\nAuto mode takes this for dangerous: {why}", q.says.as_deref().unwrap_or_default());
-                    self.owner.ask(&Question { says: Some(says.trim_start().into()), ..q.clone() }).await
-                }
+                Some(Verdict::Block(why)) => self.owner.ask(&says(format!("Auto mode takes this for dangerous: {why}"))).await,
+                Some(Verdict::Ask(why)) => self.owner.ask(&says(format!("Auto mode leaves this to you: {why}"))).await,
                 _ => self.owner.ask(q).await,
             };
             // So that the next calls are judged by it, too.

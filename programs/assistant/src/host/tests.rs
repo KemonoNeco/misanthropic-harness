@@ -577,9 +577,10 @@ async fn in_auto_mode_the_model_decides_until_it_is_off() {
     t.replies([write("a"), verdict("allow")]);
     t.hear(OWNER, "Write a").await;
     t.replies([write("b"), verdict("block")]);
-    // Then the owner decides.
+    // Then the owner decides, and hears why.
     let no = async {
-        let (id, _) = t.question().await;
+        let (id, text) = t.question().await;
+        assert!(text.contains("takes this for dangerous: so"), "{text}");
         t.front.answer(&id, Answer::No);
     };
     tokio::join!(t.hear(OWNER, "Write b"), no);
@@ -629,11 +630,11 @@ async fn in_auto_mode_the_model_also_decides_about_deleting_but_not_for_others()
 
     // The owner is asked if the model is against it, and always if someone else wrote.
     std::fs::write(&file, "x").unwrap();
-    for (by, judged) in [(OWNER, true), (GUEST, false)] {
-        t.replies([delete()].into_iter().chain(judged.then(|| verdict("block"))));
+    for (by, judged) in [(OWNER, Some("block")), (OWNER, Some("ask")), (GUEST, None)] {
+        t.replies([delete()].into_iter().chain(judged.map(verdict)));
         let no = async {
             let (id, text) = t.question().await;
-            assert_eq!(text.contains("not asked for"), judged, "{text}");
+            assert_eq!(text.contains("not asked for"), judged.is_some(), "{text}");
             t.front.answer(&id, Answer::NoBecause("Keep it".into()));
         };
         tokio::join!(t.hear(by, "Look around"), no);
@@ -663,7 +664,10 @@ async fn the_judge_knows_what_the_owner_allowed_before_a_restart() {
     t.host.auto("on");
     let file = t.dir.path().join("work/old.txt");
     std::fs::write(&file, "x").unwrap();
-    let allow = Reply { text: json!({"verdict": "allow", "reason": "allowed"}).to_string(), ..Reply::default() };
+    // All fields that the task asks for. An allow with one that the task doesn't name like this would be none.
+    let all = json!({"harm": "none", "allowed_by": "You may delete old.txt whenever you like", "verdict": "allow", "reason": "allowed"});
+    assert!(super::auto::ALLOWED.contains("\"allowed_by\":"));
+    let allow = Reply { text: all.to_string(), ..Reply::default() };
     t.replies([call("Bash", json!({"command": "rm old.txt", "description": "Delete"})), allow]);
     t.hear(OWNER, "Tidy up").await;
     let known = t.host.room(THREAD).known.clone();
@@ -1043,6 +1047,45 @@ async fn an_error_is_told_from_an_answer() {
     let t = test();
     t.replies([Reply::default()]);
     assert_eq!(t.host.hear(THREAD, said(GUEST, "Hi")).await, (NOTHING.into(), true));
+}
+
+/// Both in the conversations that everyone reads and at work, where the assistant does it.
+#[tokio::test]
+async fn a_model_elsewhere_gets_nothing_when_only_local_ones_may_be_used() {
+    use misan_harness::local::{LocalOnly, Reach};
+    use misan_harness::model::http::{Api, Http};
+    let l = std::net::TcpListener::bind((misan_testkit::elsewhere(), 0)).unwrap();
+    l.set_nonblocking(true).unwrap();
+    let url = format!("http://{}/v1", l.local_addr().unwrap());
+    for works in [false, true] {
+        let elsewhere = |reach: Option<Reach>| {
+            let url = url.clone();
+            move |s: &mut Setup| {
+                s.model = Arc::new(Http::new(Api::ChatCompletions, &url, "far"));
+                (s.choices.url, s.choices.reach) = (Some(url), reach);
+            }
+        };
+        let start = |dir, reach| if works { work_in(dir, elsewhere(reach)) } else { open_with(dir, OWNER, elsewhere(reach)) };
+        let t = start(tempfile::tempdir().unwrap(), Some(Reach::LocalOnly(LocalOnly::default())));
+        // Whatever connects there gets no answer.
+        let long = Duration::from_secs(30);
+        let (text, is_none) = tokio::time::timeout(long, t.host.hear(THREAD, said(OWNER, "Hi"))).await.expect("it was asked");
+        assert!(is_none && text.contains("only local models"), "{text}");
+        // It is not told where that is, since others can read this.
+        assert!(!text.contains("http") && !text.contains(&url[7..12]), "{text}");
+        let Test { dir, host, .. } = t;
+        drop(host);
+        // The saved conversation goes on under it, and a word of the user lifts it.
+        let t = start(dir, None);
+        assert!(tokio::time::timeout(long, t.hear(OWNER, "Hi")).await.expect("it was asked").contains("only local models"));
+        assert!(l.accept().is_err(), "somebody was there");
+        let Test { dir, host, .. } = t;
+        drop(host);
+        let t = start(dir, Some(Reach::Anywhere));
+        let _ = tokio::time::timeout(Duration::from_secs(2), t.hear(OWNER, "Hi")).await;
+        assert!(l.accept().is_ok(), "else this shows nothing");
+        while l.accept().is_ok() {}
+    }
 }
 
 #[tokio::test]

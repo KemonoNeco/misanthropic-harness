@@ -3,13 +3,15 @@
 use crate::agent::{Agent, Event, Keep, Options, Renew, Slot, Summaries};
 use crate::features::Feature;
 use crate::guard::{self, Approver, Case, Guard, Job, OneAtATime, Reviewer, Shared, Verdict};
-use crate::model::{Heard, Model, ModelError, Reply, Request};
+use crate::model::{Asker, Heard, Model, ModelError, Reply, Request};
 use crate::history::History;
 use crate::layers::{self, Around, Piece, Prompt, Role};
+use crate::local::{self, LocalOnly, Reach};
 use crate::loops::{self, Limits, LoopGuard};
 use crate::memory::{self, Memory};
 use crate::plugin::{Base, Incoming, Plugin, Registry, States, RESERVED, STATE};
-use crate::record::{About, Entry, Recorder};
+use crate::record::{About, Counts, Entry, Recorder};
+use crate::requests::Requests;
 use crate::retry::{self, Retries, Tries};
 use crate::review::{ModelReviewer, Review};
 use crate::settings::{display, Settings};
@@ -17,7 +19,7 @@ use crate::steer::{Address, Steer};
 use crate::store::{aside, json, new_id, project_name, Old, Saved, Saver, Store};
 use crate::tools::{agents, background, computer, findings, history, jobs, lsp, mcp, memory as memory_tools, skill, talk, todo, web, workflow, worktree};
 use crate::tools::{cut, words, Output, Plan, Spec, Tool};
-use futures::future::BoxFuture;
+use futures::future::{BoxFuture, OptionFuture};
 use misan_gate::XTool;
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
@@ -35,6 +37,9 @@ pub struct Config {
     /// Decides on calls that no rule covers. Without one, the user is asked.
     pub reviewer: Option<Arc<dyn Reviewer>>,
     pub record: Recorder,
+    /// Keeps the requests to models as they went out, with the replies, if it is on. The agent can't read them nor change
+    /// anything about it, also not what an earlier session left there. Only the program can set this, for its user. Default: none.
+    pub requests: Option<Requests>,
     pub options: Options,
     /// Tools whose schema the model only gets when it asks for it through ToolSearch. This keeps requests small. But
     /// each time a tool is loaded, most services can't use their cache for the next request, and the whole conversation
@@ -97,6 +102,9 @@ pub struct Config {
     /// [`Job::talk`](crate::guard::Job::talk) gives is the saved one. The models and limits of this configuration count, not
     /// those of the agent. The program gives the task as a notice, since it is not the user's word.
     pub over: Option<String>,
+    /// Whether only models, search services and MCP servers on this computer may be used, or on the list of the user. It is saved with
+    /// the session. Without a word here, one that goes on, or that this one goes [over](Config::over), keeps what it was saved with.
+    pub reach: Option<Reach>,
     /// Features beyond the base, in the order in which they register.
     pub plugins: Vec<Arc<dyn Plugin>>,
 }
@@ -125,6 +133,7 @@ impl Config {
             approver,
             reviewer: None,
             record: Recorder::off(),
+            requests: None,
             options: Options::default(),
             hold_back: HELD.iter().map(|s| s.to_string()).collect(),
             skills,
@@ -150,6 +159,7 @@ impl Config {
             utc_offset: None,
             tools: None,
             over: None,
+            reach: None,
             plugins: vec![],
         }
     }
@@ -195,6 +205,7 @@ struct Helper {
     record: Arc<Recorder>,
     retries: Retries,
     saver: Option<Saver>,
+    asker: Asker,
 }
 
 impl Helper {
@@ -213,9 +224,16 @@ impl Model for Helper {
     fn window(&self) -> Option<u64> {
         self.model().window()
     }
+    fn is_local(&self) -> bool {
+        self.model().is_local()
+    }
+    fn address(&self) -> Option<String> {
+        self.model().address()
+    }
     fn reply<'a>(&'a self, r: Request<'a>, heard: &'a mut Heard<'a>) -> BoxFuture<'a, Result<Reply, ModelError>> {
         let model = self.model();
         Box::pin(async move {
+            Counts::is_done();
             let name = Some(self.name.into());
             let mut attempt = 0;
             let mut each = |r: &Result<Reply, ModelError>, took, _: Option<Duration>| {
@@ -224,13 +242,15 @@ impl Model for Helper {
             };
             let mut tries = Tries::default();
             let saver = self.saver.as_ref();
-            retry::ask(saver, model.as_ref(), r, &self.retries, &mut tries, &mut |t: &str| heard(t), &mut each).await
+            let mut heard = |t: &str| heard(t);
+            let ask = retry::ask(saver, model.as_ref(), r, &self.retries, &mut tries, &mut heard, &mut each);
+            self.asker.clone().asks(ask).await
         })
     }
 }
 
-/// The program's own reviewer, which may ask a model too.
-struct Ready(Arc<dyn Reviewer>, Saver);
+/// Any reviewer, which may ask a model too. What it waits for here takes nothing from the time that a review may take.
+struct Ready(Arc<dyn Reviewer>, Option<Saver>, Asker);
 
 impl Reviewer for Ready {
     fn model(&self) -> String {
@@ -238,10 +258,10 @@ impl Reviewer for Ready {
     }
     fn review<'a>(&'a self, case: &'a Case) -> BoxFuture<'a, Option<Verdict>> {
         Box::pin(async move {
-            match self.1.ready().await {
-                Ok(()) => self.0.review(case).await,
-                Err(e) => Some(Verdict::Failed(e.message)),
+            if let Some(Err(e)) = OptionFuture::from(self.1.as_ref().map(Saver::ready)).await {
+                return Some(Verdict::Failed(e.message));
             }
+            self.2.clone().asks(self.0.review(case)).await
         })
     }
 }
@@ -377,6 +397,14 @@ pub async fn start(mut c: Config) -> io::Result<Agent> {
         c.settings.guard_instructions(folder);
     }
     let hidden = c.settings.env.hidden.clone();
+    if let Some(r) = &c.requests {
+        let project = c.settings.project().canonicalize()?;
+        if r.is_on() && r.folder().starts_with(&project) {
+            return Err(wrong(format!("Kept requests must not lie in the project, but {} does.", display(r.folder()))));
+        }
+        c.settings.lock_away(r.folder()).map_err(wrong)?;
+        r.hides(&hidden);
+    }
     let (saver, old) = match (&c.store, &c.resume) {
         (None, Some(_)) => return Err(wrong("To go on with a session, its store is needed.".into())),
         (None, None) => (None, None),
@@ -471,16 +499,26 @@ pub async fn start(mut c: Config) -> io::Result<Agent> {
         c.skills.insert(0, a.skills());
     }
 
+    // A copy of a session, or one that goes over it, has read what that one was told. So it is held to the same.
+    let local_before = old.as_ref().or(over.as_ref().map(|(o, ..)| o)).map(LocalOnly::saved).transpose()?.flatten();
+    let local = match c.reach {
+        None => local_before.clone(),
+        Some(Reach::Anywhere) => None,
+        Some(Reach::LocalOnly(l)) => Some(l),
+    };
+
     let questions = Arc::new(OneAtATime::new(c.approver));
     let user: Arc<dyn Approver> = questions.clone();
     let id = over.as_ref().map(|(_, _, id)| id.clone());
     let id = id.unwrap_or_else(|| saver.as_ref().map_or_else(new_id, |s| s.session().into()));
-    let shared = Arc::new(Shared::of(id, saver.as_ref().map(|s| s.outputs()).unwrap_or_default()));
-    let mut settings = Arc::new(c.settings);
     let record = Arc::new(c.record);
+    let shared = Shared::of(id, saver.as_ref().map(|s| s.outputs()).unwrap_or_default());
+    let shared = shared.keeping(c.requests, Counts::of(&record, "reviewer")).only_local(local.clone());
+    let shared = Arc::new(if over.is_some() { shared.asking_as(new_id()) } else { shared });
+    let mut settings = Arc::new(c.settings);
     record.hides(&settings.env.hidden);
     let (notices, from) = jobs::Notices::new();
-    let running = Arc::new(jobs::Jobs::default());
+    let running = Arc::new(jobs::Jobs::counted_in(&record));
     let mut unstarted = Unstarted(Some(running.clone()));
     // Before a plugin can start a task, so that it gets no number of an earlier run.
     let jobs_before: Option<(u64, Vec<String>)> = old.as_ref().map(|o| o.state("jobs")).transpose()?.flatten();
@@ -493,16 +531,18 @@ pub async fn start(mut c: Config) -> io::Result<Agent> {
     let for_others = saver.as_ref().map(|s| s.sub_agent(""));
     let helper = |name, own| {
         let (session, record, retries, saver) = (model.clone(), record.clone(), retries.clone(), for_others.clone());
-        Arc::new(Helper { name, own, session, record, retries, saver }) as Arc<dyn Model>
+        // It is as urgent as the turn that needs it.
+        let asker = shared.asker(false);
+        Arc::new(Helper { name, own, session, record, retries, saver, asker }) as Arc<dyn Model>
     };
+    let ready = |r| Arc::new(Ready(r, for_others.clone(), shared.asker(false))) as Arc<dyn Reviewer>;
     let by_model = |review: Review| {
         let own = match review {
             Review::BySession => None,
             Review::By(m) => Some(m),
         };
-        Arc::new(ModelReviewer::new(helper("reviewer", own))) as Arc<dyn Reviewer>
+        ready(Arc::new(ModelReviewer::new(helper("reviewer", own))))
     };
-    let ready = |r| if let Some(s) = &for_others { Arc::new(Ready(r, s.clone())) } else { r };
     let reviewer = c.reviewer.map(ready).or_else(|| c.review.map(by_model));
 
     let mut kept = BTreeMap::new();
@@ -562,7 +602,7 @@ pub async fn start(mut c: Config) -> io::Result<Agent> {
     let mut common = crate::tools::base();
     common.extend(todo::tools(&tasks));
     common.push(Arc::new(web::WebFetch::new(helper("page reader", c.page_reader))));
-    common.extend(c.search.map(|s| Arc::new(web::WebSearch::new(s)) as Arc<dyn Tool>));
+    common.extend(c.search.map(|s| Arc::new(web::WebSearch::new(s).only(local.clone())) as Arc<dyn Tool>));
     let servers = lsp::Servers::with(c.lsp, settings.env.clone());
     common.extend(lsp::Lsp::new(servers.clone()).map(|t| Arc::new(t) as Arc<dyn Tool>));
     let with_skills: Vec<_> = team_folders.iter().map(layers::Agent::skills).map(|s| s.is_dir().then_some(s)).collect();
@@ -577,7 +617,7 @@ pub async fn start(mut c: Config) -> io::Result<Agent> {
         let theirs: Vec<_> = with_skills.into_iter().map(|own| own.map(|o| of(Some(o)))).collect();
         (of(None), theirs)
     });
-    let connecting = mcp::connect_with(&c.mcp, settings.project(), &settings.env, c.store.as_ref(), c.model.window());
+    let connecting = mcp::connect_with(&c.mcp, settings.project(), (&settings.env, local.as_ref()), c.store.as_ref(), c.model.window());
     let (found, (mut from_servers, mut failures)) = futures::join!(find_skills, connecting);
     let (skills, their_skills) = found?;
     let skills: Arc<dyn Tool> = Arc::new(skills);
@@ -675,6 +715,7 @@ pub async fn start(mut c: Config) -> io::Result<Agent> {
     // are given, which are gone or may be.
     let of_all = {
         let (shared, tasks, running, states) = (shared.clone(), tasks.clone(), running.clone(), states.clone());
+        let told = local.is_some() || local_before.is_some();
         Arc::new(move |mut names: Vec<String>| {
             for (id, what) in running.running() {
                 let name = format!("{id} ({what})");
@@ -690,6 +731,9 @@ pub async fn start(mut c: Config) -> io::Result<Agent> {
                 ("tasks".into(), tasks.saved()),
                 ("jobs".into(), json(&(running.next(), names))),
             ]);
+            if told {
+                all.push((local::KEY.into(), json(&shared.local())));
+            }
             all
         })
     };
@@ -741,6 +785,12 @@ pub async fn start(mut c: Config) -> io::Result<Agent> {
             }
         })
     };
+
+    if let Some(s) = saver.as_ref().filter(|_| old.is_some() && local != local_before) {
+        // The word of the user counts from now on, also if the program ends before anything else is saved.
+        let shared = shared.clone();
+        s.save_states(move || vec![(local::KEY.into(), json(&shared.local()))]);
+    }
 
     let mut tools = common;
     let connected = background::shells(running.clone(), notices.clone());

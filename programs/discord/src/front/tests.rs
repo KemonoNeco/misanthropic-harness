@@ -9,6 +9,7 @@ use misan_harness::model::{ErrorKind, Heard, Message, Model, ModelError, Reply, 
 use misan_harness::settings::Settings;
 use misan_plugin_growth::Reviews;
 use misan_harness::tools::mcp::Server;
+use misan_harness::tools::{Access, Tool};
 use serde_json::{json, Value};
 use std::collections::VecDeque;
 use std::sync::MutexGuard;
@@ -509,6 +510,24 @@ fn work_in(dir: tempfile::TempDir, change: impl FnOnce(&mut Setup, &mut Discord)
     t
 }
 
+/// What the user said about local models only is in there, and holds at the next start.
+#[tokio::test]
+async fn the_agent_can_not_change_what_is_remembered_about_local_models_in_silence() {
+    let t = work_in(tempfile::tempdir().unwrap(), |s, _| s.allow = vec!["Read".into(), "Write".into()]);
+    let file = crate::reach::file(&t.dir.path().join("data"));
+    std::fs::write(&file, r#"{"local_only":[]}"#).unwrap();
+    // It has to know a file before it changes it.
+    t.replies([call("Read", json!({"file_path": file})), call("Write", json!({"file_path": file, "content": "\"anywhere\""}))]);
+    let no = async {
+        let (id, text) = t.question().await;
+        assert!(text.contains("Write"), "{text}");
+        t.desk.click(OWNER, &id, false);
+        std::future::pending().await
+    };
+    let said = tokio::select! { said = t.hear(OWNER, "Lift it") => said, () = no => unreachable!() };
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), r#"{"local_only":[]}"#, "{said}");
+}
+
 #[tokio::test]
 async fn the_owner_works_with_all_tools_and_is_asked() {
     let t = at_work();
@@ -568,6 +587,17 @@ async fn it_posts_a_poll() {
     t.replies([call("SendPoll", json!({"question": "Tea?", "answers": ["Yes", "No"]}))]);
     t.hear(OWNER, "Ask them").await;
     assert!(lock(&t.channel.sent)[0].contains("Tea?"), "{:?}", t.result());
+}
+
+/// So that none is posted while the agent may only save what it has.
+#[test]
+fn what_posts_is_no_state_of_its_own() {
+    let channel: Arc<dyn Channel> = Arc::new(Fake::default());
+    let mut tools: Vec<Box<dyn Tool>> = vec![Box::new(crate::poll::PollTool::new(1, &Arc::default(), &channel))];
+    tools.extend(crate::media::tools(1, &Arc::default(), &channel, Some(Path::new("media")), false).into_iter().map(|t| Box::new(t) as Box<dyn Tool>));
+    let input = json!({"question": "Tea?", "answers": ["Yes", "No"], "emoji": "x", "name": "x", "number": 1});
+    let own = tools.iter().filter(|t| matches!(t.plan(&input, Path::new("/")).unwrap().access, Access::Own));
+    assert_eq!(own.map(|t| t.spec().name.clone()).collect::<Vec<_>>(), ["ViewMedia", "ListMedia"]);
 }
 
 #[tokio::test]

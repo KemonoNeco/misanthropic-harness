@@ -527,7 +527,7 @@ impl Worker {
         r.says.as_mut().map(clean);
         for v in [Some(&mut r.first), r.second.as_mut(), r.spot.as_mut()].into_iter().flatten() {
             clean(&mut v.model);
-            if let Opinion::Block(why) | Opinion::Failed(why) = &mut v.opinion {
+            if let Opinion::Block(why) | Opinion::Ask(why) | Opinion::Failed(why) = &mut v.opinion {
                 clean(why);
             }
         }

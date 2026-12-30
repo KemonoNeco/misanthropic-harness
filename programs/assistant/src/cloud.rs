@@ -109,6 +109,7 @@ impl Cloud {
         let all = if file.url.is_none() { [all[0] * 1.25, all[1], all[2]] } else { all };
         // Rounded up, so that nothing costs more than it was thought to.
         let [input, cached, output] = all.map(|d| (d * 1e6).ceil() as u64);
+        file.key_env.as_ref().map_or(Ok(()), |name| crate::can_be_variable(name, FILE))?;
         let given = file.key_env.clone().map(|name| key(&name).map(|k| (name, k))).transpose()?;
         let model = file.choices().model(None, given.as_ref().map(|(_, k)| k.as_str())).map_err(|e| format!("The model in {FILE}: {e}"))?;
         let limit = Money::dollars(file.dollars_a_month);

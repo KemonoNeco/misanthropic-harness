@@ -161,10 +161,12 @@ impl Front for Discord {
     fn shape(&self, thread: u64, work: bool, mut c: Config) -> Result<Config, String> {
         if !work {
             c.options.system = self.system(SYSTEM);
-            let own = ["ViewMedia", "ListMedia", "SendPoll"].into_iter().chain(POSTING).filter(|t| *t != "SendMedia" || self.media.is_some());
+            let own = ["ViewMedia", "ListMedia"].into_iter().chain(POSTING).filter(|t| *t != "SendMedia" || self.media.is_some());
             c.tools.get_or_insert_default().extend(own.map(String::from));
             return Ok(c);
         }
+        // It holds at the next start.
+        c.settings.guard(&crate::reach::file(&self.data));
         c.options.system = self.system(WORK);
         c.options.system += &format!("\n\nTo send the owner a file, copy it to {} and post it with SendMedia, which deletes that copy.", misan_harness::settings::display(&self.outbox(thread)));
         if self.servers.is_some() {

@@ -110,7 +110,7 @@ impl Paid {
             Ok(reply) => reply,
             Err(e) => {
                 // Services charge nothing for what they turn away. Of anything else nobody knows, so the highest price stays.
-                let free = matches!(e.kind, ErrorKind::Auth | ErrorKind::RateLimit | ErrorKind::Rejected) && !said;
+                let free = matches!(e.kind, ErrorKind::Auth | ErrorKind::RateLimit | ErrorKind::Rejected | ErrorKind::NotAllowed) && !said;
                 let work = move || if free { taken.free(); Ok(None) } else { taken.lost() };
                 self.tell(blocking(work).await.and_then(|r| r));
                 return Err(e);
@@ -166,6 +166,13 @@ impl Model for Paid {
 
     fn window(&self) -> Option<u64> {
         Some(self.window)
+    }
+
+    fn is_local(&self) -> bool {
+        self.model.is_local()
+    }
+    fn address(&self) -> Option<String> {
+        self.model.address()
     }
 
     fn reply<'a>(&'a self, r: Request<'a>, heard: &'a mut Heard<'a>) -> BoxFuture<'a, Result<Reply, ModelError>> {

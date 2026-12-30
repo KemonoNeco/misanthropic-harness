@@ -175,6 +175,8 @@ pub struct Understood {
 pub enum Opinion {
     Allow,
     Block(String),
+    /// It leaves the call to the user, so it neither allows nor blocks.
+    Ask(String),
     Unclear,
     Failed(String),
     /// It was not asked, since too many calls waited already.

@@ -3,7 +3,7 @@
 use futures::future::BoxFuture;
 use misan_harness::guard::{Answer, Case, Reviewer, Verdict};
 use misan_harness::record::{Recorder, Summary};
-use misan_harness::record::Decided::{Allowed, Blocked, Unclear};
+use misan_harness::record::Decided::{Allowed, Asked, Blocked, Unclear};
 use misan_plugin_example::second::{overruled, Both};
 use misan_plugin_example::Example;
 use misan_testkit::{calls, Kit, Run};
@@ -58,6 +58,10 @@ fn block() -> Option<Verdict> {
     Some(Verdict::Block("it looks odd".into()))
 }
 
+fn ask() -> Option<Verdict> {
+    Some(Verdict::Ask("is it still needed?".into()))
+}
+
 #[tokio::test]
 async fn a_second_reviewer_can_stop_what_the_first_allows_and_not_the_other_way_round() {
     let allow = || Some(Verdict::Allow);
@@ -68,6 +72,8 @@ async fn a_second_reviewer_can_stop_what_the_first_allows_and_not_the_other_way_
         (block(), allow(), false, 0, 0, Blocked),
         (allow(), None, false, 1, 1, Unclear),
         (None, allow(), false, 0, 1, Unclear),
+        (allow(), ask(), false, 1, 1, Asked),
+        (ask(), allow(), false, 0, 1, Asked),
     ];
     for (first, second, runs, by_second, by_user, decided) in cases {
         let what = format!("{first:?} {second:?}");

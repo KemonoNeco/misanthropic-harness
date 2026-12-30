@@ -7,7 +7,9 @@ use misan_discord::bot::{intents, Bot, Posts};
 use misan_discord::front::{Discord, Rooms};
 use misan_discord::limits::Limits;
 use misan_discord::media::Loader;
+use misan_discord::reach;
 use misan_discord::switch::Switch;
+use misan_harness::local::Reach;
 use misan_harness::model::http::{Api, Http, Sizes};
 use misan_harness::model::Model;
 use misan_harness::tools::mcp::Server;
@@ -62,6 +64,9 @@ misan-discord --owner ID --model NAME [options]
                     models has to follow it. All of them have to answer to the name in --model
   --choice NAME     a model for !model. Can be repeated
   --effort LEVEL    how much the model can be told to think with !effort, the least first. Can be repeated
+  --local-only WHAT on: only models on this computer are asked, and MCP servers elsewhere are not used. HOST[:PORT],... is the
+                    same, with these other computers that you trust as much. It is remembered for the next start and all
+                    conversations, and only off lifts it. What is said still goes over Discord
   --data DIR        where conversations are saved (default: .misan-discord in your home folder). Their database is a PostgreSQL server
                     of this program, which the first start fetches once (about 30 MB)
   --database DIR    where that lies, if it can't be started beside the conversations. It is remembered with them
@@ -104,6 +109,7 @@ struct Args {
     picked: Option<PathBuf>,
     choices: Vec<String>,
     efforts: Vec<String>,
+    reach: Option<Reach>,
     data: Option<PathBuf>,
     database: Option<PathBuf>,
     accept_database: bool,
@@ -164,6 +170,7 @@ impl Args {
                 "--picked" => a.picked = Some(value()?.into()),
                 "--effort" => a.efforts.push(value()?),
                 "--choice" => a.choices.push(value()?),
+                "--local-only" => a.reach = Some(value()?.parse()?),
                 "--data" => a.data = Some(value()?.into()),
                 "--database" => a.database = Some(value()?.into()),
                 "--accept-database" => a.accept_database = true,
@@ -219,6 +226,22 @@ impl Args {
         }
         Ok(model)
     }
+
+    /// Asks the service how much the model can hold, as far as the user lets it be asked, now or at an earlier start. Gives the folder
+    /// for the data.
+    async fn begin(&mut self, key: Option<&str>) -> Result<PathBuf, Failed> {
+        let data = self.data.clone().or_else(|| std::env::home_dir().map(|h| h.join(".misan-discord"))).ok_or("Say with --data where to save.")?;
+        self.reach = reach::remembered(&data, self.reach.take())?;
+        // Not if another model can take its place at the same service, since the size would then be that of the first.
+        if let (Some(name), None, false, None) = (&self.model, self.window, self.claude, &self.picked) {
+            let service = self.service(name, key)?;
+            match &self.reach {
+                Some(Reach::LocalOnly(l)) => l.hold(self.sizes.find(&service)).await,
+                _ => self.sizes.find(&service).await,
+            };
+        }
+        Ok(data)
+    }
 }
 
 #[cfg(feature = "claude")]
@@ -273,20 +296,16 @@ fn take(var: &str) -> Result<(String, String), String> {
     Ok((var.into(), key.trim().into()))
 }
 
-async fn run(args: Args, token: (String, String), key: Option<(String, String)>) -> Result<(), Failed> {
+async fn run(mut args: Args, token: (String, String), key: Option<(String, String)>) -> Result<(), Failed> {
     let owner = args.owner.unwrap_or_default();
     let port = args.port();
     let secret_key = key.as_ref().map(|(_, k)| k.clone());
-    // Not if another model can take its place at the same service, since the size would then be that of the first.
-    if let (Some(name), None, false, None) = (&args.model, args.window, args.claude, &args.picked) {
-        args.sizes.find(&args.service(name, secret_key.as_deref())?).await;
-    }
+    let data = args.begin(secret_key.as_deref()).await?;
     let model = args.model(secret_key.as_deref(), None)?;
     // All levels are made once here, so that none can fail later.
     let levels: Vec<_> = args.efforts.iter().map(|l| Ok((l.clone(), args.model(secret_key.as_deref(), Some(l))?))).collect::<Result<_, Failed>>()?;
     let (efforts, usual) = (args.efforts.clone(), model.clone());
     let thinks: Thinks = Box::new(move |l| levels.iter().find(|(name, _)| name == l).map_or(&usual, |(_, m)| m).clone());
-    let data = args.data.clone().or_else(|| std::env::home_dir().map(|h| h.join(".misan-discord"))).ok_or("Say with --data where to save.")?;
     let about = args.about.as_ref().map(std::fs::read_to_string).transpose()?.unwrap_or_default();
     let http = HttpBuilder::new(&token.1).build();
     // The library tries for ever without a word if this does not work.
@@ -306,7 +325,7 @@ async fn run(args: Args, token: (String, String), key: Option<(String, String)>)
     let servers_api = server_tools.map(|r| Arc::new(r) as Arc<dyn misan_plugin_discord_server::Api>);
     let keys = [Some(token), key].into_iter().flatten().collect();
     let url = (!args.claude).then(|| args.url.clone().unwrap_or_else(|| "http://127.0.0.1:11434/v1".into()));
-    let choices = Choices { model: args.model.clone(), url, window: args.window, sizes: args.sizes, off: args.off, passed: args.trust_reviews, quiet: args.quiet, ..Choices::default() };
+    let choices = Choices { model: args.model.clone(), url, window: args.window, sizes: args.sizes, off: args.off, passed: args.trust_reviews, quiet: args.quiet, reach: args.reach, ..Choices::default() };
     let channels_file = data.join("channels.json");
     let channels = match std::fs::read(&channels_file) {
         Ok(b) => serde_json::from_slice(&b)?,
@@ -400,6 +419,40 @@ mod tests {
         assert!(a.owner == Some(1) && a.channels == [2, 3] && !a.web && a.project.is_none());
         assert!(read("--help").unwrap().help && !a.accept_database);
         assert!(read("--owner 1 --model m --accept-database").unwrap().accept_database);
+    }
+
+    #[test]
+    fn local_models_only_is_what_the_user_said_or_an_error() {
+        assert_eq!(read("--owner 1 --model m").unwrap().reach, None);
+        let on = read("--owner 1 --model m --local-only box:80").unwrap().reach;
+        assert!(matches!(on, Some(Reach::LocalOnly(l)) if l.also() == ["box:80"]));
+        assert_eq!(read("--owner 1 --model m --local-only off").unwrap().reach, Some(Reach::Anywhere));
+        assert!(read("--owner 1 --model m --local-only http://box").is_err());
+    }
+
+    /// The program asks for the size of the model before it looks at any saved conversation.
+    #[tokio::test]
+    async fn the_switch_of_an_earlier_start_already_holds_for_the_size_of_the_model() {
+        let l = std::net::TcpListener::bind((misan_testkit::elsewhere(), 0)).unwrap();
+        l.set_nonblocking(true).unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let begin = |more: &str| {
+            let usual = format!("--owner 1 --model m --url http://{}/v1 --data {}", l.local_addr().unwrap(), data.path().display());
+            let mut a = read(&format!("{usual} {more}")).unwrap();
+            async move {
+                a.begin(None).await.unwrap();
+                a.reach
+            }
+        };
+        for more in ["--local-only on", ""] {
+            assert!(matches!(begin(more).await, Some(Reach::LocalOnly(_))), "{more}");
+            assert!(l.accept().is_err(), "somebody was there: {more}");
+        }
+        for more in ["--local-only off", ""] {
+            assert_eq!(begin(more).await, Some(Reach::Anywhere));
+            assert!(l.accept().is_ok(), "else this shows nothing: {more}");
+            while l.accept().is_ok() {}
+        }
     }
 
     #[test]

@@ -4,13 +4,17 @@ use futures::future::BoxFuture;
 use misan_tui::Program;
 use misan_harness::agent::Ended;
 use misan_harness::guard::{Answer, Approver, Question};
+use misan_harness::local::{LocalOnly, Reach};
 use misan_harness::model::http::{Api, Http, Sizes};
-use misan_harness::model::Model;
+use misan_harness::model::ollama::Ollama;
+use misan_harness::model::{Asker, Model};
 use misan_harness::session::{self, Config};
 use misan_harness::record::{Recorder, Summary};
+use misan_harness::requests::Requests;
 use misan_harness::settings::{display, Settings};
 use misan_harness::store::{Store, Which};
 use misan_import::Opened;
+use std::future::Future;
 use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -25,7 +29,10 @@ misan --model NAME [options]
 
   --model NAME      the model to use
   --url URL         an OpenAI-style service (default: http://127.0.0.1:11434/v1)
-  --api KIND        responses or chat, whichever the service has (default: responses)
+  --api KIND        responses or chat, whichever the service has, or ollama for Ollama's own (default: responses).
+                    Only with ollama does --window set how much the model holds there
+  --check           with --api ollama: load the model, try a tool call, show the real context, the speed and how much of
+                    the model is on the graphics card, and end
   --key-env NAME    the environment variable that holds the key for the service
   --effort LEVEL    how much the model thinks: none, minimal, low, medium, high or xhigh, and with --claude
                     low, medium, high, xhigh or max. Not every model knows them (default: the service chooses)
@@ -42,7 +49,14 @@ misan --model NAME [options]
   --resume ID       go on with this session
   --record DIR      keep a record in this folder, which must lie outside the project: what was said and done, and how
                     fast the model was. Known keys are left out
-  --stats DIR       show how fast the models in such a record were and how much came from their cache, and end
+  --stats DIR       show how fast the models in such a record were, how much came from their cache, the tokens of each role
+                    and how often each tool ran and failed, and end
+  --requests DAYS   keep each request to a model as it goes out, with the reply, for so many days (1 to 365), in
+                    .misan/requests in your own folder. Keys are left out, but all else is in there. Off without this. Each
+                    start deletes what is too old
+  --local-only WHAT on: only models on this computer are asked, and MCP servers elsewhere are not used. HOST[:PORT],...
+                    is the same, with these other computers that you trust as much. It is saved with the session, and
+                    only off lifts it, or another list widens it, for the session that the program begins with
   -p, --print TASK  no window: do this task, print the answer and end. Nobody is asked, so what
                     needs a yes does not run
   -h, --help        this text";
@@ -59,20 +73,26 @@ struct Args {
     effort: Option<String>,
     window: Option<u64>,
     claude: bool,
+    check: bool,
     project: Option<PathBuf>,
     allow: Vec<String>,
     sessions: Option<PathBuf>,
     database: Option<PathBuf>,
     record: Option<PathBuf>,
     stats: Option<PathBuf>,
+    /// For how many days requests are kept.
+    requests: Option<u16>,
     newest: bool,
     resume: Option<String>,
     print: Option<String>,
+    reach: Option<Reach>,
     help: bool,
     /// What the service says that its models can hold.
     sizes: Sizes,
     /// The sessions, once for the whole program: its server ends with it.
     opened: OnceLock<Opened>,
+    /// Where requests are kept, or were before.
+    kept: Option<Requests>,
 }
 
 impl Args {
@@ -88,14 +108,17 @@ impl Args {
                 "--effort" => a.effort = Some(value()?),
                 "--window" => a.window = Some(value()?.parse().map_err(|_| "--window needs a number of tokens.")?),
                 "--claude" => a.claude = true,
+                "--check" => a.check = true,
                 "--project" => a.project = Some(value()?.into()),
                 "--allow" => a.allow.push(value()?),
                 "--sessions" => a.sessions = Some(value()?.into()),
                 "--database" => a.database = Some(value()?.into()),
                 "--record" => a.record = Some(value()?.into()),
                 "--stats" => a.stats = Some(value()?.into()),
+                "--requests" => a.requests = Some(misan_tui::requests::days(&value()?)?),
                 "--continue" => a.newest = true,
                 "--resume" => a.resume = Some(value()?),
+                "--local-only" => a.reach = Some(value()?.parse()?),
                 "-p" | "--print" => a.print = Some(value()?),
                 "-h" | "--help" => a.help = true,
                 _ => return Err(format!("There is no option {name}. --help shows them all.")),
@@ -109,6 +132,9 @@ impl Args {
         }
         if a.claude && (a.url.is_some() || a.api.is_some() || a.key_env.is_some()) {
             return Err("--claude does not go with --url, --api or --key-env.".into());
+        }
+        if a.check && !a.is_ollama() {
+            return Err("--check needs --api ollama.".into());
         }
         if let Some(level) = a.effort.as_ref().filter(|l| !a.levels().contains(&l.as_str())) {
             return Err(format!("There is no effort {level}, only: {}.", a.levels().join(", ")));
@@ -130,11 +156,29 @@ impl Args {
         Ok(())
     }
 
+    fn is_ollama(&self) -> bool {
+        self.api.as_deref() == Some("ollama")
+    }
+
+    fn ollama(&self, name: &str, effort: Option<&str>) -> Ollama {
+        let mut model = Ollama::new(self.url.as_deref().unwrap_or("http://127.0.0.1:11434"), name).sizes(&self.sizes);
+        if let Some(key) = &self.key {
+            model = model.key(key);
+        }
+        if let Some(tokens) = self.window {
+            model = model.context(tokens);
+        }
+        if let Some(level) = effort {
+            model = model.effort(level);
+        }
+        model
+    }
+
     fn service(&self, name: &str) -> Result<Http, Failed> {
         let api = match self.api.as_deref() {
             None | Some("responses") => Api::Responses,
             Some("chat") => Api::ChatCompletions,
-            Some(other) => return Err(format!("--api is responses or chat, not {other}.").into()),
+            Some(other) => return Err(format!("--api is responses, chat or ollama, not {other}.").into()),
         };
         let mut model = Http::new(api, self.url.as_deref().unwrap_or("http://127.0.0.1:11434/v1"), name);
         if let Some(key) = &self.key {
@@ -150,6 +194,9 @@ impl Args {
         if self.claude {
             return claude(name, self.window, effort);
         }
+        if self.is_ollama() {
+            return Ok(Arc::new(self.ollama(name, effort)));
+        }
         let model = self.service(name)?;
         Ok(Arc::new(match effort {
             Some(level) => model.effort(level),
@@ -161,11 +208,19 @@ impl Args {
         if self.claude {
             return claude_models().await;
         }
+        if self.is_ollama() {
+            return Ok(self.ollama("", None).models().await?);
+        }
         Ok(self.sizes.models(&self.service("")?).await?)
     }
 
-    /// Asks the service how much the model can hold, unless the user said so.
+    /// Asks the service how much the model can hold, unless the user said so. Ollama is asked then too, since the model may hold
+    /// less than the user wants.
     async fn find_size(&self) -> Result<(), Failed> {
+        if let Some(name) = self.model.as_ref().filter(|_| self.is_ollama()) {
+            self.ollama(name, None).find_size().await;
+            return Ok(());
+        }
         if let (Some(name), None, false) = (&self.model, self.window, self.claude) {
             self.sizes.find(&self.service(name)?).await;
         }
@@ -192,6 +247,30 @@ impl Args {
         Ok(self.opened.get_or_init(|| all).store.clone())
     }
 
+    /// The saved session to go on with. `resume` goes before what the options say.
+    fn which(&self, store: &Store, project: &Path, resume: Option<&str>, newest: bool) -> Result<Option<String>, Failed> {
+        if resume.is_some() || !newest {
+            return Ok(resume.map(String::from));
+        }
+        let which = Which { project: Some(project.into()), most: 1, ..Which::default() };
+        let newest = store.list(&which)?.into_iter().next();
+        Ok(Some(newest.ok_or("There is no saved session of this project.")?.id))
+    }
+
+    /// The switch for local models only, for what is asked before the session is there.
+    fn local_only(&self) -> Result<Option<LocalOnly>, Failed> {
+        match (&self.reach, &self.sessions) {
+            (Some(Reach::LocalOnly(l)), _) => Ok(Some(l.clone())),
+            (None, Some(folder)) if self.newest || self.resume.is_some() => {
+                let settings = Settings::new(self.project.as_deref().unwrap_or(Path::new(".")))?;
+                let store = self.store(folder, settings.project())?;
+                let id = self.which(&store, settings.project(), self.resume.as_deref(), self.newest)?;
+                Ok(id.map(|id| LocalOnly::of(&store, &id)).transpose()?.flatten())
+            }
+            _ => Ok(None),
+        }
+    }
+
     /// `resume` goes before what the options say.
     fn config(&self, resume: Option<&str>, newest: bool) -> Result<Config, Failed> {
         let mut settings = Settings::new(self.project.as_deref().unwrap_or(Path::new(".")))?;
@@ -204,23 +283,28 @@ impl Args {
         if let Some(home) = std::env::home_dir().filter(|h| h.is_absolute()) {
             settings = closed(settings, &home.join(".misan").join("engine"))?;
         }
+        if let Some(folder) = kept_in() {
+            settings = misan_tui::requests::keeps_from(settings, &folder)?;
+        }
         let name = self.model.as_deref().ok_or("Say with --model which model to use. --help shows all options.")?;
         let model = self.model(name, self.effort.as_deref())?;
         let recorder = self.record.as_deref().map(|folder| recorder(folder, &mut settings)).transpose()?;
         let mut config = Config::new(model, settings, Arc::new(Nobody));
         config.record = recorder.unwrap_or_else(Recorder::off);
+        config.reach = self.reach.clone();
+        config.requests = self.kept.clone();
         if let Some(folder) = &self.sessions {
             let store = self.store(folder, config.settings.project())?;
-            config.resume = resume.map(String::from);
-            if newest && config.resume.is_none() {
-                let which = Which { project: Some(config.settings.project().into()), most: 1, ..Which::default() };
-                let newest = store.list(&which)?.into_iter().next();
-                config.resume = Some(newest.ok_or("There is no saved session of this project.")?.id);
-            }
+            config.resume = self.which(&store, config.settings.project(), resume, newest)?;
             config.store = Some(store);
         }
         Ok(config)
     }
+}
+
+/// Where requests to models are kept, if the user wants that.
+fn kept_in() -> Option<PathBuf> {
+    std::env::home_dir().filter(|h| h.is_absolute()).map(|h| h.join(".misan").join("requests"))
 }
 
 /// Keeps the agent away from the model server, whose settings `misan-engine` has in this folder. It holds whatever the user allows.
@@ -283,7 +367,15 @@ async fn claude_models() -> Result<Vec<String>, Failed> {
 
 impl Program for Args {
     fn config(&self, resume: Option<&str>) -> Result<Config, String> {
-        self.config(resume, false).map_err(|e| e.to_string())
+        let mut config = self.config(resume, false).map_err(|e| e.to_string())?;
+        // What the user said is about the session that the program began with, and new ones. So it does not lift the switch for another
+        // one that they open from there, nor does it widen its list.
+        config.reach.take_if(|r| *r == Reach::Anywhere);
+        if let (Some(Reach::LocalOnly(said)), Some(id), Some(store)) = (&config.reach, &config.resume, &config.store) {
+            let own = LocalOnly::of(store, id).map_err(|e| e.to_string())?;
+            config.reach = Some(Reach::LocalOnly(own.map_or(said.clone(), |own| own.and(said))));
+        }
+        Ok(config)
     }
     fn model(&self, name: &str, effort: Option<&str>) -> Result<Arc<dyn Model>, String> {
         self.model(name, effort).map_err(|e| e.to_string())
@@ -313,8 +405,39 @@ fn shown(text: String, on: impl IsTerminal) -> String {
     if on.is_terminal() { misan_tui::clean(&text) } else { text }
 }
 
-async fn run(args: Args) -> Result<ExitCode, Failed> {
-    args.find_size().await?;
+/// Does this work, held to the switch if there is one.
+async fn under<T>(local: &Option<LocalOnly>, work: impl Future<Output = T>) -> T {
+    match local {
+        Some(l) => l.hold(work).await,
+        None => work.await,
+    }
+}
+
+/// Deletes the kept requests whose time is over, and keeps new ones if the user wants that. Afterwards it says what went wrong.
+async fn run(mut args: Args) -> Result<ExitCode, Failed> {
+    match kept_in() {
+        Some(folder) => args.kept = misan_tui::requests::open(&folder, args.requests)?,
+        None if args.requests.is_some() => return Err("Requests can't be kept, since your own folder is not known.".into()),
+        None => {}
+    }
+    let kept = args.kept.clone();
+    // Also what no session asks, such as --check.
+    let done = Asker { requests: kept.clone(), ..Asker::default() }.asks(work(args)).await;
+    if let Some(what) = kept.and_then(|k| k.trouble()) {
+        eprintln!("{}", shown(what, std::io::stderr()));
+    }
+    done
+}
+
+async fn work(args: Args) -> Result<ExitCode, Failed> {
+    if args.check {
+        let name = args.model.as_deref().ok_or("Say with --model which model to check.")?;
+        let model = args.ollama(name, args.effort.as_deref());
+        let found = under(&args.local_only()?, model.check()).await?;
+        println!("{}", shown(found.to_string(), std::io::stdout()));
+        return Ok(ExitCode::SUCCESS);
+    }
+    under(&args.local_only()?, args.find_size()).await?;
     let config = args.config(args.resume.as_deref(), args.newest)?;
     let Some(task) = args.print.clone() else {
         let closed = misan_tui::run_with(config, Arc::new(args)).await?;
@@ -394,6 +517,141 @@ mod tests {
         a.take_key().unwrap();
         assert_eq!(a.key.as_deref(), Some("some words"));
         assert!(std::env::var_os("MISAN_TEST_PLAIN").is_none() && a.take_key().is_err());
+    }
+
+    #[test]
+    fn requests_are_kept_for_as_many_days_as_the_user_says_and_not_without() {
+        assert!(read(&["--model", "m"]).unwrap().requests.is_none());
+        assert_eq!(read(&["--requests", "7"]).unwrap().requests, Some(7));
+        for wrong in ["0", "366", "-1", "a week", "99999999999", ""] {
+            assert!(read(&["--requests", wrong]).err().unwrap().contains("1 to 365"), "{wrong}");
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("requests");
+        assert!(misan_tui::requests::open(&folder, None).unwrap().is_none() && !folder.exists());
+        assert!(misan_tui::requests::open(&folder, Some(1)).unwrap().unwrap().is_on() && folder.is_dir());
+        // Without the switch, it only deletes.
+        std::fs::write(folder.join("until-1000-1-1-1.jsonl"), "old").unwrap();
+        assert!(!misan_tui::requests::open(&folder, None).unwrap().unwrap().is_on());
+        assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn ollama_gets_the_window_as_the_size_of_its_context() {
+        let a = read(&["--model", "m", "--api", "ollama", "--window", "9000", "--check"]).unwrap();
+        assert!(a.check);
+        assert_eq!(a.model("m", Some("low")).unwrap().window(), Some(9_000));
+        // Without it, the harness has a size of its own, and never none.
+        assert!(read(&["--api", "ollama"]).unwrap().model("m", None).unwrap().window().is_some());
+        assert_eq!(read(&["--api", "chat"]).unwrap().model("m", None).unwrap().window(), None);
+        assert!(read(&["--model", "m", "--check"]).is_err());
+        let Err(e) = read(&["--api", "other"]).unwrap().model("m", None) else { panic!("there is no such interface") };
+        assert!(e.to_string().contains("ollama"), "{e}");
+    }
+
+    /// Else the test says that all is well, and the first task fails with a model that can't think.
+    #[tokio::test]
+    async fn the_check_asks_with_the_effort_that_tasks_have() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", l.local_addr().unwrap());
+        let served = std::thread::spawn(move || {
+            use std::io::Read;
+            // It says no to everything, but only the second request is the chat.
+            let mut chat = String::new();
+            for says in ["200 OK\r\ncontent-length: 2\r\n\r\n{}", "400 Bad\r\ncontent-length: 35\r\n\r\n{\"error\":\"m does not support that\"}"] {
+                let (mut s, _) = l.accept().unwrap();
+                s.set_read_timeout(Some(std::time::Duration::from_secs(20))).unwrap();
+                let (mut got, mut part) = (vec![], [0; 4096]);
+                chat = loop {
+                    let n = s.read(&mut part).unwrap();
+                    got.extend_from_slice(&part[..n]);
+                    let text = String::from_utf8_lossy(&got).into_owned();
+                    let Some((head, body)) = text.split_once("\r\n\r\n") else { continue };
+                    let long = head.to_lowercase().lines().find_map(|l| l.strip_prefix("content-length: ")?.parse().ok());
+                    if body.len() >= long.unwrap_or(0) {
+                        break body.to_string();
+                    }
+                };
+                s.write_all(format!("HTTP/1.1 {says}").as_bytes()).unwrap();
+            }
+            chat
+        });
+        let args = read(&["--model", "m", "--api", "ollama", "--url", &url, "--effort", "high", "--window", "9000", "--check"]).unwrap();
+        let e = run(args).await.unwrap_err().to_string();
+        assert!(e.contains("does not support that"), "{e}");
+        let chat: serde_json::Value = serde_json::from_str(&served.join().unwrap()).unwrap();
+        assert_eq!((&chat["think"], &chat["options"]["num_ctx"]), (&"high".into(), &9_000.into()));
+    }
+
+    /// Before there is a session, the switch already holds, also the one that a saved session has.
+    #[tokio::test]
+    async fn local_models_only_holds_for_what_is_asked_before_the_session() {
+        let l = std::net::TcpListener::bind((misan_testkit::elsewhere(), 0)).unwrap();
+        l.set_nonblocking(true).unwrap();
+        let url = format!("http://{}", l.local_addr().unwrap());
+        let dir = misan_testkit::home();
+        let (project, sessions) = (dir.path().join("p"), dir.path().join("sessions"));
+        std::fs::create_dir(&project).unwrap();
+        let args = |more: &[&str]| {
+            let usual = ["--model", "m", "--url", &url, "--project", project.to_str().unwrap(), "--sessions", sessions.to_str().unwrap()];
+            read(&[&usual, more].concat())
+        };
+        let refused = |e: Failed| e.to_string().contains("only local models");
+        for api in ["ollama", "chat"] {
+            assert!(refused(run(args(&["--api", api, "--local-only", "on", "-p", "hi"]).unwrap()).await.unwrap_err()), "{api}");
+            // Nobody says it again.
+            assert!(refused(run(args(&["--api", api, "--continue", "-p", "hi"]).unwrap()).await.unwrap_err()), "{api}");
+        }
+        assert!(refused(run(args(&["--api", "ollama", "--local-only", "on", "--check"]).unwrap()).await.unwrap_err()));
+        assert!(l.accept().is_err(), "somebody was there");
+        // It reaches the size of the model at once when the user lifts it.
+        let lifted = args(&["--api", "ollama", "--continue", "--local-only", "off"]).unwrap();
+        assert_eq!(lifted.local_only().unwrap(), None);
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(1), lifted.find_size()).await;
+        assert!(l.accept().is_ok(), "else this shows nothing");
+        for wrong in ["", "yes please", "http://box", "*"] {
+            assert!(args(&["--local-only", wrong]).is_err(), "{wrong:?}");
+        }
+    }
+
+    /// What the user said at the start is about that session and new ones. A saved one that they open from there keeps what it was
+    /// saved with.
+    #[tokio::test]
+    async fn a_saved_session_opened_from_another_one_keeps_its_stricter_list() {
+        let dir = misan_testkit::home();
+        let (project, sessions) = (dir.path().join("p"), dir.path().join("sessions"));
+        std::fs::create_dir(&project).unwrap();
+        let args = |more: &[&str]| {
+            let usual = ["--model", "m", "--url", "http://127.0.0.1:1/v1", "--project", project.to_str().unwrap(), "--sessions", sessions.to_str().unwrap()];
+            read(&[&usual, more].concat()).unwrap()
+        };
+        // It keeps the server, which the others then use too.
+        let first = args(&[]);
+        let store = first.store(&sessions, &project).unwrap();
+        // Nobody answers there, but only one in which something was said is kept.
+        let begun = |local: &str| {
+            let mut config = args(&["--local-only", local]).config(None, false).unwrap();
+            config.options.retries = misan_harness::retry::Retries::none();
+            async {
+                let mut agent = session::start(config).await.unwrap();
+                assert!(agent.say("hi", &mut |_| {}).await.is_err());
+                agent.address().session().to_string()
+            }
+        };
+        for (saved, said, then) in [
+            ("on", "box:80", Some(vec![])), ("box:80,x", "box,y", Some(vec!["box:80"])), ("box", "on", Some(vec![])), ("off", "box:80", Some(vec!["box:80"])),
+            ("on", "off", Some(vec![])), ("off", "off", None),
+        ] {
+            let id = begun(saved).await;
+            let config = Program::config(&args(&["--local-only", said]), Some(&id)).unwrap();
+            drop(session::start(config).await.unwrap());
+            let now = LocalOnly::of(&store, &id).unwrap().map(|l| l.also());
+            assert_eq!(now, then.map(|t| t.into_iter().map(String::from).collect()), "{saved}, then {said}");
+        }
+        // The one that the program begins with gets what the user says now.
+        let id = begun("on").await;
+        drop(session::start(args(&["--local-only", "box:80"]).config(Some(&id), false).unwrap()).await.unwrap());
+        assert_eq!(LocalOnly::of(&store, &id).unwrap().unwrap().also(), ["box:80"]);
     }
 
     /// Says yes to everything.

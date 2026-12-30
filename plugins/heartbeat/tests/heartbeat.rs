@@ -511,3 +511,103 @@ async fn a_round_can_not_read_the_password_of_the_database() {
     let sent = model.1.lock().unwrap();
     assert!(sent.len() > 2 && !sent.last().unwrap().1.contains(text.trim()), "{}", sent.last().unwrap().1);
 }
+
+/// Never ends by itself. Once it is told that it is at its limit, it does this.
+struct Goes(fn() -> Reply, Mutex<Vec<String>>);
+
+impl Model for Goes {
+    fn name(&self) -> &str {
+        "goes"
+    }
+    fn reply<'a>(&'a self, r: Request<'a>, _: &'a mut Heard<'a>) -> BoxFuture<'a, Result<Reply, ModelError>> {
+        let text = format!("{:?}", r.messages);
+        let is_over = text.contains("to save what you have") && text.contains("EndRound");
+        let n = { let mut all = self.1.lock().unwrap(); all.push(text); all.len() };
+        Box::pin(async move { Ok(if is_over { (self.0)() } else { calls(&[("Glob", json!({"pattern": format!("*{n}")}))]) }) })
+    }
+}
+
+#[tokio::test]
+async fn a_round_at_its_limit_of_steps_can_still_end_in_order() {
+    let ends = || calls(&[("EndRound", json!({"did": "Found two masts.", "next": "Count them."}))]);
+    // What it only says is kept too, and a change of a file does not run any more.
+    let writes = || calls(&[("Write", json!({"file_path": "late.txt", "content": "x"}))]);
+    let all: [(fn() -> Reply, _, _); 3] = [
+        (ends, "Found two masts.", "Count them."),
+        (|| says("Two are of oak."), "Two are of oak.", "Look around."),
+        (writes, "Take smaller steps", "Look around."),
+    ];
+    for (last, said, next) in all {
+        let w = World::new(rhythm());
+        w.task("masts", json!({"folder": w.dir.path().join("work")})).await;
+        let model = Arc::new(Goes(last, Mutex::default()));
+        let c = Config::new(model.clone(), Settings::new(&w.dir.path().join("work")).unwrap(), Arc::new(Yes));
+        round(c, &w.beat, "masts", How { steps: 3, tokens: 100_000, ..How::default() }).await.unwrap();
+        let t = w.beat.task("masts").unwrap();
+        assert!(t.log[0].text.contains(said) && t.next == next && t.failures == 0, "{:?} {}", t.log, t.next);
+        assert!(model.1.lock().unwrap().len() <= 6);
+        assert!(!w.dir.path().join("work/late.txt").exists());
+    }
+}
+
+#[tokio::test]
+async fn a_round_whose_time_runs_out_can_still_end_in_order() {
+    // Takes its time with each reply until it hears that it is over.
+    struct Slow(fn() -> Reply, Mutex<u32>);
+    impl Model for Slow {
+        fn name(&self) -> &str {
+            "slow"
+        }
+        fn reply<'a>(&'a self, r: Request<'a>, _: &'a mut Heard<'a>) -> BoxFuture<'a, Result<Reply, ModelError>> {
+            *self.1.lock().unwrap() += 1;
+            let is_over = format!("{:?}", r.messages).contains("The time for this turn is over");
+            Box::pin(async move { if is_over { Ok((self.0)()) } else { std::future::pending().await } })
+        }
+    }
+    let ends = || calls(&[("EndRound", json!({"did": "Found two masts.", "next": "Count them."}))]);
+    let all: [(fn() -> Reply, _); 2] = [(ends, true), (|| says("Two are of oak."), false)];
+    for (last, ok) in all {
+        let w = World::new(rhythm());
+        w.task("masts", json!({})).await;
+        let model = Arc::new(Slow(last, Mutex::default()));
+        let c = Config::new(model.clone(), Settings::new(&w.dir.path().join("work")).unwrap(), Arc::new(Yes));
+        let how = How { steps: 5, tokens: 100_000, time: Some(Duration::from_millis(3_500)), ..How::default() };
+        let done = round(c, &w.beat, "masts", how).await;
+        let t = w.beat.task("masts").unwrap();
+        assert_eq!((done.is_ok(), t.failures == 0, t.running), (ok, ok, false), "{done:?}");
+        let log = &t.log[0].text;
+        // Too long is still a failure if it did not end the round, but what it said is kept.
+        assert!(if ok { log == "Found two masts." } else { log.contains("took longer") && log.contains("Two are of oak.") }, "{log}");
+    }
+}
+
+#[tokio::test]
+async fn what_a_round_saved_counts_though_its_last_word_never_comes() {
+    /// Hangs until it hears that the time is over, gives one reply with a call, and hangs again.
+    struct Once(fn() -> Reply, Mutex<bool>);
+    impl Model for Once {
+        fn name(&self) -> &str {
+            "once"
+        }
+        fn reply<'a>(&'a self, r: Request<'a>, _: &'a mut Heard<'a>) -> BoxFuture<'a, Result<Reply, ModelError>> {
+            let is_over = format!("{:?}", r.messages).contains("The time for this turn is over");
+            let now = is_over && !std::mem::replace(&mut *self.1.lock().unwrap(), is_over);
+            Box::pin(async move { if now { Ok((self.0)()) } else { std::future::pending().await } })
+        }
+    }
+    let ends = || calls(&[("EndRound", json!({"did": "Found two masts.", "next": "Count them."}))]);
+    let only_says = || Reply { text: "Two are of oak.".into(), ..calls(&[("Glob", json!({"pattern": "*"}))]) };
+    let all: [(fn() -> Reply, _); 2] = [(ends, true), (only_says, false)];
+    for (last, ok) in all {
+        let w = World::new(rhythm());
+        w.task("masts", json!({})).await;
+        let c = Config::new(Arc::new(Once(last, Mutex::default())), Settings::new(&w.dir.path().join("work")).unwrap(), Arc::new(Yes));
+        // So short that the time for ending it is all that is left.
+        let how = How { steps: 5, tokens: 100_000, time: Some(Duration::from_secs(4)), ..How::default() };
+        let done = round(c, &w.beat, "masts", how).await;
+        let t = w.beat.task("masts").unwrap();
+        assert_eq!((done.is_ok(), t.failures == 0, t.running), (ok, ok, false), "{done:?}");
+        assert_eq!(t.next, if ok { "Count them." } else { "Look around." });
+        assert!(t.log[0].text.contains(if ok { "Found two masts." } else { "Two are of oak." }), "{}", t.log[0].text);
+    }
+}

@@ -18,6 +18,7 @@ pub(crate) use calls::Ask;
 pub use hooks::{Called, Ending, Hooks, Next, Then, Told, CARRIED_BYTES};
 
 use crate::agent::Listener;
+use crate::local::LocalOnly;
 use crate::memory::Memory;
 use crate::model::Model;
 use crate::settings::Settings;
@@ -91,6 +92,8 @@ pub(crate) struct Say {
     pub asks: Vec<Box<Asks>>,
     pub screens: Vec<(String, Box<Screen>)>,
     pub hooks: Vec<(String, Box<dyn Hooks>)>,
+    /// Tools that also run in a wrap-up.
+    pub saves: HashSet<String>,
 }
 
 #[derive(Default)]
@@ -161,6 +164,8 @@ pub struct Registry {
     pub(crate) sections: Vec<Section>,
     pub(crate) skills: Vec<Skills>,
     pub(crate) kinds: Vec<MemoryKind>,
+    /// Names that the plugin gave which registers now.
+    saves: Vec<String>,
     base: Base,
     say: Say,
 }
@@ -204,13 +209,24 @@ impl Registry {
             sections: vec![],
             skills: vec![],
             kinds: vec![],
+            saves: vec![],
             say: Say::default(),
         }
     }
 
     pub(crate) fn add(&mut self, plugin: &dyn Plugin) -> io::Result<()> {
         self.plugin = plugin.name().into();
-        plugin.register(self).map_err(|e| io::Error::new(e.kind(), format!("The plugin {}: {e}", self.plugin)))
+        let failed = |e: io::Error| io::Error::new(e.kind(), format!("The plugin {}: {e}", plugin.name()));
+        let (tools, main_tools) = (self.tools.len(), self.main_tools.len());
+        plugin.register(self).map_err(failed)?;
+        let own: Vec<_> = self.tools[tools..].iter().chain(&self.main_tools[main_tools..]).map(|t| t.spec().name.as_str()).collect();
+        let saves = std::mem::take(&mut self.saves);
+        if let Some(name) = saves.iter().find(|n| !own.contains(&n.as_str())) {
+            let text = format!("It names {name} as a tool that saves, but adds none of that name.");
+            return Err(failed(io::Error::new(io::ErrorKind::InvalidInput, text)));
+        }
+        self.say.saves.extend(saves);
+        Ok(())
     }
 
     pub(crate) fn take_say(&mut self) -> Arc<Say> {
@@ -318,6 +334,12 @@ impl Registry {
         self.base.address.clone()
     }
 
+    /// Set if only models and services on this computer may be used, or on the list in it. A plugin that asks a model by itself, or that
+    /// hands work to a program which does, has to keep to it.
+    pub fn local_only(&self) -> Option<&LocalOnly> {
+        self.base.address.local()
+    }
+
     /// The model that judges whether something is done: one that the user chose for this, or the session's. Its requests go
     /// into the record.
     pub fn judge(&self) -> Arc<dyn Model> {
@@ -337,6 +359,13 @@ impl Registry {
     /// Adds a tool for the main agent alone, for example one that starts background tasks.
     pub fn main_tool(&mut self, tool: impl Tool + 'static) {
         self.main_tools.push(Arc::new(tool));
+    }
+
+    /// Names a tool of this plugin that saves what an agent has, so that it also runs once a turn is at its
+    /// [limit](crate::agent::Options::wrap_up). A tool that only touches the harness's own state does in any case, but the agent isn't
+    /// told of it. The guard decides about the call as always.
+    pub fn saves(&mut self, tool: &str) {
+        self.saves.push(tool.into());
     }
 
     /// Adds to the end of the system prompt of every agent. Keep it short: every request carries it.
