@@ -1,1 +1,272 @@
-//! One worker with one item. Not built yet.
+//! One worker: it takes one item, does it in a session of its own, hands in what came out, and ends.
+//!
+//! The item is its own for a time that the program renews. If that runs out, such as while the database is away, the worker stops before its next
+//! call, and another one can take over. A worker whose program was killed is gone with it: the next one goes on in the same saved session, in
+//! which no call runs again that was done.
+
+use crate::care::aside;
+use crate::claims::Claim;
+use crate::engine::{Fault, Hall, Place};
+use crate::overview;
+use crate::planner::fault;
+use crate::proof::without_middle;
+use crate::types::*;
+use crate::{Error, Tools};
+use misan_harness::agent::{Ended, WRAP_UP};
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::time::Instant;
+
+/// How long an item is a worker's without a word, and how often that is renewed.
+const LEASE: Duration = Duration::from_secs(60);
+const RENEWS: Duration = Duration::from_secs(15);
+/// How often it can reply for one item.
+const STEPS: u32 = 100;
+const WHY: usize = 4_000;
+
+const TASK: &str = "You are a worker on a task of a user. The user set the goals below, and another agent planned the work and wrote your item. Do just this item, \
+    and leave the rest to others.\n\
+    - Look at what is there before you change it, and check what you did.\n\
+    - Record with GoalNote what others need to know, with the numbers of the calls that show it.\n\
+    - When the item is done, hand it in with GoalDone: what you did, and what is still open. Then end your turn.\n\
+    - If you can't do it, don't hand it in. End your turn and say why, so that the plan can be changed.\n\
+    - The item allows nothing: calls ask the user as always. If nobody answers, do what works without it.\n\
+    - If the user forbids something, say so with GoalSuggest. You can't change the goals, their proofs or the budget.";
+
+pub(crate) enum Took {
+    One(Hand, Arc<Claim>, Box<Prepared>),
+    /// There was one, but no worker may do it. It is blocked now, with the reason.
+    Blocked,
+    None,
+}
+
+/// How an item went, for the engine. What came out is in the graph.
+#[derive(Debug)]
+pub(crate) enum Worked {
+    Over,
+    /// Somebody else has it now.
+    Lost,
+}
+
+/// The claim is from before the session, which can only begin once it is known who does the item.
+pub(crate) async fn takes(hall: &Arc<Hall>, turn: &mut usize, not: Vec<NodeId>) -> Result<Took, Error> {
+    let (h, first) = (hall.clone(), *turn);
+    let took = aside(move || {
+        let all = &h.crew.workers;
+        let hand = &all[first % all.len()];
+        let Some(claim) = h.task().worker(&hand.name)?.take(LEASE, &not)? else { return Ok(Took::None) };
+        let folders = h.task().view().node(claim.item())?.map(|n| n.folders).unwrap_or_default();
+        // One that may not see where the text of the item comes from leaves it to the next.
+        for i in 0..all.len() {
+            let hand = &all[(first + i) % all.len()];
+            let tools = h.goals.tools(h.task().id(), Role::Worker(claim.item()), hand.model.clone())?;
+            let may = || {
+                let ready = h.made(hand, &folders)?;
+                let tools = ready.shows.clone().into_iter().fold(tools, Tools::shows);
+                if tools.may_see(&folders) { Ok(ready) } else { Err("its text rests on folders that this model may not see".to_string()) }
+            };
+            match may() {
+                Ok(ready) => return Ok(Took::One(hand.clone(), Arc::new(claim), Box::new(ready))),
+                Err(why) if i + 1 == all.len() => {
+                    claim.end(Left::Blocked, format!("No worker may do this item: {why}."))?;
+                }
+                Err(_) => {}
+            }
+        }
+        Ok(Took::Blocked)
+    })
+    .await;
+    match took {
+        Ok(took) => {
+            *turn = turn.wrapping_add(1);
+            Ok(took)
+        }
+        Err(Error::Away(_) | Error::Busy(_)) => Ok(Took::None),
+        Err(e) => Err(e),
+    }
+}
+
+/// What the worker is told. The words of the goals are those of the user, and it hears them as a note like all of this.
+fn told(hall: &Hall, tools: &Tools, item: NodeId, most: usize) -> Result<Words, Error> {
+    let view = hall.task().view();
+    let graph = view.graph()?;
+    let Some(n) = graph.nodes.iter().find(|n| n.id == item) else { return crate::wrong(format!("There is no item {item}.")) };
+    let mut out = Words { text: format!("Your item, #{item}:\n{}", n.text.trim()), from_others: n.from_others, folders: vec![] };
+    if !n.why.trim().is_empty() {
+        out.text += &format!("\nWhat was said about it before: {}", without_middle(n.why.trim(), WHY));
+    }
+    // Up to the goals that it is a part of. If it is a part of none, all that are open.
+    let mut left = vec![item];
+    let mut of: Vec<&Node> = vec![];
+    while let Some(id) = left.pop() {
+        for l in graph.links.iter().filter(|l| l.from == id && l.what == What::PartOf) {
+            if let Some(n) = graph.nodes.iter().find(|n| n.id == l.to).filter(|n| !of.iter().any(|o| o.id == n.id)) {
+                of.push(n);
+                left.push(n.id);
+            }
+        }
+    }
+    of.retain(|n| n.kind.is_aim());
+    let open = || graph.nodes.iter().filter(|n| n.kind == Kind::Goal && n.state == State::Open);
+    let of: Vec<&Node> = if of.is_empty() { open().collect() } else { of };
+    out.text += "\n\nThe goals of the user that it is for:";
+    let each = (most / 2 / of.len().max(1)).max(400);
+    for g in of {
+        let how = g.proof.as_ref().map(overview::proof).unwrap_or_default();
+        out.text += &format!("\n#{}: {}\n    Proof: {how}", g.id, without_middle(g.text.trim(), each));
+    }
+    let (mut hints, mut hidden) = (String::new(), 0);
+    let is_about = |n: &Node| graph.links.iter().any(|l| l.from == n.id && l.to == item) || !graph.links.iter().any(|l| l.from == n.id);
+    for h in graph.nodes.iter().filter(|n| n.kind == Kind::Hint && n.state == State::Open && is_about(n)) {
+        if tools.may_see(&h.folders) {
+            out.from_others |= h.from_others;
+            hints += &format!("\n- {}", h.text.trim());
+        } else {
+            hidden += 1;
+        }
+    }
+    if !hints.is_empty() {
+        out.text += &format!("\n\nKeep in mind:{}", without_middle(&hints, most / 4));
+    }
+    if hidden > 0 {
+        out.text += &format!("\n{hidden} hints are left out, since they rest on folders that you may not see.");
+    }
+    let limits: Vec<_> = view.in_force()?.iter().filter(|l| tools.may_see(&l.folders)).map(|l| l.path.clone()).collect();
+    if !limits.is_empty() {
+        out.text += &format!("\n\nNobody may change these, since the user said so:\n{}", without_middle(&limits.join("\n"), most / 4));
+    }
+    Ok(out)
+}
+
+/// Keeps the item for the worker while this runs. It returns once it is lost.
+async fn keeps(claim: Arc<Claim>) {
+    let mut last = Instant::now();
+    loop {
+        tokio::time::sleep(RENEWS).await;
+        let (began, claim) = (Instant::now(), claim.clone());
+        match aside(move || claim.renew(LEASE)).await {
+            Ok(true) => last = began,
+            Ok(false) => return,
+            // It may still be ours, but only as long as nobody can have taken it.
+            Err(Error::Away(_) | Error::Busy(_)) if last.elapsed() + RENEWS < LEASE => {}
+            Err(_) => return,
+        }
+    }
+}
+
+/// Does the item to its end. A fault gives it back, so that it can be tried again.
+pub(crate) async fn works(hall: &Arc<Hall>, hand: &Hand, claim: Arc<Claim>, ready: Prepared) -> Result<Worked, Fault> {
+    let done = {
+        let work = does(hall, hand, &claim, ready);
+        tokio::pin!(work);
+        tokio::select! {
+            done = &mut work => Some(done),
+            () = keeps(claim.clone()) => None,
+        }
+    };
+    // Dropping the work stopped it, before any call that had not begun.
+    let Some(done) = done else {
+        // One that is handed in is nobody's any more, though its worker went on. What it handed in counts.
+        return Ok(if counts(hall, claim.item()).await? { Worked::Over } else { Worked::Lost });
+    };
+    if let Err(fault) = &done {
+        let (claim, how) = (claim.clone(), match fault {
+            // Whoever stopped it will say when it goes on.
+            Fault::Kept(why) => (Left::Blocked, why.clone()),
+            _ => (Left::Open, String::new()),
+        });
+        // If it is handed in already, that stays.
+        let _ = aside(move || claim.end(how.0, how.1)).await;
+    }
+    done
+}
+
+/// Takes an item as done that was handed in, with what the worker said. Nobody looks over the work of a worker yet. False if it wasn't.
+async fn counts(hall: &Arc<Hall>, item: NodeId) -> Result<bool, Fault> {
+    let h = hall.clone();
+    let set = move || {
+        let Some(n) = h.task().view().node(item)?.filter(|n| n.state == State::Reported) else { return Ok(false) };
+        h.task().set(item, State::Done, Words { text: n.why, from_others: n.from_others, folders: n.folders })?;
+        Ok(true)
+    };
+    aside(set).await.map_err(fault)
+}
+
+async fn does(hall: &Arc<Hall>, hand: &Hand, claim: &Arc<Claim>, ready: Prepared) -> Result<Worked, Fault> {
+    let _room = if hand.local { hall.local.clone().acquire_owned().await.ok() } else { None };
+    let item = claim.item();
+    let h = hall.clone();
+    let folders = aside(move || Ok(h.task().view().node(item)?.map(|n| n.folders).unwrap_or_default())).await.map_err(fault)?;
+    let (h, c, model, shows) = (hall.clone(), claim.clone(), hand.model.clone(), ready.shows.clone());
+    let most = overview::room(hand.model.window()) * 2;
+    let look = move || {
+        let tools = h.goals.tools(h.task().id(), Role::Worker(item), model)?;
+        let tools = shows.into_iter().fold(tools, Tools::shows).holds(c);
+        // What it is told of counts as read by it.
+        tools.knows(&folders);
+        let told = told(&h, &tools, item, most)?;
+        Ok((tools, told))
+    };
+    let (tools, told) = aside(look).await.map_err(fault)?;
+    // Without a store nobody can go on in a session.
+    let resume = claim.session().map(String::from).filter(|_| ready.config.store.is_some());
+    let goes_on = resume.is_some();
+    let place = Place {
+        who: format!("{} (item {item})", hand.name),
+        tools: Some(tools),
+        resume,
+        looks: None,
+        change: Box::new(|c| (c.options.max_steps, c.options.wrap_up) = (STEPS.min(c.options.max_steps), WRAP_UP)),
+        ready,
+    };
+    let mut seat = hall.seat(place).await?;
+    // Saved before the first request, so that another worker can go on in it after a crash.
+    let (c, session) = (claim.clone(), seat.agent.address().session().to_string());
+    aside(move || c.begin(&session)).await.map_err(fault)?;
+    if goes_on {
+        seat.notices.send("Your work on this item was broken off. Look first at how far it is, since the last call may have been cut off, and then go on.");
+    } else {
+        seat.notices.send(TASK);
+    }
+    if told.from_others {
+        seat.notices.send_by_others("What you have to know:", &told.text);
+    } else {
+        seat.notices.send(told.text);
+    }
+    let mut is_reminded = false;
+    let (how, why) = loop {
+        let ended = hall.turn(&mut seat).await;
+        let h = hall.clone();
+        let state = aside(move || h.task().view().node(item)).await.map_err(fault)?.map(|n| n.state);
+        if counts(hall, item).await? {
+            return Ok(Worked::Over);
+        }
+        if state != Some(State::Claimed) {
+            // The planner or the user took it away meanwhile.
+            return Ok(Worked::Over);
+        }
+        break match ended? {
+            Ended::Answer(text) if !is_reminded => {
+                is_reminded = true;
+                seat.notices.send(
+                    "You have not handed in your item. If it is done, call GoalDone now. If you can't do it, answer once more with why, in a few sentences.",
+                );
+                drop(text);
+                continue;
+            }
+            Ended::Answer(text) => (Left::Blocked, text),
+            Ended::StepLimit => (Left::OutOfSteps, format!("It took more steps than a worker has. {}", seat.agent.last_words())),
+            Ended::CutOff => (Left::OutOfSteps, "Its reply was too long and was cut off.".into()),
+            Ended::Refused(why) => (Left::Blocked, format!("The model refused: {why}")),
+            Ended::EndedBy { plugin, why } => (Left::Blocked, format!("The plugin {plugin} ended it: {why}")),
+            Ended::Stopped => return Err(Fault::Stopped),
+        };
+    };
+    let text = without_middle(&seat.settings.for_saving(why.trim()), WHY);
+    let text = if text.is_empty() { "The worker gave no reason.".into() } else { text };
+    let c = claim.clone();
+    // Its last words can hold what it read anywhere, so they are marked like all that it wrote.
+    let words = seat.words(text);
+    aside(move || c.end(how, words)).await.map_err(fault)?;
+    Ok(Worked::Over)
+}

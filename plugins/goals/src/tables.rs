@@ -30,6 +30,8 @@ pub(crate) const STEPS: &[&str] = &["
         -- `by_checks` of them were by checks of the harness, so nobody did something about a failure with them.
         changes BIGINT NOT NULL DEFAULT 0, by_checks BIGINT NOT NULL DEFAULT 0,
         reads BIGINT[] NOT NULL DEFAULT '{}',
+        -- What was declined or blocked in its sessions, for those that come later.
+        refused TEXT NOT NULL DEFAULT '',
         frozen TEXT[] NOT NULL DEFAULT '{}',
         todo TEXT NOT NULL DEFAULT '', todo_from_others BOOLEAN NOT NULL DEFAULT FALSE, todo_folders TEXT[] NOT NULL DEFAULT '{}',
         made TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(), began TIMESTAMPTZ, ended TIMESTAMPTZ

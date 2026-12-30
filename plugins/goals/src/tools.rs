@@ -90,7 +90,16 @@ impl Tools {
     /// The overview that a session of this role would get now. Hand it on only as a text of others, and note its folders before.
     pub fn overview(&self) -> Result<Words, Error> {
         let (may, wrote) = (|f: &[PathBuf]| self.seen.may(f), |t: &str| self.seen.wrote(t));
-        overview::overview(self.task.view(), overview::room(self.seen.model.window()), &mut Sight::new(&may, &wrote))
+        overview::overview(self.task.view(), overview::room(self.seen.model.window()), self.own_item(), &mut Sight::new(&may, &wrote))
+    }
+
+    fn own_item(&self) -> Option<NodeId> {
+        if let Role::Worker(item) = self.who { Some(item) } else { None }
+    }
+
+    /// The folders that the session had to do with so far.
+    pub(crate) fn read(&self) -> Vec<PathBuf> {
+        self.seen.all()
     }
 
     /// The tool that shows the record, for an agent that only judges.
@@ -895,7 +904,7 @@ impl Tools {
             (Some(n), _) => overview::one(&view, NodeId(n), &mut sight).map_err(say)??,
             (_, Some(PartOfTask::Todo)) => overview::todo(&view, &mut sight).map_err(say)??,
             (_, Some(PartOfTask::Limits)) => overview::limits(&view, &mut sight).map_err(say)?,
-            _ => overview::overview(&view, most, &mut sight).map_err(say)?,
+            _ => overview::overview(&view, most, self.own_item().filter(|_| view.id() == self.task.id()), &mut sight).map_err(say)?,
         };
         let mut text = words.text;
         if text.len() > most.max(TEXT) {

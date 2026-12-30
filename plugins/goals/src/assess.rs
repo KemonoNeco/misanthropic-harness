@@ -162,17 +162,19 @@ fn text(case: &Case, tools: &Tools, seen: &Seen, most: usize, form: &str) -> Res
     let mut wanted = vec![];
     let goals: Vec<&Node> = graph.nodes.iter().filter(|n| n.kind == Kind::Goal && n.state != State::Dropped).collect();
     let is_asked = |id: &NodeId| case.goals.iter().any(|a| a.goal == *id || a.criteria.contains(id));
-    let each = (most / 2 / graph.nodes.iter().filter(|n| n.kind.is_aim()).count().max(1)).max(400);
+    // What each of them can take, so that all together fit.
+    let count = graph.nodes.iter().filter(|n| n.kind.is_aim() && n.state != State::Dropped).count().max(1);
+    let (each, of_test) = ((most / 3 / count).max(120), (most / 3 / count).clamp(60, most / 8));
     for g in goals {
         for n in [g].into_iter().chain(graph.criteria(g.id)) {
             let kind = if n.kind == Kind::Goal { "Goal" } else { "A criterion of it," };
             let whole = n.text.trim();
             let words = if whole.len() > each { format!("{}... [cut, GoalLook {} shows all]", cut(whole, each), n.id) } else { whole.into() };
             let how = match (is_asked(&n.id), case.tests.iter().find(|(id, _)| *id == n.id)) {
-                (_, Some((_, why))) => format!("Tested by the harness, and not as it should be: {}", without_middle(&hide(why), (most / 8).max(500))),
+                (_, Some((_, why))) => format!("Tested by the harness, and not as it should be: {}", without_middle(&hide(why), of_test)),
                 (asked, None) => {
                     let test = match shown(view, n)? {
-                        Some(said) => format!("The harness tested it: {}", without_middle(&hide(&said), (most / 16).max(300))),
+                        Some(said) => format!("The harness tested it: {}", without_middle(&hide(&said), of_test)),
                         None => String::new(),
                     };
                     let ask = if asked { "Judge this." } else if n.state == State::Proven { "It counts as met already." } else { "This is not for you to judge now." };
@@ -180,7 +182,7 @@ fn text(case: &Case, tools: &Tools, seen: &Seen, most: usize, form: &str) -> Res
                 }
             };
             // What the user found missing the last time.
-            let why = if n.state == State::Open && !n.why.trim().is_empty() { format!("\nWhy it is open: {}", cut(&hide(&n.why), 600)) } else { String::new() };
+            let why = if n.state == State::Open && !n.why.trim().is_empty() { format!("\nWhy it is open: {}", cut(&hide(&n.why), each.min(600))) } else { String::new() };
             wanted.push(format!("{kind} {}: {words}\n{how}{why}", n.id));
         }
     }
@@ -194,7 +196,7 @@ fn text(case: &Case, tools: &Tools, seen: &Seen, most: usize, form: &str) -> Res
     }
     let broken = view.broken_limits()?;
     if !broken.is_empty() {
-        out += &part(&mark, "Changed though the user said that nobody may. Perhaps they did it themselves", &cut(&broken.join("\n"), 2_000));
+        out += &part(&mark, "Changed though the user said that nobody may. Perhaps they did it themselves", cut(&broken.join("\n"), 2_000));
     }
     let facts = facts(view, tools, &graph, most / 6)?;
     if !facts.is_empty() {
@@ -331,7 +333,7 @@ impl Word {
 fn read(answer: &str, code: &str, ids: &[NodeId], asks_need: bool) -> Result<Judged, String> {
     // What a model thinks aloud comes first and is no part of its answer.
     let answer = answer.trim();
-    let answer = if answer.starts_with("<think>") { answer.rsplit_once("</think>").map_or("", |(_, a)| a) } else { answer };
+    let answer = if answer.starts_with("<think>") { answer.split_once("</think>").map_or("", |(_, a)| a) } else { answer };
     let (Some(from), Some(to)) = (answer.find('{'), answer.rfind('}')) else { return Err("there is no JSON object in it.".into()) };
     if to < from {
         return Err("there is no JSON object in it.".into());
@@ -378,9 +380,8 @@ fn read(answer: &str, code: &str, ids: &[NodeId], asks_need: bool) -> Result<Jud
         }
     };
     // Said beside it, a no would be lost.
-    let beside = format!("{} {}", &answer[..from], &answer[to + 1..]).to_lowercase();
-    let is_word = |w: &str| beside.split(|c: char| !c.is_alphanumeric()).any(|b| b == w);
-    if (is_all || need.as_ref().is_some_and(|n| n.is_real)) && ["met", "not", "no", "unmet", "missing", "incomplete", "except", "but", "however"].into_iter().any(is_word) {
+    let beside = format!("{} {}", &answer[..from], &answer[to + 1..]).replace("```json", "").replace("```", "");
+    if (is_all || need.as_ref().is_some_and(|n| n.is_real)) && !beside.trim().is_empty() {
         return Err("there is text beside the object that may say something else.".into());
     }
     Ok(Judged { all, need })
@@ -404,7 +405,7 @@ mod tests {
         let no = says(NO).unwrap();
         assert_eq!(no.all[&NodeId(5)], (false, "b is missing".into()));
         for one in [
-            format!("```json\n{YES}\n```"), format!("Here is my answer:\n{YES}"), format!("<think>\nIs it met? {{x}} It is not.\n</think>\n{YES}"),
+            format!("```json\n{YES}\n```"), format!("<think>\nIs it met? {{x}} It is not.\n</think>\n{YES}"),
             YES.replace("\"yes\"", "true"), YES.replace("\"id\": 3", "\"id\": \"#3\"").replace("\"met\"}", "\"Met\"}"),
         ] {
             assert!(says(&one).is_ok_and(|j| j.all.values().all(|(met, _)| *met)), "{one}");
@@ -417,7 +418,7 @@ mod tests {
     fn an_answer_that_is_not_clear_is_none() {
         for one in [
             String::new(), "met".into(), "}{".into(), "{".into(), YES.replace("c0de00", "c0de01"), YES.replace("\"code\": \"c0de00\", ", ""),
-            format!("{NO}\n{YES}"), format!("{YES}\n{NO}"), format!("{YES}{YES}"), format!("The goal is not met.\n{YES}"), format!("{YES}\nBut b is missing."),
+            format!("{NO}\n{YES}"), format!("{YES}\n{NO}"), format!("{YES}{YES}"), format!("The goal is not met.\n{YES}"), format!("{YES}\nBut b is missing."), format!("Here is my answer:\n{YES}"),
             YES.replace("\"whole\": \"met\"", "\"whole\": \"not met\""), NO.replace("\"not met\"", "\"met\""), YES.replace("\"whole\": \"met\"", "\"whole\": \"met?\""),
             YES.replace(", \"whole\": \"met\"", ""), YES.replace("{\"id\": 3, \"met\": \"yes\", \"reason\": \"a\"}, ", ""), YES.replace("\"id\": 5", "\"id\": 3"),
             YES.replace("\"id\": 5", "\"id\": 6"), YES.replace("\"met\": \"yes\", \"reason\": \"a\"", "\"met\": \"mostly\""),

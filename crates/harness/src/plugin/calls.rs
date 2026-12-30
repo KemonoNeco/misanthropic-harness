@@ -19,6 +19,8 @@ pub struct Answered {
     pub images: Vec<Image>,
     /// False if the call was refused. The text says why.
     pub ran: bool,
+    /// The agent is in plan mode, in which nothing runs that could change something. It can leave that by itself.
+    pub in_plan_mode: bool,
 }
 
 /// The yes that the user gave in person to one command, before it runs: with this tool, in exactly these words, in this folder. Only a
@@ -60,6 +62,7 @@ impl Caller {
             error: true,
             images: vec![],
             ran: false,
+            in_plan_mode: false,
         };
         if self.0.send(Ask { tool: tool.into(), input, agreed, to }).is_err() {
             return gone();

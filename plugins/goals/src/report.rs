@@ -199,8 +199,12 @@ impl fmt::Display for Report {
             let (u, b) = (&t.used, &t.budget);
             let over = [(u.rounds >= b.rounds, "rounds"), (u.time >= b.time, "time")];
             let over: Vec<_> = over.iter().filter(|(is, _)| *is).map(|(_, what)| *what).collect();
-            let what = if over.is_empty() { "tokens".into() } else { over.join(" and ") };
-            writeln!(f, "What ran out: {what}. Only you can allow more.")?;
+            match over.as_slice() {
+                // Room for a short reply, at least.
+                [] if u.tokens.saturating_add(b.tokens / 2) < b.tokens => writeln!(f, "The budget ran out, and you allowed more since. It goes on when you say so.")?,
+                [] => writeln!(f, "What ran out: tokens. Only you can allow more.")?,
+                all => writeln!(f, "What ran out: {}. Only you can allow more.", all.join(" and "))?,
+            }
         }
         if !self.said.trim().is_empty() {
             let is_shown = if t.state == TaskState::Done { "" } else { ", which nobody checked" };

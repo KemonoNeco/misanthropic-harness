@@ -1206,7 +1206,9 @@ impl Guard {
         let is_it = |a: &&Agreed| {
             a.tool == name && matches!(&plan.access, Access::Shell(c) if *c == a.command) && real(&a.folder).is_some_and(|f| real(self.settings.project()) == Some(f))
         };
-        agreed.filter(is_it).is_some()
+        // What the user declined may stand in a script that an agent wrote and that this would run. They did not agree to that.
+        let runs_declined = |a: &Agreed| self.would_run(&a.command).iter().any(|f| self.shared.refused_deed(&self.hide(f.text.clone())).is_some());
+        agreed.filter(is_it).is_some_and(|a| !runs_declined(a))
     }
 
     /// The same with what the user agreed to beforehand. It only stands in for a rule of theirs that allows the call.

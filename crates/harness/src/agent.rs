@@ -1903,8 +1903,9 @@ impl Agent {
                         at_work.push(self.work(None, call, cleared, Some(to)));
                     }
                     Some(Err(e)) => {
+                        let in_plan_mode = e.kind == "plan mode";
                         let text = self.refused(call, e, true);
-                        let _ = to.send(Answered { text, error: true, images: vec![], ran: false });
+                        let _ = to.send(Answered { text, error: true, images: vec![], ran: false, in_plan_mode });
                     }
                     None => {}
                 }
@@ -1928,7 +1929,7 @@ impl Agent {
                         }
                     }
                     Err(e) => for ask in waiting.drain(..) {
-                        let _ = ask.to.send(Answered { text: e.message.clone(), error: true, images: vec![], ran: false });
+                        let _ = ask.to.send(Answered { text: e.message.clone(), error: true, images: vec![], ran: false, in_plan_mode: false });
                     }
                 },
                 ran = at_work.next(), if !(goes_on && at_work.is_empty()) => {
@@ -1999,7 +2000,7 @@ impl Agent {
         if let Some(i) = at {
             self.give(i, ToolResult { id, text: out.text, error: out.error, images: out.images, loaded });
         } else if let Some(to) = to {
-            let _ = to.send(Answered { text: out.text, error: out.error, images: out.images, ran: true });
+            let _ = to.send(Answered { text: out.text, error: out.error, images: out.images, ran: true, in_plan_mode: false });
         }
     }
 

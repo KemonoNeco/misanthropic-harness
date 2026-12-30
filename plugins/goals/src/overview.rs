@@ -149,7 +149,9 @@ impl<'a> Sight<'a> {
 }
 
 /// The task in short, in at most this many bytes. The words say where the text is from, which holds for whoever hands it on.
-pub(crate) fn overview(view: &View, most: usize, sight: &mut Sight) -> Result<Words, Error> {
+///
+/// A worker, who is at `own`, only hears how many other items there are: what they say is for whoever does them.
+pub(crate) fn overview(view: &View, most: usize, own: Option<NodeId>, sight: &mut Sight) -> Result<Words, Error> {
     let (info, graph, limits) = (view.info()?, view.graph()?, view.in_force()?);
     let mut p = Page { out: Words::default(), left: most.saturating_sub(END), left_out: vec![] };
     let title = within(&info.title);
@@ -161,7 +163,9 @@ pub(crate) fn overview(view: &View, most: usize, sight: &mut Sight) -> Result<Wo
         info.id, info.state, u.rounds, b.rounds, u.tokens, b.tokens, u.time.as_secs(), b.time.as_secs()
     );
     p.line(&head);
-    let (seen, hidden): (Vec<&Node>, Vec<&Node>) = graph.nodes.iter().partition(|n| sight.sees_node(n));
+    let is_others = |n: &&Node| n.kind == Kind::Item && own.is_some_and(|own| own != n.id);
+    let others = graph.nodes.iter().filter(is_others).count();
+    let (seen, hidden): (Vec<&Node>, Vec<&Node>) = graph.nodes.iter().filter(|n| !is_others(n)).partition(|n| sight.sees_node(n));
     let of = |kind: Kind, states: &[State]| -> Vec<&Node> {
         seen.iter().copied().filter(|n| n.kind == kind && states.contains(&n.state)).collect()
     };
@@ -236,6 +240,9 @@ pub(crate) fn overview(view: &View, most: usize, sight: &mut Sight) -> Result<Wo
     later("Withdrawn, turned down, used or dropped", seen.iter().copied().filter(|n| {
         matches!(n.state, State::Withdrawn | State::TurnedDown | State::Dropped | State::Used)
     }).collect());
+    if others > 0 {
+        p.line(&format!("\nThere are {others} other items, which are for others."));
+    }
     let things = graph.things.iter().filter(|t| t.by.iter().any(|(id, _)| seen.iter().any(|n| n.id == *id))).count();
     if things > 0 {
         p.line(&format!("\nThe map has {things} files and other things that these are about. GoalLook of a node names them."));

@@ -251,13 +251,24 @@ fn against(w: &mut Work, task: &Task, goal: NodeId, id: i64) -> Result<Option<St
     Ok(None)
 }
 
+/// At which number of changes it passed, and by which call.
+type Passed = (Option<i64>, Option<i64>);
+
 /// The newest word about this proof by one of these: whether it passed, at which number of changes, and its call. A fact that was
 /// withdrawn ends what they said before.
-fn last(w: &mut Work, task: TaskId, proof: i64, by: Looks) -> Result<Option<(Option<i64>, Option<i64>)>, Error> {
+fn last(w: &mut Work, task: TaskId, proof: i64, by: Looks) -> Result<Option<Passed>, Error> {
     let sql = "SELECT who, passed, changes, call FROM goal_results WHERE task = $1 AND proof = $2 AND who IN ($3, 'fact') ORDER BY id DESC LIMIT 1";
     let found = w.rows(sql, &[&task.0, &proof, &by.name()])?;
     let r = found.first().filter(|r| r.get::<_, &str>(0) == by.name() && r.get(1));
     Ok(r.map(|r| (r.get(2), r.get(3))))
+}
+
+/// The no of the user about this proof, if it is their last word and nothing was done since. No other agent overrules that.
+fn said_no(w: &mut Work, task: TaskId, proof: i64, changes: i64) -> Result<Option<String>, Error> {
+    let sql = "SELECT passed, changes, said FROM goal_results WHERE task = $1 AND proof = $2 AND who = 'user' ORDER BY id DESC LIMIT 1";
+    let found = w.rows(sql, &[&task.0, &proof])?;
+    let is_no = |r: &&Row| !r.get::<_, bool>(0) && r.get::<_, Option<i64>>(1) == Some(changes);
+    Ok(found.first().filter(is_no).map(|r| format!("The user looked at it and said that it is not reached, and nothing was changed since: {}", r.get::<_, &str>(2))))
 }
 
 /// Proves a goal or a criterion if all that it needs is there and is the newest word, or says what it lacks. Nothing else does so.
@@ -300,6 +311,9 @@ fn close(w: &mut Work, task: &Task, goal: NodeId) -> Result<Option<(Lacks, Strin
     }
     if kind == "look" && !has_looked {
         return no(Lacks::Look, "The user has not looked at it.".into());
+    }
+    if let Some(why) = said_no(w, task.id(), proof, changes)? {
+        return no(Lacks::Proof, why);
     }
     if (is_goal || kind == "judged") && !has_looked && !is_judged {
         return no(Lacks::Judge, "Another agent has not judged it to be reached since files last may have changed.".into());
@@ -452,13 +466,17 @@ impl Prover {
     /// even be tested is not among them. A goal that needs no judge, since the user looked at it, is closed here once the rest of it is there.
     async fn ready(&self, turn: &Ending<'_>, all: &mut BTreeMap<i64, Came>) -> Result<Vec<assess::Ask>, Error> {
         let came = all.clone();
-        let (mut ready, closed) = self.blocking(move |p| {
+        let (mut ready, closed, refused) = self.blocking(move |p| {
             let graph = p.seen.task.view().graph()?;
-            let (mut ready, mut closed) = (vec![], vec![]);
+            let (mut ready, mut closed, mut refused) = (vec![], vec![], vec![]);
             for g in graph.nodes.iter().filter(|n| n.kind == Kind::Goal && n.state == State::Open) {
                 let parts = graph.criteria(g.id);
                 let is_open = |n: &Node| n.state == State::Open && !matches!(came.get(&n.id.0), Some(Came::Passed | Came::Proven | Came::NeedsLook));
                 if is_open(g) || parts.iter().any(|n| is_open(n)) {
+                    continue;
+                }
+                if let Some(why) = p.user_said_no(g.id, &parts)? {
+                    refused.push((g.id, why));
                     continue;
                 }
                 let mut criteria = vec![];
@@ -475,10 +493,13 @@ impl Prover {
                 }
                 ready.push(assess::Ask { goal: g.id, criteria });
             }
-            Ok((ready, closed))
+            Ok((ready, closed, refused))
         })
         .await?;
         all.extend(closed.iter().map(|id| (id.0, Came::Proven)));
+        for (id, why) in refused {
+            all.insert(id.0, self.fail(id, why).await?);
+        }
         if ready.is_empty() {
             return Ok(ready);
         }
@@ -492,6 +513,35 @@ impl Prover {
             all.insert(g.goal.0, came);
         }
         Ok(ready)
+    }
+
+    /// What the user found missing in a goal or its criteria, as long as nobody did something about it.
+    fn user_said_no(&self, goal: NodeId, parts: &[&Node]) -> Result<Option<String>, Error> {
+        let (task, ids) = (&self.seen.task, [goal].into_iter().chain(parts.iter().map(|n| n.id)).map(|n| n.0).collect::<Vec<_>>());
+        task.db().look(|w| {
+            let now = changes(w, task.id())?;
+            for r in w.rows("SELECT id FROM goal_proofs WHERE task = $1 AND node = ANY($2) ORDER BY id", &[&task.id().0, &ids])? {
+                if let Some(why) = said_no(w, task.id(), r.get(0), now)? {
+                    return Ok(Some(why));
+                }
+            }
+            Ok(None)
+        })
+    }
+
+    /// What a check left running. It says what is wrong with that, or nothing if there is none, or if it ended soon and changed no file.
+    async fn leaves(&self) -> Result<Option<String>, Error> {
+        if self.blocking(Prover::loose).await?.is_empty() {
+            return Ok(None);
+        }
+        let look = |p: &Prover| Before::look(&p.project, &p.seen.settings, &p.names()?);
+        let before = self.blocking(look).await?;
+        if let Some(why) = self.beside().await? {
+            return Ok(Some(why));
+        }
+        let differs = before.differs(self.blocking(look).await?);
+        let text = "The check left a process behind that changed files after it had ended, so it doesn't count. It has to wait for all that it starts:";
+        Ok((!differs.is_empty()).then(|| listed(text, &differs, "")))
     }
 
     /// Whether anything counts now: the agent works in the folder of the task, nothing runs beside it, and what is frozen is as it was.
@@ -551,6 +601,10 @@ impl Prover {
                 } else if id == &ask.goal {
                     lacks = left;
                 }
+            }
+            // The user can have said meanwhile that it is reached, or that they don't want it any more.
+            if task.view().node(ask.goal)?.is_none_or(|n| n.state != State::Open) {
+                continue;
             }
             if !whys.is_empty() {
                 let why = format!("Another agent looked at the work and finds it not complete yet:\n{}", whys.join("\n"));
@@ -746,16 +800,24 @@ impl Prover {
             None => caller.call(&tool, input.clone()).await,
         };
         waits.2 = true;
-        let ran = came.ran;
+        let (ran, in_plan_mode) = (came.ran, came.in_plan_mode);
+        // It can have changed something then, and the agent can do something about it.
+        let left = if ran && !came.error { self.leaves().await } else { Ok(None) };
+        if !matches!(left, Ok(None)) {
+            self.seen.owes();
+        }
+        let left = left?;
         let looked = self.blocking(move |p| {
             let bad = if came.ran { p.seen.task.view().changed_frozen()? } else { vec![] };
             let other = p.froze_other()?;
-            let (passed, text) = (came.ran && !came.error && bad.is_empty() && other.is_none(), p.seen.settings.for_saving(&came.text));
+            let (passed, text) = (came.ran && !came.error && bad.is_empty() && other.is_none() && left.is_none(), p.seen.settings.for_saving(&came.text));
             // All was right before it and nothing else ran, so these come from the check, and the agent can't help it.
             let is_own = !came.error && !bad.is_empty() && bad.iter().all(|l| l.ends_with(" is new"));
             let said = if passed {
                 "The check passed.".into()
             } else if let Some(why) = &other {
+                why.clone()
+            } else if let (Some(why), true) = (&left, bad.is_empty()) {
                 why.clone()
             } else if !came.ran {
                 format!("Its check did not run: {text}")
@@ -789,7 +851,8 @@ impl Prover {
                 Stands::Proven => Came::Proven,
                 Stands::Passed => Came::Passed,
                 Stands::Refused(why) => p.failed(goal, format!("Its check passed, but something changed while it ran. {why}"), Looks::Harness)?,
-                Stands::Failed if ran && !is_own && other.is_none() => p.failed(goal, said, Looks::Harness)?,
+                // Leaving that is up to the agent.
+                Stands::Failed if (ran || in_plan_mode) && !is_own && other.is_none() => p.failed(goal, said, Looks::Harness)?,
                 Stands::Failed => Came::NotRun(said),
             };
             Ok((came, others))
@@ -1114,7 +1177,10 @@ impl Task {
             if state == State::Dropped {
                 return wrong("The user dropped this goal.");
             }
-            result(w, self, goal, &Found { by: Looks::User, ..Found::new(&mark, is_reached, &why) })?;
+            // With what was so then, since a no holds until something was done about it.
+            let now = changes(w, self.id())?;
+            let when = Some(When { changes: now, done: now });
+            result(w, self, goal, &Found { by: Looks::User, when, ..Found::new(&mark, is_reached, &why) })?;
             let sql = "SELECT l.to_id, n.state FROM goal_links l JOIN goal_nodes n ON n.task = l.task AND n.id = l.to_id
                        WHERE l.task = $1 AND l.from_id = $2 AND l.what = 'part_of' AND n.kind = 'goal'";
             let whole = w.rows(sql, &[&self.id().0, &goal.0])?;

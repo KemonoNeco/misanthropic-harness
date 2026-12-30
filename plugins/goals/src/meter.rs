@@ -149,7 +149,8 @@ fn grant(want: Want, budget: &Budget, all: Sum) -> Got {
 ///
 /// `ours` is the budget as it was known last. Each change by the user is noted, so one that isn't was made past the program, such as by a
 /// command that gets at the database. `known` is what the others took at least, for the same reason.
-fn spend(task: &Task, right: &Right, id: &str, mine: Sum, wrapped: bool, want: Want, ours: &Budget, known: Sum) -> Result<Kept, Error> {
+fn spend(me: &Meter, mine: Sum, (wrapped, unwraps): (bool, bool), want: Want, ours: &Budget, known: Sum) -> Result<Kept, Error> {
+    let (task, right, id) = (&me.task, &me.right, me.id.as_str());
     let whole = |n: u64| i64::try_from(n).unwrap_or(i64::MAX);
     task.db().work(|w| {
         right(w)?;
@@ -199,8 +200,8 @@ fn spend(task: &Task, right: &Right, id: &str, mine: Sum, wrapped: bool, want: W
         let ms = i64::try_from(mine.time.as_millis()).unwrap_or(i64::MAX);
         w.run(sql, &[&id, &task.id().0, &whole(mine.rounds), &whole(mine.tokens), &ms, &whole(mine.foreseen), &whole(mine.held), &LEASE.as_secs_f64()])?;
         let tokens = others.tokens.saturating_add(others.foreseen).saturating_add(mine.tokens).saturating_add(mine.foreseen);
-        let sql = "UPDATE goal_tasks SET rounds = $2, tokens = $3, seconds = $4, wrapped = wrapped OR $5 WHERE id = $1";
-        w.run(sql, &[&task.id().0, &whole(others.rounds + mine.rounds), &whole(tokens), &seconds(others.time + mine.time), &wrapped])?;
+        let sql = "UPDATE goal_tasks SET rounds = $2, tokens = $3, seconds = $4, wrapped = (wrapped AND NOT $6) OR $5 WHERE id = $1";
+        w.run(sql, &[&task.id().0, &whole(others.rounds + mine.rounds), &whole(tokens), &seconds(others.time + mine.time), &wrapped, &unwraps])?;
         Ok(Kept { state, budget, was_changed, others, got })
     })
 }
@@ -329,6 +330,8 @@ struct Now {
     /// How many times more tokens a service counted than were estimated.
     ratio: f64,
     is_used_up: bool,
+    /// The wrap-up counts for nothing, since the user allowed more after it.
+    unwraps: bool,
 }
 
 impl Now {
@@ -373,6 +376,7 @@ impl Meter {
             foreseen: 0,
             ratio: 1.0,
             is_used_up: false,
+            unwraps: false,
         };
         let (clock, now, saving, freed) = (Clock::default(), Mutex::new(now), Mutex::default(), Notify::new());
         Ok(Meter { task, right, id, clock, now, saving, freed, was_changed: AtomicBool::new(false) })
@@ -392,6 +396,20 @@ impl Meter {
     pub fn wraps_up(&self) {
         let mut now = locked(&self.now);
         (now.room, now.wrapped) = (Room::WrapUp, true);
+    }
+
+    /// After a wrap-up: whether the user allowed more meanwhile. Then the work goes on, and there is a new end of it to be summed up.
+    pub async fn goes_on(self: &Arc<Self>) -> Result<bool, Error> {
+        if self.save().await? != TaskState::Running || self.is_used_up() {
+            return Ok(false);
+        }
+        {
+            let mut now = locked(&self.now);
+            (now.room, now.wrapped, now.unwraps) = (Room::Work, false, true);
+        }
+        let done = self.save().await;
+        locked(&self.now).unwraps = false;
+        Ok(done? == TaskState::Running)
     }
 
     /// No request goes out any more.
@@ -461,9 +479,9 @@ impl Meter {
                 let now = locked(&me.now);
                 let time = me.clock.worked();
                 let mine = Sum { rounds: now.rounds, tokens: now.own(), time, held: now.under_way, foreseen: now.foreseen };
-                (mine, now.wrapped, now.budget, now.others)
+                (mine, (now.wrapped, now.unwraps), now.budget, now.others)
             };
-            let kept = spend(&me.task, &me.right, &me.id, mine, wrapped, want, &ours, known);
+            let kept = spend(&me, mine, wrapped, want, &ours, known);
             match &kept {
                 Ok(k) => {
                     me.was_changed.fetch_or(k.was_changed, Ordering::SeqCst);
@@ -705,7 +723,7 @@ impl Missed {
     }
 }
 
-/// One question. Unless it was answered, it counts as missed, also if it was broken off.
+/// One question. It counts as missed if nobody was there to answer. One that was taken back before is none: the user may have been about to.
 struct Asked<'a>(&'a Missed, Option<String>);
 
 impl Asked<'_> {
@@ -714,10 +732,8 @@ impl Asked<'_> {
         // The user is there again.
         self.0.clear();
     }
-}
 
-impl Drop for Asked<'_> {
-    fn drop(&mut self) {
+    fn is_missed(&mut self) {
         self.1.take().into_iter().for_each(|q| self.0.add(q));
     }
 }
@@ -733,9 +749,7 @@ impl Approver for Asks {
             let _waits = Waits::new(&self.meter.clock, q.why == Why::TextByOthers);
             let mut asked = Asked(&self.missed, Some(q.to_string()));
             let answer = self.user.ask(q).await;
-            if !matches!(answer, Answer::Nobody) {
-                asked.answered();
-            }
+            if matches!(answer, Answer::Nobody) { asked.is_missed() } else { asked.answered() }
             answer
         })
     }
@@ -746,9 +760,7 @@ impl Approver for Asks {
             let what = all.iter().map(|c| c.question.as_str()).collect::<Vec<_>>().join(" / ");
             let mut asked = Asked(&self.missed, Some(what));
             let answer = self.user.choose(all).await;
-            if answer.is_some() {
-                asked.answered();
-            }
+            if answer.is_none() { asked.is_missed() } else { asked.answered() }
             answer
         })
     }

@@ -95,9 +95,11 @@ impl Asked {
     }
 }
 
+type Says = dyn Fn(&Asked) -> Result<Reply, ModelError> + Send + Sync;
+
 /// Stands in for the model that judges.
 pub struct Judges {
-    says: Box<dyn Fn(&Asked) -> Result<Reply, ModelError> + Send + Sync>,
+    says: Box<Says>,
     pub asked: Mutex<Vec<Asked>>,
     /// The system prompt and the names of the tools, as they were each time.
     pub had: Mutex<Vec<(String, Vec<String>)>>,

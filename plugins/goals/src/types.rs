@@ -270,19 +270,77 @@ pub enum Role {
 /// says why for the model, keeps the text from it.
 pub type Shows = Arc<dyn Fn(&[PathBuf]) -> Result<(), String> + Send + Sync>;
 
+/// A session as the program made it ready.
+pub struct Prepared {
+    pub config: Config,
+    /// Who decides which folders it may hear of. Without that, a model that is not on this computer only gets texts from the project.
+    pub shows: Option<Shows>,
+}
+
 /// Adds the guards of the program to a session that is to get text from these folders. An error keeps the work from this model.
-pub type Prepare = Arc<dyn Fn(Config, &[PathBuf]) -> Result<Config, String> + Send + Sync>;
+pub type Prepare = Arc<dyn Fn(Config, &[PathBuf]) -> Result<Prepared, String> + Send + Sync>;
 
 /// A model that the program lets work on tasks, as a planner or a worker.
 #[derive(Clone)]
 pub struct Hand {
     pub name: String,
-    /// Whether it runs on this computer.
+    /// Whether it runs on this computer. Those share what the computer has, so only so many work at once.
     pub local: bool,
     /// Where its requests go, as the user cleared it. Nothing for a local one.
     pub service: Option<String>,
+    /// Whether its requests cost money. Such a one only works with a limit for that ([`Crew::money`]).
+    pub paid: bool,
     pub model: Arc<dyn Model>,
     pub prepare: Prepare,
+}
+
+impl Hand {
+    /// One on this computer, with nothing that the program adds.
+    pub fn local(name: &str, model: Arc<dyn Model>) -> Hand {
+        let prepare: Prepare = Arc::new(|config, _| Ok(Prepared { config, shows: None }));
+        Hand { name: name.into(), local: true, service: None, paid: false, model, prepare }
+    }
+}
+
+/// The limit in money of one goal. It is the fourth part of the budget, and nothing passes it at all: a request goes out only if the most that
+/// it can cost is still left. Who keeps the prices and the sum is up to the program.
+pub trait Money: Send + Sync {
+    /// Puts the limit around a model that costs money.
+    fn around(&self, model: Arc<dyn Model>) -> Arc<dyn Model>;
+    /// Whether there is no room for a request any more.
+    fn is_used_up(&self) -> bool;
+    /// How it stands, for the user, such as `1.20 of 5.00 EUR`.
+    fn say(&self) -> String;
+}
+
+/// Makes a session as the program makes each: with the settings of the project, the way to the user, and where it is saved.
+pub type Make = Arc<dyn Fn(Arc<dyn Model>) -> Result<Config, String> + Send + Sync>;
+
+/// Who works on a task: one that plans, and those that do the work.
+#[derive(Clone)]
+pub struct Crew {
+    pub make: Make,
+    pub planner: Hand,
+    /// They take turns. At least one.
+    pub workers: Vec<Hand>,
+    /// Judges whether a goal is reached. Without one, the model of the planner does.
+    pub judge: Option<Hand>,
+    /// How many work at once, and how many models on this computer among all, the planner too.
+    pub at_once: usize,
+    pub local_at_once: usize,
+    /// After this time in which nothing happened, the planner looks how it stands, with one request.
+    pub quiet: Duration,
+    /// How long to wait before each new try when a model can't be asked.
+    pub waits: Vec<Duration>,
+    pub money: Option<Arc<dyn Money>>,
+}
+
+impl Crew {
+    /// With one worker at a time.
+    pub fn new(make: Make, planner: Hand, workers: Vec<Hand>) -> Crew {
+        let waits = [60, 300, 900].map(Duration::from_secs).into();
+        Crew { make, planner, workers, judge: None, at_once: 1, local_at_once: 1, quiet: Duration::from_secs(600), waits, money: None }
+    }
 }
 
 #[derive(Clone, Debug)]
