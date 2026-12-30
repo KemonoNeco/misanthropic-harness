@@ -11,7 +11,11 @@
 //! behind a quote or a bracket (`"$HOME"/*`) begins no new one, and what is above counts only if nothing better is there.
 //!
 //! What isn't on the disk isn't found. **What it can't see**, since the name doesn't stand in the text: what a program reads by itself, what the
-//! output of another command says (`"/a/shop $(echo '(old)')/x"`), and what code puts together (`'/a/shop' + ' (old)/x'`).
+//! output of another command says (`"/a/shop $(echo '(old)')/x"`), what code puts together (`'/a/shop' + ' (old)/x'`), a neighbour with a longer
+//! name that a loop or a parameter puts together, and a value from a file that a shell reads.
+//!
+//! So a value or a word may only be believed in a command of a small, strict form, see [`plain`]. For any other one, whoever asks the user
+//! has to ask for all that it could mean as well.
 
 use crate::settings::is_elsewhere;
 use globset::GlobBuilder;
@@ -176,8 +180,14 @@ impl Values<'_> {
                 if let Some(inner) = rest.strip_prefix("$'") {
                     let end = inner.find('\'').unwrap_or(inner.len());
                     (unescaped(&inner[..end]), (end + 3).min(rest.len()))
-                } else if rest.starts_with("$(pwd)") {
-                    (self.here.into(), "$(pwd)".len())
+                } else if let Some(says) = ["$(pwd)", "$(pwd -P)", "$(realpath .)", "$(readlink -f .)"].into_iter().find(|s| rest.starts_with(s)) {
+                    (self.here.into(), says.len())
+                } else if let Some(says) = ["$(dirname \"$0\")", "$(dirname $0)"].into_iter().find(|s| rest.starts_with(s)) {
+                    // A command that isn't in a file is started by the name of the shell.
+                    (self.here.into(), says.len())
+                } else if rest.starts_with(TOP) {
+                    let top = Path::new(self.here).ancestors().find(|p| p.is_absolute() && p.join(".git").exists());
+                    (top.map_or(self.here.into(), |t| t.to_string_lossy().into_owned()), TOP.len())
                 } else if let Some(inner) = rest.strip_prefix("$(dirname ").filter(|_| deep < 4) {
                     let len = whole_word(inner);
                     let of = word(&self.put_in(&inner[..len], deep + 1)).0;
@@ -209,15 +219,24 @@ impl Values<'_> {
                     if end != braced.len() + 3 {
                         self.unknown.insert(braced.into());
                     }
+                    // `${PWD%/*}` is the folder above, and `${PWD/a/b}` can be one beside it.
+                    let sign = &rest[2 + braced.len()..end];
+                    if Path::new(&value).is_absolute() && (sign.starts_with("%/") || sign.starts_with('/')) {
+                        value += "/..";
+                    }
                     (value, end)
                 } else {
                     ("$".into(), 1)
                 }
             } else if c == '~' && is_start && !rest[1..].starts_with(|c: char| goes_on(c) || c == '/') {
                 ("~/".into(), 1)
+            } else if let Some(inner) = rest.strip_prefix("`dirname ").filter(|_| deep < 4) {
+                let len = whole_word(inner).min(inner.find('`').unwrap_or(inner.len()));
+                let of = word(&self.put_in(&inner[..len], deep + 1)).0;
+                (format!("{of}/.."), ("`dirname ".len() + len + 1).min(rest.len()))
             } else if rest.starts_with("`pwd`") {
                 (self.here.into(), "`pwd`".len())
-            } else if rest.starts_with("cd") && is_start && ";&|({`\n".contains(sign) && goes_home(&rest[2..]) {
+            } else if rest.starts_with("cd") && is_start && (";&|({`\n".contains(sign) || "\"'".contains(before) || follows(&out)) && goes_home(&rest[2..]) {
                 ("cd ~/".into(), 2)
             } else {
                 let name = if is_start { variable(rest) } else { "" };
@@ -237,6 +256,9 @@ impl Values<'_> {
                 let len = name.len().max(c.len_utf8());
                 (rest[..len].into(), len)
             };
+            // One that nobody knows can be any name in a folder, also that of a link.
+            let is_inside = c == '$' && put == "." && out.ends_with('/') && out.trim_end_matches('/').ends_with(goes_on);
+            let put = if is_inside { "*".into() } else { put };
             let last = text[..at + len].chars().next_back().unwrap_or(' ');
             if last == '\n' || !last.is_whitespace() {
                 sign = last;
@@ -268,6 +290,372 @@ fn whole_word(text: &str) -> usize {
     text.len()
 }
 
+/// What is told of a command that is so simple that its reading is exact, see [`plain`].
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Plain {
+    /// The text that a program gets as its input (`<<'E'`).
+    pub input: Option<Range<usize>>,
+    /// Whether that text is only saved or shown, and no program runs that could be made of it.
+    pub is_only_saved: bool,
+    /// Whether the whole disk stands there as a word of its own.
+    pub names_all: bool,
+}
+
+/// Programs and words of a shell that change what the rest means, or run a text as a command.
+const CHANGES: &[&str] = &[
+    ".", "source", "eval", "read", "declare", "typeset", "local", "readonly", "set", "setopt", "shopt", "alias", "unalias", "unset", "function", "trap",
+    "exec", "if", "then", "else", "elif", "fi", "for", "do", "done", "while", "until", "case", "esac", "select", "time", "coproc", "let", "mapfile",
+    "readarray", "getopts", "pushd", "popd", "dirs", "command", "builtin", "enable", "emulate", "return", "break", "continue", "foreach", "repeat",
+    "[", "[[", "!", "{", "}", "test", "chroot", "sudo", "doas", "su", "export",
+];
+/// These run a text as a command, also if another program starts them.
+const SHELLS: &[&str] = &["sh", "bash", "dash", "zsh", "ksh", "mksh", "ash", "fish", "tcsh", "csh", "pwsh", "powershell", "cmd", "busybox", "env", "eval", "source"];
+/// These don't run what they save or show.
+const SAVES: &[&str] = &["cat", "tee", "git", "mkdir", "chmod", "echo", "printf", "ls", "cd", "touch", "head", "tail", "wc"];
+/// Names of variables that a shell itself goes by.
+const OWN: &[&str] = &["HOME", "PWD", "OLDPWD", "IFS", "CDPATH", "ENV", "SHELLOPTS", "BASHOPTS", "GLOBIGNORE", "USERPROFILE", "SHELL"];
+/// What another command says is only known for these.
+const SAYS: &[&str] = &[
+    "$(pwd)", "$(pwd -P)", "$(realpath .)", TOP, "$(dirname \"$0\")", "$(dirname $0)", "$(dirname \"$PWD\")", "$(dirname $PWD)", "$(dirname \"$(pwd)\")",
+    "$(dirname $(pwd))",
+];
+const TOP: &str = "$(git rev-parse --show-toplevel)";
+
+/// Whether this command has a small, strict form in which a value or a name can't mean anything else than it seems to: simple commands behind
+/// one another, with closed quotes, values that are set once and for sure, and one plain loop at a time. **Only in such a command may a closer look
+/// take a question away.** All else is nothing here, also if it would be harmless. Then whoever asks has to ask for all that it could mean.
+pub fn plain(command: &str) -> Option<Plain> {
+    // PowerShell takes much of this in another way.
+    if cfg!(windows) {
+        return None;
+    }
+    let mut r = Reader { text: command, at: 0, waits: None, input: None, words: 0 };
+    let mut done = Plain { is_only_saved: true, ..Plain::default() };
+    let (mut set, mut looped, mut went, mut stray) = (HashSet::<String>::new(), None::<String>, 0, false);
+    // Whether this command surely runs, whether it is part of a pipe, and whether `do` has to come.
+    let (mut is_first, mut is_piped, mut waits) = (true, false, false);
+    loop {
+        let (mut words, has_target, end) = r.simple()?;
+        let next_piped = end == End::Pipe;
+        if words.is_empty() {
+            // Only between lines and at the end.
+            if has_target || !is_first || is_piped || !matches!(end, End::Line | End::Text) {
+                return None;
+            }
+            if end == End::Text {
+                break;
+            }
+            continue;
+        }
+        let in_pipe = is_piped || next_piped;
+        if waits {
+            (words[0].raw == "do").then_some(())?;
+            words.remove(0);
+            waits = false;
+            if words.is_empty() && end == End::Line {
+                continue;
+            }
+        }
+        let first = words.first()?.clone();
+        for (i, w) in words.iter().enumerate() {
+            let is_value = i == usize::from(first.raw == "export") && w.assigns().is_some();
+            for name in &w.uses {
+                let is_known = ["HOME", "PWD"].contains(&name.as_str()) || set.contains(name);
+                let is_path = name == "PATH" && is_value && w.assigns() == Some("PATH");
+                // One of a loop stands for whole words of its first line, and for no part of a path.
+                let is_looped = looped.as_deref() == Some(name) && i > 0 && [format!("${name}"), format!("\"${name}\""), format!("\"${{{name}}}\"")].contains(&w.raw);
+                (is_known || is_path || is_looped).then_some(())?;
+            }
+            (went == 0 || !w.raw.contains(TOP)).then_some(())?;
+            stray |= !is_value && w.has_name;
+            done.names_all |= w.raw == "/";
+        }
+        let runs = first.raw.rsplit('/').next().unwrap_or_default();
+        if first.raw == "for" {
+            let name = words.get(1).filter(|n| variable(&n.raw) == n.raw && !n.raw.is_empty())?.raw.clone();
+            let is_whole = words.get(2).is_some_and(|w| w.raw == "in") && words.len() > 3 && !has_target && !in_pipe && is_first && end == End::Line;
+            (is_whole && looped.is_none() && !set.contains(&name) && !OWN.contains(&name.as_str())).then_some(())?;
+            (looped, waits) = (Some(name), true);
+        } else if first.raw == "done" {
+            (words.len() == 1 && looped.take().is_some() && !is_piped && is_first).then_some(())?;
+        } else if let Some(name) = first.assigns().or(words.get(1).filter(|_| first.raw == "export").and_then(Word::assigns)) {
+            let is_alone = words.len() == 1 + usize::from(first.raw == "export") && !has_target && !in_pipe && is_first && looped.is_none();
+            let is_own = OWN.contains(&name) || name.starts_with("BASH_") || name.starts_with("LD_") || name.starts_with("DYLD_");
+            (is_alone && !is_own && set.insert(name.into())).then_some(())?;
+        } else {
+            // Else it could be any program.
+            (first.raw.contains('/') || first.raw.chars().all(|c| goes_on(c) || c == '+')).then_some(())?;
+            (!CHANGES.contains(&runs) && !words.iter().any(|w| SHELLS.contains(&w.raw.trim_matches(['"', '\'']).rsplit('/').next().unwrap_or_default()))).then_some(())?;
+            if runs == "cd" {
+                let to = words.get(1).is_none_or(|w| !w.raw.trim_start_matches(['"', '\'']).starts_with('-'));
+                (words.len() < 3 && to && !has_target && !in_pipe && looped.is_none() && went < 8).then_some(())?;
+                went += 1;
+            }
+            done.is_only_saved &= SAVES.contains(&runs) && !first.raw.contains('/');
+        }
+        (is_first, is_piped) = (matches!(end, End::Line | End::Text), next_piped);
+        if end == End::Text {
+            break;
+        }
+    }
+    // A name with `=` in a text or for another program is taken for a value by whoever looks for these.
+    let has_values = |t: &str| t.contains('$');
+    let is_split = match &r.input {
+        Some(i) => has_values(&command[..i.start]) || has_values(&command[i.end..]),
+        None => has_values(command),
+    };
+    (looped.is_none() && !waits && is_first && !(stray && is_split)).then_some(())?;
+    done.input = r.input;
+    Some(done)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum End {
+    /// Also `;`.
+    Line,
+    /// `&&` or `||`.
+    Else,
+    Pipe,
+    Text,
+}
+
+#[derive(Clone, Debug, Default)]
+struct Word {
+    /// As it stands there.
+    raw: String,
+    /// The variables in it.
+    uses: Vec<String>,
+    /// Something in it looks like `NAME=`.
+    has_name: bool,
+}
+
+impl Word {
+    /// The variable that this sets, if it stands in front.
+    fn assigns(&self) -> Option<&str> {
+        let name = variable(&self.raw);
+        (!name.is_empty() && self.raw[name.len()..].starts_with('=')).then_some(name)
+    }
+}
+
+/// Reads a plain command, and gives nothing at whatever it doesn't know.
+struct Reader<'a> {
+    text: &'a str,
+    at: usize,
+    /// The word with which the input ends that comes behind this line, and whether that is quoted.
+    waits: Option<(String, bool)>,
+    input: Option<Range<usize>>,
+    words: usize,
+}
+
+impl<'a> Reader<'a> {
+    fn rest(&self) -> &'a str {
+        &self.text[self.at..]
+    }
+
+    /// Whether this comes next. If so, it is read.
+    fn eats(&mut self, what: &str) -> bool {
+        let is_next = self.rest().starts_with(what);
+        self.at += if is_next { what.len() } else { 0 };
+        is_next
+    }
+
+    fn blanks(&mut self) {
+        self.at += self.rest().len() - self.rest().trim_start_matches([' ', '\t']).len();
+    }
+
+    /// The words of one command, whether it has a file for its input or output, and what comes behind it.
+    fn simple(&mut self) -> Option<(Vec<Word>, bool, End)> {
+        let (mut words, mut has_target) = (vec![], false);
+        loop {
+            self.blanks();
+            let rest = self.rest();
+            let digits = rest.len() - rest.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+            if rest[digits..].starts_with(['<', '>']) || rest.starts_with("&>") {
+                self.at += digits;
+                has_target = true;
+                if self.eats("<<") {
+                    self.waits = Some(self.end_word().filter(|_| self.waits.is_none() && self.input.is_none())?);
+                } else if self.eats(">&") {
+                    (self.eats("1") || self.eats("2")).then_some(())?;
+                    (self.rest().is_empty() || self.rest().starts_with([' ', '\t', '\n', ';', '|', '&'])).then_some(())?;
+                } else {
+                    let _ = self.eats("&>") || self.eats(">>") || self.eats(">") || self.eats("<");
+                    self.blanks();
+                    // In front of the command, it is rare and hard to read.
+                    (!words.is_empty()).then_some(())?;
+                    (self.word()?.uses.iter().all(|n| ["HOME", "PWD"].contains(&n.as_str()))).then_some(())?;
+                }
+                continue;
+            }
+            let end = match rest.chars().next() {
+                None => End::Text,
+                Some('#') => {
+                    let line = rest.split('\n').next().unwrap_or_default();
+                    (!line.contains(['"', '\'', '`', '$', '\\', '='])).then_some(())?;
+                    self.at += line.len();
+                    continue;
+                }
+                Some('\n') => {
+                    self.at += 1;
+                    if let Some((end, is_quoted)) = self.waits.take() {
+                        self.take_input(&end, is_quoted)?;
+                    }
+                    End::Line
+                }
+                Some(';') => {
+                    self.at += 1;
+                    // Two of them belong to `case`, and none stands alone.
+                    (!words.is_empty() && !self.rest().starts_with([';', '&'])).then_some(())?;
+                    End::Line
+                }
+                Some('&') => {
+                    self.eats("&&").then_some(())?;
+                    End::Else
+                }
+                Some('|') => {
+                    if self.eats("||") {
+                        End::Else
+                    } else {
+                        self.at += 1;
+                        (!self.rest().starts_with('&')).then_some(())?;
+                        End::Pipe
+                    }
+                }
+                Some(_) => {
+                    self.words += 1;
+                    (self.words < 2_000 && self.at < 1 << 14 || self.input.as_ref().is_some_and(|i| self.at - i.len() < 1 << 14)).then_some(())?;
+                    words.push(self.word()?);
+                    continue;
+                }
+            };
+            (end != End::Text || self.waits.is_none()).then_some(())?;
+            // A line can go on behind these. With such an input, that is hard to read.
+            if matches!(end, End::Else | End::Pipe) {
+                (!words.is_empty()).then_some(())?;
+                self.blanks();
+                (self.waits.is_none() || !self.rest().starts_with('\n')).then_some(())?;
+                self.at += self.rest().len() - self.rest().trim_start().len();
+            }
+            return Some((words, has_target, end));
+        }
+    }
+
+    /// The word with which the input ends, and whether it is quoted.
+    fn end_word(&mut self) -> Option<(String, bool)> {
+        (!self.rest().starts_with(['<', '-'])).then_some(())?;
+        self.blanks();
+        let quote = ["'", "\""].into_iter().find(|q| self.eats(q));
+        let end = variable(self.rest()).to_string();
+        self.at += end.len();
+        let is_closed = quote.is_none_or(|q| self.eats(q)) && (self.rest().is_empty() || self.rest().starts_with([' ', '\t', '\n']));
+        (is_closed && !end.is_empty()).then_some((end, quote.is_some()))
+    }
+
+    fn take_input(&mut self, end: &str, is_quoted: bool) -> Option<()> {
+        let from = self.at;
+        for line in self.rest().split_inclusive('\n') {
+            if line.strip_suffix('\n').unwrap_or(line) == end {
+                let input = from..self.at;
+                // Else a shell puts values into it.
+                (is_quoted || !self.text[input.clone()].contains(['$', '`', '\\'])).then_some(())?;
+                self.input = Some(input);
+                // The end of the line stays, but nothing needs it.
+                self.at += line.len();
+                return Some(());
+            }
+            self.at += line.len();
+        }
+        None
+    }
+
+    fn word(&mut self) -> Option<Word> {
+        let start = self.at;
+        let mut w = Word::default();
+        let is_name = |c: Option<char>| c.is_some_and(goes_on);
+        while let Some(c) = self.rest().chars().next() {
+            let before = self.text[start..self.at].chars().next_back();
+            match c {
+                ' ' | '\t' | '\n' | ';' | '|' | '&' => break,
+                // `..>a` and `a<b` are read in more than one way.
+                '<' | '>' | '(' | ')' | '`' | '}' => return None,
+                '\\' => {
+                    let next = self.rest()[1..].chars().next();
+                    (before.is_some() && matches!(next, Some(' ' | '(' | ')'))).then_some(())?;
+                    self.at += 2;
+                }
+                // Behind a letter, it could be an apostrophe.
+                '\'' | '"' if is_name(before) => return None,
+                '\'' => {
+                    let inner = &self.rest()[1..];
+                    let inner = &inner[..inner.find('\'')?];
+                    let is_value = |(i, _): (usize, &str)| inner[i + 1..].starts_with(|c: char| c.is_ascii_alphabetic() || "_{(".contains(c));
+                    let is_path = |(i, _): (usize, &str)| inner[i + 1..].starts_with(|c: char| c.is_alphanumeric() || "\\.~".contains(c)) && inner.contains('\\');
+                    (!inner.contains('`') && !inner.match_indices('$').any(is_value) && !inner.match_indices('\\').any(is_path)).then_some(())?;
+                    self.at += inner.len() + 2;
+                }
+                '"' => {
+                    self.at += 1;
+                    loop {
+                        match self.rest().chars().next()? {
+                            '"' => break,
+                            '\\' | '`' => return None,
+                            // At the end of a pattern to search for.
+                            '$' if self.rest()[1..].starts_with(['"', ' ']) => self.at += 1,
+                            '$' => self.value(&mut w)?,
+                            c => self.at += c.len_utf8(),
+                        }
+                    }
+                    self.at += 1;
+                }
+                '$' => self.value(&mut w)?,
+                '{' => {
+                    let inner = self.rest()[1..].split_once('}')?.0;
+                    let is_list = inner.contains(',') && !inner.contains("..") && !inner.contains(|c: char| c.is_whitespace() || "{\"'`$\\;|&<>()~".contains(c));
+                    is_list.then_some(())?;
+                    self.at += inner.len() + 2;
+                }
+                '~' if before.is_none_or(|b| "=:".contains(b)) => {
+                    // Else it is the home of somebody, or where the shell was before.
+                    self.at += 1;
+                    let rest = self.rest();
+                    (rest.is_empty() || rest.starts_with(['/', ' ', '\t', '\n', ';', '|', '&', ':'])).then_some(())?;
+                }
+                c if c.is_control() => return None,
+                c => self.at += c.len_utf8(),
+            }
+        }
+        w.raw = self.text[start..self.at].into();
+        let bare = w.raw.replace(['"', '\''], "");
+        (!w.raw.is_empty() && !w.raw.starts_with('=') && !["[", "[[", "]", "]]", "!", "{", "}"].contains(&bare.as_str())).then_some(())?;
+        // An option with a path right behind it, unless a `=` stands between them.
+        let option = bare.split('=').next().unwrap_or_default();
+        (!bare.starts_with('-') || !option.contains(['/', '~', ':', '@', '$']) && !option.contains("..")).then_some(())?;
+        // A list of paths in PowerShell.
+        (!bare.contains("..,") && !bare.contains(",..")).then_some(())?;
+        w.has_name = w.raw.char_indices().any(|(i, _)| {
+            let is_start = w.raw[..i].chars().next_back().is_none_or(|c| c.is_whitespace() || "\"'`;|&(){}".contains(c));
+            let name = if is_start { variable(&w.raw[i..]) } else { "" };
+            !name.is_empty() && (w.raw[i + name.len()..].starts_with('=') || w.raw[i + name.len()..].starts_with("+="))
+        });
+        Some(w)
+    }
+
+    /// A variable by its plain name, or one of the few commands whose answer is known.
+    fn value(&mut self, w: &mut Word) -> Option<()> {
+        if SAYS.iter().any(|s| self.eats(s)) {
+            return Some(());
+        }
+        self.at += 1;
+        let is_braced = self.eats("{");
+        let name = variable(self.rest());
+        self.at += name.len();
+        (!name.is_empty() && (!is_braced || self.eats("}"))).then_some(())?;
+        w.uses.push(name.into());
+        // As PowerShell sets one.
+        (!self.rest().starts_with('=')).then_some(())
+    }
+}
+
 /// The command without what it only says by `echo` or `printf`, since nothing is read there, so `echo $HOME` is no reason to ask. That holds
 /// only where the words go nowhere else. So a command stays as it is if it has a pipe, a file, a group, a pattern or another command in it.
 pub fn without_words(command: &str) -> String {
@@ -294,8 +682,18 @@ pub fn without_words(command: &str) -> String {
 
 /// Whether nothing comes after a `cd` that ends here.
 fn goes_home(rest: &str) -> bool {
-    let next = rest.trim_start_matches([' ', '\t']);
-    next.is_empty() || next.starts_with([';', '&', '|', ')', '`', '\n', '\r'])
+    let mut next = rest.trim_start_matches([' ', '\t']);
+    while let Some(more) = ["--", "-P", "-L"].iter().find_map(|o| next.strip_prefix(o)).filter(|m| !m.starts_with(goes_on)) {
+        next = more.trim_start_matches([' ', '\t']);
+    }
+    let next = next.strip_prefix(['1', '2']).filter(|n| n.starts_with('>')).unwrap_or(next);
+    next.is_empty() || next.starts_with([';', '&', '|', ')', '`', '>', '\n', '\r'])
+}
+
+/// Whether a command comes behind the last word of this.
+fn follows(out: &str) -> bool {
+    let last = out.trim_end().rsplit(char::is_whitespace).next().unwrap_or_default();
+    ["then", "do", "else", "command", "builtin", "!"].contains(&last)
 }
 
 /// What stands between `$'` and `'`. It can be a name that is no text.
@@ -425,13 +823,14 @@ impl Joins {
                     let is_pattern = text[i + 1..].trim_start_matches('/').starts_with(['*', '?', '[']);
                     (goes_on || has_slash || is_pattern && i - word > 2, is_cut)
                 }
-                ')' => (groups.pop() == Some(true), true),
+                // Without one that opens, it can belong to `case`.
+                ')' => (groups.pop().is_some(), true),
                 '`' => (ticks % 2 == 1, true),
                 '}' => (has_brace, true),
                 _ => (false, false),
             };
             match c {
-                '(' => groups.push(before == '$'),
+                '(' => groups.push(()),
                 '`' => ticks += 1,
                 '/' => has_slash = true,
                 '{' => has_brace = true,
@@ -491,18 +890,30 @@ fn without_remarks(text: &str) -> String {
     // Only the outer ones, since a script can have quotes of its own.
     let mut last = 0;
     quoted.retain(|q| q.end > last && { last = q.end; true });
+    remarks_out(text, &quoted)
+}
+
+/// The same for what a program gets as its input.
+pub fn without_remarks_in(input: &str) -> String {
+    remarks_out(input, std::slice::from_ref(&(0..input.len())))
+}
+
+fn remarks_out(text: &str, quoted: &[Range<usize>]) -> String {
     let end = text.rfind("*/").unwrap_or(0);
     let mut out = text.to_string();
     for (i, _) in text.match_indices("/*") {
         let after = text[i + 2..].trim_start_matches('*');
         let at = quoted.partition_point(|q| q.end <= i);
-        let is_first = quoted.get(at).filter(|q| q.start <= i).is_some_and(|q| {
-            let line = text[q.start..i].trim_end_matches([' ', '\t']);
-            line.is_empty() || line.ends_with(['\n', ';', '{', '}', ',', '('])
-        });
-        let is_sum = text[..i].strip_suffix(['"', '\'']).is_some_and(|b| b.trim_end().ends_with('+'));
+        let Some(line) = quoted.get(at).filter(|q| q.start <= i).map(|q| &text[q.start..i]) else { continue };
+        let plain = line.trim_end_matches([' ', '\t']);
+        let is_first = plain.is_empty() || plain.ends_with(['\n', ';', '{', '}', ',', '(']);
+        let is_sum = line.strip_suffix(['"', '\'']).is_some_and(|b| b.trim_end().ends_with('+'));
         if is_sum || is_first && after.starts_with(char::is_whitespace) && end > i + 1 {
             out.replace_range(i..i + 1, " ");
+            // Its end looks like a pattern for all that lies here.
+            if let Some(end) = text[i + 2..].find("*/").filter(|_| !is_sum) {
+                out.replace_range(i + 2 + end..i + 4 + end, "  ");
+            }
         }
     }
     out
@@ -644,6 +1055,8 @@ impl Disk {
     }
 
     fn reads(&mut self, text: &str) {
+        // Each reading is one of the whole command, so `cd ..` in two of them goes up only once.
+        self.from.truncate(1);
         // Only outside of quotes, a star alone stands for all that is there.
         let quoted = quoted(text);
         let mut quoted = quoted.iter().peekable();
@@ -1159,6 +1572,31 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn only_a_command_of_the_strict_form_is_plain() {
+        for text in ["cat \"$HOME\"/a", "D=~/shop; cat \"$D/a\" | head -5 > b 2>&1", "export PATH=$HOME/bin:$PATH && cargo test", "cd \"$(dirname \"$0\")\"/.. && ls",
+                     "for f in \"$PWD\"/*; do echo \"$f\"; done", "for f in a b; do\n  cat \"$f\"\ndone\n", "cat > a <<'E'\nX=1; $(b) \"\nE\nls", "# so\nls a/{b,c}", "cat ../a\\ b/c || true",
+                     "grep 'a$' \"b\" --at=/c", "cat <<'E' > a && make\n$(\nE\nls", "sed 's/a/b/' a\n\n"] {
+            assert!(plain(text).is_some(), "{text}");
+        }
+        for text in ["HOME=src", "X=1 cat a", "X=1; X=2", "true && X=1; ls", "X=1 | cat", "X+=1", "cat $X", "X=1; cat ${X%a}", "cat $OLDPWD/a", "(ls)", "f() { ls; }", "{ ls; }",
+                     "if true; then ls; fi", "while read x; do ls; done", ". a", "source a", "eval ls", "bash -c ls", "timeout 5 sh a", "/usr/bin/env ls", "make X=1; cat $HOME/a",
+                     "echo \"X=1\"; cat $HOME/a", "[ -f a ]", "ls `x`", "ls $(x)", "cd ..>a", "cd a >b", "cd -", "cd -P a", "cd a | ls", "cat a>b", "echo x # \"", "echo it's 'a'", "echo 'a",
+                     "tar -C/ a", "gci -Path:/", "gci ..,a", "ls {a,..}", "ls {1..3}", "ls ~x", "cat <<E\n$X\nE", "cat <<'E'\nE x", "cat <<'E' &&\nls\nE", "cat <<'E' | cat <<'F'\nE\nF", "ls &", "$X = 1", "test $HOME = a", "expr $HOME = a", "ls \\ a",
+                     "for f in a; do cat $f/b; done", "for f in a; do cd \"$f\"; done", "for f in a; do ls", "ls; done", "X=1; for X in a; do ls; done", "cd a; ls $(git rev-parse --show-toplevel)",
+                     "echo $'a'", "ls \"a\\\"b\"", "ls >", "| ls", "ls ||", "a ;; b", "cat '$HOME/a'", "cat <(ls)", "ls ! a", "IFS=/", "ls a\rb"] {
+            assert!(plain(text).is_none(), "{text}");
+        }
+        let input = plain("cat > a <<'E'\nb\nE\nsh2 a").unwrap();
+        assert!(input.input == Some(14..16) && !input.is_only_saved && !input.names_all);
+        assert!(plain("cat > a <<'E'\nb\nE\nchmod +x a").unwrap().is_only_saved && plain("ls 1 / 2").unwrap().names_all);
+        // Whatever stands there, reading it ends.
+        for part in ["\"", "'a' ", "$(pwd)", "a;", "{a,b}", "<<'E'\n", "\\ ", "é", "&&", "#"] {
+            plain(&part.repeat(3_000));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn a_path_goes_on_behind_a_quote() {
         let (_dir, at) = place(&["p/src/b", "home/shop/a", "home/my shop/a", "home/other/a"]);
         let (p, home) = (at.join("p"), at.join("home"));
@@ -1179,17 +1617,17 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_path_that_is_cut_names_no_folder_above() {
-        let (_dir, at) = place(&["p/src/b", "p/a/b", "home/shop/a", "home/my shop/a", "home/other/a"]);
+        let (_dir, at) = place(&["p/src/b", "p/a/b", "home/shop/a", "home/my shop/a", "home/other/a", "home/a (b)/a"]);
         let (p, home) = (at.join("p"), at.join("home"));
         let of = |text: &str| folders_from(text, &p, Some(&home)).into_iter().filter(|f| !f.starts_with(&p)).collect::<Vec<_>>();
         for text in ["ls \"src\"/*", "ls \"$PWD\"/*", "ls ${PWD}/*", "ls {src,a}/*", "ls src\"/*\"", "ls $(git rev-parse --show-toplevel)/*", "ls \"$(x)\"/tmp", "ls `x`/*",
-                     "cd \"$(dirname \"$0\")\"/..", "cat <<'E' > a\n/* a */\nx; /* b */\n/**\n * c\n */\nE", "print(glob('src' + '/*'))", "sh -c 'ls \"src\"/*'"] {
+                     "cat <<'E' > a\n/* a */\nx; /* b */\n/**\n * c\n */\nE", "python3 -c \"print(glob('src' + '/*'))\"", "sh -c 'ls \"src\"/*'"] {
             assert_eq!(of(text), [""; 0].map(PathBuf::from), "{text}");
         }
         let shop = home.join("shop");
-        for (text, all) in [("ls \"$HOME\"/*", vec![&home]), ("ls \"$HOME\"/shop/*", vec![&shop]), ("sh -c \"ls \\\"$HOME\\\"/shop/*\"", vec![&shop]),
+        for (text, all) in [("cd \"$(dirname \"$0\")\"/.. && ls", vec![&at]), ("cd .. && ls \"$PWD\"", vec![&at]), ("ls \"$HOME\"/*", vec![&home]), ("ls \"$HOME\"/shop/*", vec![&shop]), ("sh -c \"ls \\\"$HOME\\\"/shop/*\"", vec![&shop]),
                             ("cat ~/{shop,other}/a", vec![&home.join("other"), &shop]), ("cat ~/sho?/a", vec![&shop]), ("cat ~/\"my shop\"/a", vec![&home.join("my shop")]),
-                            ("cat ~/*/a", vec![&home]), ("cat \"$HOME/my shop\"/*", vec![&home.join("my shop")])] {
+                            ("cat ~/*/a", vec![&home]), ("cat \"$HOME/my shop\"/*", vec![&home.join("my shop")]), ("cat \"$HOME/a (b)\"/*", vec![&home.join("a (b)")])] {
             assert_eq!(of(text).iter().collect::<Vec<_>>(), all, "{text}");
         }
         for text in ["ls /", "ls /*", "ls \"a\" /*", "ls \"/\"*", "ls 'x'; ls /*", "sh -c 'ls /* */'", "ls $(x) /*", "print(glob(r'/*'))"] {
