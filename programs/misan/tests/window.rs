@@ -34,7 +34,7 @@ fn service_that(says: impl Fn(&str, usize) -> Option<(&'static str, Value)> + Se
             let body = String::from_utf8(body).unwrap();
             let id: u64 = body.rsplit("Terminal ").find_map(|t| t.split_once(" is open")?.0.parse().ok()).unwrap_or(0);
             log.lock().unwrap().push_str(&body);
-            let events = match Some(()).filter(|_| is_post).and_then(|_| says(&body, n)) {
+            let events = match if is_post { says(&body, n) } else { None } {
                 Some(("say", text)) => json!({"choices": [{"delta": {"content": text}, "finish_reason": "stop"}]}),
                 Some((name, mut input)) => {
                     if input.get("terminal").is_some() {
