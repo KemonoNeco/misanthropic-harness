@@ -279,14 +279,19 @@ as if the agent made it. Free scripts and trials only read. A trial can pretend 
 | What | Tests | Result |
 |---|---|---|
 | Issue 194 | `crates/harness/tests/mcp.rs` `a_schema_that_is_odd_further_down_does_not_make_requests_fail`, `a_schema_that_is_right_stays_as_it_is`, and for a server that comes while the session runs `tests/mcp_add.rs` `an_odd_schema_of_an_added_server_is_repaired_too` | passed |
-| The part of 5.4 without a browser | `crates/harness/tests/browser.rs`, 6 tests, with a script in the place of `npx` | passed on Linux. The tests are for Unix only |
+| The part of 5.4 without a browser | `crates/harness/tests/browser.rs`, 7 tests, with a script in the place of `npx` | passed on Linux. The tests are for Unix only |
 | 5.4 on the developer's computer, Windows and macOS | | skipped |
 
 Beside the tests, the real `@playwright/mcp@0.0.88` was run once through the harness on Linux with a Chromium: it opened a page of a local
 server, its title and text came back marked as text by others, each step asked, and only its own profile was written to.
 
-Left out of the browser: `browser_evaluate`, `browser_run_code_unsafe`, `browser_file_upload` and `browser_drop`. No agent can read the folder
-of the browser, so downloads are for the user alone.
+**Left out of the browser: only `browser_run_code_unsafe`**, since it gets past rules that hold elsewhere. Tried on the real server: its code read a
+private file with `setInputFiles` and with `page.goto('file://...')`, and wrote a file outside of the folder of the server. A rule such as `Read(secret/**)`
+or the one for files with keys would not stop that, as the guard can't tell it from the text of the code. Upload, drop and `browser_evaluate` ask like any
+other call. The same trial showed that the server refuses files for an upload from outside its folder, and that code in a page reaches no `file://`.
+So the user has to put a file into `browser/files` in the home before it can be uploaded.
+No agent can read the folder of the browser with other tools. What a page wrote there would come without the mark of text by others, which R2 needs. So
+downloads are for the user alone.
 
 ## Report on what lasts, and on the programs
 
@@ -295,7 +300,7 @@ of the browser, so downloads are for the user alone.
 | Rules for a proposed server | `crates/harness/tests/mcp_add.rs` `a_rule_that_lasts_is_for_one_exact_server_and_not_for_its_name`, `the_question_names_the_rules_that_let_the_tools_of_the_server_run` | passed |
 | Lasting yes for a tool | `plugins/keep/tests/keep.rs` `a_yes_that_lasts_is_for_the_exact_text_that_the_user_was_shown`, `what_the_user_takes_back_counts_at_once`, `no_agent_makes_a_yes_that_lasts` | passed |
 | Kept servers | `plugins/keep/tests/keep.rs` `a_kept_server_starts_as_it_was_agreed_to_and_its_tools_still_ask`, `a_kept_server_that_became_another_or_is_denied_does_not_start`, `what_an_agent_could_change_or_what_is_another_each_time_can_not_be_kept` | passed |
-| The programs | `programs/assistant/tests/assistant.rs` `only_the_window_has_a_browser_and_mcp_servers_that_the_agent_proposes`, `a_tool_of_its_own_is_kept_by_the_user_in_the_window_and_by_no_agent`; `programs/misan` `a_browser_is_there_only_if_the_user_says_so_and_what_agents_bring_has_its_commands`, `it_works_in_the_folder_of_the_user_without_tools_by_agents`; `programs/discord/src/front/tests.rs` `a_tool_of_its_own_needs_the_owners_yes_to_its_whole_text_and_there_is_no_browser` | passed |
+| The programs | `programs/assistant/tests/assistant.rs` `a_conversation_has_a_browser_and_proposed_servers_as_the_user_chose`, `a_tool_of_its_own_is_kept_by_the_user_in_the_window_and_by_no_agent`; `programs/misan` `a_browser_is_there_only_if_the_user_says_so_and_what_agents_bring_has_its_commands`, `it_works_in_the_folder_of_the_user_without_tools_by_agents`; `programs/discord/src/front/tests.rs` `a_tool_of_its_own_needs_the_owners_yes_to_its_whole_text` | passed |
 
 **Two tests were changed**, since the behaviour that they held changed: in `mcp_add.rs`, `the_question_names_the_rules_that_let_the_tools_of_the_server_run`
 and `a_server_that_changed_what_it_says_since_another_session_asks_though_a_rule_allows_it` had rules that went by the name of a proposed server. They
@@ -308,8 +313,8 @@ lets nothing in `crates/` depend on one. Git follows the files as renamed, so ch
 ### Choices that the developer may want to change
 - The program `misan` and the assistant also have the tool `ToolScript` (N14) now. In the assistant, `--off tools` turns it, self-made tools and proposed
   servers off.
-- In Discord, there are self-made tools and `/tools` to look at them, since each yes shows the whole text. The browser, `McpAdd`, `/mcp` and
-  lasting yeses are not there.
+- In Discord, the conversations of the owner have all of this too, with `--browser on` and the commands `!tools` and `!mcp`. A text that Discord would cut
+  or show in another way comes as a file, since the owner can agree to it for later sessions.
 - A kept server starts in a folder of its own (`servers/NAME` in the home) and not in the project, where an agent could put files that change
   what `npx`, `python -m` or `node .` start. So a kept server needs whole paths.
 - A server can't be kept if it lies in the project or a granted folder, if it loads its program without a fixed version, or by an address without encryption

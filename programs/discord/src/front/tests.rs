@@ -960,28 +960,31 @@ async fn what_it_did_alone_is_told_in_direct_messages_only() {
     assert!(t.rooms.tasks("stop x").contains("no long task x"));
 }
 
-/// What runs with all rights of the owner, or where they are signed in, is only for the computer itself. So is a yes that lasts.
+/// The owner can only agree to what they were shown, here and for later sessions.
 #[tokio::test]
-async fn a_tool_of_its_own_needs_the_owners_yes_to_its_whole_text_and_there_is_no_browser() {
-    let t = work_in(tempfile::tempdir().unwrap(), |s, _| s.choices.browser = true);
-    assert!(t.rooms.has_tools() && t.rooms.tools().contains("no tool"));
+async fn a_tool_of_its_own_needs_the_owners_yes_to_its_whole_text() {
+    let t = at_work();
+    let keep = t.rooms.brought().unwrap().clone();
+    let says = async |rest: &str| crate::bot::brought(t.channel.as_ref(), THREAD, &keep, "tools", rest).await;
+    assert!(says("").await.contains("no tool"));
     let load = |what: &str| call("ToolSearch", json!({"query": format!("select:{what}")}));
-    let script = format!("return 'walnut' // {}", "long ".repeat(1_000));
+    // More than Discord takes in the messages of one answer.
+    let script = format!("return 'walnut' // {}", "long ".repeat(3_100));
     let draft = call("ToolDraft", json!({"name": "it", "about": "Gives a word.", "script": script}));
     t.replies([load("ToolDraft,ToolOffer,McpAdd"), draft, call("ToolOffer", json!({"draft": 1}))]);
     let yes = async {
         let (id, text) = t.question().await;
         assert!(text.contains("ToolOffer") && text.contains("call.txt"), "{text}");
         assert!(lock(&t.channel.sent).last().unwrap().contains(&script), "all of it is in the file");
-        assert!(t.rooms.tools().contains("no tool"));
         t.desk.click(OWNER, &id, true);
     };
     tokio::join!(t.hear(OWNER, "Make a tool"), yes);
     assert!(!t.result().1, "{:?}", t.result());
-    let list = t.rooms.tools();
-    assert!(list.contains("own_it, version 1, asks once in each session: Gives a word.") && !list.contains("/tools"), "{list}");
-    let found = format!("{:?}", t.sent());
-    assert!(found.contains("Not among the tools to load: McpAdd") && !lock(&t.model.last).1.iter().any(|n| n.starts_with("mcp__")), "{found}");
+    assert!(says("").await.contains("own_it, version 1, asks once in each session: Gives a word."));
+    lock(&t.channel.sent).clear();
+    assert!(says("keep it").await.contains("text.txt") && lock(&t.channel.sent)[0].contains(&script));
+    assert!(says("").await.contains("asks once in each session"));
+    assert!(says("keep it").await.contains("from now on") && says("").await.contains("runs without a question"));
 }
 
 #[tokio::test]

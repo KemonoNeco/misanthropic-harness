@@ -36,12 +36,13 @@ use misan_plugin_growth::{Growth, Reviews};
 use misan_plugin_habits::Habits;
 use misan_plugin_handover::Handover;
 use misan_plugin_heartbeat::{Heartbeat, Rhythm};
-use misan_plugin_keep::Keep;
+pub use misan_plugin_keep::Keep;
 use misan_plugin_outcomes::{Options, Outcomes};
 use misan_plugin_scripts::Scripts;
 use misan_plugin_undo::Undo;
 use misan_plugin_upkeep::hourly::Hourly;
 use misan_plugin_upkeep::{Limits, LocalModel, Now, ThisComputer, Upkeep};
+pub use misan_tui::browser as wants_browser;
 use misan_tui::Beside;
 use serde::{Deserialize, Serialize};
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -79,8 +80,8 @@ pub struct Choices {
     pub off: Vec<Part>,
     /// The installed `claude`, if the assistant may hand tasks to it. The user is asked each time.
     pub handover: Option<PathBuf>,
-    /// Whether it has a browser in the window, with a profile of its own. Work in the background has none, since nobody could be asked,
-    /// nor has a conversation from elsewhere: what the user signed in to there is for them alone.
+    /// Whether it has a browser in conversations, with a profile of its own. Work in the background has none, since nobody could be
+    /// asked.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub browser: bool,
     /// The hours on the user's clock in which it does not work on long tasks, from the first to before the second. Default: 23 to 8.
@@ -663,13 +664,6 @@ impl Assistant {
         }
         *self.session.lock().unwrap_or_else(PoisonError::into_inner) = session;
         c.model = self.along(false).model(c.model);
-        Ok(c)
-    }
-
-    /// The same for the window at this computer, with what only somebody who sits there should have: a browser in which the user can be
-    /// signed in, and MCP servers, which run with all of the user's rights.
-    pub fn in_window(&self, resume: Option<&str>) -> Result<Config, String> {
-        let (p, mut c) = (&self.parts, self.conversation(resume)?);
         if p.choices.browser {
             browser::add(&mut c, &p.home.join(BROWSER))?;
         }

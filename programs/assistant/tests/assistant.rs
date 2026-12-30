@@ -1211,20 +1211,16 @@ async fn it_works_on_a_long_task_when_it_is_due_and_the_next_conversation_tells(
     assert!(looked.failed.len() == 1 && looked.failed[0].1.contains("not cleared") && model.0.lock().unwrap().is_empty(), "{looked:?}");
 }
 
-/// The browser can be signed in to the user's accounts, and an MCP server runs with all of their rights.
 #[tokio::test(flavor = "multi_thread")]
-async fn only_the_window_has_a_browser_and_mcp_servers_that_the_agent_proposes() {
+async fn a_conversation_has_a_browser_and_proposed_servers_as_the_user_chose() {
     let (home, model) = (tempfile::tempdir().unwrap(), Arc::new(Friend::default()));
     let names = |c: &session::Config| c.mcp.iter().map(|s| s.name.clone()).collect::<Vec<_>>();
-    let a = open(home.path(), Choices { browser: true, ..choices(home.path()) }, &model);
-    let (window, elsewhere) = (a.in_window(None).unwrap(), a.conversation(None).unwrap());
-    assert!(names(&window) == ["browser"] && window.mcp_add && window.mcp[0].exactly().contains("browser/profile"));
-    assert!(names(&elsewhere).is_empty() && !elsewhere.mcp_add);
-    // Both are off by themselves, or with a switch.
+    let c = open(home.path(), Choices { browser: true, ..choices(home.path()) }, &model).conversation(None).unwrap();
+    assert!(names(&c) == ["browser"] && c.mcp_add && c.mcp[0].exactly().contains("browser/profile"));
     assert!(!Choices::default().browser);
     let a = open(home.path(), Choices { off: vec![Part::Tools], ..choices(home.path()) }, &model);
-    let window = a.in_window(None).unwrap();
-    assert!(names(&window).is_empty() && !window.mcp_add && a.keep().is_none());
+    let c = a.conversation(None).unwrap();
+    assert!(names(&c).is_empty() && !c.mcp_add && a.keep().is_none());
 }
 
 /// Gives the agent these calls, one after another, and keeps the results.
@@ -1249,7 +1245,7 @@ async fn a_tool_of_its_own_is_kept_by_the_user_in_the_window_and_by_no_agent() {
         let does = Arc::new(Does(Mutex::new(list.into_iter()), Mutex::default()));
         let c = Choices { off: vec![Part::Reviews], ..choices(home.path()) };
         let a = Assistant::open(&base(home.path()), c, None, does.clone(), None, Reviews::default()).unwrap();
-        let mut c = a.in_window(None).unwrap();
+        let mut c = a.conversation(None).unwrap();
         c.approver = user;
         session::start(c).await.unwrap().say("go", &mut |_| {}).await.unwrap();
         let results = does.1.lock().unwrap().clone();

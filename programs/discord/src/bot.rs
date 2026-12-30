@@ -7,9 +7,10 @@ use crate::limits::{Limits, May};
 use crate::media::{Emoji, Extras, Loader, Media, EACH};
 use crate::poll::Poll;
 use crate::switch::Switch;
-use crate::text::{line, messages};
+use crate::text::{length, line, messages, MOST};
 use futures::future::BoxFuture;
 use misan_assistant::host::{Said, Show};
+use misan_assistant::Keep;
 use misan_plugin_gpu_pause::Pause;
 use serenity::all::{
     Attachment, ActionRowComponent, AutoArchiveDuration, ButtonStyle, CreateInputText, CreateModal, CreatePoll, CreatePollAnswer, InputTextStyle, ModalInteraction, ComponentInteractionDataKind, CreateSelectMenu, CreateSelectMenuKind, CreateSelectMenuOption, EditMessage, GetMessages, MessageFlags, ChannelId, ComponentInteraction, Context, CreateActionRow, CreateAllowedMentions, CreateAttachment, CreateButton,
@@ -245,6 +246,25 @@ fn without_mention(text: &str, me: UserId) -> String {
     text.replace(&format!("<@{me}>"), "").replace(&format!("<@!{me}>"), "").trim().into()
 }
 
+/// Does what the owner said about a tool or server of agents, and gives what to post. They can agree to a text here, so all of it has to
+/// be seen as it is: what Discord would cut or show in another way comes as a file.
+pub(crate) async fn brought(posts: &dyn Channel, at: u64, keep: &Keep, name: &'static str, rest: &str) -> String {
+    let (all, rest) = (keep.clone(), rest.to_string());
+    // It reads and writes files.
+    let work = move || if name == "tools" { all.for_tools(&rest) } else { all.for_servers(&rest) };
+    let said = tokio::task::spawn_blocking(work).await.unwrap_or_else(|_| Err("It stopped unexpectedly.".into())).unwrap_or_else(|e| e);
+    if length(&said) <= MOST && !said.contains("```") {
+        return format!("```\n{said}\n```");
+    }
+    match posts.file(at, "text.txt", said.into_bytes()).await {
+        Ok(()) => "**text.txt** has all of it.".into(),
+        Err(e) => {
+            keep.was_not_shown();
+            format!("The text is too long for a message, and a file could not be posted: {e}")
+        }
+    }
+}
+
 impl Bot {
     fn channels(&self) -> MutexGuard<'_, HashSet<u64>> {
         self.channels.lock().unwrap_or_else(PoisonError::into_inner)
@@ -345,7 +365,7 @@ impl Bot {
             "auto" => self.rooms.works(),
             "learned" | "undo-learned" => self.rooms.learns(),
             "tasks" => self.rooms.has_tasks(),
-            "tools" => self.rooms.has_tools(),
+            "tools" | "mcp" => self.rooms.brought().is_some(),
             _ => true,
         }
     }
@@ -390,11 +410,10 @@ impl Bot {
             "learned" => self.rooms.learned(None),
             "undo-learned" => self.rooms.learned(Some(rest)),
             "tasks" => self.rooms.tasks(rest),
-            "tools" => {
-                // It reads files.
-                let rooms = self.rooms.clone();
-                tokio::task::spawn_blocking(move || rooms.tools()).await.unwrap_or_else(|e| failed(std::io::Error::other(e)))
-            }
+            "tools" | "mcp" => match self.rooms.brought() {
+                Some(keep) => brought(self.posts.as_ref(), at, keep, c.name, rest).await,
+                None => String::new(),
+            },
             "channels" => self.change_channels(at, in_private, rest),
             "on" if was && self.pause.is_on() => "I'm on, but the graphics card is busy. I go on by myself when it's free.".into(),
             "on" if was => "I'm on already.".into(),

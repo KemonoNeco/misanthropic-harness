@@ -35,6 +35,7 @@ use misan_harness::tools::jobs::Notices;
 use misan_harness::tools::mcp::Server;
 use misan_plugin_gpu_pause::Pause;
 use misan_plugin_growth::Reviews;
+use misan_plugin_keep::Keep;
 use misan_plugin_heartbeat::{as_notice, Heartbeat, Report};
 use misan_tui::Beside;
 use serde::{Deserialize, Serialize};
@@ -460,13 +461,9 @@ impl<F: Front> Host<F> {
         }
     }
 
-    pub fn has_tools(&self) -> bool {
-        self.assistant.as_ref().is_some_and(|a| a.keep().is_some())
-    }
-
-    /// The tools that it wrote for itself. Only to look at: a yes that lasts is made at the computer.
-    pub fn tools(&self) -> String {
-        self.assistant.as_ref().and_then(|a| a.keep()).map_or_else(|| "I write no tools here.".into(), |k| k.list_tools())
+    /// The tools and MCP servers of agents, to look at them, keep and remove them. Nothing if that is switched off. Only for the owner.
+    pub fn brought(&self) -> Option<&Keep> {
+        self.assistant.as_ref().and_then(|a| a.keep())
     }
 
     fn heartbeat(&self) -> Option<&Heartbeat> {
@@ -698,7 +695,7 @@ impl<F: Front> Host<F> {
         for rule in self.setup.allow.iter().map(String::as_str).chain(self.front.posting().iter().copied()) {
             c.settings = c.settings.allow(rule)?;
         }
-        c.mcp = self.setup.mcp.clone();
+        c.mcp.extend(self.setup.mcp.iter().cloned());
         // It says whose word counts where.
         c.settings.guard(&book_in(&self.setup.data));
         c.model = beside.model(self.model(thread));

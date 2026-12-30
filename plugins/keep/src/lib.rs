@@ -82,6 +82,11 @@ impl Keep {
         self.shown.lock().unwrap_or_else(PoisonError::into_inner).insert(name, what.into()).is_some_and(|w| w == what)
     }
 
+    /// Has the user see everything anew before they can keep it, since what was given last did not reach them.
+    pub fn was_not_shown(&self) {
+        self.shown.lock().unwrap_or_else(PoisonError::into_inner).clear();
+    }
+
     /// The versions of all tools, each tool's newest last, and what is wrong with others.
     fn all(&self) -> (Vec<Saved>, Vec<String>) {
         let (fine, wrong): (Vec<_>, Vec<_>) = saved(&self.folder()).into_iter().partition(Result::is_ok);

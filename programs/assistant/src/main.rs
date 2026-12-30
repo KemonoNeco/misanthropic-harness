@@ -378,7 +378,7 @@ struct Window(Assistant, Choices, Option<String>);
 
 impl Program for Window {
     fn config(&self, resume: Option<&str>) -> Result<Config, String> {
-        self.0.in_window(resume)
+        self.0.conversation(resume)
     }
     fn model(&self, name: &str, _: Option<&str>) -> Result<Arc<dyn Model>, String> {
         self.0.model(name)
@@ -477,7 +477,7 @@ async fn talk(assistant: Assistant, choices: Choices, key: Option<String>, newes
         false => None,
     };
     let assistant = cleared(assistant, resume.as_deref())?;
-    let config = assistant.in_window(resume.as_deref())?;
+    let config = assistant.conversation(resume.as_deref())?;
     if let Some(why) = assistant.no_fence() {
         println!("Scripts can't run in a fence here, so commands ask as they always do: {why}.");
     }

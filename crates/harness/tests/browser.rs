@@ -100,7 +100,9 @@ async fn the_browser_gets_a_profile_of_its_own() {
     assert_eq!(folder.join("profile").metadata().unwrap().permissions().mode() & 0o777, 0o700);
     let offered = model.offered.lock().unwrap()[0].clone();
     let own: Vec<_> = offered.iter().filter(|n| n.starts_with("mcp__")).collect();
-    assert_eq!(own, ["mcp__browser__browser_navigate", "mcp__browser__browser_tabs", "mcp__browser__browser_click"]);
+    // Without the one whose code reads any file, whatever the rules say.
+    let all = ["navigate", "tabs", "click", "evaluate", "file_upload", "drop"].map(|t| format!("mcp__browser__browser_{t}"));
+    assert_eq!(own, all.iter().collect::<Vec<_>>());
 }
 
 #[tokio::test]
@@ -140,6 +142,21 @@ async fn what_the_rules_close_for_webfetch_is_closed_for_the_browser_too() {
     p.user.will(Answer::No);
     let (r, _) = p.run(&p.at("bin"), |s| s.allow("WebFetch").unwrap(), &[go("https://boats.example/")]).await;
     assert!(r[0].error && p.user.asked.lock().unwrap().len() == 1 && p.opened().len() == 1, "{r:?}");
+}
+
+#[tokio::test]
+async fn an_upload_and_code_in_a_page_ask_like_any_other_call() {
+    let p = place();
+    (0..2).for_each(|_| p.user.will(Answer::No));
+    let list = [
+        ("mcp__browser__browser_file_upload", json!({"paths": "a.txt"})),
+        ("mcp__browser__browser_evaluate", json!({"function": "() => 1"})),
+        ("mcp__browser__browser_run_code_unsafe", json!({"code": "async page => 1"})),
+    ];
+    let (r, _) = p.run(&p.at("bin"), |s| s, &list).await;
+    assert!(r.iter().all(|r| r.error) && r[2].text.contains("There is no tool"), "{r:?}");
+    assert_eq!(p.user.asked.lock().unwrap().len(), 2);
+    assert!(!p.noted("heard").iter().any(|l| l.contains("tools/call")));
 }
 
 #[tokio::test]

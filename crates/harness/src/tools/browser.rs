@@ -7,7 +7,7 @@
 //!
 //! The harness sees the address that a call names, and holds it to what WebFetch holds it to: no files, no addresses with a
 //! password, no connection without encryption but to this computer, and what the user's rules close for WebFetch is closed here
-//! too. It does not see where a link, a form, a script of the page or a redirect leads. Playwright itself refuses files there, but
+//! too. It does not see where a link, a form, a script of the page, code of `browser_evaluate` or a redirect leads. Playwright itself refuses files there, but
 //! other computers in the network and servers on this one can be reached so. The switch for local models only doesn't hold it, as
 //! it doesn't hold WebFetch.
 
@@ -27,9 +27,10 @@ pub const PACKAGE: &str = "@playwright/mcp@0.0.88";
 const STARTER: &str = "npx";
 /// The first start loads the server.
 const CONNECT: Duration = Duration::from_secs(120);
-/// Tools that are left out: they run code, in the page or outside of it, or hand files to it, and the guard could not tell what that
-/// sends and where.
-const LEFT_OUT: [&str; 4] = ["browser_evaluate", "browser_run_code", "browser_file_upload", "browser_drop"];
+/// The one tool that is left out. Its code runs in the server and not in the page: it reads and writes any file of the user, also one
+/// that their rules or the guard close for all other tools, and the guard can't tell that from the text of a program. All others go the
+/// way of every call. The server itself only takes files for an upload that lie in its folder, and code in a page reaches no files.
+const LEFT_OUT: &str = "browser_run_code";
 /// What the user may set for the server with variables. All others that it knows stay behind, since some lead it to a browser that
 /// is already open, to another profile or to files.
 const KEPT: [&str; 6] = ["BROWSER", "EXECUTABLE_PATH", "HEADLESS", "SANDBOX", "PROXY_SERVER", "PROXY_BYPASS"];
@@ -122,7 +123,7 @@ pub(super) fn left_behind() -> Vec<std::ffi::OsString> {
 
 /// Whether the agent gets this tool of the server.
 pub(super) fn has(tool: &str) -> bool {
-    !LEFT_OUT.iter().any(|t| tool.starts_with(t))
+    !tool.starts_with(LEFT_OUT)
 }
 
 /// The address that a call opens, as WebFetch would load it. An error if WebFetch would refuse it.

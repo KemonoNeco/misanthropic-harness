@@ -211,17 +211,26 @@ impl Keep {
         }
     }
 
+    /// The one of this name. Two conversations can each have another one.
+    fn one_added(&self, name: &str) -> Result<(Server, Arc<Settings>), String> {
+        let mut all = self.added().into_iter().filter(|(s, ..)| s.name == name);
+        let (first, _, settings) = all.next().ok_or_else(|| none(name))?;
+        if all.any(|(s, ..)| s.exactly() != first.exactly()) {
+            return Err(format!("Two open conversations have different servers called {name}. /mcp shows both."));
+        }
+        Ok((first, settings))
+    }
+
     fn show_server(&self, name: &str) -> Result<String, String> {
         let kept = self.servers.all::<Kept>()?.into_iter().find(|k| k.name == name).map(|k| k.server(&self.home));
-        let there = self.added().into_iter().map(|(s, ..)| s).find(|s| s.name == name);
-        kept.or(there).map(|s| told(&s)).ok_or_else(|| none(name))
+        kept.map_or_else(|| self.one_added(name).map(|(s, _)| s), Ok).map(|s| told(&s))
     }
 
     fn keep_server(&self, name: &str) -> Result<String, String> {
         if self.servers.all::<Kept>()?.iter().any(|k| k.name == name) {
             return Err(format!("You keep a server {name} already. /mcp remove {name} takes that away first."));
         }
-        let (server, _, settings) = self.added().into_iter().find(|(s, ..)| s.name == name).ok_or_else(|| none(name))?;
+        let (server, settings) = self.one_added(name)?;
         let kept = Kept::of(&server)?;
         if let Some(word) = kept.only_there(settings.project()) {
             return Err(format!("{name} can't be kept: {word} is a path in this project, and a kept server starts elsewhere. It needs whole paths."));
