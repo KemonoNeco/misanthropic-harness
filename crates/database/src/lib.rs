@@ -19,7 +19,7 @@ mod started;
 #[cfg(feature = "testing")]
 pub mod testing;
 
-pub use server::{real, Server};
+pub use server::{all_let_go, real, Server};
 pub use shared::Shared;
 pub use tokio_postgres::types::ToSql;
 pub use tokio_postgres::Row;
@@ -30,7 +30,7 @@ use std::fmt::Display;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use tokio_postgres::config::Host;
@@ -114,12 +114,14 @@ pub struct Place {
     /// Of a server that the user named.
     named: Option<Config>,
     database: String,
+    /// The name of a shared text, and what it says as long as this is the right database.
+    mark: Arc<OnceLock<(String, String)>>,
 }
 
 impl Place {
     /// The database of our own server.
     pub fn own(server: Arc<Server>) -> Place {
-        Place { server: Some(server), named: None, database: "postgres".into() }
+        Place { server: Some(server), named: None, database: "postgres".into(), mark: Arc::default() }
     }
 
     /// One on a server that the user runs, such as `postgresql://me:password@localhost:5432/misan`. For now only on this
@@ -136,12 +138,35 @@ impl Place {
             return Err(Error::Other("The database has to be on this computer, since the line to it isn't encrypted.".into()));
         }
         let database = config.get_dbname().or(config.get_user()).unwrap_or("postgres").into();
-        Ok(Place { server: None, named: Some(config), database })
+        Ok(Place { server: None, named: Some(config), database, mark: Arc::default() })
     }
 
     /// The folder of our own server. Whoever can read it has all that is saved there.
     pub fn folder(&self) -> Option<&Path> {
         self.server.as_ref().map(|s| s.folder())
+    }
+
+    /// From now on, each new line of this and all copies only counts if the shared text with this name still says this. The files of a
+    /// server can be put away for others while the program runs, such as an old copy, and it would go on with those. Only once.
+    pub fn stays(&self, name: &str, says: &str) {
+        let _ = self.mark.set((name.into(), says.into()));
+    }
+
+    fn is_right(&self, line: &Client) -> Result<(), Error> {
+        let Some((name, says)) = self.mark.get() else { return Ok(()) };
+        let sql = format!("SELECT data FROM {SCHEMA}.shared WHERE name = $1");
+        let found = match answered(wait(line.query(&sql, &[name]), MOST)) {
+            Err(e @ (Error::Away(_) | Error::Busy(_))) => return Err(e),
+            found => found.ok().and_then(|rows| rows.first().map(|r| r.get::<_, String>(0))),
+        };
+        if found.as_ref() == Some(says) {
+            return Ok(());
+        }
+        let at = self.folder().map(|f| format!(" in {}", f.display())).unwrap_or_default();
+        Err(Error::Other(format!(
+            "The database{at} is another one than when this program started, such as an old copy. So this program does nothing with it. \
+             Close it. The next start says what can be done."
+        )))
     }
 
     fn config(&self, name: &str, limits: &str) -> Config {
@@ -164,7 +189,7 @@ impl Place {
                 None => link::connect(&config, false, wakes.clone()),
             };
             match line {
-                Ok(c) => return Ok(c),
+                Ok(c) => return self.is_right(&c).map(|()| c),
                 Err(Fault::Busy(_)) if start.elapsed() < RETURN => std::thread::sleep(Duration::from_millis(50)),
                 Err(e) => match &self.server {
                     Some(s) if !revived => {

@@ -1051,16 +1051,18 @@ and cached tokens, in both formats. It guessed no tokens there, so accepted gues
   4096 tokens, and so does one whose cards are not known.
 - Q11: a server that something else ended with a kill counts as out of memory, which is only the most likely reason. Windows ends no program for that, so there only
   what the server printed counts.
+- Q20: a context that differs by up to 5% counts as the same, since a server that takes what memory is free never makes quite the same room.
 - Q20: which engine Strata starts is asked with `strata doctor`, which was only read in its source.
 - Q22: if the power goes off while `server.json` is written and you then edit it, all that is in it counts as set by you, and `undo` refuses.
 - Q23: memory is seen from what is free on the whole computer. A difference below 256 MB says nothing there, so it does not count. For a server that takes less than 5 GB,
   that is more than the 5%.
 - Q25: a command is judged by its text. So a script that the agent wrote and you let run can still change files, as with everything else you allow. So can a program that
-  gets only the folder, or no name at all: `make` or `curl -O` in the folder of the server, `gzip -r` on it, or a list that a pipe hands to a program that the guard does
-  not know. `start` says if the program or the model changed since your settings were measured.
+  gets only the folder, or no name at all: `make` or `curl -O` in the folder of the server, or `gzip -r` on it. `start` says if the program or the model changed since your settings were measured.
 - Q25: in doubt, a command is refused, also with your yes. That holds for one that copies from the program or the model, starts the program, or hands either to a program
-  that the guard does not know, and for one that moves or deletes what a variable, a list or another command names while such a folder stands anywhere in the text. Of what Strata
-  starts, all this holds for the files that its run config names by a whole path.
+  that the guard does not know, and for one that moves or deletes what a variable, a list or another command names while such a folder stands anywhere in the text. If it
+  only might change something in a folder further up, such as an archive unpacked into the home folder, you are asked as usual.
+- Q25: which engine Strata starts, and with which libraries, is noted in `started.json` by each command of `misan-engine`. An engine that Strata got since then is only held
+  back from the next one on.
 - Q25: the programs of the harness only know the usual folder, so with `--home` nothing there is held back.
 - Q26: a tool that is held back until it is needed, such as those of large MCP servers, changes the list of tools once when it is loaded. It comes last, and the rest
   stays the same. A summary of the conversation starts a new one, too.

@@ -443,7 +443,7 @@ impl<'a> Tuning<'a> {
                 olds.extend(self.last_old.clone());
             }
             let (o, n) = (&olds[round], &news[round]);
-            if o.context != n.context {
+            if !same_room(o.context, n.context) {
                 let shown = |n: Option<u64>| n.map_or("a number of tokens that is not known".into(), |n| format!("{n} tokens"));
                 let (old, new) = (shown(o.context), shown(n.context));
                 return Err(End::Skip(format!("A conversation can have {new} with it and {old} without, so the two can't be compared.")));
@@ -651,6 +651,15 @@ pub async fn recheck(lab: &mut dyn Lab, options: &Options, saved: &Measured, nee
         }
     }
     (verdict, last)
+}
+
+/// Whether a conversation can have about as many tokens, so that speeds can be compared. Where nobody sets the number, a server makes as
+/// much room as is free at the start, and that is never quite the same.
+pub fn same_room(a: Option<u64>, b: Option<u64>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => a.min(b) as f64 >= KEEPS * a.max(b) as f64,
+        (a, b) => a == b,
+    }
 }
 
 fn worse(saved: &Measured, now: &Measured) -> Option<String> {

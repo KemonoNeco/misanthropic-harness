@@ -19,6 +19,10 @@ use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::{Arc, OnceLock};
+use std::time::Duration;
+
+/// How long the end of the program waits for whoever still uses the database.
+const LETS_GO: Duration = Duration::from_secs(5);
 
 const HELP: &str = "\
 misan --model NAME [options]
@@ -305,7 +309,8 @@ fn kept_in() -> Option<PathBuf> {
 
 /// Keeps the agent away from the model server, whose settings `misan-engine` has in this folder. It holds whatever the user allows.
 fn closed(mut settings: Settings, folder: &Path) -> Result<Settings, Failed> {
-    settings.close(&folder.join("server.json"));
+    // The second names what the server starts besides itself.
+    ["server.json", "started.json"].iter().for_each(|file| settings.close(&folder.join(file)));
     // This also holds with the folder where it lies. By itself it only shows its help.
     for command in ["misan-engine *", "misan-engine.exe *"] {
         for tool in ["Bash", "PowerShell"] {
@@ -437,10 +442,11 @@ async fn work(args: Args) -> Result<ExitCode, Failed> {
     let Some(task) = args.print.clone() else {
         let closed = misan_tui::run_with(config, Arc::new(args)).await?;
         if let Some(id) = closed.session {
-            println!("To go on with this session: --resume {id}");
+            // Not with a macro that breaks the program if the terminal is gone.
+            let _ = writeln!(std::io::stdout(), "To go on with this session: --resume {id}");
         }
         for folder in closed.worktrees {
-            println!("The agent was still in the worktree {}.", folder.display());
+            let _ = writeln!(std::io::stdout(), "The agent was still in the worktree {}.", folder.display());
         }
         return Ok(ExitCode::SUCCESS);
     };
@@ -450,6 +456,7 @@ async fn work(args: Args) -> Result<ExitCode, Failed> {
     let ended = tokio::select! {
         ended = agent.say(&task, &mut hears) => Some(ended),
         _ = tokio::signal::ctrl_c() => None,
+        () = misan_tui::told_to_end() => None,
     };
     let Some(ended) = ended else {
         drop(agent);
@@ -485,7 +492,10 @@ fn start() -> Result<ExitCode, Failed> {
 }
 
 fn main() -> ExitCode {
-    start().unwrap_or_else(|e| {
+    let done = start();
+    // A thread can still use the database, whose server would else go on. Before anything is printed, which fails without a terminal.
+    misan_database::all_let_go(LETS_GO);
+    done.unwrap_or_else(|e| {
         eprintln!("{}", shown(e.to_string(), std::io::stderr()));
         ExitCode::FAILURE
     })

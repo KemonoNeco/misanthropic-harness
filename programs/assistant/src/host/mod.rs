@@ -74,7 +74,8 @@ pub struct Setup {
     pub model: Arc<dyn Model>,
     /// Holds the saved sessions. It must not lie in `project`.
     pub data: PathBuf,
-    /// Another folder for the databases of the sessions, which else lie beside them. It is remembered, so once is enough.
+    /// Another folder for the databases of the sessions, which else lie beside them, or the one that has the right one in it. It is
+    /// remembered, so once is enough.
     pub database: Option<PathBuf>,
     /// The folder that the agent can read, for everyone who talks with it.
     pub project: Option<PathBuf>,
@@ -119,7 +120,8 @@ impl Setup {
         // What can't work is told before anything is fetched.
         self.work_in()?;
         let projects: Vec<_> = self.work.iter().chain(&self.project).map(PathBuf::as_path).collect();
-        let database = self.database.as_ref().map(|d| d.join(self.name()));
+        // Also the folder of the database itself, as somebody names it who moved it.
+        let database = self.database.as_ref().map(|d| if misan_import::has_data(d) { d.clone() } else { d.join(self.name()) });
         how(&self.home(), database.as_deref(), &projects, tell)
     }
 

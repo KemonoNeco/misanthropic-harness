@@ -14,6 +14,8 @@ pub mod search;
 pub mod trial;
 
 pub use base::Base;
+#[doc(hidden)]
+pub use misan_tui::told_to_end;
 use futures::future::BoxFuture;
 use misan_database::Database;
 use misan_harness::agent::Ended;
@@ -46,11 +48,13 @@ use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 /// The agent's folder in `agents/`.
 pub const AGENT: &str = "assistant";
 const CHOICES: &str = "choices.json";
+/// How long the end of a program waits for whoever still uses the database.
+const LETS_GO: Duration = Duration::from_secs(5);
 
 /// What the user chose with the options. The program keeps it, so that the next start needs none, nor the one that Windows
 /// does. Never a key, only the name of its variable.
@@ -404,6 +408,12 @@ fn can_be_variable(name: &str, file: &str) -> Result<(), String> {
 /// The time here. The clock of the computer can move to another zone while the program is open.
 fn now() -> Now {
     Now { at: SystemTime::now(), utc_offset: jiff::ZonedDateTime::now().offset().seconds() / 60 }
+}
+
+/// For the end of a program, once it has let go of all else: waits a few seconds until its database is let go of too, which can still be in
+/// use on a thread. Only then its server is stopped, if no other program uses it.
+pub fn let_go() {
+    misan_database::all_let_go(LETS_GO);
 }
 
 /// The task that lets Windows start this program once an hour, for the assistant with this home.

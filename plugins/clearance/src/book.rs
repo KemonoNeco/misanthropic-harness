@@ -4,7 +4,8 @@
 //!
 //! Earlier versions kept the lists in the file `book.json`. It is taken over once and stays as it is. One of them can still go on there and
 //! write memories that all versions read. So what it read since counts too, and what the user closed there is closed. What it cleared since
-//! doesn't count: that only costs a question.
+//! doesn't count: that only costs a question. If the old file can't be read, nobody knows any more what is in the memories. So that is
+//! noted, and once the file is gone, all of the home counts as read.
 
 use misan_database::{Database, Error, Shared};
 use misan_harness::settings::display;
@@ -32,6 +33,19 @@ pub(crate) struct Book {
     /// They have what the program itself kept, see [`Clearance::begin`].
     #[serde(default)]
     begun: bool,
+    #[serde(default)]
+    lost: Lost,
+}
+
+/// Whether the old file could not be read.
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Serialize)]
+enum Lost {
+    #[default]
+    No,
+    /// When it was to be taken over.
+    First,
+    /// Since then.
+    Later,
 }
 
 /// The lists of one home. Several programs can use them at once.
@@ -76,6 +90,20 @@ impl Book {
         self.old = Some(Box::new(now));
         self
     }
+
+    /// Once the old file is gone or can be read again. `own` is what the harness wrote, such as memories. An earlier version can have
+    /// made the file anew, with less in it than before.
+    fn after_loss(mut self, now: Option<Book>, own: &[PathBuf]) -> Book {
+        self = match (self.lost, now) {
+            (_, None) => Book { cleared: BTreeMap::new(), old: None, begun: true, ..self },
+            // Nothing was cleared here yet, since nothing worked.
+            (Lost::First, Some(now)) => Book { cleared: now.cleared.clone(), ..self }.with_old(now),
+            (_, Some(now)) => self.with_old(now),
+        };
+        self.read.extend(own.iter().cloned());
+        self.lost = Lost::No;
+        self
+    }
 }
 
 fn wrong(e: Error) -> io::Error {
@@ -99,8 +127,12 @@ impl Clearance {
         let old = old.map(std::path::absolute).transpose()?;
         let first = || {
             let _alone = old.as_deref().map(hold).transpose().map_err(said)?;
-            let found = old_file(old.as_deref()).map_err(said)?;
-            json(&found.map_or_else(Book::default, |b| Book { old: Some(Box::new(b.clone())), ..b }))
+            json(&match old_file(old.as_deref()) {
+                Ok(None) => Book::default(),
+                Ok(Some(b)) => Book { old: Some(Box::new(b.clone())), ..b },
+                // The change below says what is wrong.
+                Err(_) => Book { lost: Lost::First, ..Book::default() },
+            })
         };
         let shared = db.shared(name, first).map_err(wrong)?;
         let c = Clearance { db: db.clone(), book: shared, old, own };
@@ -126,20 +158,56 @@ impl Clearance {
 
     /// The lists just now. If the database doesn't answer, this can take minutes, so async work does it on a thread of its own.
     pub(crate) fn load(&self) -> io::Result<Book> {
-        self.now(&self.book.read().map_err(wrong)?)
+        let text = self.book.read().map_err(wrong)?;
+        self.now(&text).inspect_err(|_| self.note_loss())
     }
 
     /// The same for async work that has no such thread. An error after a few seconds.
     pub(crate) fn load_soon(&self) -> io::Result<Book> {
-        self.now(&self.book.read_within(SOON).map_err(wrong)?)
+        let text = self.book.read_within(SOON).map_err(wrong)?;
+        self.now(&text).inspect_err(|_| {
+            let c = self.clone();
+            // Without a thread, the next request notes it.
+            let _ = std::thread::Builder::new().name("clearance".into()).spawn(move || c.note_loss());
+        })
     }
 
     fn now(&self, text: &str) -> io::Result<Book> {
         let book = book(text)?;
-        Ok(match old_file(self.old.as_deref())? {
+        let old = old_file(self.old.as_deref()).map_err(|e| self.says(e))?;
+        Ok(match old {
+            old if book.lost != Lost::No => book.after_loss(old, &self.unknown()),
             Some(old) if book.old.as_deref() != Some(&old) => book.with_old(old),
             _ => book,
         })
+    }
+
+    /// All that can hold something of which nobody knows where it comes from.
+    fn unknown(&self) -> Vec<PathBuf> {
+        if self.own.is_empty() { self.old.iter().cloned().collect() } else { self.own.clone() }
+    }
+
+    fn says(&self, e: io::Error) -> io::Error {
+        let own = self.unknown().iter().map(|f| display(f)).collect::<Vec<_>>().join(", ");
+        io::Error::new(e.kind(), format!(
+            "{e}. If it is moved away, that goes on without it. Then no folder is cleared for a service any more, and nobody knows where \
+             that comes from which was learned so far. So it goes to no service until you clear {own} for it"
+        ))
+    }
+
+    /// Notes that the old file can't be read, if that is so. If this fails, nothing goes out either, and the next one tries it again.
+    fn note_loss(&self) {
+        if old_file(self.old.as_deref()).is_ok() {
+            return;
+        }
+        let _ = self.book.change(|before| {
+            let mut book = book(before).map_err(said)?;
+            if book.lost != Lost::No {
+                return Ok((None, String::new()));
+            }
+            book.lost = Lost::Later;
+            Ok((Some(json(&book)?), String::new()))
+        });
     }
 
     /// Changes the lists while no other program can. If the line to the database breaks off, `f` can run again, but it counts once.
@@ -150,7 +218,8 @@ impl Clearance {
             let after = json(&book)?;
             Ok(((after != before).then_some(after), json(&done)?))
         };
-        Ok(serde_json::from_str(&self.book.change(step).map_err(wrong)?)?)
+        let done = self.book.change(step).inspect_err(|_| self.note_loss()).map_err(wrong)?;
+        Ok(serde_json::from_str(&done)?)
     }
 
     /// Lets a service see all that is in a folder, from now on. One that is gone counts if something was read there, since that can still be
@@ -186,6 +255,12 @@ impl Clearance {
             b.read.insert(home.clone());
             b.begun = true;
         })
+    }
+
+    /// For what a home holds already when nothing says where that comes from. No service gets it until the user clears the home.
+    pub fn distrust(&self, home: &Path) -> io::Result<()> {
+        let home = home.canonicalize()?;
+        self.change(|b| b.read.insert(home.clone())).map(drop)
     }
 
     /// Lets a service see what is in these folders, and in no others that it may have seen before.
@@ -242,9 +317,7 @@ fn said(e: io::Error) -> Error {
 fn old_file(folder: Option<&Path>) -> io::Result<Option<Book>> {
     let Some(path) = folder.map(|f| f.join("book.json")) else { return Ok(None) };
     let wrong = |e: &dyn std::fmt::Display, kind| {
-        let text = format!("the old list in {} can't be read, so nothing counts as cleared: {e}. If it is moved away, that goes on without it",
-                           display(&path));
-        io::Error::new(kind, text)
+        io::Error::new(kind, format!("the old list in {} can't be read, so nothing counts as cleared: {e}", display(&path)))
     };
     match std::fs::read(&path) {
         Ok(text) => serde_json::from_slice(&text).map(Some).map_err(|e| wrong(&e, io::ErrorKind::InvalidData)),

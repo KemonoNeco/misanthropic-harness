@@ -488,9 +488,15 @@ fn needs_database(home: &Path, args: &Args, before: &Choices, chosen: &Choices, 
     let (was, is) = (before.service(), chosen.service());
     // What is cleared changes for all programs, or is that of another service now. Without a database, the file has it all, but only
     // for one service.
-    let lists = || match has_lists(home, args)? {
-        true => Ok::<_, Failure>(is.is_some() && (was != is || !changes.clearing.is_empty())),
-        false => Ok(was.is_some() && was != is && !before.cleared.is_empty()),
+    let lists = || {
+        // Before a look at the database, which can be missing.
+        if was == is && changes.clearing.is_empty() {
+            return Ok(false);
+        }
+        match has_lists(home, args)? {
+            true => Ok::<_, Failure>(is.is_some() && (was != is || !changes.clearing.is_empty())),
+            false => Ok(was.is_some() && was != is && !before.cleared.is_empty()),
+        }
     };
     Ok(match args.what {
         What::Talk | What::Due | What::Retry | What::Clear(Some(_)) | What::Accept => true,
@@ -807,7 +813,10 @@ fn offset() -> i32 {
 }
 
 fn main() -> ExitCode {
-    match start() {
+    let done = start();
+    // Before anything is printed, which fails if the terminal is gone.
+    misan_assistant::let_go();
+    match done {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("{}", misan_tui::clean(&e.to_string()));

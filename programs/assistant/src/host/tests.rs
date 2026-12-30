@@ -1209,7 +1209,9 @@ async fn what_is_due_happens_by_itself_and_waits_while_the_model_is_off() {
     let _ = tokio::time::timeout(Duration::from_secs(130), t.host.clone().run(|| true)).await;
     assert_eq!(*lock(&t.front.reminded), [format!("{THREAD} {OWNER} Tea!")]);
     assert!(lock(&t.front.posted).is_empty());
-    run_until(&t, false, || lock(&t.front.posted).len() == 2).await;
+    // That a report was told is only noted after it was posted.
+    let has_reports = || !t.host.heartbeat().unwrap().reports().unwrap().is_empty();
+    run_until(&t, false, || lock(&t.front.posted).len() == 2 && !has_reports()).await;
     assert_eq!(*lock(&t.front.posted), ["Tidied.", "Notes sorted."]);
     assert!(t.host.reminders.due(later()).is_empty() && t.host.heartbeat().unwrap().reports().unwrap().is_empty());
 }
@@ -1281,6 +1283,14 @@ fn another_database_begins_only_once_the_owner_said_so() {
     assert!(lists(&base).values().all(|all| all.is_empty()));
     drop(base);
     assert!(setup(Some("first")).start(&|_| ()).is_err());
+    // It lies elsewhere now, and the owner names just the folder that was moved.
+    std::fs::rename(dir.join("other/assistant-1"), dir.join("moved")).unwrap();
+    drop(setup(Some("moved")).start(&|t| panic!("{t}")).unwrap());
+    drop(setup(None).start(&|t| panic!("{t}")).unwrap());
+    // One of somebody else is still refused.
+    let stranger = Setup { owner: OWNER + 1, ..setup(Some("moved")) };
+    let why = stranger.start(&|_| ()).err().unwrap().to_string();
+    assert!(why.contains("--accept-database"), "{why}");
 }
 
 /// Issues 157 and 158: the judge of a call that deletes sees the script that runs along with it, and what the owner declined.

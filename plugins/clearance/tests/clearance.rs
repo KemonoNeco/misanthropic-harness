@@ -521,6 +521,43 @@ fn old(dir: &Path, cleared: &[&Path], read: &[&Path]) -> String {
     text
 }
 
+/// The memories are still there, so without the list nobody knows any more from where they come.
+#[test]
+fn once_an_old_list_that_can_not_be_read_is_gone_all_that_was_learned_is_withheld() {
+    // At the first start, or once the lists were taken over. And then without the file, or with a new one of an earlier version.
+    for (later, anew) in [(false, false), (true, false), (false, true), (true, true)] {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().canonicalize().unwrap();
+        let [a, b, store] = ["a", "b", "store"].map(|n| home.join(n));
+        [&a, &b, &store].into_iter().for_each(|f| std::fs::create_dir(f).unwrap());
+        old(&home, &[&a, &b], &[]);
+        let running = later.then(|| open(&home).unwrap());
+        let file = home.join("lists/book.json");
+        std::fs::write(&file, "{\"cleared\": {}, \"read\": [\"/sec").unwrap();
+        // The program that runs already notices it, or else the next one that starts.
+        let e = running.as_ref().map_or_else(|| open(&home).err().unwrap(), |c| c.read().unwrap_err()).to_string();
+        assert!(e.contains("moved away") && e.contains(&display(&store)), "{e}");
+        std::fs::remove_file(&file).unwrap();
+        if anew {
+            old(&home, &[&a], &[&b]);
+        }
+        let mut all: Vec<_> = running.into_iter().collect();
+        all.push(open(&home).unwrap());
+        for c in &all {
+            let withheld = c.withheld("cloud").unwrap();
+            assert!(withheld.contains(&store) && withheld.contains(&b) == anew, "{later}, {anew}: {withheld:?}");
+            // Nobody knows what was closed since. An earlier version can still say what it cleared.
+            let cleared = c.cleared().unwrap().remove("cloud").unwrap_or_default();
+            assert_eq!(cleared.into_iter().collect::<Vec<_>>(), if anew { vec![a.clone()] } else { vec![] }, "{later}, {anew}");
+        }
+        // The user decides once.
+        all[0].allow("cloud", &store).unwrap();
+        all[0].allow("cloud", &b).unwrap();
+        all.push(open(&home).unwrap());
+        assert!(all.iter().all(|c| c.withheld("cloud").unwrap().is_empty()), "{later}, {anew}");
+    }
+}
+
 #[test]
 fn the_old_lists_are_taken_over_once_and_what_an_earlier_version_does_later_only_closes() {
     let dir = tempfile::tempdir().unwrap();

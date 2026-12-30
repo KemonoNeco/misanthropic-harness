@@ -153,6 +153,32 @@ fn folders_that_were_moved_or_renamed_still_belong_together() {
     }
 }
 
+/// The old file has another path then, but nothing arrives a second time.
+#[test]
+fn after_a_move_nothing_is_said_to_be_taken_over_again() {
+    let home = home();
+    let at = |name: &str| home.path().canonicalize().unwrap().join(name);
+    std::fs::create_dir(at("a")).unwrap();
+    #[cfg(unix)]
+    std::fs::set_permissions(at("a"), std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    std::fs::rename(at("sessions-database"), at("a/sessions-database")).unwrap();
+    old_in(&at("a/sessions"), OLD);
+    let (all, told) = opened(&at("a/sessions"), None);
+    let all = all.unwrap();
+    assert!(told.contains("2 sessions were taken over"), "{told}");
+    all.store.delete(IDS[1]).unwrap();
+    drop(all);
+    std::fs::rename(at("a"), at("b")).unwrap();
+    for _ in 0..2 {
+        let (all, told) = opened(&at("b/sessions"), None);
+        let all = all.unwrap();
+        assert_eq!((count(&all.store), told.as_str()), (1, ""));
+        // Whoever looks whether that is still to be done finds the file at its new place.
+        let file = at("b/sessions").join(FILE).display().to_string();
+        assert!(all.store.kept_for_all().unwrap()["taken over"].contains_key(&file));
+    }
+}
+
 /// The folder of the sessions is private, so the server of a program that runs as root could not get into it.
 #[test]
 fn the_folders_of_the_sessions_and_the_database_lie_apart() {

@@ -4,7 +4,7 @@
 //! So the two only mean something together: memories lie in files, and the database knows from which folders they come. With another
 //! database, or an old copy of the right one, they would go to a service without a question, and the limit of the month could be spent
 //! once more. So both have the same id, which is another one after each start. If they differ, nothing starts until the user said that
-//! it goes on with this database: [`Base::accept`].
+//! it goes on with this database: [`Base::accept`]. If another one takes its place while a program runs, that program does nothing with it.
 
 use crate::Choices;
 use misan_database::{real, Database, Error, Place};
@@ -45,6 +45,24 @@ fn sessions(home: &Path) -> PathBuf {
     home.join("sessions")
 }
 
+/// The folder that the user named for the database. If they named none, the last one has to be there, unless they accept a new one in
+/// its place.
+fn named(home: &Path, database: Option<&Path>, accept: bool) -> io::Result<Option<PathBuf>> {
+    let gone = misan_import::last(&sessions(home))?.filter(|l| database.is_none() && !misan_import::has_data(l));
+    match gone {
+        Some(gone) if !accept => {
+            let why = format!(
+                "The database of the sessions in {} was in {}, and isn't there any more. Bring it back, or name the folder where it is now \
+                 with --database. Only if it is gone for good, start once with --accept-database. That makes a new and empty one there, \
+                 says what that means, and ends.",
+                display(&sessions(home)), display(&gone)
+            );
+            Err(io::Error::new(io::ErrorKind::NotFound, why))
+        }
+        gone => Ok(database.map(Path::to_path_buf).or(gone)),
+    }
+}
+
 impl Base {
     /// Starts the server of this home if it doesn't run yet. The first time, this fetches PostgreSQL and takes over what an earlier
     /// version saved, and `tell` hears of it. `database` is the folder for it if the user named one, which is remembered. Neither it
@@ -61,6 +79,8 @@ impl Base {
     }
 
     fn begin(home: &Path, database: Option<&Path>, projects: &[&Path], accept: bool, tell: &dyn Fn(&str)) -> io::Result<Base> {
+        let database = &named(home, database, accept)?;
+        let database = database.as_deref();
         let (saved, server) = misan_import::folders(&sessions(home), database)?;
         // A session refuses that too, but only once all is set up there.
         for project in projects {
@@ -93,7 +113,8 @@ impl Base {
 
     /// Whether the database of this home was set up already, also if it is gone. Makes nothing.
     pub fn is_there(home: &Path, database: Option<&Path>) -> io::Result<bool> {
-        Ok(misan_import::has_data(&misan_import::folders(&sessions(home), database)?.1) || id(home)?.is_some())
+        let database = named(home, database, false)?;
+        Ok(misan_import::has_data(&misan_import::folders(&sessions(home), database.as_deref())?.1) || id(home)?.is_some())
     }
 
     /// Whether an earlier version saved conversations here, whether they were taken over or not.
@@ -153,8 +174,13 @@ fn meet(home: &Path, db: &Database, server: &Path, accept: bool, tell: &dyn Fn(&
         // First, since this has to be done again if it breaks off before the ids are the same.
         Choices::lists_in(home, db)?.start_over(home)?;
     }
+    // An earlier version kept no list of what it read, or it is gone. If it comes back, all in it counts too.
+    if ours.is_none() && knows(home)? && !home.join("clearance/book.json").exists() {
+        Choices::lists_in(home, db)?.distrust(home)?;
+    }
     if accept {
         tell(&match belongs {
+            true if ours.is_none() => format!("This home had no database so far. Now it has the one in {}.", display(server)),
             true => format!("The database in {} is the one of this home already, so nothing changed.", display(server)),
             false => format!(
                 "From now on, {} is the database of this home. No folder is cleared for a service any more. What the assistant learned so \
@@ -179,7 +205,30 @@ fn meet(home: &Path, db: &Database, server: &Path, accept: bool, tell: &dyn Fn(&
     }
     // Nobody took it meanwhile, since they come one by one.
     used.lock_shared()?;
+    // It is given anew only while no program uses the home.
+    db.place().stays(ID, &shared.read()?);
     Ok(used)
+}
+
+/// Whether anything was learned here, which is a text in one of these folders.
+fn knows(home: &Path) -> io::Result<bool> {
+    let mut folders = vec![home.join("memory"), home.join("agents")];
+    while let Some(folder) = folders.pop() {
+        let all = match std::fs::read_dir(&folder) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            all => all?,
+        };
+        for e in all {
+            let e = e?;
+            if e.path().extension().is_some_and(|e| e == "md") {
+                return Ok(true);
+            }
+            if e.file_type()?.is_dir() {
+                folders.push(e.path());
+            }
+        }
+    }
+    Ok(false)
 }
 
 fn json(id: &Id) -> Result<String, Error> {

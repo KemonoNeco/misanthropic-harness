@@ -97,6 +97,11 @@ pub fn folders(sessions: &Path, database: Option<&Path>) -> io::Result<(PathBuf,
     Ok((sessions, folder))
 }
 
+/// Where the database of these sessions was last if nobody names another folder, also if it isn't there any more.
+pub fn last(sessions: &Path) -> io::Result<Option<PathBuf>> {
+    lies_in(&real(sessions)?)
+}
+
 /// Where the database of these sessions was last, if there was one.
 fn lies_in(sessions: &Path) -> io::Result<Option<PathBuf>> {
     let around = sessions.parent().unwrap_or(sessions);
@@ -187,15 +192,17 @@ pub fn take_over(folder: &Path, store: &Store, tell: &dyn Fn(&str)) -> io::Resul
     db.busy_timeout(Duration::from_secs(5)).map_err(failed)?;
     // All of it as it is at one moment.
     db.execute_batch("BEGIN").map_err(failed)?;
+    // Else the file can have been taken over at another place, before the folder was moved or copied.
+    let began = store.has_room_for(&name)?;
     let (mut taken, mut less) = (Taken::default(), Less::default());
     match db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).map_err(failed)? {
         // Nothing was ever saved.
         0 => {}
-        VERSION => (taken, less) = sessions(&db, (store, &name, again), tell)?,
+        VERSION => (taken, less) = sessions(&db, (store, &name, again, began), tell)?,
         v => return Err(io::Error::other(format!("The old sessions in {name} are of another version, {v}."))),
     }
     // Also with some missing, else they would be tried again at each start.
-    let Less { missing, unfound, apart, moved } = less;
+    let Less { missing, unfound, apart, moved, here } = less;
     let note = format!("{now}{taken:?}, missing: {missing:?}, without some search text: {unfound:?}, went on in both: {apart:?}");
     store.keep(TAKEN, BTreeMap::from([(name.clone(), note)]))?;
     drop(db);
@@ -206,7 +213,7 @@ pub fn take_over(folder: &Path, store: &Store, tell: &dyn Fn(&str)) -> io::Resul
             apart.join(", ")
         ));
     }
-    if again && taken.sessions + missing.len() == 0 {
+    if (again || here > 0) && taken.sessions + missing.len() == 0 {
         return Ok(None);
     }
     if taken.sessions + missing.len() > 0 {
@@ -264,10 +271,12 @@ struct Less {
     apart: Vec<String>,
     /// The events of some that arrived got other numbers.
     moved: bool,
+    /// How many were here already.
+    here: usize,
 }
 
-/// `again` if the file was taken over before.
-fn sessions(db: &Connection, (store, name, again): (&Store, &str, bool), tell: &dyn Fn(&str)) -> io::Result<(Taken, Less)> {
+/// `again` if the file was taken over before, and `began` if that broke off.
+fn sessions(db: &Connection, (store, name, again, began): (&Store, &str, bool, bool), tell: &dyn Fn(&str)) -> io::Result<(Taken, Less)> {
     let numbers = Numbers::read(db);
     let id = |r: &Row| r.get::<_, String>(0);
     let (all, wrong) = rows(db, "SELECT id FROM sessions ORDER BY id", [], id);
@@ -277,9 +286,8 @@ fn sessions(db: &Connection, (store, name, again): (&Store, &str, bool), tell: &
         all.extend(rows(db, "SELECT id FROM sessions ORDER BY id DESC", [], id).0);
         all.extend(numbers.of.keys().cloned());
     }
-    if !all.is_empty() && !again {
-        tell(&format!("Taking over {} sessions of an earlier version", all.len()));
-    }
+    // Only once something arrives, which can take a while.
+    let mut begins = (!again).then(|| format!("Taking over {} sessions of an earlier version", all.len()));
     let room = store.room_for(name, &numbers.of, numbers.highest)?;
     let (mut taken, mut less) = (Taken::default(), Less::default());
     for id in all {
@@ -287,6 +295,9 @@ fn sessions(db: &Connection, (store, name, again): (&Store, &str, bool), tell: &
             Err(e) if e.kind() == io::ErrorKind::InvalidData => Err(e.to_string()),
             done => Ok(done.map(|how| (whole, unfound, how))),
         });
+        if !matches!(done, Ok(Ok((_, _, Arrived::Before)))) {
+            begins.take().iter().for_each(|text| tell(text));
+        }
         match done {
             Ok(done) => {
                 // The database itself failed, which says nothing about this session.
@@ -296,7 +307,10 @@ fn sessions(db: &Connection, (store, name, again): (&Store, &str, bool), tell: &
                         less.apart.push(id);
                         continue;
                     }
-                    Arrived::Before if again => continue,
+                    Arrived::Before if again || !began => {
+                        less.here += 1;
+                        continue;
+                    }
                     _ => {}
                 }
                 less.moved |= room.moves(&whole);
@@ -313,7 +327,7 @@ fn sessions(db: &Connection, (store, name, again): (&Store, &str, bool), tell: &
             }
         }
     }
-    if !again && taken.sessions == 0 && less.apart.is_empty() && (wrong.is_some() || !less.missing.is_empty()) {
+    if !again && taken.sessions + less.here == 0 && less.apart.is_empty() && (wrong.is_some() || !less.missing.is_empty()) {
         let why = wrong.map(|e| format!(" ({e})")).unwrap_or_default();
         return Err(none(&why));
     }

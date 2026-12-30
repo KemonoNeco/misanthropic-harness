@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::bench::hex;
+use misan_harness::settings::is_library;
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::io::Write;
@@ -237,13 +238,17 @@ impl Server for Strata {
             let build = version.lines().find(|l| l.starts_with("strata ")).map(|l| l.split(" at ").next().unwrap_or(l).trim_end_matches([';', ' ']).to_string());
             let build = build.ok_or("The server did not say which version it is. Is this strata?")?;
             let engine = engine(self, program, model, &own).await?;
-            let options = options_in(&printed(self, &engine, &["--help"], &libraries(&engine, &own)).await?);
+            let beside = libraries(&engine, &own);
+            let options = options_in(&printed(self, &engine, &["--help"], &beside).await?);
+            let mut starts = vec![engine.clone()];
+            starts.extend(beside.iter().filter_map(|d| std::fs::read_dir(d).ok()).flatten().filter_map(|e| Some(e.ok()?.path())).filter(|f| is_library(f)));
+            starts.sort();
             let given = given(&own);
             let written = by_option(&own["args"]).into_iter().map(|(option, groups)| (option[2..].to_string(), joined(groups))).collect();
             // Strata only starts the engine, and the run config says how. A result depends on both, and nothing else names them.
             let engine = tokio::task::spawn_blocking(move || crate::home::program(&engine)).await.map_err(|e| e.to_string())??;
             let build = format!("{build}, engine {}, run config {}", &engine.sha256[..12], &stands_for(own)[..12]);
-            Ok(Program { build, options, given, written, ..Program::default() })
+            Ok(Program { build, options, given, written, starts, ..Program::default() })
         })
     }
 
