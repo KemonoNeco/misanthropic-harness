@@ -1,0 +1,289 @@
+//! The only way out of a test. Whatever a tool or a command in the container wants to reach comes by here as a request of HTTP, and is
+//! sent from here if it goes to a target of the frozen list. The gate looks up names itself and connects only to the addresses that the
+//! user saw, so nothing that a name leads to later is reached.
+
+use crate::resolve::Resolver;
+use crate::targets::{Host, Pinned, Target};
+use misan_harness::plugin::Events;
+use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
+use reqwest::tls::TlsInfo;
+use reqwest::{Certificate, Client, Method};
+use serde_json::json;
+use std::collections::BTreeSet;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
+use tokio::sync::Semaphore;
+use tokio::time::Instant;
+use url::Url;
+
+/// Between two requests, so that no second has more than five.
+const APART: Duration = Duration::from_millis(210);
+const CONNECT: Duration = Duration::from_secs(10);
+const WHOLE: Duration = Duration::from_secs(30);
+const BODY: usize = 5 << 20;
+/// As many wait for their answers at the same time.
+const AT_ONCE: usize = 4;
+const URL_BYTES: usize = 8_000;
+
+/// Headers that say to whom the request goes or how it is sent, which only the gate decides. One of them could lead a server in front of
+/// the target to another one, or hide a second request in the first.
+const OURS: &[&str] = &[
+    "host", "connection", "content-length", "expect", "forwarded", "keep-alive", "proxy-authenticate", "proxy-authorization", "proxy-connection",
+    "te", "trailer", "transfer-encoding", "upgrade", "x-forwarded-host", "x-forwarded-server", "x-host", "x-original-host", "x-rewrite-url",
+    "x-original-url", "http2-settings",
+];
+/// With these, some servers take a GET for something else.
+const OTHER_METHOD: &[&str] = &["x-http-method-override", "x-http-method", "x-method-override"];
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Sending {
+    pub method: String,
+    pub url: Url,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+}
+
+impl Sending {
+    pub fn get(url: Url) -> Sending {
+        Sending { method: "GET".into(), url, headers: vec![], body: vec![] }
+    }
+
+    /// Whether this may change something, as far as its form says. What a server does with a GET, nobody knows.
+    pub fn changes(&self) -> bool {
+        !matches!(self.method.as_str(), "GET" | "HEAD" | "OPTIONS")
+            || !self.body.is_empty()
+            || self.headers.iter().any(|(n, _)| OTHER_METHOD.iter().any(|o| n.eq_ignore_ascii_case(o)))
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Got {
+    pub status: u16,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+    /// There was more, which was not loaded.
+    pub cut: bool,
+    /// Of the target itself, as DER.
+    pub certificate: Option<Vec<u8>>,
+}
+
+impl Got {
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers.iter().find(|(n, _)| n.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum No {
+    /// The gate didn't let it out. Nothing was sent.
+    Refused(String),
+    /// The target could not be reached, or broke off.
+    Failed(String),
+}
+
+impl std::fmt::Display for No {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        let (No::Refused(why) | No::Failed(why)) = self;
+        f.write_str(why)
+    }
+}
+
+pub struct Gate {
+    list: Vec<Pinned>,
+    resolver: Arc<dyn Resolver>,
+    roots: Vec<Certificate>,
+    most: u32,
+    used: Mutex<u32>,
+    /// When the next one may go out.
+    next: tokio::sync::Mutex<Option<Instant>>,
+    busy: Semaphore,
+    events: Mutex<Option<Events>>,
+    /// What the user heard already.
+    told: Mutex<BTreeSet<String>>,
+}
+
+impl Gate {
+    pub(crate) fn new(list: Vec<Pinned>, resolver: Arc<dyn Resolver>, roots: Vec<Certificate>, most: u32) -> Gate {
+        let (used, next, busy) = (Mutex::new(0), Default::default(), Semaphore::new(AT_ONCE));
+        Gate { list, resolver, roots, most, used, next, busy, events: Mutex::default(), told: Mutex::default() }
+    }
+
+    pub(crate) fn tells(&self, events: Events) {
+        *self.events.lock().unwrap_or_else(PoisonError::into_inner) = Some(events);
+    }
+
+    /// Each text once, since a script can try the same a thousand times.
+    pub(crate) fn tell(&self, text: &str, what: &str) {
+        if !self.told.lock().unwrap_or_else(PoisonError::into_inner).insert(text.into()) {
+            return;
+        }
+        if let Some(e) = &*self.events.lock().unwrap_or_else(PoisonError::into_inner) {
+            e.tell(text, json!({ "security": what }));
+        }
+    }
+
+    pub fn targets(&self) -> impl Iterator<Item = &Target> {
+        self.list.iter().map(|p| &p.target)
+    }
+
+    /// Whether this address leads to a target. Asks nobody.
+    pub fn is_target(&self, url: &Url) -> bool {
+        Target::of(url).is_ok_and(|t| self.targets().any(|l| *l == t))
+    }
+
+    /// Whether this name is that of a target.
+    pub fn is_name_of_target(&self, name: &str) -> bool {
+        self.targets().any(|t| t.name() == Some(name))
+    }
+
+    /// The target that this leads to, or why it is refused. `changes` says that the call was announced to change something, which the user
+    /// then agreed to.
+    pub fn check(&self, s: &Sending, changes: bool) -> Result<&Pinned, String> {
+        let target = Target::of(&s.url).map_err(|e| format!("Nothing was sent: {e}."))?;
+        let Some(pinned) = self.list.iter().find(|p| p.target == target) else {
+            let all: Vec<_> = self.targets().map(Target::to_string).collect();
+            return Err(format!(
+                "Nothing was sent: {target} is not on the user's list of targets for this test. On it are {}. Only the user can change the list, \
+                 for a new test. If this one should be tested, tell them.",
+                all.join(", ")
+            ));
+        };
+        if s.url.as_str().len() > URL_BYTES {
+            return Err(format!("Nothing was sent: the address is longer than {URL_BYTES} bytes."));
+        }
+        if !matches!(s.method.as_str(), "GET" | "HEAD" | "OPTIONS" | "POST" | "PUT" | "PATCH" | "DELETE") {
+            return Err(format!("Nothing was sent: the method {:?} is not possible here.", s.method));
+        }
+        if s.changes() && !changes {
+            return Err(
+                "Nothing was sent: only GET, HEAD and OPTIONS without a body go out unless the call says that it changes something. Set changes to \
+                 true, and the user is asked."
+                    .into(),
+            );
+        }
+        if let Some((name, _)) = s.headers.iter().find(|(n, _)| OURS.iter().any(|o| n.eq_ignore_ascii_case(o))) {
+            return Err(format!("Nothing was sent: the header {name} is set by the harness, since it says where a request goes or how it is sent."));
+        }
+        Ok(pinned)
+    }
+
+    /// Takes one from what the test may send.
+    fn count(&self) -> Result<(), String> {
+        let mut used = self.used.lock().unwrap_or_else(PoisonError::into_inner);
+        if *used >= self.most {
+            let text = format!("The {} requests of this test are used up, so nothing more goes out. A new test needs a new yes.", self.most);
+            self.tell(&text, "used up");
+            return Err(text);
+        }
+        *used += 1;
+        Ok(())
+    }
+
+    /// Waits until the next request may go out.
+    async fn turn(&self) {
+        let mut next = self.next.lock().await;
+        if let Some(at) = *next {
+            tokio::time::sleep_until(at).await;
+        }
+        *next = Some(Instant::now() + APART);
+    }
+
+    /// Asks for records of a name on the list.
+    pub(crate) async fn records(&self, name: &str, kind: crate::resolve::Kind) -> Result<Vec<String>, String> {
+        if !self.is_name_of_target(name) {
+            return Err(format!("{name} is not the name of a target"));
+        }
+        self.count()?;
+        self.turn().await;
+        self.resolver.records(name, kind).await
+    }
+
+    /// The addresses of the target that count now. One that the user did not see is never among them.
+    async fn addresses(&self, pinned: &Pinned) -> Result<Vec<IpAddr>, No> {
+        let Host::Name(name) = &pinned.target.host else { return Ok(pinned.addresses.clone()) };
+        let now = self.resolver.addresses(name).await.map_err(|e| No::Failed(format!("The name {name} can't be looked up now: {e}.")))?;
+        let same: Vec<IpAddr> = pinned.addresses.iter().filter(|a| now.contains(a)).copied().collect();
+        if same.is_empty() {
+            let list = |all: &[IpAddr]| all.iter().map(IpAddr::to_string).collect::<Vec<_>>().join(", ");
+            let text = format!(
+                "{} leads to {} now, and to {} when you agreed to the test. Nothing is sent there. If that is right, begin a new test.",
+                name,
+                if now.is_empty() { "nothing".into() } else { list(&now) },
+                list(&pinned.addresses)
+            );
+            self.tell(&text, "moved");
+            return Err(No::Refused(format!("Nothing was sent. The user was told: {text}")));
+        }
+        Ok(same)
+    }
+
+    /// Sends this if it may go out. Redirects are not followed: where they lead is for a new request, with the same checks.
+    pub async fn send(&self, s: &Sending, changes: bool) -> Result<Got, No> {
+        let pinned = self.check(s, changes).map_err(No::Refused)?;
+        let mut headers = HeaderMap::new();
+        for (name, value) in &s.headers {
+            let wrong = |_| No::Refused(format!("Nothing was sent: {name:?} is no valid header."));
+            headers.append(HeaderName::try_from(name).map_err(|_| wrong(()))?, HeaderValue::try_from(value).map_err(|_| wrong(()))?);
+        }
+        let method = Method::from_bytes(s.method.as_bytes()).map_err(|e| No::Refused(e.to_string()))?;
+        self.count().map_err(No::Refused)?;
+        let _busy = self.busy.acquire().await.map_err(|e| No::Refused(e.to_string()))?;
+        self.turn().await;
+        let addresses = self.addresses(pinned).await?;
+        let failed = |e: reqwest::Error| No::Failed(format!("{} can't be reached: {}.", pinned.target, why(e)));
+        // A new one each time, so that no connection outlives the check of its address.
+        let places: Vec<_> = addresses.iter().map(|a| SocketAddr::new(*a, pinned.target.port)).collect();
+        let mut client = Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .referer(false)
+            .retry(reqwest::retry::never())
+            .http1_only()
+            .http1_max_headers(300)
+            .pool_max_idle_per_host(0)
+            .tls_info(true)
+            .connect_timeout(CONNECT)
+            .timeout(WHOLE)
+            .user_agent("misan-security-test");
+        if let Host::Name(name) = &pinned.target.host {
+            client = client.resolve_to_addrs(name, &places);
+        }
+        if !self.roots.is_empty() {
+            client = client.tls_certs_merge(self.roots.iter().cloned());
+        }
+        let client = client.build().map_err(failed)?;
+        let mut url = s.url.clone();
+        url.set_fragment(None);
+        let mut request = client.request(method, url).headers(headers);
+        if !s.body.is_empty() {
+            request = request.body(s.body.clone());
+        }
+        let mut r = request.send().await.map_err(failed)?;
+        let mut got = Got {
+            status: r.status().as_u16(),
+            headers: r.headers().iter().map(|(n, v)| (n.to_string(), String::from_utf8_lossy(v.as_bytes()).into_owned())).collect(),
+            body: vec![],
+            cut: false,
+            certificate: r.extensions().get::<TlsInfo>().and_then(|t| t.peer_certificate()).map(<[u8]>::to_vec),
+        };
+        while let Some(part) = r.chunk().await.map_err(|e| No::Failed(format!("{} broke off its answer: {}.", pinned.target, why(e))))? {
+            let room = BODY - got.body.len();
+            got.body.extend_from_slice(&part[..part.len().min(room)]);
+            if part.len() > room {
+                got.cut = true;
+                break;
+            }
+        }
+        Ok(got)
+    }
+}
+
+fn why(e: reqwest::Error) -> String {
+    let e = e.without_url();
+    let mut last: &dyn std::error::Error = &e;
+    while let Some(next) = last.source() {
+        last = next;
+    }
+    last.to_string()
+}

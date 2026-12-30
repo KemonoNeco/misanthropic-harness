@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::process::{Child, ChildStdin, Command};
+use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 
 /// How long Docker itself gets for anything, such as starting a container.
 const PATIENCE: Duration = Duration::from_secs(60);
@@ -95,6 +95,10 @@ pub struct Way {
     pub task: String,
     pub network: bool,
     pub limits: Limits,
+    /// Files of this computer that can be read inside, with their place there.
+    pub shown: Vec<(PathBuf, String)>,
+    /// Variables that all in there get.
+    pub env: Vec<(String, String)>,
 }
 
 pub struct Engine {
@@ -232,7 +236,7 @@ impl Engine {
         let io = |e: io::Error| format!("The folder for containers can't be used: {e}");
         std::fs::create_dir_all(&test).map_err(io)?;
         std::fs::write(test.join("mark"), &self.id).map_err(io)?;
-        let way = Way { task: "try".into(), network: false, limits: Limits::default() };
+        let way = Way { task: "try".into(), network: false, limits: Limits::default(), shown: vec![], env: vec![] };
         let tried = async {
             let live = Live::start(self, &way, &test, &Look::default()).await?;
             let script = format!(
@@ -458,12 +462,18 @@ impl Engine {
         for name in PROXIES {
             more(&["--env", &format!("{name}="), "--env", &format!("{}=", name.to_lowercase())]);
         }
+        for (name, value) in &way.env {
+            more(&["--env", &format!("{name}={value}")]);
+        }
         if self.is_podman && self.user.0 != 0 {
             more(&["--userns", "keep-id"]);
         }
         // The process that keeps the container belongs to somebody else than the tools, so nothing that they run can stop it.
         let keeper = if user.0 == 65534 { "65533:65533" } else { "65534:65534" };
         more(&["--user", keeper, "--workdir", INSIDE, "--mount", &mount(folder, INSIDE, false)?]);
+        for (file, to) in &way.shown {
+            more(&["--mount", &mount(file, to, true)?]);
+        }
         for path in &look.held {
             more(&["--mount", &mount(path, &inside(folder, path)?, false)?]);
         }
@@ -575,6 +585,17 @@ impl Live {
             Err(_) => None,
         };
         Ok(Ran { code, out, err })
+    }
+
+    /// Starts a program of the caller beside the commands, and hands over its output and its input. It belongs to somebody else than the
+    /// commands, so none of them can stop it or read its memory.
+    pub fn beside(&self, engine: &Engine, program: &[&str]) -> Result<(Child, ChildStdout, ChildStdin), String> {
+        let user = if self.user.0 == 65532 { "65531:65531" } else { "65532:65532" };
+        let all = texts(&[&["exec", "-i", "--user", user, &self.name], program].concat());
+        let mut c = command(&engine.program, &all);
+        let mut child = c.stdin(Stdio::piped()).spawn().map_err(|e| format!("Nothing was run in the container: {e}"))?;
+        let (Some(out), Some(to)) = (child.stdout.take(), child.stdin.take()) else { return Err("Nothing was run in the container.".into()) };
+        Ok((child, out, to))
     }
 
     /// Ends all that a command left running, and says whether there was something. An error means that something may still run.

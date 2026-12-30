@@ -1,0 +1,750 @@
+//! The tools of a test. Each sends only through the gate, and says before anyone is asked if the gate would refuse.
+
+use crate::assets::{self, Asset, Assets};
+use crate::certificate;
+use crate::findings::{self, Check, Saved, Tried, Verdict};
+use crate::gate::{Gate, Got, No, Sending};
+use crate::page::{self, Found};
+use crate::report;
+use crate::resolve::Kind;
+use crate::run::Way;
+use crate::store::Records;
+use crate::targets::{address, Pinned, Target};
+use futures::future::BoxFuture;
+use misan_harness::guard::Job;
+use misan_harness::settings::Settings;
+use misan_harness::tools::{args, cut, Access, Output, Plan, Spec, Tool};
+use serde::Deserialize;
+use serde_json::{json, Map, Value};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
+use std::path::Path;
+use std::sync::Arc;
+use url::Url;
+
+pub const DNS: &str = "TargetDns";
+pub const SITE: &str = "TargetSite";
+pub const API: &str = "TargetApi";
+pub const REQUEST: &str = "TargetRequest";
+pub const RUN: &str = "TargetRun";
+pub const ADD: &str = "FindingAdd";
+pub const RETEST: &str = "FindingRetest";
+pub const REPORT: &str = "SecurityReport";
+pub const IMPORT: &str = "AssetImport";
+
+/// What the model gets of a body, a header and a list.
+const BODY: usize = 20_000;
+const HEADER: usize = 500;
+const LINES: usize = 200;
+/// How many files TargetApi loads at most.
+const FILES: usize = 40;
+
+/// What the tools of one test share.
+pub(crate) struct Shared {
+    pub gate: Arc<Gate>,
+    pub records: Records,
+    pub test: String,
+    pub list: Vec<Pinned>,
+    /// The way for commands. None if no container is to be had, or why.
+    pub way: Result<Way, String>,
+    /// The server and the reading tools of it that the user named.
+    pub import: Option<(String, Vec<String>)>,
+}
+
+impl Shared {
+    /// Work with the database, on a thread for that.
+    async fn records<T: Send + 'static>(
+        self: &Arc<Self>,
+        work: impl FnOnce(&Shared) -> Result<T, misan_database::Error> + Send + 'static,
+    ) -> Result<T, String> {
+        let shared = self.clone();
+        let done = tokio::task::spawn_blocking(move || work(&shared)).await.map_err(|e| format!("The work with the database failed: {e}."))?;
+        done.map_err(|e| format!("The database: {e}."))
+    }
+
+    /// Keeps assets, and tells the user of names that are new and no targets. It allows nothing.
+    async fn keep(self: &Arc<Self>, all: Vec<Asset>, by: &'static str) -> Result<usize, String> {
+        let new = self.records(move |s| s.records.assets(&s.test, &all, by)).await?;
+        let others: BTreeSet<_> = new.iter().filter(|a| !a.is_target && matches!(a.kind, assets::NAME | assets::ADDRESS)).map(|a| &a.name).collect();
+        if !others.is_empty() {
+            let some: Vec<_> = others.iter().take(20).map(|n| n.as_str()).collect();
+            let more = others.len() - some.len();
+            let more = if more > 0 { format!(" and {more} more, which are in the report") } else { String::new() };
+            let text = format!(
+                "The test found names that are not on your list of targets: {}{more}. They are not contacted. If you may test one, add it in the \
+                 window for a new test.",
+                some.join(", ")
+            );
+            self.gate.tell(&text, "new names");
+        }
+        Ok(new.len())
+    }
+}
+
+fn schema(properties: Value, required: &[&str]) -> Value {
+    json!({"type": "object", "properties": properties, "required": required, "additionalProperties": false})
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Which {
+    Dns,
+    Site,
+    Api,
+    Request,
+    Run,
+    Add,
+    Retest,
+    Report,
+    Import,
+}
+
+pub(crate) struct TestTool {
+    which: Which,
+    spec: Spec,
+    shared: Arc<Shared>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DnsArgs {
+    name: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SiteArgs {
+    target: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ApiArgs {
+    target: String,
+    #[serde(default)]
+    pages: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RequestArgs {
+    #[serde(default)]
+    method: Option<String>,
+    url: String,
+    #[serde(default)]
+    headers: BTreeMap<String, String>,
+    #[serde(default)]
+    body: Option<String>,
+    #[serde(default)]
+    changes: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RunArgs {
+    command: String,
+    #[serde(default)]
+    changes: bool,
+    seconds: Option<u64>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AddArgs {
+    title: String,
+    severity: String,
+    #[serde(default)]
+    about: String,
+    request: RequestArgs,
+    check: Check,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RetestArgs {
+    finding: String,
+    #[serde(default)]
+    changes: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReportArgs {
+    file_path: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ImportArgs {
+    tool: String,
+    #[serde(default)]
+    arguments: Map<String, Value>,
+}
+
+impl RequestArgs {
+    fn sending(self) -> Result<(Sending, bool), String> {
+        let method = self.method.unwrap_or("GET".into()).to_uppercase();
+        let (headers, body) = (self.headers.into_iter().collect(), self.body.unwrap_or_default().into_bytes());
+        Ok((Sending { method, url: address(&self.url)?, headers, body }, self.changes))
+    }
+}
+
+/// The texts of a request that leave this computer.
+fn sends(s: &Sending) -> String {
+    let headers: String = s.headers.iter().map(|(n, v)| format!("\n{n}: {v}")).collect();
+    format!("{}{headers}\n{}", s.url, String::from_utf8_lossy(&s.body))
+}
+
+const CHANGES: &str = "This can change something on the target. The agent says so itself.";
+
+impl TestTool {
+    fn new(which: Which, shared: &Arc<Shared>) -> TestTool {
+        let targets: Vec<_> = shared.list.iter().map(|p| p.target.to_string()).collect();
+        let text = |about: &str| json!({"type": "string", "description": about});
+        let changes = json!({"type": "boolean", "description": "Set this if it can change something on the target. The user is then always asked"});
+        let request = json!({
+            "method": {"type": "string", "enum": ["GET", "HEAD", "OPTIONS", "POST", "PUT", "PATCH", "DELETE"], "description": "Default: GET"},
+            "url": text("The full address, on a target"),
+            "headers": {"type": "object", "additionalProperties": {"type": "string"}},
+            "body": {"type": "string"},
+            "changes": changes
+        });
+        let spec = match which {
+            Which::Dns => Spec::new(
+                DNS,
+                "Shows what the DNS says about the name of a target: A, AAAA, CNAME, MX, TXT, NS and CAA records, from the user's own resolver.",
+                schema(json!({"name": text("The name of a target, such as example.com")}), &["name"]),
+            ),
+            Which::Site => Spec::new(
+                SITE,
+                "Looks at the website of a target: status, title, headers, certificate, and whether robots.txt, sitemap.xml and security.txt are there. \
+                 Takes 4 requests.",
+                schema(json!({"target": {"type": "string", "enum": targets}}), &["target"]),
+            ),
+            Which::Api => Spec::new(
+                API,
+                format!("Finds the endpoints that a target names itself: in links, forms and scripts of its start page, robots.txt, sitemap.xml, and \
+                         descriptions in the form of OpenAPI that one of them leads to. It guesses nothing and calls none of the endpoints. Loads up to {FILES} files."),
+                schema(json!({"target": {"type": "string", "enum": targets}, "pages": {"type": "array", "items": {"type": "string"}, "maxItems": 20,
+                    "description": "Paths of more pages, scripts or OpenAPI files to look through, such as /docs"}}), &["target"]),
+            ),
+            Which::Request => Spec::new(
+                REQUEST,
+                "Sends one request to a target and shows the answer. Redirects are not followed. GET, HEAD and OPTIONS without a body need nothing more. \
+                 All others need changes set to true.",
+                schema(request, &["url"]),
+            ),
+            Which::Run => Spec::new(
+                RUN,
+                "Runs a command with the shell in a container that has the project folder as /work and reaches only the targets, by HTTP and HTTPS \
+                 through a proxy that is set in the environment. Raw connections, scans, UDP and DNS don't work there. Without changes, only GET, HEAD and \
+                 OPTIONS without a body get through. Nothing runs if there is no container.",
+                schema(json!({"command": {"type": "string"}, "changes": changes, "seconds": {"type": "integer",
+                    "description": format!("How long it may take, {} at most. {} if not given", Way::SECONDS.1, Way::SECONDS.0)}}), &["command"]),
+            ),
+            Which::Add => Spec::new(
+                ADD,
+                "Proposes a finding: a request, and a check that shows the weakness in its answer. The harness sends the request itself, and the finding \
+                 counts only if all of the check holds then. Choose a check that would fail if the weakness were gone. Neither may hold a key or password.",
+                schema(json!({
+                    "title": text("One line"),
+                    "severity": {"type": "string", "enum": ["info", "low", "medium", "high", "critical"]},
+                    "about": text("What it means, and how to repair it"),
+                    "request": schema(request, &["url"]),
+                    "check": schema(json!({
+                        "status": {"type": "integer"},
+                        "text": text("Stands in the body, letter by letter"),
+                        "no_text": text("Does not stand in the body"),
+                        "header": text("This header is there. With a colon and a text behind it, that has to be in its value"),
+                        "no_header": text("This header is missing")
+                    }), &[])
+                }), &["title", "severity", "request", "check"]),
+            ),
+            Which::Retest => Spec::new(
+                RETEST,
+                "Lets the harness send the request of a finding again, also one of an earlier test, and says whether it is still there, gone, or unclear, \
+                 such as when the target doesn't answer.",
+                schema(json!({"finding": text("Its number"), "changes": changes}), &["finding"]),
+            ),
+            Which::Report => Spec::new(
+                REPORT,
+                "Writes the report of this test as a Markdown file, with the evidence of each finding.",
+                schema(json!({"file_path": text("A new file in the project. Default: security-report.md")}), &[]),
+            ),
+            Which::Import => {
+                let (server, reads) = shared.import.clone().unwrap_or_default();
+                Spec::new(
+                    IMPORT,
+                    format!("Takes over the assets that a reading tool of the scanner {server} lists. What is not on the list of targets is noted as such and \
+                             never contacted."),
+                    schema(json!({"tool": {"type": "string", "enum": reads}, "arguments": {"type": "object", "description": "For that tool"}}), &["tool"]),
+                )
+            }
+        };
+        TestTool { which, spec, shared: shared.clone() }
+    }
+
+    fn base(&self, text: &str) -> Result<Url, String> {
+        let target: Target = text.parse()?;
+        let url = Url::parse(&target.to_string()).map_err(|e| e.to_string())?;
+        self.shared.gate.check(&Sending::get(url.clone()), false).map(|_| url)
+    }
+
+    fn request(&self, a: RequestArgs) -> Result<(Sending, bool, Plan), String> {
+        let (s, changes) = a.sending()?;
+        self.shared.gate.check(&s, changes)?;
+        let says = changes.then(|| CHANGES.into());
+        let plan = Plan { sends: Some(sends(&s)), always_ask: changes, says, ..Access::Web(s.url.to_string()).into() };
+        Ok((s, changes, plan))
+    }
+
+    /// The finding as it was proposed, once all is checked that needs no request.
+    fn finding(&self, input: &Value) -> Result<(AddArgs, Sending, bool, Plan), String> {
+        let mut a: AddArgs = args(ADD, input)?;
+        a.check.is_whole()?;
+        if a.title.trim().is_empty() || a.title.len() > 200 || a.about.len() > 10_000 {
+            return Err("The title needs 1 to 200 bytes, and about has room for 10000.".into());
+        }
+        if !matches!(a.severity.as_str(), "info" | "low" | "medium" | "high" | "critical") {
+            return Err("severity is one of info, low, medium, high and critical.".into());
+        }
+        let request = std::mem::replace(
+            &mut a.request,
+            RequestArgs { method: None, url: String::new(), headers: BTreeMap::new(), body: None, changes: false },
+        );
+        let (s, changes, plan) = self.request(request)?;
+        Ok((a, s, changes, plan))
+    }
+}
+
+/// All tools of a test.
+pub(crate) fn all(shared: &Arc<Shared>) -> Vec<TestTool> {
+    let mut all = vec![Which::Dns, Which::Site, Which::Api, Which::Request, Which::Run, Which::Add, Which::Retest, Which::Report];
+    all.extend(shared.import.is_some().then_some(Which::Import));
+    all.into_iter().map(|w| TestTool::new(w, shared)).collect()
+}
+
+impl Tool for TestTool {
+    fn spec(&self) -> &Spec {
+        &self.spec
+    }
+
+    fn plan(&self, input: &Value, _: &Path) -> Result<Plan, String> {
+        let gate = &self.shared.gate;
+        match self.which {
+            Which::Dns => {
+                let a: DnsArgs = args(DNS, input)?;
+                if !gate.is_name_of_target(&a.name) {
+                    let all: Vec<_> = gate.targets().filter_map(Target::name).collect();
+                    return Err(format!("{:?} is not the name of a target. Names on the list: {}.", a.name, if all.is_empty() { "none".into() } else { all.join(", ") }));
+                }
+                Ok(Plan { sends: Some(a.name), ..Access::Outside.into() })
+            }
+            Which::Site => {
+                let url = self.base(&args::<SiteArgs>(SITE, input)?.target)?;
+                Ok(Access::Web(url.into()).into())
+            }
+            Which::Api => {
+                let a: ApiArgs = args(API, input)?;
+                let url = self.base(&a.target)?;
+                pages(&url, &a.pages)?;
+                Ok(Plan { sends: Some(format!("{url}\n{}", a.pages.join("\n"))), ..Access::Web(url.into()).into() })
+            }
+            Which::Request => Ok(self.request(args(REQUEST, input)?)?.2),
+            Which::Run => {
+                let a: RunArgs = args(RUN, input)?;
+                if let Err(why) = &self.shared.way {
+                    return Err(format!("Nothing was run: commands of a test only run in a container that reaches nothing but the targets, and there is none. {why}"));
+                }
+                if a.command.trim().is_empty() || a.command.contains('\0') {
+                    return Err("command is empty, or holds a character with the number 0.".into());
+                }
+                let seconds = a.seconds.unwrap_or(Way::SECONDS.0);
+                if !(1..=Way::SECONDS.1).contains(&seconds) {
+                    return Err(format!("A command gets between 1 and {} seconds.", Way::SECONDS.1));
+                }
+                let mut says = "It runs in a container that reaches nothing but the targets of this test.".to_string();
+                if a.changes {
+                    says = format!("{says} {CHANGES}");
+                }
+                Ok(Plan { sends: Some(a.command), always_ask: a.changes, timeout_ms: Some(seconds * 1000), says: Some(says), ..Access::Outside.into() })
+            }
+            Which::Add => Ok(self.finding(input)?.3),
+            Which::Retest => {
+                let a: RetestArgs = args(RETEST, input)?;
+                let says = a.changes.then(|| CHANGES.into());
+                Ok(Plan { always_ask: a.changes, says, ..Access::Outside.into() })
+            }
+            Which::Report => {
+                args::<ReportArgs>(REPORT, input)?;
+                // The file is written by a call of its own, which the guard decides about.
+                Ok(Access::Own.into())
+            }
+            Which::Import => {
+                let a: ImportArgs = args(IMPORT, input)?;
+                let (server, reads) = self.shared.import.as_ref().ok_or("There is nothing to import from.")?;
+                if !reads.contains(&a.tool) {
+                    return Err(format!("{:?} is none of the reading tools of {server} that the user named: {}.", a.tool, reads.join(", ")));
+                }
+                // The same: the other tool is called through the guard.
+                Ok(Access::Own.into())
+            }
+        }
+    }
+
+    fn run(&self, job: Job) -> BoxFuture<'static, Output> {
+        let shared = self.shared.clone();
+        let ready = match self.which {
+            Which::Add => self.finding(job.input()).map(|(a, s, changes, _)| Some((a, s, changes))),
+            _ => Ok(None),
+        };
+        let which = self.which;
+        Box::pin(async move {
+            let done = match (which, ready) {
+                (_, Err(e)) => Err(e),
+                (Which::Dns, _) => dns(&shared, &job).await,
+                (Which::Site, _) => site(&shared, &job).await,
+                (Which::Api, _) => api(&shared, &job).await,
+                (Which::Request, _) => request(&shared, &job).await,
+                (Which::Run, _) => return run(&shared, &job).await,
+                (Which::Add, Ok(Some((a, s, changes)))) => add(&shared, &job, a, s, changes).await,
+                (Which::Add, _) => Err("The finding is empty.".into()),
+                (Which::Retest, _) => retest(&shared, &job).await,
+                (Which::Report, _) => report(&shared, &job).await,
+                (Which::Import, _) => import(&shared, &job).await,
+            };
+            done.into()
+        })
+    }
+}
+
+fn pages(base: &Url, all: &[String]) -> Result<Vec<Url>, String> {
+    let one = |p: &String| {
+        let url = Some(p).filter(|p| p.starts_with('/') && !p.starts_with("//") && !p.contains('\\')).and_then(|p| base.join(p).ok());
+        url.filter(|u| u.origin() == base.origin()).ok_or_else(|| format!("{p:?} is no path of the target. Write it like /docs."))
+    };
+    all.iter().map(one).collect()
+}
+
+async fn dns(shared: &Arc<Shared>, job: &Job) -> Result<String, String> {
+    let a: DnsArgs = args(DNS, job.input())?;
+    let (mut out, mut assets) = (format!("{}\n", a.name), Assets::default());
+    let mut failed = 0;
+    for kind in Kind::ALL {
+        match shared.gate.records(&a.name, kind).await {
+            Ok(all) if all.is_empty() => _ = writeln!(out, "{kind}: none"),
+            Ok(all) => {
+                for r in &all {
+                    let r = job.settings().for_saving(r);
+                    let _ = writeln!(out, "{kind}: {}", cut(&r.replace(['\n', '\r'], " "), 1_000));
+                }
+                named(&shared.gate, &a.name, kind, &all, &mut assets);
+            }
+            Err(e) => {
+                failed += 1;
+                let _ = writeln!(out, "{kind}: not known, since {e}");
+            }
+        }
+    }
+    shared.keep(assets.all, DNS).await?;
+    if failed == Kind::ALL.len() { Err(out) } else { Ok(out) }
+}
+
+/// The names and addresses in records, below the name that has them.
+fn named(gate: &Gate, name: &str, kind: Kind, all: &[String], to: &mut Assets) {
+    let is = |n: &str| match kind {
+        Kind::A | Kind::Aaaa => Some(n.to_string()),
+        Kind::Cname | Kind::Ns => Some(n.trim_end_matches('.').to_lowercase()),
+        Kind::Mx => n.split(' ').nth(1).map(|n| n.trim_end_matches('.').to_lowercase()),
+        Kind::Txt | Kind::Caa => None,
+    };
+    for found in all.iter().filter_map(|r| is(r)) {
+        to.below(gate, name, &found, &kind.to_string());
+    }
+}
+
+/// How an answer looks, without its body.
+fn head(settings: &Settings, got: &Got) -> String {
+    let mut out = format!("Status: {}\n", got.status);
+    for (n, v) in &got.headers {
+        let _ = writeln!(out, "{n}: {}", cut(&findings::header(settings, n, v), HEADER));
+    }
+    if let Some(to) = got.header("location").filter(|_| (300..400).contains(&got.status)) {
+        let _ = writeln!(out, "[It leads to {}, which was not followed.]", cut(&settings.for_saving(to), HEADER));
+    }
+    out
+}
+
+fn body(got: &Got) -> String {
+    String::from_utf8_lossy(&got.body).into_owned()
+}
+
+fn join(base: &Url, path: &str) -> Result<Url, String> {
+    base.join(path).map_err(|e| e.to_string())
+}
+
+async fn site(shared: &Arc<Shared>, job: &Job) -> Result<String, String> {
+    let a: SiteArgs = args(SITE, job.input())?;
+    let base = join(&Url::parse(&a.target).map_err(|e| e.to_string())?, "/")?;
+    let got = shared.gate.send(&Sending::get(base.clone()), false).await.map_err(|e| e.to_string())?;
+    let mut out = format!("{}\n{}", a.target, head(job.settings(), &got));
+    let title = page::page(&body(&got), &base).title;
+    let _ = writeln!(out, "Title: {}", title.map_or("none".into(), |t| job.settings().for_saving(&t)));
+    let mut about = String::new();
+    match got.certificate.as_deref().map(certificate::about) {
+        None => out += "Certificate: none, since the target speaks plain HTTP\n",
+        Some(None) => out += "Certificate: valid, but it can't be read\n",
+        Some(Some(c)) => {
+            about = format!("certificate by {}, until {}", c.issuer, c.until);
+            let _ = writeln!(out, "Certificate: valid, by {}, from {} until {}, for {}", c.issuer, c.from, c.until, c.names.join(", "));
+        }
+    }
+    for path in ["/robots.txt", "/sitemap.xml", "/.well-known/security.txt"] {
+        let said = match shared.gate.send(&Sending::get(join(&base, path)?), false).await {
+            // Many sites answer with a page for whatever is asked.
+            Ok(g) if g.status == 200 && g.header("content-type").is_some_and(|t| t.contains("html")) => "a web page instead of the file".into(),
+            Ok(g) if g.status == 200 => format!("{} bytes\n{}", g.body.len(), indented(&job.settings().for_saving(&body(&g)))),
+            Ok(g) => format!("not there (status {})", g.status),
+            Err(e) => format!("not known: {e}"),
+        };
+        let _ = writeln!(out, "{path}: {}", said.trim_end());
+    }
+    let mut assets = Assets::default();
+    assets.service(&shared.gate, &base, &about);
+    shared.keep(assets.all, SITE).await?;
+    Ok(out)
+}
+
+fn indented(text: &str) -> String {
+    let short = cut(text, 2_000);
+    let left = if short.len() < text.len() { format!("\n  [{} more bytes]", text.len() - short.len()) } else { String::new() };
+    format!("{}{left}", short.lines().map(|l| format!("  {l}")).collect::<Vec<_>>().join("\n"))
+}
+
+async fn api(shared: &Arc<Shared>, job: &Job) -> Result<String, String> {
+    let a: ApiArgs = args(API, job.input())?;
+    let base = join(&Url::parse(&a.target).map_err(|e| e.to_string())?, "/")?;
+    let (mut found, mut notes, mut loaded) = (Found::default(), vec![], BTreeSet::new());
+    // What kind of file each is, as far as that is known.
+    let mut left: Vec<(Url, &'static str)> = pages(&base, &a.pages)?.into_iter().rev().map(|u| (u, "page")).collect();
+    left.extend([(join(&base, "/sitemap.xml")?, "sitemap"), (join(&base, "/robots.txt")?, "robots"), (base.clone(), "page")]);
+    let mut patterns = 0;
+    while let Some((url, kind)) = left.pop() {
+        if !loaded.insert(url.clone()) {
+            continue;
+        }
+        if !shared.gate.is_target(&url) {
+            notes.push(format!("{url} was not loaded, since it is not on the list of targets"));
+            continue;
+        }
+        if loaded.len() > FILES {
+            notes.push(format!("{} files were not loaded any more, the first of them {url}", left.len() + 1));
+            break;
+        }
+        let got = match shared.gate.send(&Sending::get(url.clone()), false).await {
+            Ok(got) if got.status == 200 => got,
+            Ok(got) => {
+                if kind != "robots" && kind != "sitemap" {
+                    notes.push(format!("{url} answered with {}", got.status));
+                }
+                continue;
+            }
+            Err(e @ No::Refused(_)) => return Err(e.to_string()),
+            Err(No::Failed(e)) if loaded.len() == 1 => return Err(e),
+            Err(No::Failed(e)) => {
+                notes.push(e);
+                continue;
+            }
+        };
+        if got.cut {
+            notes.push(format!("{url} is too long, so only its first part was looked through"));
+        }
+        let text = body(&got);
+        let is_html = got.header("content-type").is_some_and(|t| t.contains("html"));
+        if let Some(all) = page::open_api(&text, &url) {
+            all.iter().for_each(|(method, url)| found.add(url, method, "OpenAPI"));
+        } else if kind == "robots" && !is_html {
+            let (paths, maps, more) = page::robots(&text, &url);
+            paths.iter().for_each(|u| found.add(u, "GET", "robots"));
+            left.extend(maps.into_iter().map(|u| (u, "sitemap")));
+            patterns += more;
+        } else if kind == "sitemap" && !is_html {
+            let (all, is_index) = page::site_map(&text);
+            if is_index {
+                left.extend(all.into_iter().map(|u| (u, "sitemap")));
+            } else {
+                all.iter().for_each(|u| found.add(u, "GET", "sitemap"));
+            }
+        } else if kind == "script" || got.header("content-type").is_some_and(|t| t.contains("javascript")) {
+            scripts(&page::in_script(&text, &url), &mut found, &mut left);
+        } else if is_html || text.trim_start().starts_with('<') {
+            let p = page::page(&text, &url);
+            for u in &p.links {
+                found.add(u, "GET", "link");
+            }
+            p.forms.iter().for_each(|(method, u)| found.add(u, method, "form"));
+            scripts(&page::in_script(&p.inline, &url), &mut found, &mut left);
+            left.extend(p.links.into_iter().filter(page::may_be_api).map(|u| (u, "OpenAPI")));
+            left.extend(p.scripts.into_iter().map(|u| (u, "script")));
+            left.extend(p.apis.into_iter().map(|u| (u, "OpenAPI")));
+        } else if kind == "OpenAPI" || page::may_be_api(&url) {
+            notes.push(format!("{url} is no description of an API in JSON. Other forms, such as YAML, can't be read"));
+        }
+    }
+    if patterns > 0 {
+        notes.push(format!("robots.txt has {patterns} lines with patterns, which name no single path"));
+    }
+    if found.left_out > 0 {
+        notes.push(format!("{} more endpoints were left out", found.left_out));
+    }
+    let mut assets = Assets::default();
+    let mut out = format!("{} endpoints that {} names. None of them was called.\n", found.all.len(), a.target);
+    for (i, (e, from)) in found.all.iter().enumerate() {
+        let url = job.settings().for_saving(&e.url);
+        if let Ok(u) = Url::parse(&url) {
+            assets.url(&shared.gate, &u, Some(&e.method), None, &from.join(", "));
+        }
+        if i < LINES {
+            let is_target = Url::parse(&e.url).is_ok_and(|u| shared.gate.is_target(&u));
+            let not = if is_target { "" } else { ", not a target" };
+            let _ = writeln!(out, "{} {} ({}{not})", e.method, url.replace("%7B", "{").replace("%7D", "}"), from.join(", "));
+        }
+    }
+    shared.keep(assets.all, API).await?;
+    if found.all.len() > LINES {
+        let _ = writeln!(out, "[{} more are in the report.]", found.all.len() - LINES);
+    }
+    for n in notes {
+        let _ = writeln!(out, "[{}.]", job.settings().for_saving(&n).trim_end_matches('.'));
+    }
+    Ok(out)
+}
+
+fn scripts(all: &[Url], found: &mut Found, left: &mut Vec<(Url, &'static str)>) {
+    for u in all {
+        found.add(u, "GET", "script");
+        if page::may_be_api(u) {
+            left.push((u.clone(), "OpenAPI"));
+        }
+    }
+}
+
+async fn request(shared: &Arc<Shared>, job: &Job) -> Result<String, String> {
+    let (s, changes) = args::<RequestArgs>(REQUEST, job.input())?.sending()?;
+    let got = shared.gate.send(&s, changes).await.map_err(|e| e.to_string())?;
+    let mut out = head(job.settings(), &got);
+    let text = job.settings().for_saving(&body(&got));
+    let short = cut(&text, BODY);
+    let _ = write!(out, "\n{short}");
+    if short.len() < text.len() || got.cut {
+        let _ = write!(out, "\n[The rest was left out. All that was loaded are {} bytes.]", got.body.len());
+    }
+    Ok(out)
+}
+
+async fn run(shared: &Arc<Shared>, job: &Job) -> Output {
+    let a: RunArgs = match args(RUN, job.input()) {
+        Ok(a) => a,
+        Err(e) => return Output::error(e),
+    };
+    match &shared.way {
+        Ok(way) => way.command(&shared.gate, &job.shared_settings(), &a.command, a.seconds.unwrap_or(Way::SECONDS.0), a.changes).await,
+        Err(why) => Output::error(format!("Nothing was run: {why}")),
+    }
+}
+
+fn verdict(t: &Tried, id: &str) -> String {
+    match t.verdict {
+        Verdict::There => format!("{id}: the harness sent the request itself, and all of the check holds."),
+        Verdict::Gone => format!("{id}: the harness sent the request itself, and it is not there: {}.", t.why),
+        Verdict::Unclear => format!("{id}: unclear. {}", t.why),
+    }
+}
+
+async fn add(shared: &Arc<Shared>, job: &Job, a: AddArgs, s: Sending, changes: bool) -> Result<String, String> {
+    let settings = job.shared_settings();
+    findings::repeatable(&settings, &s, &a.check)?;
+    let tried = findings::judge(&settings, &s, &a.check, shared.gate.send(&s, changes).await);
+    let (title, about) = (settings.for_saving(&a.title), settings.for_saving(&a.about));
+    let kept = tried.clone();
+    let id = shared
+        .records(move |shared| shared.records.propose(&shared.test, &title, &a.severity, &about, &Saved::of(&s), &a.check, changes, &kept))
+        .await?;
+    let text = verdict(&tried, &id);
+    match tried.verdict {
+        Verdict::There => Ok(format!("Confirmed. {text}")),
+        _ => Err(format!("Not confirmed. {text} It is noted as proposed only.")),
+    }
+}
+
+async fn retest(shared: &Arc<Shared>, job: &Job) -> Result<String, String> {
+    let a: RetestArgs = args(RETEST, job.input())?;
+    let id = a.finding.trim().to_string();
+    let of = id.clone();
+    let f = shared.records(move |s| s.records.finding(&of)).await?.ok_or_else(|| format!("There is no finding {id:?}."))?;
+    if f.changes && !a.changes {
+        return Err(format!("Nothing was sent: the request of {id} can change something on the target. Set changes to true, and the user is asked."));
+    }
+    let damaged = |e: serde_json::Error| format!("The finding {id} can't be read: {e}.");
+    let s = serde_json::from_str::<Saved>(&f.request).map_err(damaged)?.again()?;
+    let check: Check = serde_json::from_str(&f.looks_for).map_err(damaged)?;
+    // One of an earlier test can be about a target that is not on the list any more.
+    shared.gate.check(&s, a.changes)?;
+    let tried = findings::judge(job.settings(), &s, &check, shared.gate.send(&s, a.changes).await);
+    let (kept, of) = (tried.clone(), id.clone());
+    shared.records(move |s| s.records.retest(&s.test, &of, &kept)).await?;
+    let was = if f.state == "proposed" { " It was never confirmed before." } else { "" };
+    Ok(match tried.verdict {
+        Verdict::There => format!("Still there. {}", verdict(&tried, &id)),
+        Verdict::Gone => format!("Gone. {}{was}", verdict(&tried, &id)),
+        Verdict::Unclear => format!("{} This does not say that it is gone.", verdict(&tried, &id)),
+    })
+}
+
+async fn report(shared: &Arc<Shared>, job: &Job) -> Result<String, String> {
+    let a: ReportArgs = args(REPORT, job.input())?;
+    let caller = job.caller().ok_or("This can't be called by another tool.")?;
+    let text = shared.records(|s| report::write(&s.records, &s.test, &s.list)).await?;
+    let project = job.settings().project().to_path_buf();
+    let file = match a.file_path {
+        Some(f) => f,
+        // An earlier report stays.
+        None => {
+            let name = |n: usize| if n == 1 { "security-report.md".to_string() } else { format!("security-report-{n}.md") };
+            (1..1000).map(name).find(|n| !project.join(n).exists()).ok_or("There are too many reports in the project.")?
+        }
+    };
+    let wrote = caller.call("Write", json!({"file_path": file, "content": text})).await;
+    if wrote.error { Err(format!("The report was not written: {}", wrote.text)) } else { Ok(format!("The report is in {file}.")) }
+}
+
+async fn import(shared: &Arc<Shared>, job: &Job) -> Result<String, String> {
+    let a: ImportArgs = args(IMPORT, job.input())?;
+    let (server, _) = shared.import.as_ref().ok_or("There is nothing to import from.")?;
+    let caller = job.caller().ok_or("This can't be called by another tool.")?;
+    let gave = caller.call(&format!("mcp__{server}__{}", a.tool), Value::Object(a.arguments)).await;
+    if gave.error {
+        return Err(format!("{} of {server} gave no assets: {}", a.tool, gave.text));
+    }
+    let (assets, mut odd) = assets::read(&shared.gate, &gave.text)?;
+    // A key can stand where a name should. Then neither it nor what belongs to it is kept.
+    let clean = |t: &str| job.settings().for_saving(t) == t;
+    let (all, with_key): (Vec<_>, Vec<_>) =
+        assets.all.into_iter().partition(|a| clean(&a.name) && a.parent.as_ref().is_none_or(|(_, p)| clean(p)));
+    odd += with_key.len();
+    let all: Vec<_> = all.into_iter().map(|a| Asset { about: job.settings().for_saving(&a.about), ..a }).collect();
+    let (count, targets) = (all.len(), all.iter().filter(|a| a.is_target).count());
+    // Only what can be nothing but a name or an address, since the words are by others.
+    let list: Vec<_> = all.iter().filter(|a| a.kind != assets::ENDPOINT).take(LINES).map(|a| (a.name.clone(), a.is_target)).collect();
+    let new = shared.keep(all, IMPORT).await?;
+    let mut out = format!("{count} assets, {new} of them new. {targets} belong to targets of this test. The others are noted and not contacted.\n");
+    for (name, is_target) in &list {
+        let _ = writeln!(out, "{name}: {}", if *is_target { "target" } else { "not a target" });
+    }
+    if list.len() < count {
+        let _ = writeln!(out, "[{} more are in the report.]", count - list.len());
+    }
+    if odd > 0 {
+        let _ = writeln!(out, "[{odd} entries named nothing that can be an asset, and were left out.]");
+    }
+    Ok(out)
+}

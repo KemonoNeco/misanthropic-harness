@@ -1,0 +1,152 @@
+//! What a test knows to exist: names, addresses, services and endpoints, each with what it belongs to. Most of it is no target, and knowing
+//! it allows nothing.
+
+use crate::gate::Gate;
+use crate::targets::{is_name, Target};
+use serde_json::Value;
+use std::net::IpAddr;
+use url::Url;
+
+pub const NAME: &str = "name";
+pub const ADDRESS: &str = "address";
+pub const SERVICE: &str = "service";
+pub const ENDPOINT: &str = "endpoint";
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Asset {
+    pub kind: &'static str,
+    pub name: String,
+    /// The kind and the name of what it belongs to.
+    pub parent: Option<(&'static str, String)>,
+    pub is_target: bool,
+    pub about: String,
+}
+
+/// Assets in an order in which each comes after its parent, and each once.
+#[derive(Default)]
+pub struct Assets {
+    pub all: Vec<Asset>,
+}
+
+impl Assets {
+    fn add(&mut self, kind: &'static str, name: String, parent: Option<(&'static str, String)>, is_target: bool, about: &str) -> (&'static str, String) {
+        if !self.all.iter().any(|a| a.kind == kind && a.name == name) {
+            // One that would be its own parent stands alone.
+            let parent = parent.filter(|p| *p != (kind, name.clone()));
+            self.all.push(Asset { kind, name: name.clone(), parent, is_target, about: about.into() });
+        }
+        (kind, name)
+    }
+
+    fn host(&mut self, gate: &Gate, host: &str, parent: Option<(&'static str, String)>, about: &str) -> Option<(&'static str, String)> {
+        match host.parse::<IpAddr>() {
+            Ok(a) => {
+                let a = a.to_string();
+                let is_target = gate.targets().any(|t| *t.address_or_name() == *a);
+                Some(self.add(ADDRESS, a, parent, is_target, about))
+            }
+            Err(_) if is_name(host) => Some(self.add(NAME, host.into(), parent, gate.is_name_of_target(host), about)),
+            Err(_) => None,
+        }
+    }
+
+    /// What a record of a name leads to.
+    pub fn below(&mut self, gate: &Gate, name: &str, found: &str, about: &str) {
+        let above = self.host(gate, name, None, "");
+        self.host(gate, found, above, about);
+    }
+
+    /// The service that an address leads to.
+    pub fn service(&mut self, gate: &Gate, url: &Url, about: &str) {
+        if let Ok(target) = Target::of(url) {
+            let host = self.host(gate, &target.address_or_name(), None, "");
+            self.add(SERVICE, target.to_string(), host, gate.is_target(url), about);
+        }
+    }
+
+    /// An address on the web, with its service and its host. `method` is given for an endpoint.
+    pub fn url(&mut self, gate: &Gate, url: &Url, method: Option<&str>, parent: Option<(&'static str, String)>, about: &str) -> bool {
+        let Ok(target) = Target::of(url) else { return false };
+        let Some(host) = self.host(gate, &target.address_or_name(), parent, "") else { return false };
+        let is_target = gate.is_target(url);
+        let service = self.add(SERVICE, target.to_string(), Some(host), is_target, "");
+        if let Some(method) = method {
+            self.add(ENDPOINT, format!("{method} {url}"), Some(service), is_target, about);
+        }
+        true
+    }
+}
+
+fn text<'a>(o: &'a Value, keys: &[&str]) -> Vec<&'a str> {
+    let all = keys.iter().filter_map(|k| o.get(*k)).flat_map(|v| match v {
+        Value::Array(all) => all.iter().filter_map(Value::as_str).collect(),
+        v => v.as_str().into_iter().collect::<Vec<_>>(),
+    });
+    all.map(str::trim).filter(|t| !t.is_empty()).collect()
+}
+
+/// Finds assets in what a tool of another program gave, which is JSON, perhaps with text around it. Gives how many entries named nothing
+/// that can be one.
+pub fn read(gate: &Gate, given: &str) -> Result<(Assets, usize), String> {
+    let mut whole = None;
+    for (at, _) in given.match_indices(['{', '[']) {
+        if let Some(Ok(v)) = serde_json::Deserializer::from_str(&given[at..]).into_iter::<Value>().next() {
+            // A few words in brackets are none.
+            if v.as_object().is_some_and(|o| !o.is_empty()) || v.as_array().is_some_and(|a| a.iter().any(Value::is_object)) {
+                whole = Some(v);
+                break;
+            }
+        }
+    }
+    let whole = whole.ok_or("What the tool gave holds no whole JSON. If it was cut off, ask for fewer entries at once.")?;
+    let (mut assets, mut odd, mut left) = (Assets::default(), 0, vec![&whole]);
+    while let Some(v) = left.pop() {
+        match v {
+            Value::Array(all) => left.extend(all.iter().rev()),
+            Value::Object(o) => {
+                if !entry(gate, v, &mut assets) {
+                    let inner: Vec<_> = o.values().filter(|v| v.is_array() || v.is_object()).collect();
+                    odd += usize::from(inner.is_empty());
+                    left.extend(inner.into_iter().rev());
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok((assets, odd))
+}
+
+/// One entry of a list. It says false if it names nothing.
+fn entry(gate: &Gate, v: &Value, to: &mut Assets) -> bool {
+    let about: Vec<_> = text(v, &["title", "service", "webServer", "webserver", "server", "technologies", "status"]);
+    let about = about.join(", ").chars().take(300).collect::<String>();
+    let mut any = false;
+    let root = text(v, &["rootDomain", "root_domain", "parent"]).into_iter().find_map(|r| to.host(gate, &r.to_lowercase(), None, ""));
+    let hosts: Vec<_> = text(v, &["host", "subdomain", "domain", "hostname", "name", "ip", "address"]).into_iter().map(str::to_lowercase).collect();
+    let port = v.get("port").and_then(|p| p.as_u64().or_else(|| p.as_str()?.parse().ok())).filter(|p| (1..65536).contains(p));
+    let mut above = root.clone();
+    any |= root.is_some();
+    for host in hosts {
+        // With a port behind the name, too.
+        let (host, with) = host.rsplit_once(':').filter(|(h, p)| !h.contains(':') && p.parse::<u16>().is_ok()).map_or((&*host, None), |(h, p)| (h, p.parse().ok()));
+        let Some(found) = to.host(gate, host, above.clone(), &about) else { continue };
+        any = true;
+        if let Some(port) = port.or(with) {
+            let schemes = text(v, &["scheme", "service", "protocol", "type"]);
+            let is = |s: &str| schemes.iter().any(|t| t.eq_ignore_ascii_case(s));
+            let scheme = if is("https") { "https" } else if is("http") { "http" } else { "tcp" };
+            let shown = if host.contains(':') { format!("{scheme}://[{host}]:{port}") } else { format!("{scheme}://{host}:{port}") };
+            let is_target = shown.parse().is_ok_and(|t: Target| gate.targets().any(|l| *l == t));
+            to.add(SERVICE, shown, Some(found.clone()), is_target, &about);
+        }
+        // An address belongs to the name that stands beside it.
+        above = Some(found);
+    }
+    for url in text(v, &["url", "urls", "link", "endpoint"]) {
+        if let Ok(url) = Url::parse(url) {
+            let method = text(v, &["method"]).first().map_or("GET".into(), |m| m.to_uppercase());
+            any |= to.url(gate, &url, Some(&method), root.clone(), &about);
+        }
+    }
+    any
+}
