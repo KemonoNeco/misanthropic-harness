@@ -40,7 +40,9 @@ fn an_own_server_can_be_named() {
     let run = |more: &[&str], has: bool| misan(home, &model, &[&keeps, more].concat(), has);
 
     if cfg!(unix) {
-        model.replies([makes(&[("Bash", json!({"command": "env"}))]), makes(&[("Bash", json!({"command": "ps -A -o args"}))])]);
+        // Only what counts here, since both can be so long that their middle is left out.
+        let looks = |c: &str| makes(&[("Bash", json!({"command": format!("{c} | grep -E 'passed on|password-env|stripes'")}))]);
+        model.replies([looks("env"), looks("ps -A -o args")]);
     }
     let (did, told) = run(&[&named[..], &["-p", "the first walnut"]].concat(), true);
     assert!(did && told.contains("done") && told.contains("2 sessions were taken over."), "{told}");
