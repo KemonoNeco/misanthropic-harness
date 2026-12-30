@@ -507,7 +507,7 @@ pub struct Covered {
 impl Display for Covered {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         write!(f, "{}: {} of {} looked at", self.what, self.looked, self.all)?;
-        if self.planned > 0 { write!(f, ", {} planned", self.planned) } else { Ok(()) }
+        if self.planned > 0 { write!(f, ", {} planned or set aside", self.planned) } else { Ok(()) }
     }
 }
 
@@ -536,8 +536,8 @@ impl Graph {
         self.nodes.iter().find(|n| n.id == id && !matches!(n.state, State::Withdrawn | State::TurnedDown | State::Dropped))
     }
 
-    /// How far the map was gone through: for each kind of thing but files, how many were looked at, how many are only planned or were done without
-    /// a look, and how many there are where the task may go.
+    /// How far the map was gone through: for each kind of thing but files, how many were looked at, how many are only planned, were done without
+    /// a look or were set aside, and how many there are where the task may go.
     pub fn coverage(&self) -> Vec<Covered> {
         let mut all: Vec<Covered> = vec![];
         let leads = self.leads();
@@ -554,10 +554,10 @@ impl Graph {
         all
     }
 
-    /// What was found and may be followed, but nobody looked at yet and no item is about. Files are none: they are only there once
+    /// What was found and may be followed, but nobody looked at yet, and neither an item nor a hint is about. A hint sets it aside. Files are none: they are only there once
     /// somebody dealt with them.
     pub fn leads(&self) -> Vec<&Thing> {
-        let is_followed = |t: &Thing| t.by.iter().any(|(id, sum)| self.counting(*id).is_some_and(|n| sum.is_some() || n.kind == Kind::Item));
+        let is_followed = |t: &Thing| t.by.iter().any(|(id, sum)| self.counting(*id).is_some_and(|n| sum.is_some() || matches!(n.kind, Kind::Item | Kind::Hint)));
         self.things.iter().filter(|t| t.what != "file" && !t.outside && !is_followed(t)).collect()
     }
 }

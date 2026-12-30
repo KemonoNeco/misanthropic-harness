@@ -77,6 +77,8 @@ async fn work_grows_with_what_it_finds() {
         Ok(match (replies(r), lead) {
             (0, Some(l)) if l == "p1" => one("GoalPlan", json!({"action": "item", "text": "Go there", "about": ["secret"]})),
             (1, Some(l)) if l == "p1" => one("GoalPlan", json!({"action": "item", "text": "Go there", "about": ["p1"]})),
+            (0, Some(l)) if l == "advert" => one("GoalPlan", json!({"action": "leave", "about": [l], "why": "Not the user's"})),
+            (1, Some(l)) if l == "advert" => says("Planned."),
             (0, Some(l)) => one("GoalPlan", json!({"action": "item", "text": "Go there", "about": [l]})),
             _ => says("Planned."),
         })
@@ -87,10 +89,13 @@ async fn work_grows_with_what_it_finds() {
         let page = told.split_once("It is about:\n- page p").unwrap().1[..1].parse::<u32>().unwrap();
         Ok(match replies(r) {
             0 => {
-                let (at, next) = (at.clone(), find(&format!("p{}", page + 1), Some(&format!("p{page}")), false));
-                let work = move || at.task(id, "finder").unwrap().unwrap().finds(found, &[next]).unwrap();
+                let (to, next) = (at.clone(), find(&format!("p{}", page + 1), Some(&format!("p{page}")), false));
+                let work = move || to.task(id, "finder").unwrap().unwrap().finds(found, &[next]).unwrap();
                 if page < 4 {
                     std::thread::spawn(work).join().unwrap();
+                } else {
+                    let at = at.clone();
+                    std::thread::spawn(move || at.task(id, "finder").unwrap().unwrap().finds(found, &[find("advert", Some("p4"), false)]).unwrap()).join().unwrap();
                 }
                 bash(&format!("touch p{page}"))
             }
@@ -100,6 +105,12 @@ async fn work_grows_with_what_it_finds() {
     });
     let r = t.work(planner.clone(), worker.clone()).await;
     assert_eq!((r.task.state, r.items), (TaskState::Done, (4, 4)), "{r}");
+    // One was set aside, which counts as long as that isn't taken back.
+    let hint = t.nodes(Kind::Hint).pop().unwrap();
+    assert!(hint.text.contains("Not the user's") && t.report().covered[0].planned == 5 && t.task().view().graph().unwrap().leads().is_empty(), "{hint:?}");
+    let mut graph = t.task().view().graph().unwrap();
+    graph.nodes.iter_mut().find(|n| n.id == hint.id).unwrap().state = State::Withdrawn;
+    assert_eq!(names(&graph), ["advert"]);
     let sent = planner.sent.lock().unwrap();
     let all: String = sent.iter().map(|s| format!("{:?}", s.2)).collect();
     assert!(all.contains("lies outside of what the user allowed, so nobody can follow it") && all.contains("p2 (found by p1)"), "{all}");
