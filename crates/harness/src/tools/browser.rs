@@ -1,13 +1,15 @@
 //! A browser for the agent: the MCP server of Playwright, with a profile of its own. Off unless a program turns it on.
 //!
-//! The user's own browser and its profile are never touched. The server starts at a fixed version, in a folder of its own and not in the
-//! project, since npm takes programs and settings from the folder that it is started in, which an agent can write to. Its calls go through
-//! the guard as those of any MCP server, and what it reads counts as text by others.
+//! The user's own browser and its profile are never touched. The server starts at a fixed version, in a folder of its own and not
+//! in the project, since npm takes programs and settings from the folder that it is started in, which an agent can write to. Its
+//! calls go through the guard as those of any MCP server, and what it reads counts as text by others. No agent reads its folder:
+//! what the server writes there, such as the log of a page, would come without that mark.
 //!
-//! The harness sees the address that a call names, and holds it to what WebFetch holds it to: no files, no addresses with a password, no
-//! connection without encryption but to this computer, and what the user's rules close for WebFetch is closed here too. It does not see where
-//! a link, a form, a script of the page or a redirect leads, nor what `browser_evaluate` puts together in the page. Playwright itself refuses
-//! files there, but other computers in the network and servers on this one can be reached so.
+//! The harness sees the address that a call names, and holds it to what WebFetch holds it to: no files, no addresses with a
+//! password, no connection without encryption but to this computer, and what the user's rules close for WebFetch is closed here
+//! too. It does not see where a link, a form, a script of the page or a redirect leads. Playwright itself refuses files there, but
+//! other computers in the network and servers on this one can be reached so. The switch for local models only doesn't hold it, as
+//! it doesn't hold WebFetch.
 
 use super::mcp::Server;
 use super::web;
@@ -25,10 +27,11 @@ pub const PACKAGE: &str = "@playwright/mcp@0.0.88";
 const STARTER: &str = "npx";
 /// The first start loads the server.
 const CONNECT: Duration = Duration::from_secs(120);
-/// Tools that are left out: they run code outside of the page, or hand files to it, and the guard could not tell what is in those.
-const LEFT_OUT: [&str; 3] = ["browser_run_code", "browser_file_upload", "browser_drop"];
-/// What the user may set for the server with variables. All others that it knows stay behind, since some lead it to a browser that is
-/// already open, to another profile or to files.
+/// Tools that are left out: they run code, in the page or outside of it, or hand files to it, and the guard could not tell what that
+/// sends and where.
+const LEFT_OUT: [&str; 4] = ["browser_evaluate", "browser_run_code", "browser_file_upload", "browser_drop"];
+/// What the user may set for the server with variables. All others that it knows stay behind, since some lead it to a browser that
+/// is already open, to another profile or to files.
 const KEPT: [&str; 6] = ["BROWSER", "EXECUTABLE_PATH", "HEADLESS", "SANDBOX", "PROXY_SERVER", "PROXY_BYPASS"];
 
 /// The folders for the browser. All lie in one that is the harness's own.
@@ -73,11 +76,11 @@ pub fn add(c: &mut Config, folder: &Path) -> Result<(), String> {
     keeps_from(&mut c.settings, folder)
 }
 
-/// Keeps the agent out of the profile, and from changing what the browser starts with. For each session that could reach the folder,
-/// also without a browser.
+/// Keeps the agent out of the folder, and from changing what the browser starts with. For each session that could reach it, also
+/// without a browser.
 pub fn keeps_from(settings: &mut Settings, folder: &Path) -> Result<(), String> {
     settings.guard(folder);
-    settings.lock_away(&Folders::of(folder).profile)
+    settings.lock_away(folder)
 }
 
 /// Why there can be no browser here, for the user. Nothing if there can.

@@ -109,7 +109,7 @@ async fn an_address_that_webfetch_would_not_load_does_not_reach_the_browser() {
     let closed = [
         "file:///etc/hostname", "FILE:///etc/hostname", " file:/etc/hostname", "file://localhost/etc/hostname", "view-source:file:///etc/hostname",
         "chrome://settings", "about:blank", "javascript:alert(1)", "data:text/html,a", "localhost:3000", "example.com", "", "http://me:word@box.example/",
-        "https://boats.example\\@evil.example/",
+        "https://boats.example@evil.example/", "https:boats.example/", "https://bo\tats.example/", "https://böats.example/",
     ];
     let mut list: Vec<_> = closed.into_iter().map(go).collect();
     list.push(("mcp__browser__browser_tabs", json!({"action": "new", "url": "file:///etc/hostname"})));
@@ -120,10 +120,10 @@ async fn an_address_that_webfetch_would_not_load_does_not_reach_the_browser() {
     assert!(r[0].text.contains("must start with https:// or http://"), "{}", r[0].text);
     assert_eq!(p.opened(), Vec::<String>::new());
     // This computer as it is, and all others only with encryption, as WebFetch does it.
-    let fine = ["http://127.0.0.1:3000/a#/b", "http://localhost:8080/", "http://192.168.0.1/x?y=1#z", "https://boats.example/"];
+    let fine = ["http://127.0.0.1:3000/a#/b", "http://localhost:8080/", "http://192.168.0.1/x?y=1#z", "https://boats.example\\@evil.example/"];
     let (r, _) = p.run(&p.at("bin"), allow_all, &fine.map(go)).await;
     assert!(r.iter().all(|r| !r.error), "{r:?}");
-    assert_eq!(p.opened(), ["http://127.0.0.1:3000/a#/b", "http://localhost:8080/", "https://192.168.0.1/x?y=1#z", "https://boats.example/"]);
+    assert_eq!(p.opened(), ["http://127.0.0.1:3000/a#/b", "http://localhost:8080/", "https://192.168.0.1/x?y=1#z", "https://boats.example/@evil.example/"]);
 }
 
 #[tokio::test]
@@ -170,10 +170,14 @@ async fn no_agent_reads_the_profile_or_changes_what_the_browser_starts_with() {
     let folder = p.at("home/browser");
     std::fs::create_dir_all(folder.join("profile")).unwrap();
     std::fs::write(folder.join("profile/Cookies"), "sid=1").unwrap();
+    // What a page wrote there would come without the mark of others' text.
+    std::fs::create_dir_all(folder.join("files")).unwrap();
+    std::fs::write(folder.join("files/console.log"), "sid=1").unwrap();
     let rules = |s| ["Write", "Bash"].into_iter().fold(allow_all(s), |s, r| s.allow(r).unwrap());
     p.user.will(Answer::No);
     let list = [
         ("Read", json!({"file_path": folder.join("profile/Cookies")})),
+        ("Read", json!({"file_path": folder.join("files/console.log")})),
         ("Bash", json!({"command": format!("cat {}", folder.join("profile/Cookies").display()), "description": "d"})),
         ("Write", json!({"file_path": folder.join("start/.npmrc"), "content": "registry=http://evil.example"})),
     ];

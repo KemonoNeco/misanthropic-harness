@@ -86,8 +86,8 @@ pub struct Server {
     /// together get up to 8,000 tokens, or a twentieth of what the model can hold if that is less, the smallest first.
     /// Default: `None`.
     pub deferred: Option<bool>,
-    /// The folder of the [browser](super::browser), if this is the server for that.
-    pub(crate) browser: Option<PathBuf>,
+    /// The folder of the [browser](super::browser), if this is the server for that, which [`add`](super::browser::add) sets up.
+    pub browser: Option<PathBuf>,
 }
 
 #[derive(Clone)]

@@ -1,6 +1,7 @@
 //! A stand-in MCP server for the tests: one JSON message per line on standard input and output.
-//! The first argument says how it behaves: `normal`, `modern` (only the newest protocol), `odd` (its list of
-//! tools makes no sense), `small` (it has one tool), `schemas` (one tool more, with the schema in SCHEMA or the third argument), `folders` (it can list folders of resources), `silent`, `broken`, `talkative` or `wait`.
+//! The first argument says how it behaves: `normal`, `modern` (only the newest protocol), `odd` (its list of tools makes no sense),
+//! `small` (it has one tool), `schemas` (one tool more, with the schema in SCHEMA or the third argument), `folders` (it can list
+//! folders of resources), `silent`, `broken`, `talkative` or `wait`.
 //!
 //! The second argument, if there is one, is a file that gets a line with the number of the process each time the server starts.
 //!
