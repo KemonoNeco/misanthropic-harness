@@ -18,6 +18,7 @@ misan-harness = { path = "../../crates/harness" }
 misan-import = { path = "../../crates/import" }
 misan-plugin-budget = { path = "../../plugins/budget" }
 misan-plugin-clearance = { path = "../../plugins/clearance" }
+misan-plugin-crew = { path = "../../plugins/crew" }
 misan-plugin-engine = { path = "../../plugins/engine" }
 misan-plugin-fence = { path = "../../plugins/fence" }
 misan-plugin-folders = { path = "../../plugins/folders" }

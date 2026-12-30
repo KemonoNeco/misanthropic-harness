@@ -16,6 +16,8 @@ use misan_harness::requests::Requests;
 use misan_harness::settings::{display, Settings};
 use misan_harness::store::{Store, Which};
 use misan_import::Opened;
+use misan_plugin_clearance::Clearance;
+use misan_plugin_crew::Setup;
 use std::future::Future;
 use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
@@ -26,6 +28,7 @@ const HELP: &str = "\
 misan --model NAME [options]              a session in a window
 misan goal WHAT --model NAME [options]    a goal that agents work on until it is reached, without a window. In the window,
                                           /goal does the same. misan goal help shows what there is
+misan clear SERVICE DIR --sessions DIR    the models of --crew at this service may see what is in this folder. unclear takes that back
 
   --model NAME      the model to use
   --url URL         an OpenAI-style service (default: http://127.0.0.1:11434/v1)
@@ -44,6 +47,8 @@ misan goal WHAT --model NAME [options]    a goal that agents work on until it is
   --dollars-a-month N
                     what all goals in the same database can cost together in a month (default: 50). Another folder for
                     --sessions has a database of its own, unless --database names the same, and so a count of its own
+  --crew FILE       who works on goals: several models, how many at once, a manager, and containers for their commands. Without
+                    this, the one model does all. The docs of plugins/crew show the file
   --project DIR     the folder to work in (default: this one)
   --allow RULE      calls to allow without asking, such as \"Bash(cargo test *)\". Can be repeated
   --sessions DIR    save sessions in this folder, which must lie outside the project. Their database is a PostgreSQL server
@@ -114,6 +119,11 @@ struct Args {
     kept: Option<Requests>,
     /// What the user wants with their goals, with the parts of a goal that are options.
     goal: Option<(String, Vec<(String, String)>)>,
+    /// The file that says who works on goals, and what stands in it.
+    crew: Option<PathBuf>,
+    setup: Setup,
+    /// A service and a folder that it may see, or may not any more.
+    clear: Option<(String, PathBuf, bool)>,
 }
 
 impl Args {
@@ -123,6 +133,10 @@ impl Args {
         if from.next_if(|w| w == "goal").is_some() {
             let words: Vec<_> = std::iter::from_fn(|| from.next_if(|w| !w.starts_with("--") && w != "-h")).collect();
             a.goal = Some((words.join(" "), vec![]));
+        }
+        if let Some(which) = from.next_if(|w| w == "clear" || w == "unclear") {
+            let mut word = || from.next_if(|w| !w.starts_with('-')).ok_or(format!("After {which} come a service and a folder."));
+            a.clear = Some((word()?, word()?.into(), which == "clear"));
         }
         while let Some(name) = from.next() {
             let mut value = || from.next().ok_or(format!("{name} needs a value."));
@@ -141,6 +155,7 @@ impl Args {
                 "--dollars-a-month" => a.month = Some(value()?.parse().map_err(|_| "--dollars-a-month needs a whole number.")?),
                 "--claude" => a.claude = true,
                 "--check" => a.check = true,
+                "--crew" => a.crew = Some(value()?.into()),
                 "--project" => a.project = Some(value()?.into()),
                 "--allow" => a.allow.push(value()?),
                 "--sessions" => a.sessions = Some(value()?.into()),
@@ -167,6 +182,9 @@ impl Args {
         if a.goal.is_some() && !helps && a.sessions.is_none() {
             return Err("Goals are kept with the sessions, so say with --sessions where they are.".into());
         }
+        if a.clear.is_some() && a.sessions.is_none() {
+            return Err("What a service may see is kept with the sessions, so say with --sessions where they are.".into());
+        }
         if a.goal.is_some() && (a.print.is_some() || a.newest || a.resume.is_some()) {
             return Err("A goal has sessions of its own, so it goes with neither -p, --continue nor --resume.".into());
         }
@@ -186,14 +204,33 @@ impl Args {
         if self.claude { &["low", "medium", "high", "xhigh", "max"] } else { &["none", "minimal", "low", "medium", "high", "xhigh"] }
     }
 
-    /// Takes the key out of the variables of this program, since the commands of the agent get those. Only the name of the
-    /// variable that the user gave says that it is a key.
+    /// Takes the keys out of the variables of this program, since the commands of the agent get those. Only the names of the
+    /// variables that the user gave say that they are keys.
     fn take_key(&mut self) -> Result<(), String> {
-        if let Some(var) = &self.key_env {
-            self.key = Some(std::env::var(var).map_err(|_| format!("The variable {var} is not set."))?);
+        let value = |var: &str| std::env::var(var).map_err(|_| format!("The variable {var} is not set."));
+        if let Some(file) = &self.crew {
+            // Without the name, since somebody may have put the key itself there.
+            self.setup = Setup::read(file, &mut |var| std::env::var(var).map_err(|_| "a variable that key_env names is not set".into()))?;
+        }
+        self.key = self.key_env.as_deref().map(value).transpose()?;
+        // Claude reads its own ones again for each model. Its commands don't get them anyway.
+        let of_claude = |var: &str| self.claude && ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"].iter().any(|v| var.eq_ignore_ascii_case(v));
+        for var in self.key_env.iter().chain(self.setup.keys().keys()).filter(|v| !of_claude(v)) {
             std::env::remove_var(var);
         }
         Ok(())
+    }
+
+    /// Which service may see what, for the models of --crew.
+    fn clearance(&self, db: &misan_database::Database) -> Result<Clearance, Failed> {
+        let own = self.sessions.iter().cloned().collect::<Vec<_>>();
+        Ok(Clearance::open(db, "clearance", None, &own)?)
+    }
+
+    /// What the user types to clear this folder for this service.
+    fn clears(&self, service: &str, clear: &Path) -> String {
+        let at = |option: &str, folder: &Option<PathBuf>| folder.as_ref().map(|f| format!(" {option} \"{}\"", display(f))).unwrap_or_default();
+        format!("misan clear {service} \"{}\"{}{}", display(clear), at("--sessions", &self.sessions), at("--database", &self.database))
     }
 
     fn is_ollama(&self) -> bool {
@@ -232,7 +269,7 @@ impl Args {
 
     fn model(&self, name: &str, effort: Option<&str>) -> Result<Arc<dyn Model>, Failed> {
         if self.claude {
-            return claude(name, self.window, effort);
+            return claude(name, self.window, effort, None);
         }
         if self.is_ollama() {
             return Ok(Arc::new(self.ollama(name, effort)));
@@ -335,6 +372,11 @@ impl Args {
         if let (Some(var), Some(key)) = (&self.key_env, &self.key) {
             settings.hide_key(var, key);
         }
+        self.setup.keys().iter().for_each(|(var, key)| settings.hide_key(var, key));
+        if let Some(file) = &self.crew {
+            // It says who gets the project, and at what price.
+            settings.guard(file);
+        }
         if let Some(home) = std::env::home_dir().filter(|h| h.is_absolute()) {
             settings = closed(settings, &home.join(".misan").join("engine"))?;
         }
@@ -389,8 +431,9 @@ fn recorder(folder: &Path, settings: &mut Settings) -> Result<Recorder, Failed> 
 }
 
 #[cfg(feature = "claude")]
-fn claude(name: &str, window: Option<u64>, effort: Option<&str>) -> Result<Arc<dyn Model>, Failed> {
-    let mut model = misan_harness::model::claude::Claude::new(anthropic::Client::from_env()?, name);
+fn claude(name: &str, window: Option<u64>, effort: Option<&str>, key: Option<&str>) -> Result<Arc<dyn Model>, Failed> {
+    let client = key.map_or_else(anthropic::Client::from_env, anthropic::Client::new)?;
+    let mut model = misan_harness::model::claude::Claude::new(client, name);
     if let Some(tokens) = window {
         model = model.window(tokens);
     }
@@ -406,7 +449,7 @@ async fn claude_models() -> Result<Vec<String>, Failed> {
 }
 
 #[cfg(not(feature = "claude"))]
-fn claude(_: &str, _: Option<u64>, _: Option<&str>) -> Result<Arc<dyn Model>, Failed> {
+fn claude(_: &str, _: Option<u64>, _: Option<&str>, _: Option<&str>) -> Result<Arc<dyn Model>, Failed> {
     Err("This program was built without the feature `claude`.".into())
 }
 
@@ -479,7 +522,31 @@ async fn run(mut args: Args) -> Result<ExitCode, Failed> {
     done
 }
 
+/// Lets a service see what is in a folder, or takes that back.
+fn clears(args: &Args) -> Result<String, Failed> {
+    let (service, folder, may) = args.clear.as_ref().ok_or("There is nothing to clear.")?;
+    let sessions = args.sessions.as_deref().ok_or("Say with --sessions where the sessions are.")?;
+    args.store(sessions, args.project())?;
+    let place = args.opened.get().ok_or("The sessions are not open.")?.place.clone();
+    let (lists, service, folder) = (args.clearance(&misan_database::Database::open(place)?)?, service.to_lowercase(), std::path::absolute(folder)?);
+    // As the services are called everywhere.
+    let service = if service == "anthropic" { "Anthropic".into() } else { service };
+    if *may {
+        lists.allow(&service, &folder)?;
+        return Ok(format!("{service} may see what is in {}.", display(&folder)));
+    }
+    match lists.take_back(&service, &folder)? {
+        true => Ok(format!("{service} may not see {} any more.", display(&folder))),
+        false => Err(format!("{} is not cleared for {service} by itself.", display(&folder)).into()),
+    }
+}
+
 async fn work(args: Args) -> Result<ExitCode, Failed> {
+    if args.clear.is_some() {
+        let said = tokio::task::spawn_blocking(move || clears(&args)).await??;
+        println!("{}", shown(said, std::io::stdout()));
+        return Ok(ExitCode::SUCCESS);
+    }
     if args.check {
         let name = args.model.as_deref().ok_or("Say with --model which model to check.")?;
         let model = args.ollama(name, args.effort.as_deref());

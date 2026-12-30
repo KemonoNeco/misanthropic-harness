@@ -570,14 +570,15 @@ async fn a_pause_costs_few_steps_of_the_database() {
     engine.pause_worker(n).unwrap();
     // A line to the database counts its steps up to 10 s after the last one.
     tokio::time::sleep(secs(12)).await;
-    let steps = || count(&t.place, "SELECT xact_commit + xact_rollback FROM pg_stat_database WHERE datname = current_database()");
-    let (before, used) = (steps(), t.report().task.used.time);
+    // Looks into the tables of the program, since the database counts steps of its own besides, such as when it tidies up.
+    let looks = || count(&t.place, "SELECT sum(coalesce(seq_scan, 0) + coalesce(idx_scan, 0))::bigint FROM pg_stat_user_tables");
+    let (before, used) = (looks(), t.report().task.used.time);
     tokio::time::sleep(secs(20)).await;
-    let (steps, time) = (steps() - before, t.report().task.used.time - used);
-    println!("{steps} steps and {time:?} of the budget in 20 s");
+    let (looks, time) = (looks() - before, t.report().task.used.time - used);
+    println!("{looks} looks and {time:?} of the budget in 20 s");
     engine.resume_worker(n).unwrap();
     let r = ended(work, 40, "the work").await;
-    assert!(steps < 100 && time < secs(1) && r.task.state == TaskState::Done, "{steps} {time:?} {r}");
+    assert!(looks < 150 && time < secs(1) && r.task.state == TaskState::Done, "{looks} {time:?} {r}");
 }
 
 /// The user pauses, stops and lets go on at random. Each item is done once, and no more ask at once than there are places.

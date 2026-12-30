@@ -29,6 +29,7 @@ use misan_harness::session::Config;
 use misan_harness::settings::Settings;
 use misan_harness::store::Store;
 use misan_plugin_clearance::{Clearance, Session};
+use misan_plugin_crew::Setup;
 use misan_plugin_fence::Fence;
 use misan_plugin_folders::Folders;
 use misan_plugin_growth::learned::Learned;
@@ -336,6 +337,8 @@ struct Parts {
     cloud: OnceLock<cloud::Cloud>,
     /// The same for searching the web.
     search: OnceLock<misan_plugin_search::Service>,
+    /// Who works on goals, if the user set that up.
+    crew: OnceLock<Setup>,
 }
 
 /// What keeps the state of files, and the fence for scripts.
@@ -439,7 +442,7 @@ impl Assistant {
         };
         let requests = requests::open(home).map_err(io::Error::other)?;
         let has_jobs = choices.has(Part::Reviews) || heartbeat.is_some();
-        let parts = Arc::new(Parts { home: home.clone(), shared: db.clone(), choices, key, model, store: base.store.clone(), growth, reviews, clearance, folders, requests, heartbeat, project: project.clone(), scripts: OnceLock::new(), cloud: OnceLock::new(), search: OnceLock::new() });
+        let parts = Arc::new(Parts { home: home.clone(), shared: db.clone(), choices, key, model, store: base.store.clone(), growth, reviews, clearance, folders, requests, heartbeat, project: project.clone(), scripts: OnceLock::new(), cloud: OnceLock::new(), search: OnceLock::new(), crew: OnceLock::new() });
         let upkeep = match has_jobs {
             true => Some(Upkeep::open(db, &home.join("upkeep"), jobs::all(&parts), now, Arc::new(ThisComputer))?),
             false => None,
@@ -480,6 +483,12 @@ impl Assistant {
     /// Lets it search the web with this service.
     pub fn with_search(self, service: misan_plugin_search::Service) -> Assistant {
         let _ = self.parts.search.set(service);
+        self
+    }
+
+    /// Lets these work on goals.
+    pub fn with_crew(self, crew: Setup) -> Assistant {
+        let _ = self.parts.crew.set(crew);
         self
     }
 
@@ -619,6 +628,8 @@ impl Assistant {
                 Some((name, key)) => options.hide_key(name, key),
                 None => options,
             };
+            let crew = p.crew.get().into_iter().flat_map(|c| c.keys());
+            let options = crew.fold(options, |o, (name, key)| o.hide_key(name, key));
             let options = match &self.reviewers {
                 Some(r) => r.options(options, p.clearance.as_ref(), session.as_ref()).map_err(|e| e.to_string())?,
                 None => options,
@@ -728,11 +739,14 @@ impl Parts {
         if let Some((name, key)) = self.search.get().and_then(|s| s.key()) {
             settings.hide_key(name, key);
         }
+        self.crew.get().into_iter().flat_map(|c| c.keys()).for_each(|(name, key)| settings.hide_key(name, key));
         let mut settings = settings.refuse_keys(&self.choices.key_files);
         // It says what may be spent.
         settings.guard(&self.home.join(cloud::FILE));
         // It says whether only local models may be used, and which folders a service may see.
         settings.guard(&self.home.join(CHOICES));
+        // It says who gets the projects of goals, and at what price.
+        settings.guard(&self.home.join(misan_plugin_crew::FILE));
         // It says who gets what is searched for, and a key.
         settings.guard(&self.home.join(search::FILE));
         // Whatever can be switched off, no agent of any kind sets up the model server, also none that works in the background.

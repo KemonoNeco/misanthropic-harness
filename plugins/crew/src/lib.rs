@@ -1,0 +1,516 @@
+//! Who works on the goals of the user: which models plan, work and judge, how many at once, who takes over when one fails, and whether the workers have
+//! containers. The user says it in one file, which is the same for each program. Without it, the model of the program does all, as one worker.
+//!
+//! ```json
+//! {
+//!   "models": {
+//!     "small": { "model": "qwen3-8b", "url": "http://127.0.0.1:8080/v1", "window": 32000 },
+//!     "strong": { "model": "big-1", "url": "https://api.example.com/v1", "key_env": "EXAMPLE_KEY", "window": 200000,
+//!                 "dollars": { "input": 3, "cached": 0.3, "output": 15 } }
+//!   },
+//!   "workers": ["own", "small", ["strong", "small"]],
+//!   "manager": "strong",
+//!   "at_once": 3,
+//!   "local_at_once": 2,
+//!   "containers": { "image": "alpine:3" }
+//! }
+//! ```
+//!
+//! - `own` is the model of the program, which can have others, such as `cloud`. A list is an order: the next one takes over when one can't be asked.
+//! - `manager` plans and looks at each result before it counts. `planner` only plans. `judge` says whether a goal is reached.
+//! - **A model elsewhere** costs money, unless the user counts its computer as theirs, and then needs its price and a limit for the goal. Its service
+//!   has to be cleared for the project, and gets nothing from another folder that isn't.
+//! - **It allows nothing**: calls ask as ever.
+
+use misan_harness::local::{on_this_computer, LocalOnly};
+use misan_harness::model::http::{Api, Http};
+use misan_harness::model::Model;
+use misan_harness::plugin::Plugin;
+use misan_harness::settings::display;
+use misan_plugin_budget::{Budget, Paid, Price};
+use misan_plugin_clearance::Clearance;
+use misan_plugin_containers::{Containers, RUN, TOOLS};
+use misan_plugin_goals::{Crew, Hand, House, Inside, Limited, Make, Money, Others, Prepare, Prepared, Shows, TaskId};
+use serde::Deserialize;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
+
+/// The usual name of the file.
+pub const FILE: &str = "crew.json";
+const OWN: &str = "own";
+/// More would only be a mistake in the file.
+const MOST: usize = 64;
+
+/// What the user set.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Setup {
+    models: BTreeMap<String, Choice>,
+    workers: Vec<Names>,
+    planner: Option<Names>,
+    manager: Option<Names>,
+    judge: Option<Names>,
+    at_once: Option<usize>,
+    local_at_once: Option<usize>,
+    containers: Option<Boxes>,
+    /// The keys, by the variables that held them.
+    #[serde(skip)]
+    keys: BTreeMap<String, String>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Choice {
+    model: String,
+    /// Nothing for Claude through its own API.
+    url: Option<String>,
+    key_env: Option<String>,
+    window: u64,
+    max_output: Option<u32>,
+    dollars: Option<Dollars>,
+}
+
+/// The most that a model replies at once if the user says nothing else.
+const REPLY: u32 = 8_192;
+
+#[derive(Clone, Copy, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Dollars {
+    input: f64,
+    cached: Option<f64>,
+    output: f64,
+}
+
+/// One, or several of which the next takes over when one fails.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(untagged)]
+enum Names {
+    One(String),
+    Order(Vec<String>),
+}
+
+impl Names {
+    fn all(&self) -> &[String] {
+        match self {
+            Names::One(name) => std::slice::from_ref(name),
+            Names::Order(all) => all,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Boxes {
+    image: String,
+    #[serde(default)]
+    network: bool,
+}
+
+/// The service that a model with this address belongs to, by the name under which it is cleared. Nothing if it is on this computer.
+pub fn service(url: Option<&str>) -> Option<String> {
+    let Some(url) = url else { return Some("Anthropic".into()) };
+    if on_this_computer(url) {
+        return None;
+    }
+    let rest = url.split_once("://").map_or(url, |(_, r)| r);
+    Some(rest.split(['/', '?', '#']).next().unwrap_or_default().rsplit('@').next().unwrap_or_default().to_lowercase())
+}
+
+impl Choice {
+    fn max_output(&self) -> u32 {
+        self.max_output.unwrap_or(u32::try_from(self.window).map_or(REPLY, |w| w.min(REPLY)))
+    }
+
+    fn price(&self, name: &str) -> Result<Option<Price>, String> {
+        let Some(d) = self.dollars else { return Ok(None) };
+        let all = [d.input, d.cached.unwrap_or(d.input), d.output];
+        if all.iter().any(|d| !d.is_finite() || !(0.0..10_000.0).contains(d)) {
+            return Err(format!("the price of {name} makes no sense"));
+        }
+        // Claude's own API charges a quarter more for what goes into its cache, and a reply does not tell that apart here. Rounded up, so that
+        // nothing costs more than it was thought to.
+        let [input, cached, output] = [if self.url.is_none() { all[0] * 1.25 } else { all[0] }, all[1], all[2]].map(|d| (d * 1e6).ceil() as u64);
+        Ok(Some(Price { input, cached, output }))
+    }
+}
+
+impl Setup {
+    /// Reads the file. `key` gives the value of a variable, and is asked once for each that the file names. A program takes them out of its own
+    /// variables, since commands get those.
+    pub fn read(file: &Path, key: &mut dyn FnMut(&str) -> Result<String, String>) -> Result<Setup, String> {
+        let failed = |e: &dyn std::fmt::Display| format!("{} can't be used: {e}.", display(file));
+        let bytes = std::fs::read(file).map_err(|e| failed(&e))?;
+        let mut setup: Setup = serde_json::from_slice(&bytes).map_err(|e| failed(&e))?;
+        setup.check().map_err(|e| failed(&e))?;
+        for name in setup.models.values().filter_map(|m| m.key_env.clone()) {
+            // Not repeated, since somebody may have put the key itself there.
+            if name.is_empty() || name.contains(['=', '\0']) {
+                return Err(failed(&"key_env has to be only the name of the variable that holds the key"));
+            }
+            if !setup.keys.contains_key(&name) {
+                let value = key(&name).map_err(|e| failed(&e))?;
+                setup.keys.insert(name, value);
+            }
+        }
+        Ok(setup)
+    }
+
+    /// What can be told without the program.
+    fn check(&self) -> Result<(), String> {
+        if self.manager.is_some() && self.planner.is_some() {
+            return Err("it names a planner and a manager, but the manager is the one who plans".into());
+        }
+        let named = self.workers.iter().chain(&self.planner).chain(&self.manager).chain(&self.judge);
+        if named.clone().any(|n| n.all().is_empty()) {
+            return Err("an order of models needs at least one".into());
+        }
+        for (name, m) in &self.models {
+            m.price(name)?;
+            if name.is_empty() || name == OWN {
+                return Err(format!("{name:?} can't be the name of a model"));
+            }
+            if m.max_output() == 0 || u64::from(m.max_output()) > m.window {
+                return Err(format!("max_output of {name} must be between 1 and its window"));
+            }
+        }
+        let range = |what: &str, n: Option<usize>| match n {
+            Some(n) if !(1..=MOST).contains(&n) => Err(format!("{what} must be between 1 and {MOST}")),
+            _ => Ok(()),
+        };
+        range("at_once", self.at_once)?;
+        range("local_at_once", self.local_at_once)?;
+        range("the number of workers", Some(self.workers.len().max(1)))
+    }
+
+    fn workers(&self) -> &[Names] {
+        static OWN_ONE: std::sync::LazyLock<[Names; 1]> = std::sync::LazyLock::new(|| [Names::One(OWN.into())]);
+        if self.workers.is_empty() { &*OWN_ONE } else { &self.workers }
+    }
+
+    /// Who plans.
+    fn lead(&self) -> &Names {
+        static OWN_ONE: std::sync::LazyLock<Names> = std::sync::LazyLock::new(|| Names::One(OWN.into()));
+        self.manager.as_ref().or(self.planner.as_ref()).unwrap_or(&OWN_ONE)
+    }
+
+    /// The names of all that can be asked.
+    fn used(&self) -> BTreeSet<&str> {
+        [self.lead()].into_iter().chain(self.workers()).chain(&self.judge).flat_map(Names::all).map(String::as_str).collect()
+    }
+
+    /// The variables that held keys, with these. A program keeps them from commands and out of what is saved.
+    pub fn keys(&self) -> &BTreeMap<String, String> {
+        &self.keys
+    }
+}
+
+/// A model that a program brings along.
+#[derive(Clone)]
+pub struct Own {
+    /// As the user knows it.
+    pub name: String,
+    pub model: Arc<dyn Model>,
+    /// Nothing for one on this computer.
+    pub service: Option<String>,
+    /// Where its server is, as [`misan_plugin_engine::room`] asks it. Only needed for one on this computer.
+    pub url: Option<String>,
+    pub price: Option<Price>,
+    /// How much it can hold and reply at most, if the program knows, so that no request costs more than was thought.
+    pub sizes: Option<(u64, u32)>,
+}
+
+/// Makes a model of Claude: its name, how much it holds, and the key.
+pub type Claude = Arc<dyn Fn(&str, u64, Option<&str>) -> Result<Arc<dyn Model>, String> + Send + Sync>;
+type Around = Arc<dyn Fn(Arc<dyn Model>) -> Arc<dyn Model> + Send + Sync>;
+
+/// What a program has for the work on goals.
+pub struct Parts {
+    pub setup: Setup,
+    /// The model of the program, or why there is none.
+    pub own: Result<Own, String>,
+    /// Others that it has, by the names that they have in the file.
+    pub others: BTreeMap<String, Own>,
+    /// Makes the sessions of a project.
+    pub make: Box<dyn Fn(&Path) -> Make + Send + Sync>,
+    pub claude: Claude,
+    /// Put around each model on this computer, such as to have other work wait meanwhile.
+    pub around: Option<Around>,
+    /// Which service may see what. Nothing if the user switched that off.
+    pub clearance: Option<Clearance>,
+    /// What the user types to clear this service for this folder.
+    pub clears: Box<dyn Fn(&str, &Path) -> String + Send + Sync>,
+    pub local_only: Option<LocalOnly>,
+    /// Where costs are counted. It can wait for the database.
+    pub budget: Box<dyn Fn() -> Result<Budget, String> + Send + Sync>,
+    /// How the user sets another limit for the month.
+    pub month: String,
+    /// Shows the user something while they do something else.
+    pub tell: Box<dyn Fn(&str) + Send + Sync>,
+}
+
+/// What the limit in money of a goal is called.
+fn purpose(goal: TaskId) -> String {
+    format!("goal {goal}")
+}
+
+fn dollars(limit: Limited) -> Option<misan_plugin_budget::Money> {
+    match limit {
+        Limited::To(micros) => Some(misan_plugin_budget::Money::micros(micros)),
+        Limited::ByTheMonth => None,
+    }
+}
+
+/// The limit of one goal, for one model with its price.
+struct Purse {
+    budget: Budget,
+    goal: String,
+    own: Own,
+    price: Price,
+}
+
+impl Money for Purse {
+    fn around(&self, model: Arc<dyn Model>) -> (Arc<dyn Model>, Option<Arc<dyn Plugin>>) {
+        let service = self.own.service.as_deref().unwrap_or_default();
+        let paid = Paid::new(&self.own.name, service, model, self.budget.clone(), self.price).for_purpose(&self.goal);
+        let paid = Arc::new(self.own.sizes.iter().fold(paid, |p, (window, reply)| p.holds(*window).replies(*reply)));
+        (paid.clone(), Some(paid))
+    }
+    fn is_used_up(&self) -> bool {
+        // If it can't be read, no request goes out either, and each says why.
+        self.budget.purpose(&self.goal).ok().flatten().is_some_and(|p| p.ran_out)
+    }
+    fn say(&self) -> String {
+        self.budget.purpose(&self.goal).map_or_else(|e| e, |p| p.map_or("no limit was set".into(), |p| p.to_string()))
+    }
+}
+
+/// Those who work on goals in one program, as the user set them up.
+pub struct Rooms {
+    parts: Parts,
+    /// The containers that were found, so that it is looked once.
+    found: Mutex<Option<Containers>>,
+    /// What the user was told, so that they read it once.
+    told: Mutex<BTreeSet<String>>,
+}
+
+fn locked<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl House for Rooms {
+    fn may_pay(&self) -> Result<(), String> {
+        (self.parts.budget)()?;
+        for name in self.parts.setup.used() {
+            let own = self.model(name)?;
+            if self.costs(&own) {
+                self.price(name, &own)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn allows_money(&self, goal: TaskId, limit: Limited) -> Result<(), String> {
+        (self.parts.budget)()?.limit_for(&purpose(goal), dollars(limit))
+    }
+
+    fn money(&self, goal: TaskId) -> Option<String> {
+        (self.parts.budget)().ok()?.purpose(&purpose(goal)).ok()?.map(|p| p.to_string())
+    }
+
+    fn out_of_month(&self, goal: TaskId) -> Option<String> {
+        let month = (self.parts.budget)().ok()?.purpose(&purpose(goal)).ok()??.by_month?;
+        Some(format!("The limit of the month is used up: {month}. It is for all goals together. {}", self.parts.month))
+    }
+
+    fn holds_money(&self, _: &Path, limit: Limited) -> Result<(String, Arc<dyn Money>), String> {
+        // Only the one that plans is asked for a suggestion, and none takes over for it.
+        let name = self.parts.setup.lead().all().first().map_or(OWN, String::as_str);
+        let own = self.model(name)?;
+        let (price, budget) = (self.price(name, &own)?, (self.parts.budget)()?);
+        // Never used twice, or another suggestion would count for the goal too.
+        let mut id = [0; 8];
+        getrandom::fill(&mut id).map_err(|e| format!("No name for the limit could be made: {e}."))?;
+        let held = format!("suggestion {:016x}", u64::from_be_bytes(id));
+        budget.limit_for(&held, dollars(limit))?;
+        Ok((held.clone(), Arc::new(Purse { budget, goal: held, own, price })))
+    }
+
+    fn moves_money(&self, held: &str, goal: TaskId) -> Result<(), String> {
+        (self.parts.budget)()?.moves(held, &purpose(goal))
+    }
+
+    fn crew(&self, project: &Path, goal: Option<TaskId>) -> Result<Crew, String> {
+        let setup = &self.parts.setup;
+        let role = if setup.manager.is_some() { "the manager" } else { "the planner" };
+        let planner = self.hand(setup.lead(), role, goal)?;
+        let workers = setup.workers().iter().map(|w| self.hand(w, "the worker", goal)).collect::<Result<Vec<_>, _>>()?;
+        let judge = setup.judge.as_ref().map(|j| self.hand(j, "the judge", goal)).transpose()?;
+        let mut crew = Crew { judge, manager: setup.manager.is_some(), ..Crew::new((self.parts.make)(project), planner, workers) };
+        // Each of them gets what is in the project.
+        if let Some(clearance) = &self.parts.clearance {
+            for service in crew.models().filter_map(|h| h.service.as_ref()) {
+                if let Some(f) = clearance.missing(service, project, false).map_err(|e| e.to_string())?.first() {
+                    return Err(format!("{service} may not see what is in {}. This allows it: {}", display(f), (self.parts.clears)(service, f)));
+                }
+            }
+        }
+        let money = crew.models().find_map(|h| h.money.clone());
+        crew.money = money;
+        crew.at_once = setup.at_once.unwrap_or(crew.workers.len());
+        let here = crew.workers.iter().filter(|h| h.local).count().min(crew.at_once);
+        crew.local_at_once = match setup.local_at_once {
+            Some(most) => most,
+            // Nobody has to wait for another.
+            None if here < 2 => 1,
+            None => self.local_at_once(here)?,
+        };
+        if let Some(boxes) = &setup.containers {
+            match self.containers(boxes) {
+                Ok(found) => {
+                    let room = found.room(&goal.map_or("goal".into(), purpose), boxes.network);
+                    let checks = Arc::new(room.clone().only_commands());
+                    crew.inside = Some(Inside { worker: Arc::new(room), checks, tools: TOOLS.map(String::from).into(), run: RUN.into() });
+                }
+                Err(why) => self.tell_once(&format!("The workers have no containers, so their commands ask as they always do. {why}")),
+            }
+        }
+        Ok(crew)
+    }
+
+    fn tell(&self, text: &str) {
+        (self.parts.tell)(text);
+    }
+}
+
+impl Rooms {
+    pub fn new(parts: Parts) -> Rooms {
+        Rooms { parts, found: Mutex::default(), told: Mutex::default() }
+    }
+
+    fn tell_once(&self, text: &str) {
+        if locked(&self.told).insert(text.into()) {
+            (self.parts.tell)(text);
+        }
+    }
+
+    /// One of the models of the program or of the file.
+    fn model(&self, name: &str) -> Result<Own, String> {
+        let p = &self.parts;
+        if name == OWN {
+            return p.own.clone();
+        }
+        if let Some(own) = p.others.get(name) {
+            return Ok(own.clone());
+        }
+        let Some(c) = p.setup.models.get(name) else {
+            let all: Vec<_> = [OWN].into_iter().chain(p.others.keys().chain(p.setup.models.keys()).map(String::as_str)).collect();
+            return Err(format!("There is no model called {name} for goals, only: {}.", all.join(", ")));
+        };
+        let key = c.key_env.as_ref().and_then(|k| p.setup.keys.get(k)).map(String::as_str);
+        let model = match &c.url {
+            None => (p.claude)(&c.model, c.window, key).map_err(|e| format!("The model {name}: {e}"))?,
+            Some(url) => {
+                let model = Http::new(Api::ChatCompletions, url, &c.model).window(c.window);
+                Arc::new(if let Some(key) = key { model.key(key) } else { model })
+            }
+        };
+        let around = p.around.as_ref().filter(|_| model.is_local());
+        let model = around.map_or(model.clone(), |a| a(model.clone()));
+        Ok(Own { name: name.into(), model, service: service(c.url.as_deref()), url: c.url.clone(), price: c.price(name)?, sizes: Some((c.window, c.max_output())) })
+    }
+
+    fn hand(&self, names: &Names, role: &str, goal: Option<TaskId>) -> Result<Hand, String> {
+        let mut all = names.all().iter().map(|n| self.one(n, role, goal)).collect::<Result<Vec<_>, _>>()?;
+        let mut first = all.remove(0);
+        first.then = all;
+        Ok(first)
+    }
+
+    fn one(&self, name: &str, role: &str, goal: Option<TaskId>) -> Result<Hand, String> {
+        let mut own = self.model(name)?;
+        if own.service.is_none() {
+            // What counts as here costs nothing and gets all, so it is held to being here, such as a server that hands on some of its models.
+            own.model = LocalOnly::default().model(own.model);
+        }
+        let paid = self.costs(&own);
+        let money = goal.filter(|_| paid).map(|g| self.purse(name, &own, g)).transpose()?.flatten();
+        let prepare = prepare(self.parts.clearance.clone(), own.service.clone());
+        Ok(Hand { local: own.service.is_none(), service: own.service, paid, money, prepare, ..Hand::local(&format!("{} as {role}", own.name), own.model) })
+    }
+
+    /// Nobody knows what a service asks for a request. One on a computer that the user counts as theirs costs nothing.
+    fn costs(&self, own: &Own) -> bool {
+        own.service.is_some() && self.parts.local_only.as_ref().is_none_or(|l| l.may_ask(own.model.as_ref()).is_err())
+    }
+
+    fn price(&self, name: &str, own: &Own) -> Result<Price, String> {
+        own.price.ok_or_else(|| match name {
+            OWN => "Say with --price what a million of its tokens cost in dollars, such as --price 0.28,0.03,0.42.".into(),
+            _ => format!("Say what a million tokens of {name} cost in dollars, such as \"dollars\": {{\"input\": 0.28, \"cached\": 0.03, \"output\": 0.42}}."),
+        })
+    }
+
+    /// The limit of the goal around this model. Without one, nothing goes out, and the user hears how to set it.
+    fn purse(&self, name: &str, own: &Own, goal: TaskId) -> Result<Option<Arc<dyn Money>>, String> {
+        let failed = |why| format!("{} costs money. {why}", own.name);
+        let price = self.price(name, own).map_err(failed)?;
+        let budget = (self.parts.budget)().map_err(failed)?;
+        let has_limit = budget.purpose(&purpose(goal))?.is_some();
+        Ok(has_limit.then(|| Arc::new(Purse { budget, goal: purpose(goal), own: own.clone(), price }) as _))
+    }
+
+    /// How many models here work at once if the user didn't say: what their server keeps room for, or else one. So many workers would like to.
+    fn local_at_once(&self, here: usize) -> Result<usize, String> {
+        let mut least: Option<usize> = None;
+        let mut asked = BTreeSet::new();
+        for name in self.parts.setup.used() {
+            let own = self.model(name)?;
+            let Some(url) = own.url.filter(|_| own.service.is_none()) else { continue };
+            // What isn't known counts as one conversation of the size that the server gives each.
+            let window = own.sizes.map_or(1, |(window, _)| window);
+            if asked.insert((url.clone(), window)) {
+                let room = tokio::runtime::Handle::current().block_on(misan_plugin_engine::room::at_once(&url, window)).unwrap_or(1);
+                // With several servers, the one with the least room counts for all, since they share the card.
+                least = Some(least.map_or(room, |l| l.min(room)));
+            }
+        }
+        let most = least.unwrap_or(1).clamp(1, MOST);
+        if most < here {
+            self.tell_once(&format!("{here} workers use models on this computer, and {most} at a time can: more is not known to fit. \"local_at_once\" in the file sets \
+                                     another number."));
+        }
+        Ok(most)
+    }
+
+    fn containers(&self, boxes: &Boxes) -> Result<Containers, String> {
+        let mut found = locked(&self.found);
+        if found.is_none() {
+            *found = Some(tokio::runtime::Handle::current().block_on(Containers::find(&boxes.image))?);
+        }
+        Ok(found.clone().expect("it was just put there"))
+    }
+}
+
+/// The guards of a session: which service may see what it reads and hears of.
+fn prepare(clearance: Option<Clearance>, service: Option<String>) -> Prepare {
+    Arc::new(move |config, _| {
+        let Some(clearance) = clearance.clone() else { return Ok(Prepared { config, shows: None, others: None }) };
+        let session = clearance.session(false);
+        let at = service.clone();
+        let config = session.guards(config, |_| at.clone());
+        let (of, at) = (session.clone(), service.clone());
+        let shows: Shows = Arc::new(move |folders: &[PathBuf]| {
+            for f in folders {
+                let missing = at.as_ref().map_or(Ok(vec![]), |s| clearance.missing(s, f, false)).map_err(|e| e.to_string())?;
+                if !missing.is_empty() {
+                    return Err("the user has not cleared its folder for this service".into());
+                }
+            }
+            of.counts(folders).map_err(|e| e.to_string())
+        });
+        let (around, may) = (session.clone(), session);
+        let others = Others { around: Arc::new(move |m, s| around.main_model(m, s)), may_see: Arc::new(move |s| may.may_see(s)) };
+        Ok(Prepared { config, shows: Some(shows), others: Some(others) })
+    })
+}

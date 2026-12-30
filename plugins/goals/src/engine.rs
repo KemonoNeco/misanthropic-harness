@@ -348,30 +348,30 @@ pub(crate) struct Named {
     pub user: Arc<dyn Approver>,
     pub who: String,
     pub turn: Arc<tokio::sync::Mutex<()>>,
-    /// Nothing for one that shares no places with others.
+    /// The place of who asks among the models that work at once, which others can have meanwhile. One that works alone has none.
     pub slot: Option<Arc<Slot>>,
 }
 
 impl Named {
-    async fn waits<T>(&self, asks: impl Future<Output = T> + Send) -> T {
-        let asks = async {
-            let _turn = self.turn.lock().await;
-            asks.await
-        };
+    async fn waits_for<T>(&self, answer: impl Future<Output = T>) -> T {
         match &self.slot {
-            Some(slot) => slot.waits_for(asks).await,
-            None => asks.await,
+            Some(slot) => slot.waits_for(answer).await,
+            None => answer.await,
         }
     }
 }
 
 impl Approver for Named {
     fn ask<'a>(&'a self, q: &'a Question) -> BoxFuture<'a, Answer> {
-        Box::pin(self.waits(async move { self.user.ask(&Question { by: Some(self.who.clone()), ..q.clone() }).await }))
+        Box::pin(self.waits_for(async move {
+            let _turn = self.turn.lock().await;
+            self.user.ask(&Question { by: Some(self.who.clone()), ..q.clone() }).await
+        }))
     }
 
     fn choose<'a>(&'a self, all: &'a [Choice]) -> BoxFuture<'a, Option<Vec<String>>> {
-        Box::pin(self.waits(async move {
+        Box::pin(self.waits_for(async move {
+            let _turn = self.turn.lock().await;
             let named: Vec<_> = all.iter().map(|c| Choice { question: format!("{} asks: {}", self.who, c.question), by: Some(self.who.clone()), ..c.clone() }).collect();
             self.user.choose(&named).await
         }))
@@ -696,8 +696,8 @@ impl Engine {
         self.0.pool.all()
     }
 
-    /// The user wants this worker to take a break. It ends the call or the reply that is under way, keeps its item, and begins nothing more until
-    /// they let it [go on](Self::resume_worker). The others work on.
+    /// The user wants this worker to take a break. A reply that is under way is broken off, and a call that runs already comes to its end. It keeps its
+    /// item, and begins nothing more until they let it [go on](Self::resume_worker). The others work on.
     pub fn pause_worker(&self, number: usize) -> Result<WorkerInfo, String> {
         self.0.pool.hold(number, Some(Held::Paused))
     }

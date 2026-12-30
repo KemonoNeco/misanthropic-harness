@@ -4,7 +4,7 @@ use crate::folder::{Begun, Look, INSIDE};
 use crate::Limits;
 use misan_harness::settings::native;
 use serde::{Deserialize, Serialize};
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::ffi::OsString;
 use std::fs::File;
 use std::io;
@@ -35,6 +35,10 @@ const NEEDED: &str = "cat chmod find grep head mkdir mv rm sleep stat wc xargs";
 const SHARE: (u64, u64) = (3, 4);
 /// A container gets at least this much memory, and at least so much of it for `/tmp`, in MB.
 const LEAST: u32 = 256;
+/// Docker takes no container with less.
+const LEAST_OF_SERVICE: u32 = 6;
+/// How long to wait before the containers of gone programs are looked for again.
+const SWEEPS: Duration = Duration::from_secs(1);
 const LEAST_KEPT: u32 = 16;
 const PLACE: &str = "misan.place";
 const PROGRAM: &str = "misan.program";
@@ -303,7 +307,8 @@ impl Engine {
             (over("programs")?, over("busy")?, over("live")?, over("begun")?)
         };
         let label = format!("label={PLACE}={}", self.place);
-        let mut gone = Ok(());
+        // The containers of gone programs, with the program of each.
+        let mut left = vec![];
         for one in self.say(&["ps", "-a", "--format", "{{.Names}}", "--filter", &label])?.lines() {
             let of = format!("{{{{index .Config.Labels \"{PROGRAM}\"}}}}");
             let of = match self.say(&["inspect", "--type", "container", "--format", &of, one]) {
@@ -314,10 +319,26 @@ impl Engine {
             };
             let is_over = one_at_a_time(&self.own).map(|_all| self.is_over(of.trim()))?;
             if is_over {
-                gone = gone.and(remove(&self.program, one));
+                left.push((of.trim().to_string(), one.to_string()));
             }
         }
-        gone?;
+        // Whoever has none gives all back at once: a container that the service can't remove takes long, and concerns only its own program.
+        let (all, has_some) = ([begun, busy, live, programs], |f: &PathBuf| left.iter().any(|(of, _)| of == program_of(&f.file_name().unwrap_or_default().to_string_lossy())));
+        let some = all.map(|files| files.into_iter().partition::<Vec<_>, _>(has_some));
+        self.gives_back(some.each_ref().map(|(_, none)| none.clone()))?;
+        let mut stay = BTreeMap::new();
+        for (of, one) in left.iter() {
+            if let Err(e) = remove(&self.program, one) {
+                stay.insert(of.clone(), e);
+            }
+        }
+        let is_gone = |file: &PathBuf| !stay.contains_key(program_of(&file.file_name().unwrap_or_default().to_string_lossy()));
+        self.gives_back(some.map(|(files, _)| files.into_iter().filter(is_gone).collect()))?;
+        stay.into_values().next().map_or(Ok(()), Err)
+    }
+
+    /// What gone programs noted, once none of their containers is there: what they began, their folders, their memory, and themselves.
+    fn gives_back(&self, [begun, busy, live, programs]: [Vec<PathBuf>; 4]) -> io::Result<()> {
         for file in begun {
             // One that can't be read was cut off while it was written, before its command began.
             if let Some(begun) = std::fs::read(&file).ok().and_then(|t| serde_json::from_slice::<Begun>(&t).ok()) {
@@ -369,19 +390,24 @@ impl Engine {
     /// It also waits until what those before it may use leaves enough for these limits, wherever they work.
     pub async fn turn(self: &Arc<Self>, folder: &Path, limits: &Limits) -> Result<Turn, String> {
         let mine = self.line_up(folder, limits).map_err(|e| format!("Nothing was run, since it could not be noted: {e}"))?;
-        let (mut since, mut last) = (tokio::time::Instant::now(), None);
+        let (mut since, mut last, mut looked) = (tokio::time::Instant::now(), vec![], None::<tokio::time::Instant>);
         loop {
-            let first = self.before(&mine).map_err(|e| format!("Nothing was run, since nobody knows who else works in the folder: {e}"))?;
-            let Some((number, is_left)) = first else { return Ok(mine) };
-            // The time counts for each one before this, so that only one that does not end is an error.
-            if last.replace(number) != Some(number) {
-                since = tokio::time::Instant::now();
+            // Not each time, since something can stay for a while, such as a container that the service can't remove.
+            let looks = looked.is_none_or(|t| t.elapsed() > SWEEPS);
+            let ahead = self.before(&mine, looks).map_err(|e| format!("Nothing was run, since nobody knows who else works in the folder: {e}"))?;
+            let Some((ahead, is_left)) = ahead else { return Ok(mine) };
+            // The time counts as long as nobody before this gets done, so that only one that does not end is an error. They are fewer each time.
+            if last != ahead {
+                (since, last) = (tokio::time::Instant::now(), ahead);
             }
             if since.elapsed() > TURN {
                 return Err("Another command still works in this folder, or its container could not be ended. Tell the user.".into());
             }
             if is_left {
                 self.sweep().await;
+            }
+            if looks {
+                looked = Some(tokio::time::Instant::now());
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
@@ -399,9 +425,9 @@ impl Engine {
         Ok(mine)
     }
 
-    /// The first one before this who wants the same folder, or one above or below it: the number, and whether the program is gone. Its
-    /// container may still run. If all of them leave too little of the computer, it is the first of all.
-    fn before(&self, mine: &Turn) -> io::Result<Option<(u64, bool)>> {
+    /// All that are before this, if one of them wants the same folder, or one above or below it, or if they leave too little of the computer. With
+    /// `looks`, also whether something is there of a program that is gone. Its container may still run.
+    fn before(&self, mine: &Turn, looks: bool) -> io::Result<Option<(Vec<u64>, bool)>> {
         let _all = one_at_a_time(&self.own)?;
         let own: Entry = serde_json::from_slice(&std::fs::read(&mine.0)?)?;
         let mut all = vec![];
@@ -419,35 +445,46 @@ impl Engine {
         let overlaps = |o: &Option<Entry>| o.as_ref().is_none_or(|o| Path::new(&own.folder).starts_with(&o.folder) || Path::new(&o.folder).starts_with(&own.folder));
         let used = |all: &[(u64, Option<Entry>, OsString)]| all.iter().filter_map(|(_, o, _)| o.as_ref()).fold((0u32, 0f32), |(m, p), o| (m.saturating_add(o.memory_mb), p + o.processors));
         let (memory, processors) = used(&all);
-        let has_room = processors + own.processors <= self.processors
+        // Shares such as 0.1 don't add up to the last digit.
+        let has_room = processors + own.processors <= self.processors + 0.01
             && self.memory_mb.is_none_or(|most| memory.saturating_add(own.memory_mb).saturating_add(self.kept_by_all()) <= most);
-        let first = all.iter().find(|(_, o, _)| !has_room || overlaps(o));
-        Ok(first.map(|(number, _, name)| (*number, self.is_over(program_of(&name.to_string_lossy())))))
+        if has_room && !all.iter().any(|(_, o, _)| overlaps(o)) {
+            return Ok(None);
+        }
+        let live = std::fs::read_dir(self.own.join("live"))?.flatten().map(|e| e.file_name());
+        let mut names = all.iter().map(|(_, _, name)| name.clone()).chain(live);
+        let is_left = looks && names.any(|n| self.is_over(program_of(&n.to_string_lossy())));
+        Ok(Some((all.into_iter().map(|(number, ..)| number).collect(), is_left)))
     }
 
     /// These limits, with no more than one container may have here: at most half of what is for all, since the other half is for what others keep
-    /// in `/tmp` between two commands.
+    /// between two commands. Nothing would mean no limit for the service.
     fn fits(&self, l: &Limits) -> Limits {
-        let memory_mb = self.memory_mb.map_or(l.memory_mb, |most| l.memory_mb.min((most / 2).max(LEAST)));
-        Limits { memory_mb, processors: l.processors.min(self.processors), ..l.clone() }
+        let memory_mb = self.memory_mb.map_or(l.memory_mb, |most| l.memory_mb.min(half(most))).max(LEAST_OF_SERVICE);
+        let processors = if l.processors > 0.01 { l.processors.min(self.processors) } else { 0.01 };
+        Limits { memory_mb, processors, temporary_mb: l.temporary_mb.max(1), processes: l.processes.max(1), ..l.clone() }
     }
 
-    /// What all containers that are there may keep in `/tmp`, in MB.
+    /// What all containers that are there may keep in memory between two commands, in MB.
     fn kept_by_all(&self) -> u32 {
         let all = std::fs::read_dir(self.own.join("live")).into_iter().flatten().flatten();
         all.filter_map(|e| std::fs::read_to_string(e.path()).ok()?.parse::<u32>().ok()).fold(0, u32::saturating_add)
     }
 
-    /// Notes a container that is about to start, with what it may keep in `/tmp`: as much as its limits say, or what others leave of the half that is
-    /// for that.
+    /// Notes a container that is about to start, with what it may keep in memory: as much as its limits say, but no more than a quarter of what others
+    /// leave of the part that is for that, so that many can come after it. If that is too little, it can't start.
     fn notes_live(&self, l: &Limits) -> io::Result<(PathBuf, Limits)> {
         let _all = one_at_a_time(&self.own)?;
         let mut fits = self.fits(l);
         if let Some(most) = self.memory_mb {
-            fits.temporary_mb = fits.temporary_mb.min((most / 2).saturating_sub(self.kept_by_all()).max(LEAST_KEPT));
+            let room = (most - half(most)).saturating_sub(self.kept_by_all()) / 4;
+            let least = fits.temporary_mb.min(LEAST_KEPT);
+            // The most whose sum with all that goes along still fits.
+            let there = (1..=fits.temporary_mb.min(room)).rev().find(|t| keeps(*t) <= room).filter(|t| *t >= least);
+            fits.temporary_mb = there.ok_or_else(|| io::Error::other("this computer has no memory left for another container. Try it again once others are done"))?;
         }
         let file = self.own.join("live").join(format!("{}.{}", self.id, number()));
-        std::fs::write(&file, fits.temporary_mb.to_string())?;
+        std::fs::write(&file, keeps(fits.temporary_mb).to_string())?;
         Ok((file, fits))
     }
 
@@ -500,7 +537,13 @@ impl Engine {
             more(&["--add-host", "host.docker.internal:127.0.0.1", "--add-host", "gateway.docker.internal:127.0.0.1"]);
         }
         more(&["--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--read-only"]);
-        more(&["--tmpfs", &format!("/tmp:rw,nosuid,nodev,exec,mode=1777,size={}m", l.temporary_mb)]);
+        // All that stays in memory between two commands has a limit, and is noted for others. Podman takes no number of files.
+        let count = |n: u32| if self.is_podman { String::new() } else { format!(",nr_inodes={n}") };
+        let (shm, plain) = shared(l.temporary_mb);
+        more(&["--tmpfs", &format!("/tmp:rw,nosuid,nodev,exec,mode=1777,size={}m{}", l.temporary_mb, count(files(l.temporary_mb)))]);
+        more(&["--tmpfs", &format!("/dev/shm:rw,nosuid,nodev,noexec,mode=1777,size={shm}m{}", count(1024))]);
+        // In pages of 4 kB.
+        more(&["--ipc", "private", "--sysctl", &format!("kernel.shmall={}", plain * 256), "--sysctl", "kernel.msgmni=32"]);
         let memory = format!("{}m", l.memory_mb);
         more(&["--memory", &memory, "--memory-swap", &memory, "--cpus", &l.processors.to_string()]);
         more(&["--pids-limit", &l.processes.to_string()]);
@@ -536,6 +579,28 @@ impl Engine {
         more(&["--entrypoint", "/bin/sh", &self.image, "-c", "echo ready $$; exec cat >/dev/null"]);
         Ok(args)
     }
+}
+
+/// What one container may have of what is for all. On a small computer more than half, since less would run nothing.
+fn half(most: u32) -> u32 {
+    (most / 2).max(LEAST).min(most)
+}
+
+/// The parts of the memory that a container keeps beside `/tmp`, in MB: `/dev/shm`, and shared memory without a file.
+fn shared(temporary_mb: u32) -> (u32, u32) {
+    ((temporary_mb / 8).max(1), (temporary_mb / 32).max(1))
+}
+
+/// How many files `/tmp` can have. Each takes about 1 kB, also an empty one.
+fn files(temporary_mb: u32) -> u32 {
+    temporary_mb.saturating_mul(128)
+}
+
+/// All that a container with so much for `/tmp` can keep in memory while nothing runs in it, in MB.
+fn keeps(temporary_mb: u32) -> u32 {
+    let (shm, plain) = shared(temporary_mb);
+    // One more for the files in `/dev/shm`.
+    [shm, plain, files(temporary_mb).div_ceil(1024), 1].into_iter().fold(temporary_mb, u32::saturating_add)
 }
 
 /// Somebody in the line of those who run commands, with what theirs may use.
@@ -783,9 +848,10 @@ mod tests {
         assert!(soon("/c", of(3_000, 1.0)).await.is_none(), "9 GB of 8");
         assert!(soon("/c", of(1_000, 3.0)).await.is_none(), "5 processors of 4");
         let c = soon("/c", of(1_000, 2.0)).await.unwrap();
-        // What waiting containers may hold in `/tmp` counts too.
+        // What waiting containers may keep counts too.
         drop(c);
-        std::fs::write(dir.path().join("live/1-1.x"), "1500").unwrap();
+        let note = dir.path().join(format!("live/{}.x", e.id));
+        std::fs::write(&note, "1500").unwrap();
         assert!(soon("/c", of(1_000, 2.0)).await.is_none());
         drop((a, b));
         // Larger than the computer, it gets what one can have.
@@ -793,9 +859,9 @@ mod tests {
         let fits = e.fits(&of(64_000, 32.0));
         assert_eq!((fits.memory_mb, fits.processors), (4_000, 4.0));
         drop(whole);
-        // `/tmp` of all together never takes more than half.
-        let given: u32 = (0..10).map(|_| e.notes_live(&Limits { temporary_mb: 900, ..Limits::default() }).unwrap().1.temporary_mb).sum();
-        assert!((2_500..2_700).contains(&given), "{given}");
+        // What all together keep never takes more than half, and still each of ten gets something.
+        let given: Vec<u32> = (0..10).map(|_| e.notes_live(&Limits { temporary_mb: 900, ..Limits::default() }).unwrap().1.temporary_mb).collect();
+        assert!(given.is_sorted_by(|a, b| a >= b) && given[9] >= LEAST_KEPT && (3_500..=4_000).contains(&e.kept_by_all()), "{given:?} {}", e.kept_by_all());
     }
 
     #[tokio::test(start_paused = true)]
@@ -854,5 +920,192 @@ mod tests {
         engine.turn(&task, &small()).await.unwrap();
         engine.told(None, |all| assert!(all.len() == 40 && all[0].1.contains("cut off"), "{all:?}"));
         assert_eq!(["begun", "busy"].map(count), [0, 0]);
+    }
+}
+
+/// What an attack on the line found, and what held in it.
+#[cfg(all(test, unix))]
+mod attack_line {
+    use super::*;
+
+    fn engine(own: &Path, memory_mb: u32, program: &str) -> Arc<Engine> {
+        for folder in ["programs", "begun", "busy", "live", "told"] {
+            std::fs::create_dir_all(own.join(folder)).unwrap();
+        }
+        let id = number();
+        let lock = File::create(own.join("programs").join(&id)).unwrap();
+        lock.lock().unwrap();
+        let (own, place, image, has_bash) = (own.into(), String::new(), String::new(), Default::default());
+        let program = program.into();
+        Arc::new(Engine { program, is_podman: false, own, place, id, image, has_bash, processors: 4.0, memory_mb: Some(memory_mb), user: (0, 0), _lock: lock })
+    }
+
+    fn of(memory_mb: u32, processors: f32) -> Limits {
+        Limits { memory_mb, processors, ..Limits::default() }
+    }
+
+    fn entry(folder: &str, memory_mb: u32) -> String {
+        serde_json::json!({"folder": folder, "memory_mb": memory_mb, "processors": 0.1}).to_string()
+    }
+
+    /// All commands take the 10 minutes that they may, nothing hangs, and there is room for all.
+    #[tokio::test(start_paused = true)]
+    async fn who_waits_for_one_that_waits_itself_gets_no_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let e = engine(dir.path(), 8_000, "true");
+        let start = tokio::time::Instant::now();
+        let one = async |i: u64, at: &str| {
+            tokio::time::sleep(Duration::from_secs(i)).await;
+            let turn = e.turn(Path::new(at), &of(100, 0.1)).await;
+            println!("{at} after {:?}: {:?}", start.elapsed(), turn.as_ref().err());
+            tokio::time::sleep(Duration::from_secs(600)).await;
+            turn.is_ok()
+        };
+        let got = tokio::join!(one(0, "/x/a"), one(1, "/x/a"), one(2, "/x"), one(3, "/x/c"));
+        assert_eq!(got, (true, true, true, true));
+    }
+
+    /// The first in line is small and takes its 10 minutes. What a killed program noted takes the rest, and nobody looks at that meanwhile.
+    async fn after_a_crash(note: &str, text: &str) {
+        let dir = tempfile::tempdir().unwrap();
+        let e = engine(dir.path(), 8_000, "true");
+        let first = e.turn(Path::new("/a"), &of(100, 0.1)).await.unwrap();
+        let note = dir.path().join(note);
+        std::fs::write(&note, text).unwrap();
+        let start = tokio::time::Instant::now();
+        let ends = async {
+            tokio::time::sleep(Duration::from_secs(600)).await;
+            println!("after {:?} the note of the gone one is there: {}", start.elapsed(), note.exists());
+            drop(first);
+        };
+        let gets = async {
+            let turn = e.turn(Path::new("/c"), &of(4_000, 0.1)).await;
+            (start.elapsed(), turn.err())
+        };
+        let ((), got) = tokio::join!(ends, gets);
+        println!("got its turn after {got:?}");
+        assert!(got.0 < Duration::from_secs(60) && got.1.is_none(), "it waited {:?} for a program that is gone", got.0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn what_a_gone_program_took_is_given_back_while_another_works() {
+        after_a_crash("busy/12-ab.2", &entry("/b", 4_000)).await;
+    }
+
+    /// The same with what a gone program noted for the `/tmp` of its idle containers.
+    #[tokio::test(start_paused = true)]
+    async fn what_idle_containers_of_a_gone_program_kept_is_given_back_while_another_works() {
+        after_a_crash("live/12-ab.x", "4000").await;
+    }
+
+    /// One container that the service can't remove keeps all other folders of gone programs taken, though their containers are gone.
+    #[tokio::test]
+    async fn a_container_that_stays_blocks_no_other_folder() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let client = dir.path().join("client");
+        // Knows one container, of the program 12-cd, and fails to remove it.
+        let script = "#!/bin/sh\ncase \"$1\" in ps) case \"$*\" in *-q*) echo 1;; *) echo stuck;; esac;; inspect) echo 12-cd;; rm) echo busy >&2; exit 1;; esac\n";
+        std::fs::write(&client, script).unwrap();
+        std::fs::set_permissions(&client, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let own = dir.path().join("own");
+        let e = engine(&own, 8_000, client.to_str().unwrap());
+        std::fs::write(own.join("busy/34-ef.1"), entry("/unrelated", 100)).unwrap();
+        let (note, stays) = (own.join("busy/34-ef.1"), own.join("busy/12-cd.2"));
+        std::fs::write(&stays, entry("/stuck", 100)).unwrap();
+        let is_free = async {
+            while note.exists() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        tokio::select! {
+            () = e.sweep() => assert!(!note.exists(), "the folder of 34-ef stays taken because of a container of 12-cd"),
+            () = is_free => {}
+        }
+        assert!(stays.exists(), "its container may still run");
+    }
+
+    /// 1 GB, of which 768 MB are for all. Nothing here is over the limits that the comments promise, but for the floors.
+    #[tokio::test]
+    async fn on_a_small_computer_all_together_stay_below_the_share() {
+        let dir = tempfile::tempdir().unwrap();
+        for (all, idle) in [(768, 2), (768, 30), (384, 1)] {
+            let dir = dir.path().join(format!("{all}-{idle}"));
+            let e = engine(&dir, all, "true");
+            for _ in 0..idle {
+                let _ = e.notes_live(&Limits::default());
+            }
+            let _turn = e.turn(Path::new("/a"), &Limits::default()).await.unwrap();
+            let (kept, runs) = (e.kept_by_all(), e.fits(&Limits::default()).memory_mb);
+            assert!(kept > 0 && kept + runs <= all, "{all} MB for all: {idle} idle may keep {kept}, a command got {runs}");
+        }
+        let e = engine(&dir.path().join("x"), 768, "true");
+        // Those for whom nothing is left are told so.
+        let came: Vec<_> = (0..30).map(|_| e.notes_live(&Limits::default())).collect();
+        assert!(came[0].is_ok() && came[29].as_ref().is_err_and(|e| e.to_string().contains("no memory left")));
+        assert!(e.kept_by_all() <= 384, "idle containers may keep {} MB of 768", e.kept_by_all());
+    }
+
+    /// Shares that add up to all processors.
+    #[tokio::test(start_paused = true)]
+    async fn fractions_that_add_up_to_all_processors_fit() {
+        let mut wrong = vec![];
+        for (n, each) in [(10, 0.4f32), (3, 1.33), (40, 0.1), (20, 0.2), (5, 0.8), (16, 0.25), (80, 0.05), (12, 4.0 / 12.0), (6, 4.0 / 6.0)] {
+            let dir = tempfile::tempdir().unwrap();
+            let e = engine(dir.path(), 8_000, "true");
+            let mut all = vec![];
+            for i in 0..n {
+                match tokio::time::timeout(Duration::from_secs(2), e.turn(Path::new(&format!("/{i}")), &of(10, each))).await {
+                    Ok(t) => all.push(t.unwrap()),
+                    Err(_) => wrong.push((n, each, i)),
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "the last had to wait (count, each, which): {wrong:?}");
+    }
+
+    /// Nothing at all in the line or among the containers can keep others out for ever, whatever is written there.
+    #[tokio::test(start_paused = true)]
+    async fn holds_strange_notes_are_cleared() {
+        for name in ["12-ab.1", "x.1", ".DS_Store", "12-ab", "é.3"] {
+            for text in ["", "{", "/old/form", "{\"folder\":\"/\",\"memory_mb\":4294967295,\"processors\":9}"] {
+                let dir = tempfile::tempdir().unwrap();
+                let e = engine(dir.path(), 8_000, "true");
+                std::fs::write(dir.path().join("busy").join(name), text).unwrap();
+                std::fs::write(dir.path().join("live").join(name), text).unwrap();
+                let got = tokio::time::timeout(Duration::from_secs(5), e.turn(Path::new("/a"), &of(4_000, 1.0))).await;
+                assert!(got.is_ok_and(|g| g.is_ok()), "{name} {text}");
+            }
+        }
+    }
+
+    /// Random folders, sizes, lengths and drops, in two programs: all get there, none overlap, and all fit.
+    #[tokio::test(start_paused = true)]
+    async fn holds_many_at_random() {
+        use std::hash::{BuildHasher, Hasher};
+        let rnd = |n: u64| std::hash::RandomState::new().build_hasher().finish() % n;
+        let dir = tempfile::tempdir().unwrap();
+        let engines = [engine(dir.path(), 8_000, "true"), engine(dir.path(), 8_000, "true")];
+        let now: Mutex<Vec<(u64, &str, u32, f32)>> = Mutex::default();
+        let places = ["/a", "/a/b", "/a/b/c", "/a/d", "/e", "/f", "/g", "/ab"];
+        let one = async |i: u64| {
+            tokio::time::sleep(Duration::from_millis(rnd(60_000))).await;
+            let (at, l) = (places[rnd(8) as usize], of(100 + rnd(6_000) as u32, 0.1 + rnd(50) as f32 / 10.0));
+            let turn = engines[(i % 2) as usize].turn(Path::new(at), &l);
+            let patience = if i % 5 == 0 { rnd(20_000) } else { 100_000_000 };
+            let Ok(turn) = tokio::time::timeout(Duration::from_millis(patience), turn).await else { return };
+            let _turn = turn.unwrap();
+            let f = engines[0].fits(&l);
+            {
+                let mut now = now.lock().unwrap();
+                assert!(now.iter().all(|o| !Path::new(o.1).starts_with(at) && !Path::new(at).starts_with(o.1)), "{at} {now:?}");
+                now.push((i, at, f.memory_mb, f.processors));
+                assert!(now.iter().map(|o| o.2).sum::<u32>() <= 8_000 && now.iter().map(|o| o.3).sum::<f32>() <= 4.001, "{now:?}");
+            }
+            tokio::time::sleep(Duration::from_millis(rnd(10_000))).await;
+            now.lock().unwrap().retain(|o| o.0 != i);
+        };
+        futures::future::join_all((0..80).map(one)).await;
+        assert_eq!(std::fs::read_dir(dir.path().join("busy")).unwrap().count(), 0);
     }
 }

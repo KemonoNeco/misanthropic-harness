@@ -132,6 +132,12 @@ impl Cloud {
         self
     }
 
+    /// The same for work on goals, where the limit of each goal is put around it.
+    pub(crate) fn for_goals(&self) -> misan_plugin_crew::Own {
+        let sizes = Some((self.window, self.max_output));
+        misan_plugin_crew::Own { name: NAME.into(), model: self.model.clone(), service: Some(self.service.clone()), url: None, price: Some(self.price), sizes }
+    }
+
     /// The model for one session, within the limit of the month.
     pub(crate) fn paid(&self, budget: Budget) -> Paid {
         Paid::new(NAME, &self.service, self.model.clone(), budget, self.price).holds(self.window).replies(self.max_output)
