@@ -21,6 +21,7 @@ misan-plugin-goals = { path = "../../plugins/goals" }
 misan-plugin-keep = { path = "../../plugins/keep" }
 misan-plugin-scripts = { path = "../../plugins/scripts" }
 misan-plugin-search = { path = "../../plugins/search" }
+misan-plugin-security = { path = "../../plugins/security" }
 misan-plugin-terminal = { path = "../../plugins/terminal" }
 misan-plugin-traffic = { path = "../../plugins/traffic" }
 misan-tui = { path = "../../crates/tui" }

@@ -531,15 +531,16 @@ impl Program for Window {
         }
         if self.3.is_some() {
             all.push(misan_tui::Command::new("goal", "[what]", "goals that agents work on until they are reached. /goal help shows all"));
+            all.push(misan_tui::Command::new("targets", "[what]", "what of yours may be tested for weaknesses, and such tests. /targets help shows all"));
         }
         all
     }
     fn command(&self, name: &str, rest: &str) -> BoxFuture<'_, Result<String, String>> {
         let (assistant, name, rest) = (self.0.clone(), name.to_string(), rest.to_string());
-        let goals = self.3.as_ref().filter(|_| name == "goal").map(|g| (g.0.clone(), g.1.clone()));
+        let goals = self.3.as_ref().filter(|_| ["goal", "targets"].contains(&&*name)).map(|g| (g.0.clone(), g.1.clone()));
         Box::pin(async move {
             if let Some((goals, apart)) = goals {
-                let text = goals.command(&rest).await?;
+                let text = if name == "targets" { assistant.targets(&rest, &goals).await? } else { goals.command(&rest).await? };
                 // To whatever conversation the window shows by then: the user has to see what they say yes to next.
                 apart.say(&text);
                 return Ok(String::new());

@@ -14,7 +14,7 @@ use crate::targets::{address, Frozen, Ports, Target};
 use futures::future::BoxFuture;
 use misan_harness::guard::Job;
 use misan_harness::settings::Settings;
-use misan_harness::tools::{args, cut, Access, Output, Plan, Spec, Tool};
+use misan_harness::tools::{args, cut, Access, Output, Paths, Plan, Spec, Tool};
 use serde::Deserialize;
 use serde_json::{json, Map as Fields, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -249,7 +249,12 @@ const CHANGES: &str = "This can change something on the target. The agent says s
 
 impl TestTool {
     fn new(which: Which, shared: &Arc<Shared>) -> TestTool {
-        let targets: Vec<_> = shared.list.targets.iter().map(|p| p.target.to_string()).collect();
+        // In an area, nobody knows all of them beforehand.
+        let target = if shared.list.areas.is_empty() {
+            json!({"type": "string", "enum": shared.list.targets.iter().map(|p| p.target.to_string()).collect::<Vec<_>>()})
+        } else {
+            json!({"type": "string", "description": "A target, or a server in the area of the test, such as https://a.example.com:8443"})
+        };
         let text = |about: &str| json!({"type": "string", "description": about});
         let changes = json!({"type": "boolean", "description": "Set this if it can change something on the target. The user is then always asked"});
         let request = json!({
@@ -269,13 +274,13 @@ impl TestTool {
                 SITE,
                 "Looks at the website of a target: status, title, headers, certificate, and whether robots.txt, sitemap.xml and security.txt are there. \
                  Takes 4 requests.",
-                schema(json!({"target": {"type": "string", "enum": targets}}), &["target"]),
+                schema(json!({"target": target}), &["target"]),
             ),
             Which::Api => Spec::new(
                 API,
                 format!("Finds the endpoints that a target names itself: in links, forms and scripts of its start page, robots.txt, sitemap.xml, and \
                          descriptions in the form of OpenAPI that one of them leads to. It guesses nothing and calls none of the endpoints. Loads up to {FILES} files."),
-                schema(json!({"target": {"type": "string", "enum": targets}, "pages": {"type": "array", "items": {"type": "string"}, "maxItems": 20,
+                schema(json!({"target": target, "pages": {"type": "array", "items": {"type": "string"}, "maxItems": 20,
                     "description": "Paths of more pages, scripts or OpenAPI files to look through, such as /docs"}}), &["target"]),
             ),
             Which::Request => Spec::new(
@@ -381,18 +386,15 @@ pub(crate) fn all(shared: &Arc<Shared>) -> Vec<TestTool> {
     all.into_iter().map(|w| TestTool::new(w, shared)).collect()
 }
 
-impl Tool for TestTool {
-    fn spec(&self) -> &Spec {
-        &self.spec
-    }
-
-    fn plan(&self, input: &Value, _: &Path) -> Result<Plan, String> {
+impl TestTool {
+    /// What the call would do, for a tool that nothing holds.
+    fn wants(&self, input: &Value) -> Result<Plan, String> {
         let gate = &self.shared.gate;
         match self.which {
             Which::Dns => {
                 let a: DnsArgs = args(DNS, input)?;
                 if !gate.is_name_of_target(&a.name) {
-                    let all: Vec<_> = gate.targets().filter_map(Target::name).collect();
+                    let all: Vec<_> = gate.targets().filter_map(Target::name).map(String::from).chain(gate.areas().iter().map(|a| a.to_string())).collect();
                     return Err(format!("{:?} is not the name of a target. Names on the list: {}.", a.name, if all.is_empty() { "none".into() } else { all.join(", ") }));
                 }
                 Ok(Plan { sends: Some(a.name), ..Access::Outside.into() })
@@ -425,7 +427,7 @@ impl Tool for TestTool {
                     says = format!("{says} {CHANGES}");
                 }
                 if a.raw {
-                    let all: Vec<_> = gate.ports().map(Ports::to_string).collect();
+                    let all: Vec<_> = gate.ports().map(Ports::to_string).chain(gate.areas().iter().map(|a| a.to_string())).collect();
                     if all.is_empty() {
                         return Err("Nothing was run: raw needs hosts with tcp:// on the user's list, and there are none. Only the user can add them, for a new test.".into());
                     }
@@ -468,6 +470,20 @@ impl Tool for TestTool {
                 Ok(Access::Own.into())
             }
         }
+    }
+}
+
+impl Tool for TestTool {
+    fn spec(&self) -> &Spec {
+        &self.spec
+    }
+
+    fn plan(&self, input: &Value, project: &Path) -> Result<Plan, String> {
+        let plan = self.wants(input)?;
+        // The user agreed to the targets, and the gate lets nothing else be reached nor changed. So what only looks is held by that, as a
+        // command in a container is, and needs no yes of its own. It still counts as something that is sent and that brings the words of others.
+        let looks = !plan.always_ask && matches!(plan.access, Access::Web(_) | Access::Outside);
+        Ok(if looks { Plan { access: Access::Within(Paths::project(project)), ..plan } } else { plan })
     }
 
     fn run(&self, job: Job) -> BoxFuture<'static, Output> {

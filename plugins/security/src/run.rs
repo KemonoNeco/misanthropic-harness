@@ -4,6 +4,7 @@ use crate::gate::{Gate, Got, No, Sending};
 use crate::relay;
 use crate::targets::address;
 use futures::future::BoxFuture;
+use misan_harness::model::Asker;
 use misan_harness::plugin::Registry;
 use misan_harness::settings::Settings;
 use misan_harness::tools::Output;
@@ -60,7 +61,7 @@ impl Way {
 
     /// Runs a command. Nothing that it sends gets out but by this gate, with what the call said about changes.
     pub async fn command(&self, gate: &Arc<Gate>, settings: &Arc<Settings>, command: &str, seconds: u64, changes: bool, raw: bool) -> Output {
-        let answers: Arc<dyn Answers> = Arc::new(Commands { gate: gate.clone(), changes, raw });
+        let answers: Arc<dyn Answers> = Arc::new(Commands { gate: gate.clone(), changes, raw, asker: Asker::now().unwrap_or_default() });
         let front = self.front.clone();
         let serve: Arc<relay::Serve> = Arc::new(move |line| Box::pin(front.clone().serve(line, answers.clone())));
         // Another program can have taken it for one that was left, if this session is old.
@@ -89,6 +90,8 @@ struct Commands {
     changes: bool,
     /// The user agreed that this command connects to the listed ports in any way.
     raw: bool,
+    /// Its requests come from tasks of their own, which don't know any more for which session they are.
+    asker: Asker,
 }
 
 impl Answers for Commands {
@@ -118,7 +121,8 @@ impl Answers for Commands {
                 Ok(h) => h,
                 Err(why) => return Reply::text(400, why),
             };
-            match self.gate.send(&Sending { method: asked.method, url, headers, body: asked.body }, self.changes).await {
+            let sending = Sending { method: asked.method, url, headers, body: asked.body };
+            match self.asker.clone().asks(self.gate.send(&sending, self.changes)).await {
                 Ok(got) if got.cut => Reply::text(502, "The answer of the target is longer than what a test loads."),
                 Ok(got) => reply(got),
                 Err(No::Refused(why)) => Reply::text(403, &why),

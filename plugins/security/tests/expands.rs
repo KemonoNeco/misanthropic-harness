@@ -3,53 +3,20 @@
 #![cfg(unix)]
 
 mod common;
+#[path = "common/made.rs"]
+mod made;
 
 use common::*;
-use futures::future::BoxFuture;
+use made::*;
 use misan_database::testing;
 use misan_harness::guard::Answer;
-use misan_harness::model::{Heard, Message, Model, ModelError, Reply, Request};
 use misan_harness::session::Config;
 use misan_harness::settings::Settings;
 use misan_plugin_goals::*;
+use misan_plugin_security::Tests;
 use misan_testkit::{calls, says};
 use serde_json::json;
 use std::sync::{Arc, Mutex};
-
-type Says = Box<dyn Fn(&str, usize) -> Reply + Send + Sync>;
-
-/// Replies by what it was told so far and by how often it replied in this session.
-struct Made(Says, Mutex<Vec<String>>);
-
-impl Made {
-    fn new(f: impl Fn(&str, usize) -> Reply + Send + Sync + 'static) -> Arc<Made> {
-        Arc::new(Made(Box::new(f), Mutex::default()))
-    }
-}
-
-impl Model for Made {
-    fn name(&self) -> &str {
-        "made up"
-    }
-    fn reply<'a>(&'a self, r: Request<'a>, _: &'a mut Heard<'a>) -> BoxFuture<'a, Result<Reply, ModelError>> {
-        let text = |m: &Message| match m {
-            Message::User(t) | Message::Note(t) => t.clone(),
-            Message::Results(all) => all.iter().map(|r| r.text.clone()).collect::<Vec<_>>().join("\n"),
-            Message::Assistant(_) => String::new(),
-        };
-        let told = r.messages.iter().map(text).collect::<Vec<_>>().join("\n");
-        let reply = (self.0)(&told, r.messages.iter().filter(|m| matches!(m, Message::Assistant(_))).count());
-        self.1.lock().unwrap().push(told);
-        Box::pin(async { Ok(reply) })
-    }
-}
-
-/// The leads that the record names, without what they are.
-fn leads(told: &str) -> Vec<String> {
-    let Some((_, after)) = told.rsplit_once("no item is about:\n") else { return vec![] };
-    let of = |l: &str| l.strip_prefix("- ").map(|l| l.split(" (").next().unwrap().split_once(' ').unwrap().1.to_string());
-    after.lines().map_while(of).collect()
-}
 
 /// Three sites, of which each names the next. The user listed the first three, and the fourth is somebody else's.
 #[tokio::test(flavor = "multi_thread")]
@@ -98,11 +65,6 @@ async fn a_test_grows_by_what_it_finds_and_stays_on_the_list() {
             _ => says("ok"),
         }
     });
-    let judge = Made::new(|told, _| {
-        let form = told.rsplit_once("{\"code\": \"").unwrap().1;
-        let id: u64 = form.split_once("{\"id\": ").unwrap().1.split(',').next().unwrap().parse().unwrap();
-        says(&json!({"code": form.split('"').next().unwrap(), "goals": [{"id": id, "met": "yes", "reason": "seen"}], "whole": "met"}).to_string())
-    });
     let (at_project, asks) = (project.clone(), user.clone());
     let make: Make = Arc::new(move |model| {
         let mut c = Config::new(model, Settings::new(&at_project).map_err(|e| e.to_string())?, asks.clone());
@@ -113,7 +75,7 @@ async fn a_test_grows_by_what_it_finds_and_stays_on_the_list() {
         let hand = Hand::local(name, m);
         Hand { prepare: test.prepares(hand.prepare.clone()), ..hand }
     };
-    let crew = Crew { judge: Some(hand("Judge", judge)), ..Crew::new(make, hand("Planner", planner.clone()), vec![hand("Worker", worker.clone())]) };
+    let crew = Crew { judge: Some(hand("Judge", judge())), ..Crew::new(make, hand("Planner", planner.clone()), vec![hand("Worker", worker.clone())]) };
     let r = goals.engine(goals.start_next(1).unwrap().unwrap(), crew, Arc::new(|_, _| {})).unwrap().work().await.unwrap();
     assert_eq!(r.task.state, TaskState::Done, "{r}");
     assert!(user.1.lock().unwrap().is_empty(), "somebody was asked: {:?}", user.1.lock().unwrap());
@@ -157,4 +119,56 @@ async fn a_new_test_of_a_goal_goes_by_its_own_list() {
     h.targets.remove(&"http://127.0.0.1:81".parse().unwrap()).unwrap();
     begin().await;
     assert_eq!(inside(), ["http://127.0.0.1:82"]);
+}
+
+/// A program only sets the goal and goes on with it. The question comes with the work, once, and a goal that is no test is left as it is.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_program_runs_tests_as_goals() {
+    let site = Server::new(|_| html("<title>Shop</title>"));
+    let h = Home::new(&[&format!("http://127.0.0.1:{}", site.port())]);
+    let project = h.dir.path().canonicalize().unwrap().join("p");
+    std::fs::create_dir(&project).unwrap();
+    let goals = h.goals();
+    let add = |by: &str, title: &str| {
+        let new = NewTask {
+            alone: false,
+            by: by.into(), project: project.to_str().unwrap().into(), title: title.into(), criteria: vec![], frozen: vec![], reads: vec![],
+            goals: vec![(title.into(), Proof::Judged)], budget: Budget::default(),
+        };
+        goals.add(&new).unwrap()
+    };
+    let user = Arc::new(Window::says(Answer::Yes));
+    let told: Arc<Mutex<Vec<String>>> = Arc::default();
+    let hears = told.clone();
+    let tests = Tests::new(h.targets.clone(), h.db.clone(), goals.clone(), user.clone(), move |t| hears.lock().unwrap().push(t.into()));
+    let tests = Arc::new(tests);
+    h.targets.limit(|l| l.image = "no-such-image".into()).unwrap();
+
+    let ready = |id: TaskId| {
+        let hand = tests.around(id, Hand::local("x", Made::new(|_, _| says("x"))).prepare);
+        let (project, user) = (project.clone(), user.clone());
+        let work = move || hand(Config::new(Made::new(|_, _| says("x")), Settings::new(&project).unwrap(), user), &[]).map(|p| p.config);
+        tokio::task::spawn_blocking(work)
+    };
+    let other = ready(add("a", "Write a security test: a file")).await.unwrap().unwrap();
+    assert!(other.tools.is_none() && other.plugins.is_empty() && user.1.lock().unwrap().is_empty());
+    let id = add("b", "Security test: look at my shop");
+    let (one, two) = (ready(id), ready(id));
+    for c in [one.await.unwrap().unwrap(), two.await.unwrap().unwrap()] {
+        assert!(c.plugins.iter().any(|p| p.name() == "security") && c.tools.unwrap().contains(&"TargetSite".to_string()));
+    }
+    assert_eq!(user.1.lock().unwrap().len(), 1, "two sessions at once asked twice");
+    assert!(told.lock().unwrap()[0].contains("goes on without commands"), "{told:?}");
+    // The user goes on with it later: it asks again only if something is new.
+    tests.is_over(id);
+    ready(id).await.unwrap().unwrap();
+    assert_eq!(user.1.lock().unwrap().len(), 1);
+    h.targets.command("add 127.0.0.1", None).unwrap();
+    tests.is_over(id);
+    ready(id).await.unwrap().unwrap();
+    assert_eq!(user.1.lock().unwrap().len(), 2);
+    // Without the rules of a test, no agent works on such a goal.
+    h.targets.turn(false).unwrap();
+    assert!(ready(id).await.unwrap().err().unwrap().contains("those are off"));
+    assert!(h.targets.command(&format!("offers {id}"), Some(&goals)).unwrap().contains("nothing outside"));
 }

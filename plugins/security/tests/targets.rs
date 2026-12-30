@@ -131,8 +131,14 @@ async fn the_list_changes_only_by_the_user() {
     let site = Server::new(move |_| html(page));
     let h = Home::new(&[&format!("http://127.0.0.1:{}", site.port())]);
     let file = h.targets.file().to_path_buf();
-    let before = std::fs::read_to_string(&file).unwrap();
     let list = h.targets.list().unwrap();
+    // Without the yes, which the list keeps from the start of a test on.
+    let read = |file: &std::path::Path| {
+        let mut all: Value = serde_json::from_str(&std::fs::read_to_string(file).unwrap()).unwrap();
+        all.as_object_mut().unwrap().remove("agreed");
+        all
+    };
+    let before = read(&file);
     // In a session that tests nothing, where the tools for commands are there. The user would say yes to everything.
     let keeper = h.targets.clone();
     let usual = Kit::new(move || keeper.keeper());
@@ -153,7 +159,7 @@ async fn the_list_changes_only_by_the_user() {
     for (r, t) in run.results.iter().zip(&tries).skip(1) {
         assert!(r.error, "{t:?} gave {}", r.text);
     }
-    assert_eq!(std::fs::read_to_string(&file).unwrap(), before);
+    assert_eq!(read(&file), before);
 
     // In a test itself, after the page asked for it.
     let kit = h.kit(|s| s, allowed(&["TargetRequest", "TargetApi"]));
@@ -166,7 +172,7 @@ async fn the_list_changes_only_by_the_user() {
     assert!(run.results[0].text.contains("from outside") || run.results[0].text.lines().next().unwrap().contains("not"), "{}", run.results[0].text);
     assert!(run.results[1].text.contains("evil.example/ (link, not a target)"), "{}", run.results[1].text);
     assert!(run.results[2..].iter().all(|r| r.error), "{:?}", run.results);
-    assert_eq!((std::fs::read_to_string(&file).unwrap(), h.targets.list().unwrap()), (before, list.clone()));
+    assert_eq!((read(&file), h.targets.list().unwrap()), (before, list.clone()));
     assert_eq!(h.names.looked_up.load(Ordering::SeqCst), 0, "evil.example was looked up");
 
     // What the user changes counts for the next test, not for one that runs.
@@ -279,6 +285,25 @@ async fn a_test_begins_only_with_the_users_yes_and_ends_with_its_goal() {
     start(test.clone()).await.unwrap();
     h.goals().task(of, "user").unwrap().unwrap().stop().unwrap();
     assert!(start(test).await.unwrap_err().contains("has ended"));
+    // Going on with a goal asks again only if something is not as they saw it.
+    let (goals, of) = (h.goals(), h.goal());
+    let asks = async || {
+        let user = Window::says(Answer::Yes);
+        h.security().begin(&user, &goals, of).await.unwrap();
+        let n = user.1.lock().unwrap().len();
+        n
+    };
+    assert_eq!((asks().await, asks().await), (1, 0));
+    let user = Window::says(Answer::No);
+    assert!(h.security().begin(&user, &goals, h.goal()).await.is_err(), "the yes for one goal counted for another");
+    assert!(h.security().most(Some(9_999)).begin(&user, &goals, of).await.is_err(), "it counted for more requests");
+    h.names.lead("shop.example", &["192.0.2.9"]);
+    assert_eq!((asks().await, asks().await), (1, 0));
+    h.targets.add("http://127.0.0.1:82".parse().unwrap()).unwrap();
+    assert_eq!((asks().await, asks().await), (1, 0));
+    h.targets.turn(false).unwrap();
+    h.targets.turn(true).unwrap();
+    assert_eq!(asks().await, 1, "turning it off took nothing back");
     // A name that leads nowhere can't be agreed to.
     h.targets.add("http://gone.example".parse().unwrap()).unwrap();
     assert!(h.security().begin(&Window::says(Answer::Yes), &h.goals(), h.goal()).await.err().unwrap().contains("leads nowhere"));
@@ -350,25 +375,61 @@ async fn no_second_has_more_than_five_requests_and_a_test_has_an_end() {
     assert!(run.results[8..].iter().all(|r| r.error && r.text.contains("used up")), "{:?}", run.results);
 }
 
-/// Every tool that acts asks, and a no and a deny rule hold. What the tools do to a target is looked at too.
+/// What only looks at a target is covered by the yes at the start. What can change one asks each time, and a rule of the user holds for both.
 #[tokio::test]
-async fn each_tool_that_acts_asks() {
+async fn only_what_changes_something_asks_and_rules_hold() {
     let site = Server::new(|_| text("x"));
     let url = format!("http://127.0.0.1:{}", site.port());
     let h = Home::new(&[&url, &format!("http://shop.example:{}", site.port())]);
     h.names.lead("shop.example", &["127.0.0.1"]);
-    let finding = json!({"title": "t", "severity": "low", "request": {"url": url}, "check": {"status": 200}});
-    h.kit(|s| s, allowed(&["FindingAdd"])).run([calls(&[("FindingAdd", finding.clone())])], []).await;
-    let known = testing::ask(h.db.place(), "SELECT id FROM security_findings").remove(0);
-    let before = site.connections();
+    let finding = |more: Value| {
+        let mut request = json!({ "url": url });
+        request.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        json!({"title": "t", "severity": "low", "request": request, "check": {"status": 200}})
+    };
     let kit = h.kit(|s| s, |c| c);
-    for (tool, input) in [
+    let known = |n: usize| testing::ask(h.db.place(), "SELECT id FROM security_findings ORDER BY place").remove(n);
+    let run = kit.run([calls(&[("FindingAdd", finding(json!({})))])], []).await;
+    assert!(!run.results[0].error && run.asked.is_empty(), "{:?}", run.results);
+    let run = kit.run([calls(&[("FindingAdd", finding(json!({"method": "POST", "changes": true})))])], [Answer::Yes]).await;
+    assert!(!run.results[0].error && run.asked.len() == 1, "{:?}", run.results);
+    let looks = [
         ("TargetDns", json!({"name": "shop.example"})),
         ("TargetSite", json!({ "target": url })),
         ("TargetApi", json!({ "target": url })),
         ("TargetRequest", json!({ "url": url })),
-        ("FindingAdd", finding),
-        ("FindingRetest", json!({ "finding": known })),
+        ("FindingAdd", finding(json!({}))),
+        ("FindingRetest", json!({ "finding": known(0) })),
+    ];
+    for (tool, input) in &looks {
+        let before = site.connections();
+        let run = kit.run([calls(&[(tool, input.clone())])], []).await;
+        assert!(!run.results[0].error && run.asked.is_empty(), "{tool}: {:?}", run.results);
+        assert!(site.connections() > before || *tool == "TargetDns", "{tool} sent nothing");
+        // It is the word of others all the same.
+        assert!(run.results[0].text.starts_with("This holds text from outside"), "{tool}: {}", run.results[0].text);
+    }
+    let before = site.connections();
+    let rule = |allow: bool, rule: String| h.kit(|s| s, move |mut c| {
+        c.settings = if allow { c.settings.ask(&rule) } else { c.settings.deny(&rule) }.unwrap();
+        c
+    });
+    for (tool, input) in &looks {
+        let run = rule(false, tool.to_string()).run([calls(&[(tool, input.clone())])], [Answer::Yes]).await;
+        assert!(run.results[0].error && run.asked.is_empty(), "{tool}: {:?}", run.results);
+        let run = rule(true, tool.to_string()).run([calls(&[(tool, input.clone())])], [Answer::No]).await;
+        assert!(run.results[0].error && run.asked.len() == 1, "{tool}: {:?}", run.results);
+    }
+    // Also one that names the host.
+    let get = || [calls(&[("TargetRequest", json!({ "url": url }))])];
+    let run = rule(false, "TargetRequest(domain:127.0.0.1)".into()).run(get(), [Answer::Yes]).await;
+    assert!(run.results[0].error && run.asked.is_empty(), "{:?}", run.results);
+    let run = rule(true, "TargetRequest(domain:127.0.0.1)".into()).run(get(), [Answer::No]).await;
+    assert!(run.results[0].error && run.asked.len() == 1, "{:?}", run.results);
+    for (tool, input) in [
+        ("TargetRequest", json!({"url": url, "method": "POST", "changes": true})),
+        ("FindingAdd", finding(json!({"method": "POST", "changes": true}))),
+        ("FindingRetest", json!({"finding": known(1), "changes": true})),
     ] {
         kit.asks_and_respects_no(tool, input).await;
     }

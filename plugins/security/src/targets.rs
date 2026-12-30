@@ -1,6 +1,8 @@
 //! What the user may test. The list lies in a folder of its own in the harness's home, which no agent can change, also not with a yes.
 //! A test works with a frozen copy of it, with the addresses that its names led to when the user said yes.
 
+use crate::area::Area;
+use crate::findings::hash;
 use crate::resolve::Resolver;
 use misan_harness::guard::{Answer, Approver, Question, Why};
 use misan_harness::plugin::{Plugin, Registry};
@@ -18,6 +20,8 @@ use url::Url;
 
 /// More could not be looked through before a yes.
 const MOST: usize = 100;
+/// Of how many goals the yes is kept. For an older one, the user is asked again.
+const AGREED: usize = 200;
 
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub enum Host {
@@ -229,6 +233,31 @@ fn names(_: &std::fs::Metadata) -> u64 {
     1
 }
 
+/// How much a test may do, and where its commands run. The user sets them, and they count for the tests that start from then on.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Limits {
+    /// Requests in all, and in a second. None is no limit.
+    pub most: Option<u32>,
+    pub pace: Option<u32>,
+    /// Connections of commands to ports in a second.
+    pub scan: Option<u32>,
+    pub image: String,
+}
+
+impl Default for Limits {
+    fn default() -> Limits {
+        Limits { most: Some(2_000), pace: Some(5), scan: Some(200), image: "misan-security".into() }
+    }
+}
+
+impl fmt::Display for Limits {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        let n = |n: Option<u32>| n.map_or("no limit".into(), |n| n.to_string());
+        write!(f, "Limits of a test: most {}, pace {} in a second, scan {} in a second. Commands run in the image {}.", n(self.most), n(self.pace), n(self.scan), self.image)
+    }
+}
+
 /// What the file holds.
 #[derive(Debug, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -240,6 +269,16 @@ struct Listed {
     targets: BTreeSet<Target>,
     #[serde(default)]
     ports: BTreeSet<Ports>,
+    #[serde(default)]
+    areas: BTreeSet<Area>,
+    /// What nobody may test, wherever else it is in.
+    #[serde(default)]
+    except: BTreeSet<Area>,
+    #[serde(default)]
+    limits: Limits,
+    /// What the user said yes to, each as a checksum of the goal with all that they were shown. The newest is the last.
+    #[serde(default)]
+    agreed: Vec<String>,
 }
 
 /// The list in the harness's home. Only what the user does in the window of the program may call what changes it: never a tool, a message
@@ -253,6 +292,11 @@ impl Targets {
     /// `home` is the folder of the harness, which lies in no project.
     pub fn in_home(home: &Path) -> Targets {
         Targets { file: home.join("security").join("targets.json") }
+    }
+
+    /// The one list of this user, for all programs, so that each of them keeps its agents from it. None if nobody knows where their home is.
+    pub fn of_user() -> Option<Targets> {
+        std::env::home_dir().filter(|h| h.is_absolute()).map(|h| Targets::in_home(&h.join(".misan")))
     }
 
     pub fn file(&self) -> &Path {
@@ -304,6 +348,24 @@ impl Targets {
     pub fn turn(&self, on: bool) -> Result<(), String> {
         self.change(|l| {
             l.on = on;
+            // Who turns it off takes back what they agreed to.
+            if !on {
+                l.agreed.clear();
+            }
+            Ok(())
+        })
+    }
+
+    fn has_agreed(&self, to: &str) -> bool {
+        self.read().is_ok_and(|l| l.agreed.iter().any(|a| a == to))
+    }
+
+    fn agrees(&self, to: String) -> Result<(), String> {
+        self.change(|l| {
+            l.agreed.retain(|a| *a != to);
+            l.agreed.push(to);
+            let over = l.agreed.len().saturating_sub(AGREED);
+            l.agreed.drain(..over);
             Ok(())
         })
     }
@@ -345,6 +407,55 @@ impl Targets {
         self.change(|l| Ok(l.ports.remove(ports)))
     }
 
+    pub fn list_areas(&self) -> Result<Vec<Area>, String> {
+        Ok(self.read()?.areas.into_iter().collect())
+    }
+
+    /// Lets tests reach all that is in there, also what they only find on the way: by HTTP on any port, and by commands with a yes for each on any
+    /// other. False if it was there.
+    pub fn add_area(&self, area: Area) -> Result<bool, String> {
+        area.is_for_tests()?;
+        self.change(|l| {
+            if l.areas.len() >= MOST {
+                return Err(format!("The list is full with {MOST} areas. Take out some first."));
+            }
+            Ok(l.areas.insert(area))
+        })
+    }
+
+    pub fn remove_area(&self, area: &Area) -> Result<bool, String> {
+        self.change(|l| Ok(l.areas.remove(area)))
+    }
+
+    pub fn list_except(&self) -> Result<Vec<Area>, String> {
+        Ok(self.read()?.except.into_iter().collect())
+    }
+
+    /// Takes this out of all that may be tested. It goes before everything else on the list.
+    pub fn except(&self, what: Area) -> Result<bool, String> {
+        self.change(|l| {
+            if l.except.len() >= MOST {
+                return Err(format!("The list is full with {MOST} exceptions. Take out some first."));
+            }
+            Ok(l.except.insert(what))
+        })
+    }
+
+    pub fn remove_except(&self, what: &Area) -> Result<bool, String> {
+        self.change(|l| Ok(l.except.remove(what)))
+    }
+
+    pub fn limits(&self) -> Result<Limits, String> {
+        Ok(self.read()?.limits)
+    }
+
+    pub fn limit(&self, change: impl FnOnce(&mut Limits)) -> Result<(), String> {
+        self.change(|l| {
+            change(&mut l.limits);
+            Ok(())
+        })
+    }
+
     /// For **every** session of the program, also those that test nothing: closes the list, so that no agent of theirs can change it.
     /// It adds nothing else.
     pub fn keeper(&self) -> Arc<dyn Plugin> {
@@ -369,7 +480,9 @@ impl Plugin for Keeper {
         "security-list"
     }
     fn register(&self, to: &mut Registry) -> io::Result<()> {
-        self.0.close(to)
+        // Somebody can work in their home. Then the file is as closed as elsewhere, only no test can run there.
+        to.close(&self.0.file);
+        Ok(())
     }
 }
 
@@ -392,6 +505,9 @@ pub struct PinnedPorts {
 pub struct Frozen {
     pub targets: Vec<Pinned>,
     pub ports: Vec<PinnedPorts>,
+    pub areas: Vec<Area>,
+    /// Goes before all others.
+    pub except: Vec<Area>,
 }
 
 impl Frozen {
@@ -399,7 +515,20 @@ impl Frozen {
     pub(crate) fn lines(&self, address: impl Fn(IpAddr) -> String) -> Vec<String> {
         let line = |what: String, all: &[IpAddr]| format!("- {what} at {}", all.iter().map(|a| address(*a)).collect::<Vec<_>>().join(", "));
         let targets = self.targets.iter().map(|p| line(p.target.to_string(), &p.addresses));
-        targets.chain(self.ports.iter().map(|p| line(p.ports.to_string(), &p.addresses))).collect()
+        let all = targets.chain(self.ports.iter().map(|p| line(p.ports.to_string(), &p.addresses)));
+        let areas = self.areas.iter().map(|a| match a {
+            Area::Range(..) => format!("- all addresses in {a}"),
+            _ => format!("- {a}, all that is below this domain and the domain itself"),
+        });
+        all.chain(areas).chain(self.except.iter().map(|e| format!("- never {e}"))).collect()
+    }
+
+    /// The names of all of them in one line, for a model.
+    pub(crate) fn names(&self) -> String {
+        let all = self.targets.iter().map(|p| p.target.to_string()).chain(self.ports.iter().map(|p| p.ports.to_string()));
+        let all = all.chain(self.areas.iter().map(Area::to_string)).collect::<Vec<_>>().join(", ");
+        let except = self.except.iter().map(Area::to_string).collect::<Vec<_>>().join(", ");
+        if except.is_empty() { all } else { format!("{all}, but never {except}") }
     }
 }
 
@@ -425,12 +554,13 @@ fn place(address: IpAddr) -> &'static str {
 }
 
 /// Looks up where the names lead now, and asks the user whether these may be tested. Only their yes gives a list.
-pub(crate) async fn freeze(targets: &Targets, resolver: &dyn Resolver, most: Option<u32>, user: &dyn Approver) -> Result<Frozen, String> {
-    let (targets, ports) = (targets.list()?, targets.list_ports()?);
-    if targets.is_empty() && ports.is_empty() {
+pub(crate) async fn freeze(from: &Targets, resolver: &dyn Resolver, most: Option<u32>, goal: &str, user: &dyn Approver) -> Result<Frozen, String> {
+    let (targets, ports) = (from.list()?, from.list_ports()?);
+    let (areas, except) = (from.list_areas()?, from.list_except()?);
+    if targets.is_empty() && ports.is_empty() && areas.is_empty() {
         return Err("There are no targets on the list, so there is nothing to test. The user adds them in the window.".into());
     }
-    let mut list = Frozen { targets: vec![], ports: vec![] };
+    let mut list = Frozen { targets: vec![], ports: vec![], areas, except };
     for target in targets {
         let addresses = pinned(&target.host, &target, resolver).await?;
         list.targets.push(Pinned { target, addresses });
@@ -439,7 +569,24 @@ pub(crate) async fn freeze(targets: &Targets, resolver: &dyn Resolver, most: Opt
         let addresses = pinned(&ports.host, &ports, resolver).await?;
         list.ports.push(PinnedPorts { ports, addresses });
     }
-    let raw = if list.ports.is_empty() { "" } else { " To those with tcp://, commands can send anything. Each such command asks you first." };
+    let of = |h: &Host, all: &[IpAddr]| list.except.iter().find(|e| all.iter().any(|a| e.has_address(*a)) || matches!(h, Host::Name(n) if e.has_name(n)));
+    let hosts = list.targets.iter().map(|p| (p.target.to_string(), &p.target.host, &p.addresses));
+    let hosts = hosts.chain(list.ports.iter().map(|p| (p.ports.to_string(), &p.ports.host, &p.addresses)));
+    if let Some((what, except)) = hosts.filter_map(|(what, h, all)| Some((what, of(h, all)?))).next() {
+        return Err(format!("{what} is on the list, and {except} among what is never tested. Take out one of them."));
+    }
+    // Anything else than what they saw gives another checksum. The file is closed to all agents, so none can write a yes there.
+    let agreed = hash(&json!([goal, list, most]).to_string());
+    if from.has_agreed(&agreed) {
+        return Ok(list);
+    }
+    let raw = if list.ports.is_empty() && list.areas.is_empty() { "" } else { " To those with tcp:// and to areas, commands can send anything. Each such command asks you first." };
+    let grows = if list.areas.iter().any(|a| matches!(a, Area::Below(_))) {
+        " What is found below a domain is tested without asking you again, wherever on the internet its name leads, but in no network of yours that is \
+         not named here."
+    } else {
+        ""
+    };
     // Behind a proxy, that one would look up the names, and nobody could say any more which address a request went to.
     let is_set = |n: &str| [n.to_string(), n.to_uppercase()].iter().any(|n| std::env::var_os(n).is_some_and(|v| !v.is_empty()));
     let around = if ["http_proxy", "https_proxy", "all_proxy"].into_iter().any(is_set) {
@@ -448,15 +595,15 @@ pub(crate) async fn freeze(targets: &Targets, resolver: &dyn Resolver, most: Opt
         ""
     };
     let says = format!(
-        "A security test of these targets begins. Only they can be reached, at these addresses, with {}.{raw}{around} Say yes only if all of them are yours \
-         to test, or their owner allowed it. The yes ends with this session.\n{}",
+        "A security test of these targets begins. Only they can be reached, at these addresses, with {}.{raw}{grows}{around} Say yes only if all of them are yours \
+         to test, or their owner allowed it. The yes is for this goal, also if you go on with it later, until the list or an address changes.\n{}",
         most.map_or("no limit on the number of requests".into(), |n| format!("at most {n} requests")),
         list.lines(|a| format!("{a}{}", place(a))).join("\n")
     );
     // It holds for the whole session, so no model may answer it for the user.
     let question = Question { says: Some(says), lasts: true, ..Question::new("SecurityTest", json!(list), Why::AlwaysAsks) };
     match user.ask(&question).await {
-        Answer::Yes => Ok(list),
+        Answer::Yes => from.agrees(agreed).map(|()| list),
         Answer::No => Err("The user didn't agree to the test, so it did not begin.".into()),
         Answer::NoBecause(why) => Err(format!("The user didn't agree to the test, so it did not begin: {why}")),
         Answer::YesBy(_) => Err("A test needs the yes of the user in person, and only a model said yes, so it did not begin.".into()),

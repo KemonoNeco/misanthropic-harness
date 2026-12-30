@@ -233,9 +233,12 @@ async fn a_command_that_changes_something_always_asks() {
     assert_eq!(site.connections(), 0);
     let run = kit.run(call(true), [Answer::Yes]).await;
     assert!(run.asked.len() == 1 && run.results[0].text.contains("POST x=1"), "{}", run.results[0].text);
-    // Without a rule that allows it, each command asks, and a rule against it holds.
+    // One that says it changes nothing needs no rule that allows it, since the gate holds it to that. A rule against it holds.
     let room = Containers::find_in(&own, &IMAGE).await.unwrap().room("test", false);
-    h.kit_in(Some(room.clone()), |s| s, |c| c).asks_and_respects_no("TargetRun", json!({"command": "touch made"})).await;
+    let plain = h.kit_in(Some(room.clone()), |s| s, |c| c);
+    let run = plain.run([calls(&[("TargetRun", json!({"command": "echo looked"}))])], []).await;
+    assert!(run.asked.is_empty() && run.results[0].text.contains("looked"), "{:?}", run.results);
+    plain.asks_and_respects_no("TargetRun", json!({"command": "touch made", "changes": true})).await;
     let no_curl = h.kit_in(Some(room), |s| s, |mut c| {
         c.settings = c.settings.allow("TargetRun").unwrap().deny("Bash(touch *)").unwrap();
         c
@@ -359,4 +362,37 @@ async fn helper_that_is_killed() {
         std::fs::write(sign, "").unwrap();
     });
     kit.run([calls(&[("TargetRun", json!({"command": "touch begun; sleep 1000"}))])], []).await;
+}
+
+/// Whoever records the web requests of a session gets those of the test, also the ones that commands send through the gate.
+#[tokio::test]
+async fn requests_of_a_test_are_told_like_all_others() {
+    #[derive(Default)]
+    struct Hears(std::sync::Mutex<Vec<(String, Option<u16>, String)>>);
+    impl misan_harness::wire::Wire for Hears {
+        fn went(&self, e: misan_harness::wire::Exchange) {
+            assert!(e.session.is_some());
+            let body = String::from_utf8(e.got.body.unwrap()).unwrap();
+            self.0.lock().unwrap().push((format!("{} {}", e.method, e.address), e.status, body));
+        }
+    }
+    let site = Server::new(|a| text(format!("at {}", a.path)));
+    let url = format!("http://127.0.0.1:{}", site.port());
+    let h = Home::new(&[&url]);
+    let own = h.dir.path().canonicalize().unwrap().join("containers");
+    let has_docker = there("requests_of_a_test_are_told_like_all_others");
+    let room = if has_docker { Some(Containers::find_in(&own, &IMAGE).await.unwrap().room("test", false)) } else { None };
+    let hears = std::sync::Arc::new(Hears::default());
+    let to = hears.clone();
+    let kit = h.kit_in(room, |s| s, move |mut c| {
+        c.wire = Some(to.clone());
+        c
+    });
+    kit.run([calls(&[("TargetRequest", json!({"url": format!("{url}/a")}))])], []).await;
+    let one = |path: &str| (format!("GET {url}{path}"), Some(200), format!("at {path}"));
+    assert_eq!(*hears.0.lock().unwrap(), [one("/a")]);
+    if has_docker {
+        python(&kit, "b.py", &format!("import urllib.request as u; print(u.urlopen('{url}/b').read())"), "").await;
+        assert_eq!(*hears.0.lock().unwrap(), [one("/a"), one("/b")]);
+    }
 }

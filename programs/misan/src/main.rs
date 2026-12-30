@@ -439,6 +439,8 @@ impl Args {
         }
         let recorder = self.record.as_deref().map(|folder| recorder(folder, &mut settings)).transpose()?;
         let mut config = Config::new(model, settings, Arc::new(Nobody));
+        // What may be tested is up to the user alone, in each session.
+        config.plugins.extend(misan_plugin_security::Targets::of_user().map(|t| t.keeper()));
         config.record = recorder.unwrap_or_else(Recorder::off);
         config.reach = self.reach.clone();
         config.requests = self.kept.clone();

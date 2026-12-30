@@ -2285,6 +2285,7 @@ dependencies = [
  "misan-plugin-outcomes",
  "misan-plugin-scripts",
  "misan-plugin-search",
+ "misan-plugin-security",
  "misan-plugin-terminal",
  "misan-plugin-traffic",
  "misan-plugin-undo",

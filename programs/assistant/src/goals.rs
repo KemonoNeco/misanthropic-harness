@@ -13,6 +13,7 @@ use misan_plugin_habits::Habits;
 use misan_plugin_scripts::Scripts;
 use misan_plugin_terminal::Terminals;
 use misan_plugin_upkeep::Upkeep;
+use misan_plugin_security::{as_goal, Targets, Tests};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -57,7 +58,9 @@ struct Rooms {
     parts: Arc<Parts>,
     upkeep: Option<Upkeep>,
     user: Arc<dyn Approver>,
-    tell: Box<dyn Fn(&str) + Send + Sync>,
+    tell: Arc<dyn Fn(&str) + Send + Sync>,
+    /// Goals that are security tests. None if nobody knows where the home of the user is.
+    tests: Option<Arc<Tests>>,
 }
 
 impl Rooms {
@@ -143,6 +146,12 @@ impl House for Rooms {
                 Ok(Prepared { config: c, shows: None, others: None })
             })
         };
+        let tests = self.tests.clone();
+        // On top of all else, so that a test has the tools of a test and no others.
+        let prepare = |worker_of: Option<i64>| match (goal, &tests) {
+            (Some(goal), Some(tests)) => tests.around(goal, prepare(worker_of)),
+            _ => prepare(worker_of),
+        };
         let name = p.model.name().to_string();
         let is_local = p.choices.is_local();
         // Nobody knows what a service asks for a request. One that the user counts as their own computer costs nothing.
@@ -167,9 +176,12 @@ impl House for Rooms {
 
     fn begins(&self, goal: TaskId) {
         self.parts.keep.begins(goal.0);
+        // The list of a test is taken anew each time that the user says to go on.
+        self.tests.iter().for_each(|t| t.is_over(goal));
     }
     fn is_over(&self, goal: TaskId) {
         self.parts.keep.is_over(goal.0);
+        self.tests.iter().for_each(|t| t.is_over(goal));
     }
 
     fn tell(&self, text: &str) {
@@ -182,7 +194,26 @@ impl Assistant {
     /// the work asks, and `tell` shows them what it says.
     pub async fn goals(&self, before: &str, user: Arc<dyn Approver>, tell: impl Fn(&str) + Send + Sync + 'static) -> Result<Desk, String> {
         self.parts.keep.has_goals();
-        self.desk(before, Some(Arc::new(Rooms { parts: self.parts.clone(), upkeep: self.upkeep.clone(), user, tell: Box::new(tell) }))).await
+        let (goals, tell) = (self.own_goals().await?, Arc::new(tell) as Arc<dyn Fn(&str) + Send + Sync>);
+        let says = tell.clone();
+        let tests = Targets::of_user().map(|t| Arc::new(Tests::new(t, self.parts.shared.clone(), goals, user.clone(), move |t| says(t))));
+        self.desk(before, Some(Arc::new(Rooms { parts: self.parts.clone(), upkeep: self.upkeep.clone(), user, tell, tests }))).await
+    }
+
+    async fn own_goals(&self) -> Result<Goals, String> {
+        let db = self.parts.shared.clone();
+        tokio::task::spawn_blocking(move || Goals::open(&db).map_err(|e| e.to_string())).await.unwrap_or_else(|_| Err("The goals could not be opened.".into()))
+    }
+
+    /// What the user typed in person about what of theirs may be tested. A test of it is a goal, so `goals` gets that. Never from a chat, where
+    /// others could write too.
+    pub async fn targets(&self, typed: &str, goals: &Desk) -> Result<String, String> {
+        if let Some(goal) = as_goal(typed) {
+            return goals.command(&goal).await;
+        }
+        let targets = Targets::of_user().ok_or("Nobody knows where your home folder is, and the list is kept there.")?;
+        let (typed, all) = (typed.to_string(), self.own_goals().await?);
+        tokio::task::spawn_blocking(move || targets.command(&typed, Some(&all))).await.map_err(|e| e.to_string())?
     }
 
     /// The same where they can only be shown, paused and stopped, such as in a chat.
