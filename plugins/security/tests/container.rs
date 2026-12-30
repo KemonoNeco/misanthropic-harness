@@ -363,3 +363,36 @@ async fn helper_that_is_killed() {
     });
     kit.run([calls(&[("TargetRun", json!({"command": "touch begun; sleep 1000"}))])], []).await;
 }
+
+/// Whoever records the web requests of a session gets those of the test, also the ones that commands send through the gate.
+#[tokio::test]
+async fn requests_of_a_test_are_told_like_all_others() {
+    #[derive(Default)]
+    struct Hears(std::sync::Mutex<Vec<(String, Option<u16>, String)>>);
+    impl misan_harness::wire::Wire for Hears {
+        fn went(&self, e: misan_harness::wire::Exchange) {
+            assert!(e.session.is_some());
+            let body = String::from_utf8(e.got.body.unwrap()).unwrap();
+            self.0.lock().unwrap().push((format!("{} {}", e.method, e.address), e.status, body));
+        }
+    }
+    let site = Server::new(|a| text(format!("at {}", a.path)));
+    let url = format!("http://127.0.0.1:{}", site.port());
+    let h = Home::new(&[&url]);
+    let own = h.dir.path().canonicalize().unwrap().join("containers");
+    let has_docker = there("requests_of_a_test_are_told_like_all_others");
+    let room = if has_docker { Some(Containers::find_in(&own, &IMAGE).await.unwrap().room("test", false)) } else { None };
+    let hears = std::sync::Arc::new(Hears::default());
+    let to = hears.clone();
+    let kit = h.kit_in(room, |s| s, move |mut c| {
+        c.wire = Some(to.clone());
+        c
+    });
+    kit.run([calls(&[("TargetRequest", json!({"url": format!("{url}/a")}))])], []).await;
+    let one = |path: &str| (format!("GET {url}{path}"), Some(200), format!("at {path}"));
+    assert_eq!(*hears.0.lock().unwrap(), [one("/a")]);
+    if has_docker {
+        python(&kit, "b.py", &format!("import urllib.request as u; print(u.urlopen('{url}/b').read())"), "").await;
+        assert_eq!(*hears.0.lock().unwrap(), [one("/a"), one("/b")]);
+    }
+}

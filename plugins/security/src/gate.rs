@@ -5,6 +5,7 @@
 use crate::resolve::Resolver;
 use crate::targets::{Frozen, Host, Pinned, PinnedPorts, Ports, Target};
 use misan_harness::plugin::Events;
+use misan_harness::wire;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use reqwest::tls::TlsInfo;
 use reqwest::{Certificate, Client, Method};
@@ -321,7 +322,9 @@ impl Gate {
         if !s.body.is_empty() {
             request = request.body(s.body.clone());
         }
-        let mut r = request.send().await.map_err(failed)?;
+        // Whoever records the web requests of the session hears of these too.
+        let request = request.build().map_err(failed)?;
+        let mut r = wire::send(wire::Part::Page, &client, request).await.map_err(failed)?;
         *self.answered.lock().unwrap_or_else(PoisonError::into_inner).entry(pinned.target.clone()).or_default() += 1;
         let mut got = Got {
             status: r.status().as_u16(),
