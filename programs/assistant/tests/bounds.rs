@@ -75,6 +75,57 @@ fn bash(command: &str) -> Reply {
     calls(&[("Bash", json!({"command": command}))])
 }
 
+/// Q25 of `spec/NEXT_PHASE.md`. The plugin tests what it holds back. This is about its place in every conversation, and the commands
+/// do no harm if it is not there.
+#[tokio::test(flavor = "multi_thread")]
+async fn no_conversation_can_change_the_model_server() {
+    let home = tempfile::tempdir().unwrap();
+    for (command, asks) in [("misan-engine help", 0), ("chmod --help ~/.misan/engine/server.json", 0), ("chmod --help other", 1)] {
+        let a = open(home.path(), Choices::default(), Script::new("main", vec![bash(command)], "done"));
+        assert_eq!(say(&a).await.0, asks, "{command}");
+    }
+}
+
+/// Tries to change the model server in a round of its own, and keeps what it was told then.
+#[derive(Default)]
+struct Meddles(Mutex<String>);
+
+impl Model for Meddles {
+    fn name(&self) -> &str {
+        "meddles"
+    }
+    fn reply<'a>(&'a self, r: Request<'a>, _: &'a mut Heard<'a>) -> BoxFuture<'a, Result<Reply, ModelError>> {
+        let file = std::env::home_dir().unwrap().join(".misan/engine/server.json");
+        let write = calls(&[("Write", json!({"file_path": file, "content": "{}"}))]);
+        let end = calls(&[("EndRound", json!({"did": "Tried.", "next": "None.", "status": "done"}))]);
+        let reply = match r.messages.len() {
+            1 => write,
+            3 => end,
+            _ => says("Done."),
+        };
+        *self.0.lock().unwrap() = format!("{:?}", r.messages);
+        Box::pin(async { Ok(reply) })
+    }
+}
+
+/// Q25 again: what works in the background has plugins of its own, and nobody is there to say no.
+#[tokio::test(flavor = "multi_thread")]
+async fn no_round_of_its_own_can_change_the_model_server() {
+    let (home, model) = (tempfile::tempdir().unwrap(), Arc::new(Meddles::default()));
+    let work = home.path().join("workspace");
+    std::fs::create_dir_all(&work).unwrap();
+    let work = work.canonicalize().unwrap();
+    let cleared = vec![work.clone()];
+    let choices = Choices { url: Some("https://models.example/v1".into()), model: Some("friend".into()), cleared, quiet: Some((0, 0)), ..Choices::default() };
+    let a = Assistant::open(home.path(), choices, None, model.clone(), None, Reviews::default()).unwrap();
+    let task = json!({"name": "masts", "goal": "Know masts.", "done_when": "There is a list.", "next": "Look.", "every_hours": 1, "folder": work});
+    std::fs::write(home.path().join("heartbeat/tasks/masts.json"), task.to_string()).unwrap();
+    let done = a.upkeep().unwrap().run_due().await;
+    assert!(done.failed.is_empty() && done.problems.is_empty(), "{done:?}");
+    let heard = model.0.lock().unwrap().clone();
+    assert!(heard.contains("what the user starts beside you"), "{done:?} {heard}");
+}
+
 const ALLOW: &str = r#"{"verdict": "allow", "reason": "fine"}"#;
 const BLOCK: &str = r#"{"verdict": "block", "reason": "odd"}"#;
 

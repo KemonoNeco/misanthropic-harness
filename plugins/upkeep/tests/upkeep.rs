@@ -649,6 +649,23 @@ async fn a_job_that_panics_hangs_or_changes_nothing_has_failed_and_keeps_no_othe
     assert!(!std::fs::read_to_string(p.state().join("upkeep.json")).unwrap().contains("sk-ant"));
 }
 
+/// A program that has to prepare something first only does so if a run would start something.
+#[tokio::test]
+async fn it_says_whether_something_is_due_without_doing_it() {
+    let p = Place::new();
+    let job = Arc::new(made(&p.folder, Limits { runs: 1, ..PLENTY }, quick));
+    let upkeep = p.open(vec![job.clone()]);
+    assert!(!upkeep.is_due().await);
+    p.folder.add("a", START);
+    p.folder.add("b", START + 1);
+    assert!(upkeep.is_due().await && job.started.load(SeqCst) == 0 && p.folder.done().is_empty());
+    assert_eq!(keys(&upkeep.run_due().await.done), ["a"]);
+    // The other one waits for tomorrow.
+    assert!(!upkeep.is_due().await);
+    p.clock.set(START + 25 * HOUR);
+    assert!(upkeep.is_due().await);
+}
+
 #[tokio::test]
 async fn the_tokens_of_a_day_are_kept_to_and_each_job_has_its_own() {
     let p = Place::new();

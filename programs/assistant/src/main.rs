@@ -6,6 +6,7 @@ use misan_assistant::cloud::{self, Cloud};
 use misan_assistant::{Assistant, Choices, Part};
 use misan_harness::model::http::{Api, Http};
 use misan_harness::model::Model;
+use misan_harness::record::Summary;
 use misan_harness::session::Config;
 use misan_harness::store::Which;
 use misan_plugin_clearance::Clearance;
@@ -24,6 +25,7 @@ misan-assistant upkeep --retry     try again what failed too often
 misan-assistant upkeep --hourly on|off
                                    let Windows do that once an hour while the assistant is closed
 misan-assistant report             how the models did so far
+misan-assistant stats              how fast the models were, and how much came from their cache
 misan-assistant costs              what the model at a service cost this month that the assistant can send tasks to. It is set in
                                    cloud.json in its home: see programs/assistant/src/cloud.rs
 misan-assistant clear [SERVICE DIR]
@@ -41,7 +43,7 @@ It remembers these, so you give them once:
   --url URL         an OpenAI-style service, such as http://127.0.0.1:8080/v1. Without it, Claude through its own API
   --claude          Claude again, after another service
   --key-env NAME    the environment variable that holds the key for the service. Another --url forgets it
-  --window TOKENS   how much the model can hold
+  --window TOKENS   how much the model can hold (default: what the service says, which llama.cpp does)
   --clear DIR       the service of a model that is not on this computer may see what is in this folder, and go over the
                     conversations there later. For others, you are asked. Can be repeated
   --unclear DIR     takes that back
@@ -79,6 +81,7 @@ enum What {
     Retry,
     Hourly(bool),
     Report,
+    Stats,
     Costs,
     /// The service, a folder for it, and whether it may see that.
     Clear(Option<(String, PathBuf, bool)>),
@@ -127,6 +130,10 @@ fn read(all: &[String], choices: impl FnOnce(&Path) -> std::io::Result<Choices>)
         Some("report") => {
             from.next();
             args.what = What::Report;
+        }
+        Some("stats") => {
+            from.next();
+            args.what = What::Stats;
         }
         Some("rules") => {
             from.next();
@@ -220,7 +227,7 @@ fn read(all: &[String], choices: impl FnOnce(&Path) -> std::io::Result<Choices>)
             "--command" => args.commands.push(value()?),
             "--continue" => args.newest = true,
             "-h" | "--help" => args.help = true,
-            "upkeep" | "try" | "finish" | "report" | "costs" | "clear" | "unclear" | "rules" => {
+            "upkeep" | "try" | "finish" | "report" | "stats" | "costs" | "clear" | "unclear" | "rules" => {
                 return Err(format!("{name} has to stand before all options, as in: misan-assistant {name} --home DIR").into());
             }
             _ => return Err(format!("There is no option {name}. --help shows them all.").into()),
@@ -322,7 +329,7 @@ impl Program for Window {
             let Some(url) = &self.1.url else { return Ok(self.1.model.iter().cloned().collect()) };
             let service = Http::new(Api::ChatCompletions, url, "");
             let service = if let Some(key) = &self.2 { service.key(key) } else { service };
-            service.models().await.map_err(|e| e.to_string())
+            self.1.sizes.models(&service).await.map_err(|e| e.to_string())
         })
     }
 }
@@ -337,6 +344,13 @@ fn agrees(question: &str) -> bool {
     let mut line = String::new();
     let _ = std::io::stdout().flush().and_then(|()| std::io::stdin().lock().read_line(&mut line));
     matches!(line.trim().to_lowercase().as_str(), "y" | "yes")
+}
+
+/// How fast the models were and what came from their cache. What goes over conversations later has a record of its own.
+fn stats(home: &Path) -> std::io::Result<String> {
+    let read = |folder: PathBuf| if folder.is_dir() { Summary::read(&folder) } else { Ok(Summary::default()) };
+    let (all, later) = (read(home.join("record"))?, read(home.join("record").join("review"))?);
+    Ok(if later.work.is_empty() && later.model_errors == 0 { all.to_string() } else { format!("{all}\n\nReviews and tidying up:\n{later}") })
 }
 
 /// Has the user clear what a conversation with a model elsewhere needs. They can also do without what was learned.
@@ -420,6 +434,10 @@ fn start() -> Result<(), Failure> {
             println!("{}", misan_tui::clean(&report.to_string()));
             return Ok(());
         }
+        What::Stats => {
+            println!("{}", misan_tui::clean(&stats(&home)?));
+            return Ok(());
+        }
         What::Finish(proof) => {
             println!("{}", misan_tui::clean(&misan_assistant::trial::finish(&home, &proof)?));
             return Ok(());
@@ -486,6 +504,10 @@ fn start() -> Result<(), Failure> {
     let others = cloud.iter().filter_map(|c| c.key_env()).chain(reviewers.iter().flat_map(|r| r.names()));
     others.filter(|n| !of_claude(n)).for_each(|name| std::env::remove_var(name));
     let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
+    // What works by itself only asks once something is due.
+    if matches!(args.what, What::Talk | What::Try(_)) {
+        runtime.block_on(choices.find_size(key.as_deref()));
+    }
     if let What::Try(proof) = &args.what {
         let key = choices.key_env.as_deref().zip(key.as_deref());
         if let Some(text) = misan_assistant::trial::warns(&args.commands) {
@@ -523,6 +545,9 @@ fn start() -> Result<(), Failure> {
             return talk(assistant, choices, key, args.newest).await;
         }
         let Some(upkeep) = assistant.upkeep() else { return Ok(()) };
+        if upkeep.is_due().await {
+            choices.find_size(key.as_deref()).await;
+        }
         let looked = upkeep.run_due().await;
         for item in &looked.done {
             println!("Done: {} {}", item.job, item.key);
@@ -623,6 +648,53 @@ mod tests {
         assert!(given(&["--unclear", name], c.clone()).unwrap().2.cleared.is_empty());
         std::fs::remove_dir(&folder).unwrap();
         assert!(given(&["--unclear", name], c).unwrap().2.cleared.is_empty(), "also once it is gone");
+    }
+
+    /// A size that was found must not look like one that the user gave, since the next model may hold less.
+    #[tokio::test]
+    async fn what_the_service_says_of_its_model_is_used_and_not_remembered() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/v1", l.local_addr().unwrap());
+        tokio::spawn(async move {
+            let (mut s, _) = l.accept().await.unwrap();
+            let _ = s.read(&mut [0; 4096]).await.unwrap();
+            s.write_all(b"HTTP/1.1 200 OK\r\nconnection: close\r\n\r\n{\"data\":[{\"id\":\"a\",\"meta\":{\"n_ctx\":8192}}]}").await.unwrap();
+        });
+        let (_, _, c) = given(&["--model", "a", "--url", &url], Choices::default()).unwrap();
+        let before = c.model(None, None).unwrap();
+        assert_eq!(before.window(), None);
+        c.find_size(None).await;
+        // Also for a model that was made before.
+        assert_eq!((before.window(), c.model(None, None).unwrap().window()), (Some(8192), Some(8192)));
+        let home = tempfile::tempdir().unwrap();
+        c.save(home.path()).unwrap();
+        let again = Choices::read(home.path()).unwrap();
+        assert_eq!((again.window, again.model(None, None).unwrap().window()), (None, None));
+    }
+
+    #[test]
+    fn the_figures_are_shown_by_a_word_of_their_own() {
+        assert!(given(&["stats", "--home", "h"], Choices::default()).unwrap().0.what == What::Stats);
+        assert!(given(&["--home", "h", "stats"], Choices::default()).is_err());
+    }
+
+    #[test]
+    fn the_figures_hold_what_went_over_conversations_later_too() {
+        let home = tempfile::tempdir().unwrap();
+        assert_eq!(stats(home.path()).unwrap(), "There are no replies in the record.");
+        let line = |folder: &str, model: &str| {
+            let folder = home.path().join(folder);
+            std::fs::create_dir_all(&folder).unwrap();
+            let line = format!(r#"{{"at":1,"kind":"reply","model":"{model}","text":"","calls":0,"stop":"Done","refused":false,"input":10,"cached":5,"output":1,"first_ms":null,"took_ms":1,"about":"talk","attempt":1}}"#);
+            std::fs::write(folder.join("a.jsonl"), line + "\n").unwrap();
+        };
+        line("record", "one");
+        assert!(!stats(home.path()).unwrap().contains("Reviews"));
+        line("record/review", "two");
+        let all = stats(home.path()).unwrap();
+        let (talk, later) = all.split_once("\n\nReviews and tidying up:\n").unwrap();
+        assert!(talk.starts_with("one\n  talk: 1 reply") && later.starts_with("two\n  talk: 1 reply"), "{all}");
     }
 
     #[test]
