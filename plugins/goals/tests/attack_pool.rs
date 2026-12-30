@@ -568,7 +568,8 @@ async fn a_pause_costs_few_steps_of_the_database() {
     until("it began", || t.file("began").exists()).await;
     let n = engine.workers().iter().find(|w| w.item.is_some()).unwrap().number;
     engine.pause_worker(n).unwrap();
-    tokio::time::sleep(secs(6)).await;
+    // A line to the database counts its steps up to 10 s after the last one.
+    tokio::time::sleep(secs(12)).await;
     let steps = || count(&t.place, "SELECT xact_commit + xact_rollback FROM pg_stat_database WHERE datname = current_database()");
     let (before, used) = (steps(), t.report().task.used.time);
     tokio::time::sleep(secs(20)).await;
