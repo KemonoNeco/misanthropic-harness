@@ -560,6 +560,8 @@ fn whoever_can_answer_for_the_user_is_known() {
         // Of goals, their bridge and misan.
         ("crates/harness/src/plugin/onlooker.rs", "Unasked", NOBODY), ("plugins/goals/src/engine.rs", "Named", PASSES),
         ("plugins/goals/src/meter.rs", "Asks", PASSES), ("plugins/goals/src/meter.rs", "Reviews", SAYS), ("programs/misan/src/main.rs", "Nobody", NOBODY),
+        // Asks in the direct messages of the owner.
+        ("programs/assistant/src/host/goals.rs", "InPrivate", PASSES),
     ];
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").canonicalize().unwrap();
     let mut left: Vec<_> = ["crates", "plugins", "programs"].map(|f| root.join(f)).into_iter().filter(|f| f.is_dir()).collect();
