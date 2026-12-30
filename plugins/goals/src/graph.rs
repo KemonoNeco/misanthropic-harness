@@ -342,7 +342,7 @@ impl View {
     }
 
     pub fn graph(&self) -> Result<Graph, Error> {
-        self.db.look(|w| {
+        let mut graph = self.db.look(|w| {
             let nodes = nodes(w, self.id, None)?;
             let sql = "SELECT from_id, what, to_id FROM goal_links WHERE task = $1 ORDER BY from_id, to_id, what";
             let link = |r: &Row| Ok(Link { from: NodeId(r.get(0)), what: What::of(r.get(1))?, to: NodeId(r.get(2)) });
@@ -353,15 +353,15 @@ impl View {
             for r in w.rows(sql, &[&self.id.0])? {
                 ties.entry(r.get(0)).or_default().push((Tie::of(r.get(1))?, r.get(2), r.get(3)));
             }
-            // A file is mostly there since a call or a number was about it. One that a fact names without a call was found.
-            let sql = "SELECT t.id, t.what, t.name, a.node, a.hash, t.outside, t.what <> 'file' OR a.call IS NULL AND a.hash IS NULL AND n.kind = 'fact'
+            // A file is mostly there since a call or a number was about it. One that a fact names without a call was found, and one that an item is about is to be looked at.
+            let sql = "SELECT t.id, t.what, t.name, a.node, a.hash, t.outside, t.what <> 'file' OR a.call IS NULL AND a.hash IS NULL AND n.kind IN ('fact', 'item')
                        FROM goal_things t JOIN goal_about a ON a.task = t.task AND a.thing = t.id JOIN goal_nodes n ON n.task = a.task AND n.id = a.node
                        WHERE t.task = $1 ORDER BY t.id, a.node";
             let (mut things, mut last): (Vec<Thing>, _) = (vec![], None);
             for r in w.rows(sql, &[&self.id.0])? {
                 if last.replace(r.get::<_, i64>(0)) != Some(r.get(0)) {
                     let ties = ties.remove(&r.get(0)).unwrap_or_default();
-                    things.push(Thing { what: r.get(1), name: r.get(2), by: vec![], ties, outside: r.get(5), is_lead: false });
+                    things.push(Thing { what: r.get(1), name: r.get(2), by: vec![], ties, outside: r.get(5), is_lead: false, before: vec![] });
                 }
                 if let Some(t) = things.last_mut() {
                     t.is_lead |= r.get::<_, bool>(6);
@@ -372,7 +372,9 @@ impl View {
             let one = |r: &Row| (NodeId(r.get(0)), Brought { what: r.get(1), id: r.get(2), sha256: r.get(3), line: r.get(4) });
             let brought = w.rows(sql, &[&self.id.0])?.iter().map(one).collect();
             Ok(Graph { nodes, links, things, brought })
-        })
+        })?;
+        self.looked_elsewhere(&mut graph.things)?;
+        Ok(graph)
     }
 
     pub(crate) fn db(&self) -> &Database {
@@ -643,6 +645,12 @@ impl Task {
             let sql = "UPDATE goal_tasks SET todo = $2, todo_from_others = $3, todo_folders = $4 WHERE id = $1";
             w.run(sql, &[&self.id().0, &todo.text, &todo.from_others, &todo.folders]).map(|_| ())
         })
+    }
+
+    /// Shares its map with no other goal of the project from now on, neither way. For work where only its own looks count, and where something else
+    /// than its agents says what may be followed.
+    pub fn keeps_apart(&self) -> Result<(), Error> {
+        self.db().work(|w| w.run("UPDATE goal_tasks SET apart = TRUE WHERE id = $1 AND NOT apart", &[&self.id().0]).map(|_| ()))
     }
 
     /// Links two nodes. One that is there already is no error, but a circle is.

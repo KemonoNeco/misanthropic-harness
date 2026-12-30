@@ -6,6 +6,7 @@
 
 use crate::care::aside;
 use crate::claims::Claim;
+use crate::elsewhere::Past;
 use crate::engine::{Fault, Hall, Kept, Place, Ready};
 use crate::frozen::in_one_line;
 use crate::overview;
@@ -106,6 +107,17 @@ fn told(hall: &Hall, tools: &Tools, item: NodeId, most: usize) -> Result<Words, 
         out.from_others = true;
         let names: String = leads.iter().map(|t| format!("\n- {} {}", t.what, overview::within(&t.name))).collect();
         out.text += &format!("\nIt is about:{}", without_middle(&names, most / 4));
+        let mut noted = view.noted_elsewhere(&leads)?;
+        noted.retain(|(_, p)| tools.may_see(&p.folders));
+        if !noted.is_empty() {
+            let one = |(name, p): &(String, Past)| format!("\n- {}, goal {}: {}", overview::within(name), p.task, overview::within(&without_middle(p.text.trim(), WHY)));
+            out.text += &format!("\nOther goals of this project looked there already and noted:{}", without_middle(&noted.iter().map(one).collect::<String>(), most / 4));
+            for f in noted.iter().flat_map(|(_, p)| &p.folders) {
+                if !out.folders.contains(f) {
+                    out.folders.push(f.clone());
+                }
+            }
+        }
     }
     if !n.why.trim().is_empty() {
         out.text += &format!("\nWhat was said about it before: {}", overview::within(&without_middle(n.why.trim(), WHY)));

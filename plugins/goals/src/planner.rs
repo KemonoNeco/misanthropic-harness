@@ -33,6 +33,8 @@ const TASK: &str = "You plan the work on a task of a user. You don't do the work
     - If the record names leads that nobody looked at, add items that follow them, with their names in about. Leads that belong together can share one. \
     What an item finds comes back as new leads. Set those aside with the action leave that are not worth it. \
     What lies outside of what the user allowed is not for you to follow.\n\
+    - What other goals of this project found stands apart in the record. Add an item about one of those only if your goals need it. What was looked at there \
+    needs no second look, unless your goals ask for one: then add an item about it that says so.\n\
     - If a goal names a plan or another text in the project, find it and read it before the first item, and add an item for each of its points that is not done \
     yet. If the goal or that text wants something tested, the last item is to run the tests, repair what fails, and record what came out with the \
     number of the call.\n\

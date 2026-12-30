@@ -11,6 +11,7 @@ use misan_harness::plugin::Plugin;
 use misan_plugin_goals::*;
 use misan_testkit::calls;
 use serde_json::{json, Value};
+use sha2::Digest;
 use sessions::*;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -273,7 +274,7 @@ async fn a_fact_rests_on_saved_calls_and_not_on_what_a_model_says() {
     // Where the call was from holds for what rests on it, and the harness's checksum stands in the map.
     assert!(fact.from_others && fact.folders.contains(&PathBuf::from("/elsewhere")), "{fact:?}");
     let graph = w.task().view().graph().unwrap();
-    assert_eq!(graph.things, [Thing { what: "file".into(), name: "src/a.rs".into(), by: vec![(fact.id, Some("ab".repeat(32)))], ties: vec![], outside: false, is_lead: false }]);
+    assert_eq!(graph.things, [Thing { what: "file".into(), name: "src/a.rs".into(), by: vec![(fact.id, Some("ab".repeat(32)))], ties: vec![], outside: false, is_lead: false, before: vec![] }]);
     assert!(graph.links.contains(&Link { from: fact.id, what: What::Supports, to: w.goal }));
 }
 
@@ -358,6 +359,99 @@ async fn a_lead_opens_nothing_and_holds_no_key() {
         assert!(error && said.contains(why) && !said.contains(key), "{why}: {said}");
     }
     assert_eq!(graph(), before);
+}
+
+/// Goals of one project share what they found and looked at, both ways and at once, and each keeps only its own.
+#[tokio::test(flavor = "multi_thread")]
+async fn goals_of_one_project_share_one_map() {
+    let w = work();
+    let project = w.all.project().to_path_buf();
+    std::fs::create_dir_all(project.join("src")).unwrap();
+    std::fs::write(project.join("src/b.rs"), "one").unwrap();
+    let sum = |name: &str| sha2::Sha256::digest(std::fs::read(project.join(name)).unwrap()).iter().map(|b| format!("{b:02x}")).collect::<String>();
+    let ours = w.tools(Role::Planner);
+    let call = w.saved("");
+    let leads = json!([{"what": "table", "name": "users"}, {"what": "table", "name": "orders"}, {"what": "file", "name": "src/b.rs"}, {"what": "function", "name": "login"}]);
+    assert!(!w.all.call(&ours, "GoalNote", json!({"text": "Four things", "calls": [call], "leads": leads})).await.1);
+    assert!(!w.all.call(&ours, "GoalNote", json!({"text": "users has 3 columns", "calls": [call], "looked": ["users"]})).await.1);
+    let read = w.saved(&format!("path = 'src/b.rs', hash = '{}'", sum("src/b.rs")));
+    assert!(!w.all.call(&ours, "GoalNote", json!({"text": "b is fine", "calls": [read]})).await.1);
+    assert!(!w.all.call(&ours, "GoalPlan", json!({"action": "leave", "about": ["login"], "why": "Not for this goal"})).await.1);
+    let first = w.task().view().graph().unwrap();
+
+    // Another goal begins with all of it, and one of another project with nothing.
+    let add = |project: &str, title: &str| w.goals.add(&NewTask { project: project.into(), ..new(title) }).unwrap();
+    let (id, far) = (add(project.to_str().unwrap(), "Another goal"), add("/elsewhere", "Not from here"));
+    let _running = [w.goals.start_next(3).unwrap().unwrap(), w.goals.start_next(3).unwrap().unwrap()];
+    let tools = |id| w.goals.tools(id, Role::Planner, local()).unwrap();
+    let graph = |id| w.goals.task(id, "x").unwrap().unwrap().view().graph().unwrap();
+    let told = || tools(id).overview().unwrap();
+    let text = told().text;
+    assert!(text.contains("file: 1 of 1 looked at; function: 0 of 1 looked at; table: 1 of 2 looked at"), "{text}");
+    let open = |text: &str| text.split_once("Still open there").map(|(_, t)| t.lines().skip(1).take_while(|l| l.starts_with("- ")).collect::<Vec<_>>().join("|")).unwrap_or_default();
+    assert_eq!(open(&text), format!("- function login (goal {0}, set aside by goal {0})|- table orders (goal {0})", w.id));
+    assert!(told().from_others);
+    let theirs = tools(far).overview().unwrap().text;
+    assert!(!theirs.contains("Other goals") && !theirs.contains("orders"), "{theirs}");
+    assert!(w.all.call(&tools(far), "GoalPlan", json!({"action": "item", "text": "x", "about": ["orders"]})).await.1);
+
+    // A changed file was not looked at as it is now.
+    std::fs::write(project.join("src/b.rs"), "two").unwrap();
+    assert!(open(&told().text).starts_with("- file src/b.rs"), "{}", told().text);
+    std::fs::write(project.join("src/b.rs"), "one").unwrap();
+
+    // It follows one of them. What it finds anew and somebody looked at is no work any more, and says who did.
+    let item = json!({"action": "item", "text": "Look at the orders", "about": ["orders"]});
+    assert!(!w.all.call(&tools(id), "GoalPlan", item).await.1);
+    let again = json!([{"what": "table", "name": "users"}, {"what": "file", "name": "src/b.rs"}]);
+    let call = {
+        let by = "their call";
+        beside(&w.place, &format!("INSERT INTO goal_calls(task, by, session, tool, input, output, ran) VALUES({id}, '{by}', 's', 'Read', 'a.rs', 'x', TRUE)"));
+        count(&w.place, &format!("SELECT id FROM goal_calls WHERE by = '{by}'"))
+    };
+    assert!(!w.all.call(&tools(id), "GoalNote", json!({"text": "Seen again", "calls": [call], "leads": again})).await.1);
+    let covered = |id| graph(id).coverage().iter().map(ToString::to_string).collect::<Vec<_>>();
+    assert_eq!(covered(id), ["table: 1 of 2 looked at (1 by other goals), 1 planned or set aside", "file: 1 of 1 looked at (1 by other goals)"]);
+    assert!(graph(id).leads().is_empty());
+    // The first goal hears of what the second looks at, and nothing of its own was changed.
+    let orders = json!({"text": "orders is empty", "calls": [call], "looked": ["orders"]});
+    assert!(!w.all.call(&tools(id), "GoalNote", orders).await.1);
+    assert!(covered(w.id)[0].starts_with("table: 2 of 2 looked at (1 by other goals)"), "{:?}", covered(w.id));
+    let now = w.task().view().graph().unwrap();
+    assert!(now.nodes == first.nodes && now.things.len() == first.things.len());
+
+    // A look whose fact is withdrawn holds nowhere.
+    let wrong = first.nodes.iter().find(|n| n.text == "users has 3 columns").unwrap().id;
+    w.task().set(wrong, State::Withdrawn, "wrong").unwrap();
+    assert_eq!(graph(id).leads().iter().map(|t| &*t.name).collect::<Vec<_>>(), ["users"]);
+    // One that keeps apart neither gives nor gets.
+    w.goals.task(id, "x").unwrap().unwrap().keeps_apart().unwrap();
+    assert!(!told().text.contains("Other goals") && covered(id)[1] == "file: 0 of 1 looked at", "{:?}", covered(id));
+    assert!(covered(w.id)[0].starts_with("table: 0 of 2 looked at"), "{:?}", covered(w.id));
+}
+
+/// What a goal found in a folder that is not for a model is named to no agent of another goal with that model.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_shared_map_names_nothing_from_a_folder_that_a_model_may_not_see() {
+    let w = work();
+    let private = NewNode { from_others: true, folders: vec!["/private".into()], ..node("f", Kind::Fact, "found") };
+    let fact = w.task().add(&private).unwrap();
+    let thing = |name: &str, outside| Lead { thing: Pointer { what: "table".into(), name: name.into(), sum: None }, ties: vec![], outside };
+    w.task().finds(fact, &[thing("salaries", false)]).unwrap();
+    let plain = w.task().add(&node("g", Kind::Fact, "found")).unwrap();
+    w.task().finds(plain, &[thing("theirs", true)]).unwrap();
+    let id = w.goals.add(&NewTask { project: w.all.project().to_str().unwrap().into(), ..new("Another goal") }).unwrap();
+    let _running = w.goals.start_next(2).unwrap().unwrap();
+    for (model, sees) in [(local(), true), (cloud(), false)] {
+        let tools = w.goals.tools(id, Role::Planner, model).unwrap();
+        let told = tools.overview().unwrap();
+        assert_eq!((told.text.contains("salaries"), told.folders.contains(&"/private".into())), (sees, sees), "{}", told.text);
+        // What waits for the user in one goal does so in all.
+        let (said, error) = w.all.call(&tools, "GoalPlan", json!({"action": "item", "text": "x", "about": ["theirs"]})).await;
+        assert!(error && said.contains("outside") && !told.text.contains("theirs"), "{said}");
+        let (said, error) = w.all.call(&tools, "GoalPlan", json!({"action": "item", "text": "x", "about": ["salaries"]})).await;
+        assert_eq!(error, !sees, "{said}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -183,3 +183,21 @@ async fn the_user_changes_the_list_by_what_they_type() {
     assert_eq!(misan_plugin_security::as_goal("test Look at my shop").as_deref(), Some("set Security test: Look at my shop"));
     assert!(misan_plugin_security::as_goal("test ").is_none() && misan_plugin_security::as_goal("testing x").is_none());
 }
+
+/// A look in another goal is none in this test, so all that is on the list is looked at anew, and no goal gets its targets from another.
+#[tokio::test]
+async fn a_security_test_shares_its_map_with_no_other_goal() {
+    let h = Home::new(&["http://127.0.0.1:81"]);
+    let (goals, other, id) = (h.goals(), h.goal(), h.goal());
+    let task = |id| goals.task(id, "user").unwrap().unwrap();
+    let thing = |sum: Option<String>| misan_plugin_goals::Pointer { what: "service".into(), name: "http://127.0.0.1:81".into(), sum };
+    let fact = misan_plugin_goals::NewNode::new("looked", misan_plugin_goals::Kind::Fact, "It is fine");
+    task(other).add(&misan_plugin_goals::NewNode { things: vec![thing(Some("ab".repeat(32)))], ..fact.clone() }).unwrap();
+    let shared = h.goal();
+    let fact = task(shared).add(&fact).unwrap();
+    task(shared).finds(fact, &[misan_plugin_goals::Lead { thing: thing(None), ties: vec![], outside: false }]).unwrap();
+    let open = |id| task(id).view().graph().unwrap().leads().iter().filter(|t| t.what == "service").count();
+    assert_eq!(open(shared), 0, "goals share looks");
+    h.security().begin(&Window::says(Answer::Yes), &goals, id).await.unwrap();
+    assert_eq!(open(id), 1, "a test looks for itself");
+}
