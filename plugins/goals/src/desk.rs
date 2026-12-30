@@ -1208,7 +1208,7 @@ fn how(p: &Proof) -> String {
 
 /// Which services on other computers get what the goal needs. Nothing if there are none.
 fn services(crew: &Crew) -> String {
-    let all: BTreeSet<String> = [&crew.planner].into_iter().chain(&crew.workers).chain(&crew.judge).filter_map(|h| Some(format!("{} at {}", h.name, h.service.as_ref()?))).collect();
+    let all: BTreeSet<String> = crew.models().filter_map(|h| Some(format!("{} at {}", h.name, h.service.as_ref()?))).collect();
     if all.is_empty() {
         return String::new();
     }

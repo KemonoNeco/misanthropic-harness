@@ -117,7 +117,7 @@ impl House for Rooms {
             if let Some(clearance) = &parts.clearance {
                 c = clearance.session(false).guards(c, |_| at.clone());
             }
-            Ok(Prepared { config: c, shows: None })
+            Ok(Prepared { config: c, shows: None, others: None })
         });
         let name = p.model.name().to_string();
         let is_local = p.choices.is_local();

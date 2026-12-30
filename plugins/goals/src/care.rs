@@ -137,7 +137,7 @@ impl Task {
 
     /// The files that agents of this task changed with a tool.
     pub(crate) fn written(&self, project: &Path) -> Result<Vec<PathBuf>, Error> {
-        let sql = "SELECT path FROM goal_calls WHERE task = $1 AND ran AND NOT error AND path IS NOT NULL AND tool <> 'Read' GROUP BY path ORDER BY max(id)";
+        let sql = "SELECT path FROM goal_calls WHERE task = $1 AND ran AND NOT error AND path IS NOT NULL AND tool NOT IN ('Read', 'ContainerRead') GROUP BY path ORDER BY max(id)";
         Ok(self.db().look(|w| w.rows(sql, &[&self.id().0]))?.iter().map(|r| project.join(r.get::<_, &str>(0))).collect())
     }
 

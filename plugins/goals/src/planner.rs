@@ -41,6 +41,10 @@ const TASK: &str = "You plan the work on a task of a user. You don't do the work
     - If only the user can bring it on, and no item would help, begin your answer with \"NEEDS THE USER:\" and say what you need.\n\
     - You can't change the goals, their proofs or the budget, and the plan allows no call.";
 
+const MANAGER: &str = "The workers are smaller models than you. So give them small items that say exactly what has to be there in the end and how that is shown. \
+    Each result is looked at in your name before it counts. One that was turned down goes back to a worker with the reason, and after a few times it is \
+    blocked: then plan it in another way.";
+
 const HIDDEN: &str = "A goal is still open. What is missing is in a text that you may not see. Look at the goals and their criteria, and at what is there.";
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -65,6 +69,8 @@ fn wakes(c: &Change) -> bool {
     let is_users = c.who == "user";
     match c.what.as_str() {
         _ if c.who == "planner" => false,
+        // What it turned down itself goes back to a worker, and only what that is no good for needs another plan.
+        _ if c.who == crate::manager::NAME => matches!(c.what.as_str(), "done" | "blocked"),
         "limit" => is_users,
         _ if c.node.is_none() => false,
         "added" | "linked" | "map" => is_users,
@@ -109,10 +115,12 @@ fn news(all: &[Change], graph: &Graph, tools: &Tools) -> Words {
 pub(crate) async fn plans(hall: &Arc<Hall>, round: Round, missing: Option<Words>) -> Result<Planned, Fault> {
     let hand = &hall.crew.planner;
     // First, since what it is told should be from then.
-    let _room = if hand.local { hall.local.clone().acquire_owned().await.ok() } else { None };
     let ready = hall.ready(hand).await?;
-    let window = hand.model.window();
-    let (h, model, shows) = (hall.clone(), hand.model.clone(), ready.shows.clone());
+    if ready.is_here {
+        ready.slot.has_place().await;
+    }
+    let window = ready.model.window();
+    let (h, model, shows) = (hall.clone(), ready.model.clone(), ready.prepared.shows.clone());
     let look = move || {
         let task = h.task();
         let tools = h.goals.tools(task.id(), Role::Planner, model)?;
@@ -132,6 +140,10 @@ pub(crate) async fn plans(hall: &Arc<Hall>, round: Round, missing: Option<Words>
         Ok((tools.clone(), overview, news(&all, &graph, &tools), last, missing))
     };
     let (tools, overview, news, last, missing) = aside(look).await.map_err(fault)?;
+    let _ = ready.slot.reads.set({
+        let tools = tools.clone();
+        Box::new(move || tools.read())
+    });
     let place = Place {
         who: format!("The planner ({})", hand.name),
         tools: Some(tools),
@@ -156,6 +168,9 @@ pub(crate) async fn plans(hall: &Arc<Hall>, round: Round, missing: Option<Words>
     let before = hall.given.swap(last.unwrap_or(0), Ordering::SeqCst);
     let most = room(window);
     seat.notices.send(TASK);
+    if hall.crew.manager {
+        seat.notices.send(MANAGER);
+    }
     let tell = |what: &str, words: Words| {
         if words.text.trim().is_empty() {
         } else if words.from_others {

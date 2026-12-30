@@ -177,7 +177,7 @@ impl View {
         let sql = "SELECT t.name, a.hash FROM goal_about a JOIN goal_things t ON t.task = a.task AND t.id = a.thing
                    WHERE a.task = $1 AND a.node = $2 AND t.what = 'file' ORDER BY t.name";
         let reads = "SELECT c.path, c.hash FROM goal_calls c JOIN goal_proofs p ON p.task = c.task AND p.node = $2
-                     WHERE c.task = $1 AND c.tool = 'Read' AND c.ran AND NOT c.error AND c.hash IS NOT NULL AND c.at >= p.set_at";
+                     WHERE c.task = $1 AND c.tool IN ('Read', 'ContainerRead') AND c.ran AND NOT c.error AND c.hash IS NOT NULL AND c.at >= p.set_at";
         let ids: [&(dyn misan_database::ToSql + Sync); 2] = [&self.id().0, &goal.0];
         let (first, reads) = self.db().look(|w| Ok::<_, Error>((w.rows(sql, &ids)?, w.rows(reads, &ids)?)))?;
         let first: BTreeMap<String, Option<String>> = first.iter().map(|r| (r.get(0), r.get(1))).collect();

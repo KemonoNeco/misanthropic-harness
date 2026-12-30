@@ -1,0 +1,23 @@
+[package]
+name = "misan-plugin-failover"
+version = "0.1.0"
+edition.workspace = true
+publish.workspace = true
+description = "Lets the next model in the user's order take over when the service of one fails."
+
+[dependencies]
+futures = "0.3.34"
+misan-harness = { path = "../../crates/harness" }
+serde_json = "1.0.157"
+tokio = { version = "1.55.0", features = ["rt", "time"] }
+
+[dev-dependencies]
+misan-database = { path = "../../crates/database", features = ["testing"] }
+misan-plugin-budget = { path = "../budget" }
+misan-plugin-clearance = { path = "../clearance" }
+misan-testkit = { path = "../../crates/testkit" }
+tempfile = "3.27.0"
+tokio = { version = "1.55.0", features = ["rt-multi-thread", "macros", "net", "io-util", "time", "test-util"] }
+
+[lints.rust]
+unsafe_code = "forbid"

@@ -44,6 +44,12 @@ pub fn cut(place: &Place) {
     beside(place, "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = current_database() AND pid <> pg_backend_pid()");
 }
 
+/// Ends the lines that hold a name. Only those to this database: all tests that run at once share the server, and `pg_locks` shows all of it.
+pub fn cut_holders(place: &Place) {
+    let ours = "locktype = 'advisory' AND database = (SELECT oid FROM pg_database WHERE datname = current_database())";
+    beside(place, &format!("SELECT pg_terminate_backend(pid) FROM pg_locks WHERE {ours} AND pid <> pg_backend_pid()"));
+}
+
 /// One number, asked for beside everything else.
 pub fn count(place: &Place, sql: &str) -> i64 {
     testing::ask(place, &format!("SELECT ({sql})::text"))[0].parse().unwrap()
@@ -67,7 +73,7 @@ pub struct Asked {
 }
 
 impl Asked {
-    fn of(r: &Request) -> Asked {
+    pub fn of(r: &Request) -> Asked {
         let text = |m: &Message| match m {
             Message::User(t) | Message::Note(t) => t.clone(),
             Message::Results(all) => all.iter().map(|r| r.text.clone()).collect::<Vec<_>>().join("\n"),
