@@ -102,6 +102,25 @@ request, it gets several, and each has to allow the call.
 A judge answers only what holds for one call. Which service may see a folder, and what a changed MCP server says about its tool, go to the user. It
 sees the scripts that a command would run, and the calls that the user declined. Its yes stands in the record with the name of its model.
 
+## What the guard knows of commands
+
+- A deny or ask rule can name a program as it is written, such as `Bash(./deploy.sh *)`. It then holds for `bash ./deploy.sh x` and
+  `X=1 ./deploy.sh` too, but not for the same file by another path. It also holds for what `find -exec`, `fd -x`, `trap` and the like start.
+- Git commands that can lose work ask, such as `worktree remove --force`, `branch -f`, `switch -C`, `checkout -f`, `gc --prune` and `filter-branch`.
+  `git checkout -b x`, `git stash list` and `git stash show` don't.
+- An allow rule for `grep` or `rg` also covers signs such as `|` within single quotes.
+- If a wildcard stands for too much to look through and could stand for a file with keys, the user is asked.
+- On Linux and macOS a command has no terminal, so a program that asks for a password fails at once. If a signal ended a command, its output says so.
+
+## Where content comes from
+
+- Text that was copied from others is also recognised behind JSON escapes. In Chinese, Japanese, Thai, Lao, Burmese and Khmer, 16 characters
+  count like 8 words.
+- For the clearance, the name of a folder in a command counts whole, also with spaces. Before the user was asked, nothing on another computer is
+  opened to find out where a name leads. It also asks about the folder of a script that a workflow is read from.
+- Keys that an MCP server gets are hidden in its results. A server on this computer is asked directly, and never through a proxy.
+- A reply that ended for a reason that nobody knows counts as cut off, and no call in it runs.
+
 ## Ollama, and who goes first
 
 `model::ollama` uses Ollama's own interface, since the other one has no place for the size of the context. Each request says that size, the
@@ -400,6 +419,14 @@ and instructions of its own. `host::Stage` is the side of the front in one open 
 
 So another way to talk is a program with a `Front` of its own. `programs/discord/tests/layers.rs` fails if the assistant needs Discord, or if the bot takes
 in the plugins that learn. Both run in one process.
+
+Messages keep the order in which they came, though the files of one may still load. `Host::line_up` gives each its place. `stop` also holds for a
+message whose files still load: the agent hears of it later, as one that asks for nothing. In auto mode, the judge answers nothing for a background
+agent that someone else caused. The owner is asked.
+
+Only a message of the owner changes a long task. A next step that was written in a conversation with others is marked as one that they may have
+had a say in. When a task is stopped, its round ends before the next request or call. A round that may read web pages reads nothing in the folder
+where the bot keeps its data.
 
 ## What keeps the work in bounds
 
