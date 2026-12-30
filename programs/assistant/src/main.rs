@@ -11,6 +11,7 @@ use misan_harness::record::Summary;
 use misan_harness::requests::Requests;
 use misan_harness::session::Config;
 use misan_harness::store::Which;
+use misan_plugin_traffic::setting;
 use misan_plugin_growth::Reviews;
 use misan_plugin_habits::Habits;
 use misan_plugin_outcomes::{log::Log, report::Report};
@@ -36,6 +37,9 @@ misan-assistant stats              how fast the models were, how much came from 
 misan-assistant requests           whether each request to a model is kept as it went out, with the reply, for you to look at. on DAYS
                                    turns that on for so many days (default: 7), and off turns it off, both from the next
                                    start. Keys are left out, but all else is in there. It is off at first
+misan-assistant traffic            whether web requests are recorded: those of the assistant, and those of its commands that go
+                                   through its proxy. on DAYS turns that on for so many days (default: 7), and off turns it
+                                   off, both from the next start. Keys, cookies and passwords are taken out. It is off at first
 misan-assistant costs              what the model at a service cost this month that the assistant can send tasks to. It is set in
                                    cloud.json in its home: see programs/assistant/src/cloud.rs. In the same way, search.json sets a
                                    service to search the web with: see programs/assistant/src/search.rs
@@ -104,6 +108,8 @@ enum What {
     Costs,
     /// To turn it on for so many days, or off. Nothing only shows it.
     Requests(Option<Option<u16>>),
+    /// The same for web requests.
+    Traffic(Option<Option<u16>>),
     /// The service, a folder for it, and whether it may see that.
     Clear(Option<(String, PathBuf, bool)>),
     /// The one to forget, or nothing to see them all.
@@ -177,17 +183,21 @@ fn read(all: &[String]) -> Result<(Args, PathBuf, Changes), Failure> {
                 None => None,
             });
         }
-        Some("requests") => {
+        Some(which @ ("requests" | "traffic")) => {
+            let is_traffic = which == "traffic";
             from.next();
-            args.what = What::Requests(match from.next_if(|w| !w.starts_with('-')).as_deref() {
+            let to = match from.next_if(|w| !w.starts_with('-')).as_deref() {
                 None => None,
                 Some("off") => Some(None),
                 Some("on") => Some(Some(match from.next_if(|w| !w.starts_with('-')) {
+                    Some(days) if is_traffic => setting::read_days(&days)?,
                     Some(days) => misan_tui::requests::days(&days)?,
+                    None if is_traffic => setting::DAYS,
                     None => requests::DAYS,
                 })),
-                Some(_) => return Err("After requests comes on, with a number of days, or off.".into()),
-            });
+                Some(_) => return Err(format!("After {} comes on, with a number of days, or off.", if is_traffic { "traffic" } else { "requests" }).into()),
+            };
+            args.what = if is_traffic { What::Traffic(to) } else { What::Requests(to) };
         }
         Some("costs") => {
             from.next();
@@ -278,7 +288,7 @@ fn read(all: &[String]) -> Result<(Args, PathBuf, Changes), Failure> {
             "--command" => args.commands.push(value()?),
             "--continue" => args.newest = true,
             "-h" | "--help" => args.help = true,
-            "upkeep" | "try" | "finish" | "report" | "stats" | "costs" | "requests" | "clear" | "unclear" | "rules" => {
+            "upkeep" | "try" | "finish" | "report" | "stats" | "costs" | "requests" | "traffic" | "clear" | "unclear" | "rules" => {
                 return Err(format!("{name} has to stand before all options, as in: misan-assistant {name} --home DIR").into());
             }
             _ => return Err(format!("There is no option {name}. --help shows them all.").into()),
@@ -390,16 +400,21 @@ impl Program for Window {
     }
     fn commands(&self) -> &'static [misan_tui::Command] {
         const OWN: &[misan_tui::Command] = &[
+            misan_tui::Command::new("traffic", "[id]", "the newest web requests, if they are recorded, or one of them"),
             misan_tui::Command::new("learned", "", "what the assistant learned lately"),
             misan_tui::Command::new("undo-learned", "number", "take back something that it learned"),
         ];
-        if self.0.grows() { OWN } else { &[] }
+        if self.0.grows() { OWN } else { &OWN[..1] }
     }
     fn command(&self, name: &str, rest: &str) -> BoxFuture<'_, Result<String, String>> {
         let (assistant, name, rest) = (self.0.clone(), name.to_string(), rest.to_string());
         Box::pin(async move {
             // A review may hold the lock on the files.
-            let work = move || if name == "learned" { Ok(assistant.learned()) } else { assistant.undo_learned(&rest) };
+            let work = move || match name.as_str() {
+                "traffic" => assistant.show_traffic(&rest),
+                "learned" => Ok(assistant.learned()),
+                _ => assistant.undo_learned(&rest),
+            };
             tokio::task::spawn_blocking(work).await.unwrap_or_else(|_| Err("It stopped unexpectedly.".into()))
         })
     }
@@ -499,7 +514,7 @@ fn needs_database(home: &Path, args: &Args, before: &Choices, chosen: &Choices, 
         What::Report => Base::has_old(home) || Base::is_there(home, args.database.as_deref())? || lists()?,
         What::Costs => cloud::has_old_count(home) || Base::is_there(home, args.database.as_deref())? || lists()?,
         What::Clear(None) => has_lists(home, args)? || lists()?,
-        What::Hourly(_) | What::Stats | What::Rules(_) | What::Requests(_) | What::Finish(_) => lists()?,
+        What::Hourly(_) | What::Stats | What::Rules(_) | What::Requests(_) | What::Traffic(_) | What::Finish(_) => lists()?,
     })
 }
 
@@ -618,6 +633,13 @@ fn without_database(args: &Args, home: &Path, choices: &Choices) -> Result<(), F
                 requests::set(home, *days)?;
             }
             println!("{}", misan_tui::clean(&requests::status(home)?));
+        }
+        What::Traffic(to) => {
+            let folder = home.join(misan_assistant::TRAFFIC);
+            if let Some(days) = to {
+                setting::set(&folder, *days)?;
+            }
+            println!("{}", setting::status(&folder)?);
         }
         What::Finish(proof) => println!("{}", misan_tui::clean(&misan_assistant::trial::finish(home, proof)?)),
         What::Rules(forget) => {

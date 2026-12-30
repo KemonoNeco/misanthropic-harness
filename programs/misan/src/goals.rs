@@ -14,7 +14,10 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
-const COMMANDS: &[Command] = &[Command::new("goal", "[what]", "goals that agents work on until they are reached. /goal help shows all")];
+const COMMANDS: &[Command] = &[
+    Command::new("goal", "[what]", "goals that agents work on until they are reached. /goal help shows all"),
+    Command::new("traffic", "[id]", "the newest web requests, if they are recorded, or one of them"),
+];
 /// How long the end of the program waits until a goal is paused in order.
 const ENDS: Duration = Duration::from_secs(10);
 
@@ -124,8 +127,13 @@ impl Program for Window {
     fn commands(&self) -> &'static [Command] {
         if self.desk.is_some() { COMMANDS } else { &[] }
     }
-    fn command(&self, _: &str, rest: &str) -> BoxFuture<'_, Result<String, String>> {
+    fn command(&self, name: &str, rest: &str) -> BoxFuture<'_, Result<String, String>> {
         let rest = rest.to_string();
+        if name == "traffic" {
+            let args = self.args.clone();
+            let work = move || args.recording().map_err(|e| e.to_string())?.command(&rest, 0);
+            return Box::pin(async move { tokio::task::spawn_blocking(work).await.unwrap_or_else(|_| Err("It stopped unexpectedly.".into())) });
+        }
         Box::pin(async move { self.desk.as_ref().ok_or("Goals need --sessions.")?.command(&rest).await })
     }
     fn news(&self) -> BoxFuture<'_, String> {

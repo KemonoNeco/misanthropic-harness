@@ -28,6 +28,7 @@ misan-plugin-handover = { path = "../../plugins/handover" }
 misan-plugin-heartbeat = { path = "../../plugins/heartbeat" }
 misan-plugin-outcomes = { path = "../../plugins/outcomes" }
 misan-plugin-search = { path = "../../plugins/search" }
+misan-plugin-traffic = { path = "../../plugins/traffic" }
 misan-plugin-undo = { path = "../../plugins/undo" }
 misan-plugin-upkeep = { path = "../../plugins/upkeep" }
 misan-tui = { path = "../../crates/tui" }

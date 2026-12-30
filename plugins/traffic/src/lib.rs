@@ -20,9 +20,12 @@
 
 pub mod clean;
 pub mod proxy;
+pub mod setting;
 mod store;
 
 pub use store::{By, Kept, Limits, Store, Tidied};
+
+pub use setting::Recording;
 
 use clean::Cleaner;
 use futures::future::BoxFuture;

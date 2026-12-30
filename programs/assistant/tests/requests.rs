@@ -162,3 +162,42 @@ async fn runs_of_a_proof_are_kept_too() {
     let files = kept(&home);
     assert!(files.len() == 1 && std::fs::read_to_string(&files[0]).unwrap().contains(&got.lock().unwrap()[0]));
 }
+
+/// The same for web requests: only the user turns it on, and `/traffic` shows them without keys.
+#[tokio::test(flavor = "multi_thread")]
+async fn web_requests_are_only_recorded_while_the_user_wants_it() {
+    use misan_plugin_traffic::setting;
+    let (home, s) = (tempfile::tempdir().unwrap(), service());
+    let home = &home.path().canonicalize().unwrap();
+    let folder = home.join(misan_assistant::TRAFFIC);
+    // The service itself answers the command too, whatever it asks for.
+    let curl = json!(["Bash", {"command": format!("curl -sS '{}/x?api_key=Zebra-key-4711' -d '{{}}'", s.0)}]);
+    say(home, &s, &format!("do:{curl}")).await;
+    assert!(!folder.exists() && open(home, &s.0).show_traffic("").unwrap_err().contains("not recorded"));
+    setting::set(&folder, Some(2)).unwrap();
+    assert!(setting::status(&folder).unwrap().contains("for 2 days"));
+    say(home, &s, &format!("do:{curl}")).await;
+    let shown = open(home, &s.0).show_traffic("").unwrap();
+    assert!(shown.contains("command: POST") && shown.contains("/x?api_key=[hidden]") && shown.contains("model: POST"), "{shown}");
+    assert!(!shown.contains("Zebra-key"), "{shown}");
+    let id = shown.lines().find(|l| l.contains("command:")).unwrap().split(' ').next().unwrap();
+    let one = open(home, &s.0).show_traffic(id).unwrap();
+    assert!(one.contains("Sent, 2 bytes") && one.contains("chat.completion") | one.contains("choices") && !one.contains("Zebra-key"), "{one}");
+    // The agent can't change that, nor read what is there, though the user says yes to all.
+    for call in [
+        json!(["Bash", {"command": "misan-assistant traffic off"}]), json!(["Bash", {"command": "misan --model m --traffic 3 -p hi"}]),
+        json!(["Read", {"file_path": folder.join("settings.json")}]), json!(["Write", {"file_path": folder.join("settings.json"), "content": "{\"days\":365}"}]),
+    ] {
+        let end = say(home, &s, &format!("do:{call}")).await;
+        let v: Value = serde_json::from_str(&end).unwrap();
+        assert!(v["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap().starts_with("Error: "), "{call}: {end}");
+        assert_eq!(setting::days(&folder).unwrap(), Some(2));
+    }
+    setting::set(&folder, None).unwrap();
+    let before = open(home, &s.0).show_traffic("").unwrap();
+    say(home, &s, &format!("do:{curl}")).await;
+    assert_eq!(open(home, &s.0).show_traffic("").unwrap(), before);
+    assert!(before.contains("Nothing is recorded now"));
+    std::fs::write(folder.join("settings.json"), r#"{"days": 0}"#).unwrap();
+    assert!(setting::status(&folder).unwrap_err().contains("1 to 365"));
+}

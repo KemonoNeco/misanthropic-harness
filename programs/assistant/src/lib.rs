@@ -36,6 +36,7 @@ use misan_plugin_habits::Habits;
 use misan_plugin_handover::Handover;
 use misan_plugin_heartbeat::{Heartbeat, Rhythm};
 use misan_plugin_outcomes::{Options, Outcomes};
+use misan_plugin_traffic::Recording;
 use misan_plugin_undo::Undo;
 use misan_plugin_upkeep::hourly::Hourly;
 use misan_plugin_upkeep::{Limits, LocalModel, Now, ThisComputer, Upkeep};
@@ -48,6 +49,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::SystemTime;
 
+/// The folder in the home with the setting for web requests and with what is long of them.
+pub const TRAFFIC: &str = "traffic";
 /// The agent's folder in `agents/`.
 pub const AGENT: &str = "assistant";
 const CHOICES: &str = "choices.json";
@@ -315,6 +318,8 @@ struct Parts {
     folders: Folders,
     /// Where requests to models are kept, if the user turned that on, or were before.
     requests: Option<Requests>,
+    /// The web requests that are recorded, or were before.
+    traffic: Recording,
     /// Nothing if that is switched off.
     heartbeat: Option<Heartbeat>,
     /// Where it works without a folder of its own.
@@ -427,8 +432,9 @@ impl Assistant {
             false => None,
         };
         let requests = requests::open(home).map_err(io::Error::other)?;
+        let traffic = Recording::open(db, &home.join(TRAFFIC))?;
         let has_jobs = choices.has(Part::Reviews) || heartbeat.is_some();
-        let parts = Arc::new(Parts { home: home.clone(), shared: db.clone(), _used: base.used.clone(), choices, key, model, store: base.store.clone(), growth, reviews, clearance, folders, requests, heartbeat, project: project.clone(), scripts: OnceLock::new(), cloud: OnceLock::new(), search: OnceLock::new() });
+        let parts = Arc::new(Parts { home: home.clone(), shared: db.clone(), _used: base.used.clone(), choices, key, model, store: base.store.clone(), growth, reviews, clearance, folders, requests, traffic, heartbeat, project: project.clone(), scripts: OnceLock::new(), cloud: OnceLock::new(), search: OnceLock::new() });
         let upkeep = match has_jobs {
             true => Some(Upkeep::open(db, &home.join("upkeep"), jobs::all(&parts), now, Arc::new(ThisComputer))?),
             false => None,
@@ -454,6 +460,16 @@ impl Assistant {
     /// Where requests to models are kept, if they are or were before.
     pub fn requests(&self) -> Option<&Requests> {
         self.parts.requests.as_ref()
+    }
+
+    /// The web requests that are recorded, or were before.
+    pub fn traffic(&self) -> &Recording {
+        &self.parts.traffic
+    }
+
+    /// The newest of them, or one, as the user sees them. Asks the database.
+    pub fn show_traffic(&self, rest: &str) -> Result<String, String> {
+        self.parts.traffic.command(rest, now().utc_offset)
     }
 
     pub fn store(&self) -> &Store {
@@ -726,6 +742,7 @@ impl Parts {
         settings = requests::keeps_from(settings, &self.home)?;
         let mut c = Config::new(self.model.clone(), settings, Arc::new(Nobody));
         c.requests = self.requests.clone();
+        self.traffic.offer(&mut c)?;
         cloud::agent(&self.home, self.cloud.get())?;
         (c.agents, c.agent) = (Some(self.home.join("agents")), Some(AGENT.into()));
         (c.store, c.memory) = (Some(self.store.clone()), Some(self.home.join("memory")));

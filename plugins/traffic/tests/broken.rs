@@ -233,7 +233,7 @@ fn one_missing_file_does_not_hide_the_other_requests() {
     let t = Traffic::new(&store).unwrap();
     went(&t, "a", "short");
     went(&t, "b", &"x".repeat(100_000));
-    std::fs::remove_file(std::fs::read_dir(dir.path().join("traffic/bodies")).unwrap().next().unwrap().unwrap().path()).unwrap();
+    std::fs::remove_file(std::fs::read_dir(store.bodies()).unwrap().next().unwrap().unwrap().path()).unwrap();
     assert!(store.newest(None, 10).is_ok());
 }
 

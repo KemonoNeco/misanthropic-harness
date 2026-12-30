@@ -48,13 +48,17 @@ const TABLE: &str = "traffic";
 
 const STEPS: &[&str] = &["
     CREATE TABLE traffic(
-        id TEXT PRIMARY KEY, at BIGINT NOT NULL, session TEXT,
+        id TEXT PRIMARY KEY, at BIGINT NOT NULL, until BIGINT NOT NULL, session TEXT,
         by TEXT NOT NULL CHECK (by IN ('model', 'page', 'search', 'service', 'mcp', 'command')),
         method TEXT NOT NULL, address TEXT NOT NULL, status INTEGER, took_ms BIGINT NOT NULL,
         outcome TEXT NOT NULL CHECK (outcome IN ('read', 'unreadable', 'refused', 'answered', 'failed')), why TEXT,
         sent_headers TEXT NOT NULL, sent_size BIGINT NOT NULL, sent_body TEXT, sent_file TEXT, sent_none TEXT,
         got_headers TEXT NOT NULL, got_size BIGINT NOT NULL, got_body TEXT, got_file TEXT, got_none TEXT);
     CREATE INDEX traffic_at ON traffic(at);
+    CREATE INDEX traffic_until ON traffic(until);
+    -- Files lie in a folder of this name, so that those of another database in the same place are left alone.
+    CREATE TABLE traffic_files(folder TEXT PRIMARY KEY);
+    INSERT INTO traffic_files VALUES(replace(gen_random_uuid()::text, '-', ''));
     CREATE INDEX traffic_session ON traffic(session, at);
     -- Without a cascade, so that the database itself refuses to delete evidence.
     CREATE TABLE traffic_evidence(
@@ -118,6 +122,8 @@ struct Inner {
 struct Shelf {
     db: Database,
     folder: PathBuf,
+    /// Of this database.
+    bodies: PathBuf,
     limits: Limits,
     clock: Arc<Clock>,
     /// Files that are too old and could not be deleted, and looks that failed in a row.
@@ -151,7 +157,7 @@ fn text(e: impl fmt::Display) -> Error {
     Error::Other(e.to_string())
 }
 
-fn make(folder: &Path) -> io::Result<()> {
+pub(crate) fn make(folder: &Path) -> io::Result<()> {
     let mut new = std::fs::DirBuilder::new();
     new.recursive(true);
     #[cfg(unix)]
@@ -182,7 +188,7 @@ fn written(name: &str) -> Option<i64> {
 }
 
 impl Store {
-    /// The folder is for this alone and must not lie in a project. It belongs to this database: files that no row there names are deleted.
+    /// The folder is for this alone and must not lie in a project.
     pub fn open(db: &Database, folder: &Path) -> io::Result<Store> {
         Store::with(db, folder, Limits::default(), SystemTime::now)
     }
@@ -191,9 +197,12 @@ impl Store {
     pub fn with(db: &Database, folder: &Path, limits: Limits, clock: impl Fn() -> SystemTime + Send + Sync + 'static) -> io::Result<Store> {
         db.migrate(TABLE, STEPS)?;
         let folder = std::path::absolute(folder)?;
-        make(&folder.join("bodies"))?;
         make(&folder.join("certificates"))?;
-        let shelf = Shelf { db: db.clone(), folder: folder.canonicalize()?, limits, clock: Arc::new(clock), stuck: Arc::default(), failed: Arc::default(), ahead: Arc::default() };
+        let folder = folder.canonicalize()?;
+        let own: String = db.look(|w| w.rows("SELECT folder FROM traffic_files", &[]))?.first().map(|r| r.get(0)).ok_or(io::ErrorKind::NotFound)?;
+        let bodies = folder.join("bodies").join(own);
+        make(&bodies)?;
+        let shelf = Shelf { db: db.clone(), folder, bodies, limits, clock: Arc::new(clock), stuck: Arc::default(), failed: Arc::default(), ahead: Arc::default() };
         // What fails now is tried again, and told by `trouble`.
         let _ = shelf.tidy();
         let (stop, stopped) = channel::<()>();
@@ -209,6 +218,11 @@ impl Store {
 
     pub fn folder(&self) -> &Path {
         &self.0.shelf.folder
+    }
+
+    /// Where long bodies lie.
+    pub fn bodies(&self) -> &Path {
+        &self.0.shelf.bodies
     }
 
     /// Where our own database server lies.
@@ -255,6 +269,19 @@ impl Store {
     pub fn get(&self, id: &str) -> Result<Option<Kept>, Error> {
         let row = self.0.shelf.db.look(|w| w.rows(&format!("SELECT {COLUMNS} FROM traffic WHERE id = $1"), &[&id]))?.pop();
         row.map(|r| self.0.shelf.read(&r, false)).transpose()
+    }
+
+    /// The one whose id begins like this.
+    pub fn find(&self, start: &str) -> Result<Kept, Error> {
+        if start.is_empty() || !start.chars().all(|c| c.is_ascii_hexdigit()) {
+            return Err(text(format!("{start:?} is no id of a request.")));
+        }
+        let sql = format!("SELECT {COLUMNS} FROM traffic WHERE starts_with(id, lower($1)) LIMIT 2");
+        match &self.0.shelf.db.look(|w| w.rows(&sql, &[&start]))?[..] {
+            [one] => self.0.shelf.read(one, false),
+            [] => Err(text(format!("There is no recorded request {start}, or no more."))),
+            _ => Err(text(format!("Several requests begin with {start}. Give more of the id."))),
+        }
     }
 
     /// Keeps a request as evidence for a goal, until that is [let go](Self::release). Gives the SHA-256 of all that is known of it.
@@ -329,10 +356,6 @@ fn outcome(o: &Outcome) -> (&'static str, Option<&str>) {
 }
 
 impl Shelf {
-    fn bodies(&self) -> PathBuf {
-        self.folder.join("bodies")
-    }
-
     fn add(&self, k: &Kept) -> Result<(), Error> {
         let now = ms((self.clock)());
         let mut files = vec![];
@@ -352,8 +375,8 @@ impl Shelf {
             let (body, file, none) = match &s.body {
                 Body::Text(t) if t.len() > self.limits.in_table => {
                     let file = format!("{now}-{}-{name}.txt", k.id);
-                    files.push(self.bodies().join(&file));
-                    let mut f = new_file(&self.bodies().join(&file)).map_err(text)?;
+                    files.push(self.bodies.join(&file));
+                    let mut f = new_file(&self.bodies.join(&file)).map_err(text)?;
                     // Written through, so that no row names a file that a power cut took.
                     f.write_all(t.as_bytes()).and_then(|()| f.sync_all()).map_err(text)?;
                     (None, Some(file), None)
@@ -368,14 +391,16 @@ impl Shelf {
         let (method, address, why) = (plain(&k.what.method), plain(&k.what.address), why.map(plain));
         let took = i64::try_from(k.took.as_millis()).unwrap_or(i64::MAX);
         let sql = format!(
-            "INSERT INTO traffic({COLUMNS}) VALUES($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20) \
+            "INSERT INTO traffic({COLUMNS}, until) VALUES($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21) \
              ON CONFLICT DO NOTHING"
         );
         self.db.work(|w| {
             let (by, status) = (k.by.to_string(), k.status.map(i32::from));
+            // With the request itself, since another program can have another time set.
+            let until = ms(k.at).saturating_add(i64::try_from(self.limits.keep.as_millis()).unwrap_or(i64::MAX));
             w.run(&sql, &[
                 &k.id, &ms(k.at), &k.session, &by, &method, &address, &status, &took, &outcome, &why, &sent.0, &sent.1, &sent.2, &sent.3, &sent.4,
-                &got.0, &got.1, &got.2, &got.3, &got.4,
+                &got.0, &got.1, &got.2, &got.3, &got.4, &until,
             ])
         })?;
         Ok(())
@@ -389,7 +414,7 @@ impl Shelf {
             let body = match (body, file) {
                 (Some(t), _) => Body::Text(t),
                 (None, Some(file)) => {
-                    let t = std::fs::read_to_string(self.bodies().join(&file));
+                    let t = std::fs::read_to_string(self.bodies.join(&file));
                     match t {
                         Ok(t) => Body::Text(t),
                         Err(_) if !whole => Body::Not("The file with it can't be read any more."),
@@ -431,16 +456,16 @@ impl Shelf {
         let mut done = Tidied::default();
         // Also what a clock that was wrong put into the future, which else would stay for years. But perhaps the clock is wrong now, so
         // only if it still says so at the next look.
-        let (oldest, soonest) = (now.saturating_sub(keep), now.saturating_add(keep));
+        let soonest = now.saturating_add(keep);
         let is_ahead = !self.db.look(|w| w.rows("SELECT 1 FROM traffic WHERE at > $1 LIMIT 1", &[&soonest]))?.is_empty();
         let newest = if self.ahead.swap(is_ahead, Ordering::Relaxed) { soonest } else { i64::MAX };
-        let old = "SELECT id FROM traffic t WHERE (at < $1 OR at > $2) AND NOT EXISTS (SELECT 1 FROM traffic_evidence e WHERE e.id = t.id)
-                   ORDER BY at LIMIT $3 FOR UPDATE SKIP LOCKED";
+        let old = "SELECT id FROM traffic t WHERE (until < $1 OR at > $2) AND NOT EXISTS (SELECT 1 FROM traffic_evidence e WHERE e.id = t.id)
+                   ORDER BY until LIMIT $3 FOR UPDATE SKIP LOCKED";
         // Looks again, since one of them can have become evidence before it was locked here.
         let gone = "DELETE FROM traffic t WHERE id = ANY($1) AND NOT EXISTS (SELECT 1 FROM traffic_evidence e WHERE e.id = t.id)";
         loop {
             let (found, deleted) = self.db.work(|w| {
-                let ids: Vec<String> = w.rows(old, &[&oldest, &newest, &AT_ONCE])?.iter().map(|r| r.get(0)).collect();
+                let ids: Vec<String> = w.rows(old, &[&now, &newest, &AT_ONCE])?.iter().map(|r| r.get(0)).collect();
                 if ids.is_empty() {
                     return Ok::<_, Error>((0, 0));
                 }
@@ -467,23 +492,24 @@ impl Shelf {
     fn tidy_files(&self, now: i64) -> Result<u64, Error> {
         let (mut done, mut stuck) = (0, 0);
         let is_old = |at: i64| now.abs_diff(at) > HOUR.as_millis() as u64;
-        let names = |folder: &str| -> Result<Vec<String>, Error> {
-            let all = std::fs::read_dir(self.folder.join(folder)).map_err(text)?;
+        let certificates = self.folder.join("certificates");
+        let names = |folder: &Path| -> Result<Vec<String>, Error> {
+            let all = std::fs::read_dir(folder).map_err(text)?;
             Ok(all.filter_map(|e| e.ok()?.file_name().into_string().ok()).collect())
         };
         let mut gone = |path: &Path| match delete(path) {
             Ok(()) => done += 1,
             Err(_) => stuck += 1,
         };
-        let old: Vec<_> = names("bodies")?.into_iter().filter(|n| written(n).is_some_and(is_old)).collect();
+        let old: Vec<_> = names(&self.bodies)?.into_iter().filter(|n| written(n).is_some_and(is_old)).collect();
         for some in old.chunks(1000) {
             let sql = "SELECT sent_file FROM traffic WHERE sent_file = ANY($1) UNION ALL SELECT got_file FROM traffic WHERE got_file = ANY($1)";
             let named: Vec<String> = self.db.look(|w| w.rows(sql, &[&some]))?.iter().map(|r| r.get(0)).collect();
-            some.iter().filter(|n| !named.contains(n)).for_each(|n| gone(&self.bodies().join(n)));
+            some.iter().filter(|n| !named.contains(n)).for_each(|n| gone(&self.bodies.join(n)));
         }
         // Those of programs that are gone. The others hold a lock on theirs.
-        for name in names("certificates")?.iter().filter(|n| n.ends_with(".pem")) {
-            let path = self.folder.join("certificates").join(name);
+        for name in names(&certificates)?.iter().filter(|n| n.ends_with(".pem")) {
+            let path = certificates.join(name);
             // The lock is held until it is gone, so that nobody takes it in between.
             if let Some(_ours) = File::open(&path).ok().filter(|f| f.try_lock().is_ok()) {
                 gone(&path);
