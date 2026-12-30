@@ -230,6 +230,14 @@ const GO_ON: &[&str] = &[
     "no need",
     "no objections",
 ];
+/// What takes back a part of the praise before it.
+const BUT: &[&str] = &["but", "however", "except", "although", "though", "unfortunately"];
+/// What is wrong, as it is said after such a word.
+const FAULTS: &[&str] = &[
+    "fail", "fails", "failed", "failing", "broken", "breaks", "broke", "error", "errors", "crash", "crashes", "crashed", "bug", "wrong",
+    "missing", "incorrect", "doesnt", "does not", "didnt", "did not", "isnt", "is not", "wont", "cant", "cannot", "not working", "no longer",
+    "too slow", "too long",
+];
 /// How long a message can be that only lets the agent go on.
 const SHORT: usize = 5;
 /// How many words after a praise still belong to it.
@@ -279,6 +287,21 @@ pub fn guess(asked: &[String], message: &str) -> Said {
             }));
     if wrong {
         return Said::Correction;
+    }
+    // "Thanks, but the test fails now." What comes after that word counts.
+    let but = rest.iter().take(AFTER_PRAISE + 6).position(|w| BUT.contains(&w.as_str())).filter(|at| right.is_some() && at + 1 < rest.len());
+    if let Some(at) = but {
+        let what = &rest[at + 1..];
+        let first = what.iter().find(|w| !["now", "please", "also", "then", "can", "could", "you"].contains(&w.as_str()));
+        let begins_anew = first.is_some_and(|w| DOING.contains(&w.as_str()));
+        return if !begins_anew && holds(what, FAULTS, 12) {
+            Said::Correction
+        } else if asks(what) || message.contains('?') {
+            Said::RightAndNew
+        } else {
+            // It takes something back from the praise, and nobody knows what.
+            Said::New
+        };
     }
     let praised = right.or_else(|| begins(rest, WRONG_START).and_then(|n| Some(n + begins(&rest[n..], RIGHT)?)));
     if let Some(n) = praised {
@@ -423,6 +446,14 @@ mod tests {
             ("Perfect, that's what I wanted.", Said::Right),
             ("No, that's right", Said::Right),
             ("Great, now add one for times", Said::RightAndNew),
+            ("Thanks, but the test fails now", Said::Correction),
+            ("Looks good, however the header is missing", Said::Correction),
+            ("Perfect, except that it crashes on an empty file", Said::Correction),
+            ("Great, but now add one for errors too", Said::RightAndNew),
+            ("Thanks though", Said::Right),
+            ("Thanks, but can you do it for times as well?", Said::RightAndNew),
+            ("Nice, but I had hoped for something else", Said::New),
+            ("Thanks, that was the only thing", Said::Right),
             ("Thanks. What does the second argument do?", Said::RightAndNew),
             ("yes", Said::GoOn),
             ("ok go ahead", Said::GoOn),

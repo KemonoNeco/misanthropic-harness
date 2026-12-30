@@ -40,6 +40,8 @@ const KNOWN: &[&str] = &[
     "hermes",
     "yi",
 ];
+/// Those that are plain words too. In small letters and without a number they only count if a model of the case has the name.
+const WORDS: &[&str] = &["opus", "sonnet", "haiku", "fable", "gemini", "granite", "hermes", "llama", "mistral", "codex", "yi"];
 /// What can follow such a name and belongs to it.
 const AFTER: &[&str] = &[
     "a", "b", "k", "m", "r", "v", "o", "x", "q", "e", "it", "pro", "mini", "max", "plus", "turbo", "flash", "ultra", "nano",
@@ -56,8 +58,16 @@ const PLAIN: &[&str] = &[
 /// A run of letters or of digits.
 struct Atom {
     text: String,
+    /// It begins with a capital letter.
+    is_large: bool,
     from: usize,
     to: usize,
+}
+
+/// Whether a letter is of a script that puts no space beside a name, such as Chinese or Japanese, or endings right behind it, as Korean.
+fn runs_on(c: char) -> bool {
+    matches!(c, '\u{e00}'..='\u{eff}' | '\u{1000}'..='\u{109f}' | '\u{1100}'..='\u{11ff}' | '\u{1780}'..='\u{17ff}' | '\u{2e80}'..='\u{fdff}' | '\u{ff66}'..='\u{ffdc}'
+        | '\u{20000}'..='\u{3ffff}')
 }
 
 fn atoms(text: &str) -> Vec<Atom> {
@@ -71,12 +81,12 @@ fn atoms(text: &str) -> Vec<Atom> {
         let now = if c.is_ascii_digit() {
             1
         } else if c.is_alphanumeric() {
-            2
+            if runs_on(c) { 3 } else { 2 }
         } else {
             0
         };
         if now != 0 && now != kind {
-            all.push(Atom { text: String::new(), from: at, to: at });
+            all.push(Atom { text: String::new(), is_large: c.is_uppercase(), from: at, to: at });
         }
         if let Some(last) = all.last_mut().filter(|_| now != 0) {
             last.text.extend(c.to_lowercase());
@@ -88,7 +98,11 @@ fn atoms(text: &str) -> Vec<Atom> {
 }
 
 /// The names to look for, each as its atoms.
-pub(crate) struct Names(Vec<Vec<String>>);
+pub(crate) struct Names {
+    all: Vec<Vec<String>>,
+    /// Plain words that are a part of one of them.
+    words: Vec<&'static str>,
+}
 
 impl Names {
     pub fn new<'a>(names: impl IntoIterator<Item = &'a str>) -> Names {
@@ -108,7 +122,8 @@ impl Names {
         // The longest first, so that no part of a name is left.
         all.sort_by_key(|n| std::cmp::Reverse(n.len()));
         all.dedup();
-        Names(all)
+        let words = WORDS.iter().copied().filter(|w| all.iter().flatten().any(|a| a == w)).collect();
+        Names { all, words }
     }
 
     /// How many atoms at the start of these are a name.
@@ -117,10 +132,12 @@ impl Names {
         let is = |name: &&Vec<String>| {
             atoms.len() >= name.len() && name.iter().zip(atoms).all(|(n, a)| *n == a.text) && near(name.len())
         };
-        let named = self.0.iter().find(is).map(Vec::len);
+        let named = self.all.iter().find(is).map(Vec::len);
         let first = &atoms.first()?.text;
         // `DeepSeekV3` begins with a name as well.
-        let known = || KNOWN.iter().any(|k| first == k || (k.len() >= 4 && first.starts_with(k))).then_some(1);
+        let has_number = || atoms.get(1).is_some_and(|a| gap(&atoms[0], a) && a.text.bytes().all(|b| b.is_ascii_digit()));
+        let is_plain = || WORDS.contains(&first.as_str()) && !self.words.contains(&first.as_str()) && !atoms[0].is_large && !has_number();
+        let known = || KNOWN.iter().any(|k| first == k || (k.len() >= 4 && first.starts_with(k))).then_some(1).filter(|_| !is_plain());
         let mut n = named.or_else(known)?;
         while n < atoms.len()
             && gap(&atoms[n - 1], &atoms[n])
@@ -189,7 +206,14 @@ mod tests {
                 "{text}: {hidden}"
             );
         }
-        for plain in ["a local file", "Instructions for 1 of 9", "the yield", "", "ollama"] {
+        for text in ["我是Claude模型", "私はQwen4です", "저는 Gemini입니다", "Sonnet", "haiku-4.5", "使用gpt-4o回答"] {
+            let hidden = names.hide(text);
+            assert!(hidden.contains(NAMELESS) && !hidden.to_lowercase().contains(|c: char| c.is_ascii_digit()), "{text}: {hidden}");
+        }
+        assert_eq!(names.hide("我是Claude模型"), format!("我是{NAMELESS}模型"));
+        // Where one of the models has such a name, it is hidden however it is written.
+        assert_eq!(Names::new(["claude-haiku-9"]).hide("a haiku"), format!("a {NAMELESS}"));
+        for plain in ["write a haiku or a sonnet", "a granite worktop, from the codex", "a fable about a llama", "a local file", "Instructions for 1 of 9", "the yield", "", "ollama"] {
             assert_eq!(names.hide(plain), plain);
         }
     }

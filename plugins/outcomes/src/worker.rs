@@ -4,7 +4,7 @@
 use crate::commands::{passed, Check};
 use crate::judge;
 use crate::log::{is_gone, now, By, Clean, Judged, Line, Log, Pointer, Reviewed, Signal, Task, Understood};
-use crate::words::{guess, kind, Did, Said};
+use crate::words::{guess, kind, Did, Kind, Said};
 use misan_harness::model::{Model, Usage};
 use misan_harness::store::Store;
 use misan_harness::talk::{Part, What};
@@ -228,6 +228,12 @@ impl Worker {
         (w.n, w.model, w.version) = (Some(*n), task.model.clone(), task.version.clone());
         // Files of an earlier run count once more if they are written again.
         w.did.wrote = task.files > 0;
+        if w.did.wrote {
+            // Which ones they were is only known from what the task was taken for.
+            (w.did.only_docs, w.did.only_tests) = (task.kind == Kind::Docs, task.kind == Kind::Tests);
+        }
+        // Without a file, it is only taken for one of these if a command ran.
+        w.did.ran = !w.did.wrote && matches!(task.kind, Kind::Feature | Kind::Refactor | Kind::Run);
         w.open = before.corrections.into_values().filter(|p| p.right.is_none() && p.words >= from).collect();
         w.tasks = before.tasks;
         w

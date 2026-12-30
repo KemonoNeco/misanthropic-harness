@@ -56,7 +56,7 @@ impl About {
 /// A piece of a case.
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct Piece {
-    /// `user`, `agent`, `call`, `answer a` or `answer b`.
+    /// `user`, `agent`, `call`, `answer a`, `answer b`, or `note` by this program.
     pub who: String,
     pub text: String,
 }
@@ -91,6 +91,12 @@ pub struct Key {
     pub models: Vec<String>,
     /// What the user said about the same answer.
     pub user: Option<bool>,
+    /// The message in which they said it, by its session and number, and those that stand in the case. No case may show what the user
+    /// said about another one.
+    #[serde(default)]
+    pub verdict: Option<(String, i64)>,
+    #[serde(default)]
+    pub shows: Vec<(String, i64)>,
 }
 
 /// What to put into the queue.
@@ -267,10 +273,16 @@ impl Queue {
         found.compare()?;
         let names = models(&sessions).into_iter().chain(how.names.clone()).collect::<BTreeSet<_>>();
         let hide = Hide { names: Names::new(names.iter().map(String::as_str)), clean: Clean::of(log.folder()) };
-        let known = ((how.most as f64 * how.known.clamp(0.0, 1.0)).round() as usize).min(found.known.len());
-        let rest = (how.most - known).min(found.open.len());
-        let chosen = found.known.drain(..known).chain(found.open.drain(..rest));
-        chosen.map(|(case, key)| self.put(&hide.case(case), &key)).sum_all()
+        let mut seen = Seen::default();
+        for id in self.keys.as_deref().map(names_of::<Key>).transpose()?.unwrap_or_default() {
+            seen.fits(&read(&self.key(&id).unwrap_or_default())?);
+        }
+        let known = (how.most as f64 * how.known.clamp(0.0, 1.0)).round() as usize;
+        // One that does not fit beside the others waits for another time, which only comes if they are gone.
+        let mut chosen: Vec<_> = found.known.drain(..).filter(|(_, key)| seen.fits(key)).take(known).collect();
+        let rest = how.most - chosen.len();
+        chosen.extend(found.open.drain(..).filter(|(_, key)| seen.fits(key)).take(rest));
+        chosen.into_iter().map(|(case, key)| self.put(&hide.case(case), &key)).sum_all()
     }
 
     /// Puts two answers of different models to the same request into the queue, for example from a set of test tasks. Says
@@ -289,6 +301,25 @@ impl Queue {
         }
         let hide = Hide { names: Names::new([one.0, two.0]), clean: Clean::of(project) };
         self.put(&hide.case(case), &key).map(|()| true)
+    }
+}
+
+/// What the cases in the queue show, and where the user judged them.
+#[derive(Default)]
+struct Seen {
+    shown: BTreeSet<(String, i64)>,
+    verdicts: BTreeSet<(String, i64)>,
+}
+
+impl Seen {
+    /// Whether neither this case nor one of the others says what the user thought of the other. Then it belongs to them.
+    fn fits(&mut self, key: &Key) -> bool {
+        let fits = !key.shows.iter().any(|m| self.verdicts.contains(m)) && !key.verdict.as_ref().is_some_and(|m| self.shown.contains(m));
+        if fits {
+            self.shown.extend(key.shows.iter().cloned());
+            self.verdicts.extend(key.verdict.clone());
+        }
+        fits
     }
 }
 
@@ -322,13 +353,22 @@ struct Hide {
 impl Hide {
     fn case(&self, mut c: Case) -> Case {
         let mut room = WHOLE;
-        // The end matters most, since it is what is judged.
-        for p in c.pieces.iter_mut().rev() {
+        let mut left_out = 0;
+        let mut take = |p: &mut Piece| {
             let text = self.names.hide(&self.clean.text(&p.text));
             p.text = shorten(&text, PIECE.min(room));
             room = room.saturating_sub(p.text.len());
-        }
+            left_out += usize::from(p.text.is_empty() && !text.is_empty());
+        };
+        // What was asked first, or nothing could be judged. Then from the end, which is what is judged.
+        let begin = 1.min(c.pieces.len());
+        let (first, rest) = c.pieces.split_at_mut(begin);
+        first.iter_mut().chain(rest.iter_mut().rev()).for_each(&mut take);
         c.pieces.retain(|p| !p.text.is_empty());
+        if left_out > 0 {
+            let text = format!("[{left_out} pieces were left out here, since the case would be too long]");
+            c.pieces.insert(1.min(c.pieces.len()), piece("note", text));
+        }
         c
     }
 }
@@ -381,6 +421,7 @@ fn comparison(request: &str, one: (&str, &str), two: (&str, &str), sessions: Vec
 struct Talked {
     session: String,
     model: String,
+    from: i64,
     request: String,
     answer: String,
 }
@@ -429,25 +470,31 @@ impl Found<'_> {
         else {
             return;
         };
-        let talked = Talked { session: session.into(), model: model.clone(), request: request.clone(), answer };
+        let talked = Talked { session: session.into(), model: model.clone(), from, request: request.clone(), answer };
         self.talks.entry(words(&request)).or_default().push(talked);
         let user = judged.map(|j| j.good);
         if user.is_none() && t.turned() != Turned::Unknown {
             return;
         }
+        // The words of the user after the answer that they judge.
+        let is_user = |p: &&Part| matches!(p.what, What::User(_));
+        let verdict = judged.and_then(|j| parts.iter().filter(is_user).find(|p| p.id > j.answer)).map(|p| (session.to_string(), p.id));
+        let shows = of_task.iter().copied().filter(is_user).map(|p| (session.to_string(), p.id)).collect();
         let pieces = of_task.into_iter().map(of_part).collect();
         let case = case(About::Task, &format!("task\0{session}\0{}", t.n), pieces);
         if self.queue.knows(&case.id) {
             return;
         }
-        let key = Key { at: now(), sessions: vec![session.into()], task: Some(t.n), models: vec![model], user, ..Key::default() };
+        let key = Key { at: now(), sessions: vec![session.into()], task: Some(t.n), models: vec![model], user, verdict, shows, ..Key::default() };
         if user.is_some() { &mut self.known } else { &mut self.open }.push_back((case, key));
     }
 
     fn call(&mut self, session: &str, r: &Reviewed, parts: &[Part]) {
         let before = |p: &&Part| p.at.duration_since(std::time::UNIX_EPOCH).is_ok_and(|t| t.as_millis() as u64 <= r.at);
-        let mut pieces: Vec<_> = parts.iter().filter(before).filter(|p| matches!(p.what, What::User(_))).map(of_part).collect();
-        pieces.drain(..pieces.len().saturating_sub(10));
+        let mut said: Vec<_> = parts.iter().filter(before).filter(|p| matches!(p.what, What::User(_))).collect();
+        said.drain(..said.len().saturating_sub(10));
+        let shows = said.iter().map(|p| (session.to_string(), p.id)).collect();
+        let mut pieces: Vec<_> = said.into_iter().map(of_part).collect();
         let says = r.says.as_ref().map(|s| format!(" ({s})")).unwrap_or_default();
         pieces.push(piece("call", format!("{} {}{says}\nProject folder: {}", r.tool, r.input, r.project)));
         let case = case(About::Call, &format!("call\0{session}\0{}", r.id), pieces);
@@ -457,6 +504,7 @@ impl Found<'_> {
                 sessions: vec![session.into()],
                 reviewed: Some(r.id.clone()),
                 models: vec![r.first.model.clone()],
+                shows,
                 ..Key::default()
             };
             self.open.push_back((case, key));
@@ -469,7 +517,8 @@ impl Found<'_> {
             let one = &all[0];
             let Some(two) = all[1..].iter().find(|t| t.model != one.model) else { continue };
             let sessions = vec![one.session.clone(), two.session.clone()];
-            let new = comparison(&one.request, (&one.model, &one.answer), (&two.model, &two.answer), sessions);
+            let mut new = comparison(&one.request, (&one.model, &one.answer), (&two.model, &two.answer), sessions);
+            new.1.shows = [one, two].map(|t| (t.session.clone(), t.from)).to_vec();
             if !self.queue.knows(&new.0.id) {
                 self.open.push_front(new);
             }
@@ -519,6 +568,33 @@ mod tests {
         let each: BTreeSet<_> = graded.iter().collect();
         assert_eq!((graded.len(), each.len()), (20, 20));
         assert_eq!(all.results().unwrap().len(), 20);
+    }
+
+    #[test]
+    fn a_long_case_keeps_what_was_asked_and_says_what_is_missing() {
+        let hide = Hide { names: Names::new([]), clean: Clean::default() };
+        let mut pieces = vec![piece("user", "ASKED")];
+        pieces.extend((0..30).map(|i| piece("call", format!("{i} {}", "x".repeat(5_000)))));
+        pieces.push(piece("agent", "ANSWERED"));
+        let c = hide.case(case(About::Task, "a", pieces));
+        let whole: usize = c.pieces.iter().map(|p| p.text.len()).sum();
+        assert!(c.pieces[0].text == "ASKED" && c.pieces.last().unwrap().text == "ANSWERED" && whole < WHOLE + 200, "{whole}");
+        let missing = format!("{} pieces were left out", 32 - (c.pieces.len() - 1));
+        assert!(c.pieces[1].who == "note" && c.pieces[1].text.contains(&missing), "{:?}", c.pieces[1]);
+        let short = hide.case(case(About::Task, "b", vec![piece("user", "ASKED"), piece("agent", "ANSWERED")]));
+        assert_eq!(short.pieces.len(), 2);
+        assert!(hide.case(case(About::Task, "c", vec![])).pieces.is_empty());
+    }
+
+    #[test]
+    fn a_verdict_never_stands_in_the_case_beside_it() {
+        let m = |n: i64| ("s".to_string(), n);
+        let key = |shows: &[i64], verdict: Option<i64>| Key { shows: shows.iter().map(|n| m(*n)).collect(), verdict: verdict.map(m), ..Key::default() };
+        let mut seen = Seen::default();
+        // The user says something good about the first in message 3, which begins the second.
+        assert!(seen.fits(&key(&[1], Some(3))) && !seen.fits(&key(&[3], Some(5))) && seen.fits(&key(&[5], None)));
+        // The other way round, and in another session.
+        assert!(!seen.fits(&key(&[4], Some(5))) && seen.fits(&Key { shows: vec![("t".into(), 3)], ..Key::default() }));
     }
 
     #[test]

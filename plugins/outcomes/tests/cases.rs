@@ -45,6 +45,30 @@ async fn fill(rig: &Rig) {
     }
 }
 
+/// "Great, now ..." judges one task and begins the next, so only one of the two gets into the queue.
+#[tokio::test]
+async fn what_the_user_said_about_a_case_does_not_stand_in_another_one() {
+    let rig = Rig::new();
+    let mut s = rig.start().await;
+    s.say("Write a poem about rain", [says("Drip.")]).await;
+    s.say("Great, now write one about snow", [says("Flake.")]).await;
+    s.kept();
+    drop(s);
+    let mut s = rig.start().await;
+    s.say("Write a letter to my landlord", [says("Dear Sir.")]).await;
+    s.kept();
+    let (log, cleared) = (rig.log(), Cleared::new([rig.project()]).unwrap());
+    let queue = Queue::of(&log);
+    let how = Export { most: 100, known: 1.0, ..Export::default() };
+    let mut all = String::new();
+    // Nor in a later go.
+    for _ in 0..2 {
+        queue.export(&log, &rig.store, &cleared, &how).unwrap();
+        all = queue.open().unwrap().iter().map(|id| format!("{:?}", queue.case(id).unwrap().pieces)).collect();
+    }
+    assert!(all.contains("Drip.") && all.contains("Dear Sir.") && !all.contains("Great"), "{all}");
+}
+
 /// F8.
 #[tokio::test]
 async fn no_case_names_its_model_or_says_that_the_user_judged_it() {
