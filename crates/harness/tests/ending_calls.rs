@@ -9,7 +9,7 @@ use futures::future::BoxFuture;
 use misan_harness::agent::{Agent, Ended};
 use misan_harness::guard::{Answer, Approver, Question, Why};
 use misan_harness::model::{Message, ModelError, Reply};
-use misan_harness::plugin::{Answered, Called, Caller, Ending, Hooks, Look, Plugin, Registry, Then};
+use misan_harness::plugin::{Agreed, Answered, Called, Caller, Ending, Hooks, Look, Plugin, Registry, Then};
 use misan_harness::record::{Recorder, Summary};
 use misan_harness::session::{self, Config};
 use misan_harness::settings::Settings;
@@ -579,4 +579,113 @@ async fn an_answer_of_a_turn_that_was_dropped_does_not_end_the_next_one() {
         } => {}
     }
     assert_eq!(s.go().await, Ended::StepLimit);
+}
+
+/// What the user agreed to beforehand counts for this one command in this one folder, as a rule of theirs would, and for nothing else.
+#[tokio::test]
+async fn a_call_that_the_user_agreed_to_beforehand_is_no_way_around_the_guard() {
+    struct Agrees(Mutex<Vec<(Value, Agreed)>>, Arc<Mutex<Vec<Answered>>>);
+    impl Hooks for Agrees {
+        fn turn_ending<'a>(&'a self, t: &'a Ending<'a>) -> BoxFuture<'a, Option<String>> {
+            let all = std::mem::take(&mut *self.0.lock().unwrap());
+            Box::pin(async move {
+                for (input, agreed) in all {
+                    let gave = t.caller.as_ref().unwrap().call_agreed("Bash", input, agreed).await;
+                    self.1.lock().unwrap().push(gave);
+                }
+                None
+            })
+        }
+        fn time_limit(&self) -> Duration {
+            Duration::from_secs(20)
+        }
+    }
+    struct Q(Mutex<Option<Agrees>>);
+    impl Plugin for Q {
+        fn name(&self) -> &str {
+            "agrees"
+        }
+        fn register(&self, to: &mut Registry) -> std::io::Result<()> {
+            to.hooks(self.0.lock().unwrap().take().unwrap());
+            Ok(())
+        }
+    }
+    type Rules = fn(Settings) -> Settings;
+    let plain: Rules = |s| s;
+    let (deny, ask): (Rules, Rules) = (|s| s.deny("Bash(touch *)").unwrap(), |s| s.ask("Bash(touch *)").unwrap());
+    // The command that runs, the one that was agreed to, for which tool, in which folder, the rules, and whether it asks and runs.
+    let all: [(&str, &str, &str, &str, Rules, bool, bool); 8] = [
+        ("touch made", "touch made", "Bash", ".", plain, false, true),
+        ("touch made ", "touch made", "Bash", ".", plain, true, false),
+        ("touch made; touch more", "touch made", "Bash", ".", plain, true, false),
+        ("touch made", "touch *", "Bash", ".", plain, true, false),
+        ("touch made", "touch made", "PowerShell", ".", plain, true, false),
+        ("touch made", "touch made", "Bash", "..", plain, true, false),
+        ("touch made", "touch made", "Bash", ".", deny, false, false),
+        ("touch made", "touch made", "Bash", ".", ask, true, false),
+    ];
+    for (command, words, tool, folder, rules, asks, is_there) in all {
+        let gave = Arc::default();
+        let mut s = start(Ends::default(), vec![says("done"), calls(&[bash(command)]), says("ok")], |c, dir| {
+            let folder = dir.join("project").join(folder);
+            let agreed = Agreed { tool: tool.into(), command: words.into(), folder };
+            let hook = Agrees(Mutex::new(vec![(json!({"command": command, "timeout": 5_000}), agreed)]), Arc::clone(&gave));
+            c.settings = rules(c.settings.clone());
+            c.plugins.push(Arc::new(Q(Mutex::new(Some(hook)))));
+        })
+        .await;
+        s.go().await;
+        let asked = s.user.asked.lock().unwrap().len();
+        assert_eq!((asked == 1, s.there("made"), gave.lock().unwrap()[0].ran), (asks, is_there, is_there), "{command} {words} {tool} {folder}");
+        // The agent itself is asked about it as ever, or refused.
+        if is_there {
+            std::fs::remove_file(s.dir.path().join("project/made")).unwrap();
+            s.agent.go_on(&mut |_| {}).await.unwrap();
+            assert!(!s.there("made") && s.user.asked.lock().unwrap().len() == 1);
+        }
+    }
+}
+
+/// An agent that only looks has the rules of the session, no way to change something, and nobody who is asked for it.
+#[tokio::test]
+async fn an_onlooker_only_reads_and_the_rules_hold_for_it() {
+    #[derive(Clone)]
+    struct Looks(Arc<Mutex<Option<misan_harness::plugin::Onlooker>>>);
+    impl Plugin for Looks {
+        fn name(&self) -> &str {
+            "looks"
+        }
+        fn register(&self, to: &mut Registry) -> std::io::Result<()> {
+            *self.0.lock().unwrap() = Some(to.onlooker());
+            assert!(to.onlooker().start("x", vec![], 1).is_none(), "the session has not begun");
+            to.deny("Read(closed.txt)");
+            to.rule(|look| look.input["file_path"].as_str().filter(|p| p.contains("by-rule")).map(|_| "a plugin says no".into()));
+            Ok(())
+        }
+    }
+    let (looks, judge) = (Looks(Arc::default()), Arc::new(Fake::default()));
+    let read = |p: &str| ("Read", json!({"file_path": p}));
+    *judge.replies.lock().unwrap() = vec![
+        calls(&[read("open.txt"), read("closed.txt"), read("by-rule.txt"), bash("touch made"), ("Write", json!({"file_path": "made", "content": "x"}))]),
+        says("I looked."),
+    ];
+    let (l, own) = (looks.clone(), judge.clone());
+    let mut s = start(Ends::default(), vec![says("done")], |c, dir| {
+        ["open.txt", "closed.txt", "by-rule.txt"].iter().for_each(|f| std::fs::write(dir.join("project").join(f), format!("in {f}")).unwrap());
+        c.judge = Some(own);
+        c.plugins.push(Arc::new(l));
+    })
+    .await;
+    let looker = looks.0.lock().unwrap().clone().unwrap();
+    let mut agent = looker.start("You look.", vec![], 5).unwrap();
+    assert_eq!(agent.say("Look.", &mut |_| {}).await.unwrap(), Ended::Answer("I looked.".into()));
+    let Some(Message::Results(all)) = agent.messages().iter().find(|m| matches!(m, Message::Results(_))) else { panic!() };
+    let texts: Vec<_> = all.iter().map(|r| (r.error, r.text.as_str())).collect();
+    assert!(!texts[0].0 && texts[0].1.contains("in open.txt"), "{texts:?}");
+    assert!(texts[1..].iter().all(|(error, _)| *error) && texts[2].1.contains("a plugin says no") && texts[3].1.contains("no tool called Bash"), "{texts:?}");
+    assert!(!s.there("made") && s.user.asked.lock().unwrap().is_empty());
+    // Once the session is gone, nobody can start one.
+    s.go().await;
+    drop((agent, s));
+    assert!(looker.start("x", vec![], 1).is_none());
 }

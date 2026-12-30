@@ -1,0 +1,996 @@
+//! Runs a task with a planner and workers: a change in the graph wakes the planner, an open item starts a worker, and when nothing is left to do the
+//! proofs are looked for.
+//!
+//! - **Each round of the planner is a fresh session** that begins with a short overview of the graph and what changed. Changes close together make
+//!   one round. While nothing happens, it costs one request in a long while.
+//! - **A worker** does one item in a session of its own, with a model of its own, and ends. The program sets the states, not the model.
+//! - **A goal closes** as in goal mode: by its proof, and by another agent that judges the work ([`proof`](crate::proof)). Neither this nor the planner
+//!   nor a worker can do that. The planner that adds no work while a goal is open is sent back once with what is missing. Then the user is asked.
+//! - **One budget holds for all** ([`meter`](crate::meter)). At its end the planner gets one short round to save where it stands.
+//! - **It allows nothing.** Each question reaches the user with the name of who asks, one at a time. What one session was refused, the next is too.
+//! - **After a restart nothing begins** until the user says to go on. Items go on in the saved sessions in which they were begun.
+
+use crate::care::{aside, both, finish, Care, Tells};
+use crate::claims::Claim;
+use crate::graph::CHANNEL;
+use crate::meter::{is_no_room, locked, questions, short, wrap_up_most, Asks, Meter, Metered, Missed, Reviews};
+use crate::planner::{Planned, Round};
+use crate::proof::Wanted;
+use crate::types::*;
+use crate::worker::Worked;
+use crate::{mode, Error, Goals, Looked, Proofs, Proves, Report, Running, Task, Tools};
+use futures::future::BoxFuture;
+use futures::stream::{FuturesUnordered, StreamExt};
+use misan_database::Woken;
+use misan_harness::agent::{Agent, Ended};
+use misan_harness::features::Feature;
+use misan_harness::guard::{Answer, Approver, Choice, Question, Secret, SecretAsk, Refusals};
+use misan_harness::model::{ErrorKind, Heard, Model, ModelError, Reply, Request};
+use misan_harness::plugin::{Called, Ending, Events, Hooks, Look, Plugin, Registry, Then};
+use misan_harness::review::Review;
+use misan_harness::session::{self, Config};
+use misan_harness::steer::{Address, Steer};
+use misan_harness::tools::jobs::Notices;
+use misan_harness::tools::Access;
+use serde_json::json;
+use std::collections::{BTreeMap, HashMap};
+use std::io;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::sync::{mpsc, Notify, Semaphore};
+use tokio::time::Instant;
+
+/// Once something changed, this long without another change, or this long in all, and the planner begins.
+const SETTLES: Duration = Duration::from_secs(1);
+const AT_MOST: Duration = Duration::from_secs(3);
+/// How often it is looked whether the user stopped the task in another program, and whether a claim ran out.
+const LOOKS: Duration = Duration::from_secs(5);
+/// After this many looks that failed with nothing changed in between, or with the same words, the task is blocked.
+const FAILURES: u32 = 3;
+const FAILURES_ALL_THE_SAME: u32 = 6;
+/// Bytes of a reason, and of the last words that are kept.
+const WHY: usize = 1_500;
+const SAID: usize = 20_000;
+
+/// What the user wants, in this program.
+#[derive(Clone, Copy, PartialEq)]
+enum Wish {
+    Stop,
+    Pause,
+}
+
+/// Why a session could not do its part.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum Fault {
+    /// The model can't be asked just now. It may work later.
+    Away(String),
+    /// It can't be asked at all, such as without a key.
+    Broken(String),
+    /// The budget has no room for it, or the task doesn't run any more.
+    NoRoom,
+    /// The program keeps this work from this model.
+    Kept(String),
+    /// It was stopped from here.
+    Stopped,
+    /// The item isn't the worker's any more, since the user or the plan changed it.
+    Taken,
+}
+
+impl Fault {
+    /// With the name of the model that it is about.
+    pub fn of(self, name: &str) -> Fault {
+        match self {
+            Fault::Away(why) => Fault::Away(format!("{name}: {why}")),
+            Fault::Broken(why) => Fault::Broken(format!("{name}: {why}")),
+            f => f,
+        }
+    }
+}
+
+/// What all sessions of a task have in common.
+pub(crate) struct Hall {
+    pub goals: Goals,
+    pub run: Arc<Running>,
+    pub crew: Crew,
+    pub meter: Arc<Meter>,
+    pub missed: Arc<Missed>,
+    pub care: Arc<Care>,
+    /// What the user set, from before any agent of this program could change it.
+    wanted: Arc<Mutex<Wanted>>,
+    refused: Mutex<Refusals>,
+    /// One question at a time, whoever asks.
+    turn: Arc<tokio::sync::Mutex<()>>,
+    /// Room for models on this computer.
+    pub local: Arc<Semaphore>,
+    /// The planner was told of all changes up to this one. What it did not come to the end of is told again.
+    pub given: AtomicI64,
+    steers: Mutex<BTreeMap<u64, Steer>>,
+    next: AtomicU64,
+    wish: Mutex<Option<Wish>>,
+    wished: Notify,
+    /// What still waits for its place must not begin any more.
+    is_over: AtomicBool,
+}
+
+/// A session that is ready, with its way to stop it. It is taken off the list when this goes.
+pub(crate) struct Seat {
+    pub agent: Agent,
+    pub notices: Notices,
+    pub settings: Arc<misan_harness::settings::Settings>,
+    tools: Option<Tools>,
+    hall: Arc<Hall>,
+    id: u64,
+}
+
+impl Seat {
+    /// A text of this session, with where it can come from.
+    pub fn words(&self, text: String) -> Words {
+        let folders = self.tools.as_ref().map(Tools::read).unwrap_or_default();
+        Words { text, from_others: self.agent.address().heard_others(), folders }
+    }
+}
+
+impl Drop for Seat {
+    fn drop(&mut self) {
+        locked(&self.hall.steers).remove(&self.id);
+    }
+}
+
+/// Who sits there, and with what.
+pub(crate) struct Place<'a> {
+    /// For the user, and for the model `Hand::name` stands behind it.
+    pub who: String,
+    pub tools: Option<Tools>,
+    pub resume: Option<String>,
+    /// Looks for the proofs when its turn ends.
+    pub looks: Option<Arc<AtLook>>,
+    pub change: Box<dyn FnOnce(&mut Config) + Send + 'a>,
+    pub ready: Prepared,
+}
+
+impl Hall {
+    pub fn task(&self) -> &Task {
+        self.run.task()
+    }
+
+    /// What the program makes of a session for this model, before anything of the task is in it. It may wait for the database.
+    pub fn made(&self, hand: &Hand, folders: &[PathBuf]) -> Result<Prepared, String> {
+        let model = if let (true, Some(money)) = (hand.paid, &self.crew.money) { money.around(hand.model.clone()) } else { hand.model.clone() };
+        (hand.prepare)((self.crew.make)(model)?, folders)
+    }
+
+    /// The same from async code.
+    pub async fn ready(self: &Arc<Self>, hand: &Hand) -> Result<Prepared, Fault> {
+        let (me, hand) = (self.clone(), hand.clone());
+        let made = tokio::task::spawn_blocking(move || me.made(&hand, &[]));
+        made.await.unwrap_or_else(|_| Err("Making the session stopped unexpectedly.".into())).map_err(Fault::Kept)
+    }
+
+    /// Starts a session whose models draw from the budget of the task, and whose questions reach the user under its name.
+    pub async fn seat(self: &Arc<Self>, p: Place<'_>) -> Result<Seat, Fault> {
+        if self.is_over() {
+            return Err(Fault::Stopped);
+        }
+        let mut c = p.ready.config;
+        c.refused = both(&c.refused, &locked(&self.refused));
+        // The next one can run what another wrote, such as the check.
+        let me = self.clone();
+        let written = aside(move || me.task().written(me.care.project())).await;
+        c.written.extend(written.map_err(crate::planner::fault)?);
+        c.approver = Arc::new(Named { user: c.approver, who: p.who.clone(), turn: self.turn.clone() });
+        (p.change)(&mut c);
+        c.resume = p.resume;
+        let mut c = metered(c, &self.meter, &self.missed);
+        let given = Arc::new(Mutex::new(None));
+        c.plugins.push(Arc::new(Sits { hall: self.clone(), tools: p.tools.clone(), looks: p.looks, given: given.clone() }));
+        let agent = session::start(c).await.map_err(|e| Fault::Kept(format!("The session could not start: {e}")))?;
+        let (notices, settings) = locked(&given).take().ok_or_else(|| Fault::Kept("The session began without its part.".into()))?;
+        let id = self.next.fetch_add(1, Ordering::Relaxed);
+        locked(&self.steers).insert(id, agent.steer());
+        // It can have ended while this started.
+        if self.is_over() {
+            agent.steer().stop();
+        }
+        Ok(Seat { agent, notices, settings, tools: p.tools, hall: self.clone(), id })
+    }
+
+    /// One turn of a session. The answer, or what the user should know if it has none.
+    pub async fn turn(&self, seat: &mut Seat) -> Result<Ended, Fault> {
+        match seat.agent.go_on(&mut |_| {}).await {
+            Ok(Ended::Stopped) => Err(Fault::Stopped),
+            Ok(ended) => Ok(ended),
+            Err(e) if is_no_room(&e) || (e.kind == ErrorKind::NotAllowed && self.has_no_money()) => Err(Fault::NoRoom),
+            Err(e) if e.may_pass() => Err(Fault::Away(e.to_string())),
+            Err(e) => Err(Fault::Broken(e.to_string())),
+        }
+    }
+
+    fn has_no_money(&self) -> bool {
+        self.crew.money.as_ref().is_some_and(|m| m.is_used_up())
+    }
+
+    fn is_over(&self) -> bool {
+        self.is_over.load(Ordering::SeqCst) || locked(&self.wish).is_some()
+    }
+
+    fn stop_all(&self) {
+        locked(&self.steers).values().for_each(Steer::stop);
+    }
+
+    fn reason(&self, why: &str) -> String {
+        short(why.trim(), WHY)
+    }
+}
+
+/// The configuration with all its models counted for the budget, and the time of the user's answers left out.
+fn metered(mut c: Config, meter: &Arc<Meter>, missed: &Arc<Missed>) -> Config {
+    let counts = |m: Arc<dyn Model>| Arc::new(Metered(m, meter.clone())) as Arc<dyn Model>;
+    c.model = counts(c.model);
+    c.models = c.models.into_iter().map(|(name, m)| (name, counts(m))).collect();
+    c.page_reader = c.page_reader.map(counts);
+    c.judge = c.judge.map(counts);
+    c.summaries = c.summaries.map(|mut s| {
+        s.model = counts(s.model);
+        s
+    });
+    c.review = c.review.map(|r| match r {
+        Review::By(m) => Review::By(counts(m)),
+        Review::BySession => r,
+    });
+    c.reviewer = c.reviewer.map(|r| Arc::new(Reviews(r, meter.clone())) as _);
+    c.approver = Arc::new(Asks { user: c.approver, meter: meter.clone(), missed: missed.clone() });
+    c
+}
+
+/// Puts the questions of a session to the user, one at a time among all sessions, with the name of who asks.
+struct Named {
+    user: Arc<dyn Approver>,
+    who: String,
+    turn: Arc<tokio::sync::Mutex<()>>,
+}
+
+impl Approver for Named {
+    fn ask<'a>(&'a self, q: &'a Question) -> BoxFuture<'a, Answer> {
+        Box::pin(async move {
+            let _turn = self.turn.lock().await;
+            self.user.ask(&Question { by: Some(self.who.clone()), ..q.clone() }).await
+        })
+    }
+
+    fn choose<'a>(&'a self, all: &'a [Choice]) -> BoxFuture<'a, Option<Vec<String>>> {
+        Box::pin(async move {
+            let _turn = self.turn.lock().await;
+            let named: Vec<_> = all.iter().map(|c| Choice { question: format!("{} asks: {}", self.who, c.question), ..c.clone() }).collect();
+            self.user.choose(&named).await
+        })
+    }
+
+    fn secret<'a>(&'a self, ask: &'a SecretAsk) -> BoxFuture<'a, Option<Secret>> {
+        Box::pin(async move {
+            let _turn = self.turn.lock().await;
+            // The user has to know whose program asks.
+            self.user.secret(&SecretAsk { what: format!("{} asks: {}", self.who, ask.what), ..ask.clone() }).await
+        })
+    }
+}
+
+type Given = Option<(Notices, Arc<misan_harness::settings::Settings>)>;
+
+/// What each session of a task has: its tools, the calls that are saved, the limits, and the clock.
+struct Sits {
+    hall: Arc<Hall>,
+    tools: Option<Tools>,
+    looks: Option<Arc<AtLook>>,
+    given: Arc<Mutex<Given>>,
+}
+
+impl Plugin for Sits {
+    fn name(&self) -> &str {
+        "goal engine"
+    }
+
+    fn register(&self, to: &mut Registry) -> io::Result<()> {
+        self.hall.meter.counts(to.used());
+        let mut proofs: Proofs = self.hall.goals.proofs(self.hall.task().id()).map_err(io::Error::other)?;
+        proofs = proofs.wants(self.hall.wanted.clone());
+        if let Some(looks) = &self.looks {
+            proofs = looks.shows.clone().into_iter().fold(proofs, Proofs::shows);
+        }
+        let prover = proofs.watch(to)?;
+        if let Some(tools) = &self.tools {
+            tools.register(to)?;
+        }
+        *locked(&self.given) = Some((to.notices(), to.settings().clone()));
+        to.hooks(Watch { hall: self.hall.clone(), address: to.address(), events: to.events(), looks: self.looks.clone().map(|l| (l, prover)) });
+        let hall = self.hall.clone();
+        to.rule(move |call| {
+            hall.meter.clock.is_busy(call.agent.id, false);
+            None
+        });
+        Ok(())
+    }
+}
+
+/// Where the look at the proofs puts what it found.
+pub(crate) struct AtLook {
+    /// What the planner says that it needs from the user.
+    needs: Option<String>,
+    shows: Option<Shows>,
+    found: Mutex<Option<Looked>>,
+}
+
+struct Watch {
+    hall: Arc<Hall>,
+    address: Address,
+    events: Events,
+    looks: Option<(Arc<AtLook>, crate::Prover)>,
+}
+
+impl Hooks for Watch {
+    fn before_run<'a>(&'a self, call: &'a Look<'a>) -> BoxFuture<'a, Result<(), String>> {
+        if !matches!(call.access, Access::Own) {
+            self.hall.meter.clock.is_busy(call.agent.id, true);
+        }
+        Box::pin(async { Ok(()) })
+    }
+
+    fn after_call<'a>(&'a self, call: &'a Called<'a>) -> BoxFuture<'a, Then> {
+        self.hall.meter.clock.is_busy(call.agent.id, false);
+        let refusals = (!call.ran).then(|| self.address.refusals());
+        let is_new = call.tool == "GoalSuggest" && call.ran && !call.error;
+        Box::pin(async move {
+            if let Some(refusals) = refusals {
+                // For the sessions that begin from now on, and those after a restart.
+                {
+                    let mut all = locked(&self.hall.refused);
+                    *all = both(&all, &refusals);
+                }
+                let hall = self.hall.clone();
+                if let Err(e) = aside(move || hall.task().add_refused(&refusals)).await {
+                    self.events.tell(&format!("What was refused could not be kept for later sessions of this goal: {e}"), json!({}));
+                }
+            }
+            if is_new {
+                self.hall.care.offers_limits(false).await;
+            }
+            Then::GoOn
+        })
+    }
+
+    fn turn_ending<'a>(&'a self, turn: &'a Ending<'a>) -> BoxFuture<'a, Option<String>> {
+        Box::pin(async move {
+            let (looks, prover) = self.looks.as_ref().filter(|_| turn.agent.name.is_none())?;
+            let found = match &looks.needs {
+                Some(needs) => prover.looks_at_need(self.hall.task(), turn, needs).await,
+                None => prover.looks(self.hall.task(), turn).await,
+            };
+            *locked(&looks.found) = Some(found);
+            None
+        })
+    }
+
+    /// A check asks the user like any other call if they did not agree to it before, and they may think for long.
+    fn time_limit(&self) -> Duration {
+        crate::Prover::TIME
+    }
+}
+
+/// Answers with what the planner said, for a session that only looks for the proofs. No service is asked.
+struct Repeats(String);
+
+impl Model for Repeats {
+    fn name(&self) -> &str {
+        "none"
+    }
+    fn is_local(&self) -> bool {
+        true
+    }
+    fn reply<'a>(&'a self, _: Request<'a>, _: &'a mut Heard<'a>) -> BoxFuture<'a, Result<Reply, ModelError>> {
+        // An empty answer would not end the turn.
+        let text = if self.0.trim().is_empty() { "The planner said nothing.".into() } else { self.0.clone() };
+        Box::pin(async { Ok(Reply { text, ..Reply::default() }) })
+    }
+}
+
+/// A task that is worked on by a planner and workers. Copies are the same. The task stays with this program until the last one is gone.
+#[derive(Clone)]
+pub struct Engine(Arc<Hall>);
+
+impl Goals {
+    /// Lets this crew work on a task that this program runs. `tells` is the way to the user for what no session says.
+    pub fn engine(&self, run: Running, crew: Crew, tells: Tells) -> Result<Engine, Error> {
+        crew.is_allowed()?;
+        let (project, run) = (PathBuf::from(run.task().view().info()?.project), Arc::new(run));
+        let project = project.canonicalize().unwrap_or(project);
+        let has = run.clone();
+        let meter = Arc::new(Meter::new(run.task().clone(), Box::new(move |w| has.held.check(w)))?);
+        // Nobody else can be at an item, since this program has the task. Those who were are gone.
+        run.task().free_left_behind()?;
+        // One that was handed in just before the program was gone counts as well.
+        for n in run.task().view().graph()?.nodes.into_iter().filter(|n| n.state == State::Reported && n.kind == Kind::Item) {
+            run.task().set(n.id, State::Done, Words { text: n.why, from_others: n.from_others, folders: n.folders })?;
+        }
+        let wanted = Arc::new(Mutex::new(Wanted::of(run.task().view())?));
+        Ok(Engine(Arc::new(Hall {
+            wanted,
+            care: Care::new(run.task().clone(), project, tells),
+            refused: Mutex::new(run.task().refused()?),
+            local: Arc::new(Semaphore::new(crew.local_at_once)),
+            given: AtomicI64::new(0),
+            goals: self.clone(),
+            run,
+            crew,
+            meter,
+            missed: Arc::default(),
+            turn: Arc::default(),
+            steers: Mutex::default(),
+            next: AtomicU64::new(0),
+            wish: Mutex::default(),
+            wished: Notify::new(),
+            is_over: AtomicBool::new(false),
+        })))
+    }
+}
+
+/// What came to its end.
+enum Came {
+    Planned(Round, Result<Planned, Fault>),
+    Worked(NodeId, Result<Worked, Fault>),
+    Looked(Looked),
+}
+
+/// Hears of changes from a thread of its own, since the line to the database blocks.
+struct Ears {
+    heard: mpsc::UnboundedReceiver<()>,
+    ends: Arc<AtomicBool>,
+}
+
+impl Ears {
+    fn new(task: &Task) -> Result<Ears, Error> {
+        let (tell, heard) = mpsc::unbounded_channel();
+        let (mut listener, id, ends) = (task.db().listen(CHANNEL)?, task.id().to_string(), Arc::new(AtomicBool::new(false)));
+        let is_over = ends.clone();
+        std::thread::spawn(move || {
+            while !is_over.load(Ordering::SeqCst) {
+                let is_ours = match listener.wait(Duration::from_secs(1)) {
+                    Ok(Woken::By(which)) => which == id,
+                    // What was said meanwhile is lost, so it is looked up.
+                    Ok(Woken::Missed) => true,
+                    Ok(Woken::Quiet) => false,
+                    Err(_) => {
+                        std::thread::sleep(Duration::from_secs(1));
+                        false
+                    }
+                };
+                if is_ours && tell.send(()).is_err() {
+                    return;
+                }
+            }
+        });
+        Ok(Ears { heard, ends })
+    }
+}
+
+impl Drop for Ears {
+    fn drop(&mut self) {
+        self.ends.store(true, Ordering::SeqCst);
+    }
+}
+
+/// How often looks failed in the same way.
+#[derive(Default)]
+struct Brake {
+    failed: String,
+    times: u32,
+    without_change: u32,
+    unknown: u32,
+}
+
+/// How the work stands, for the loop.
+struct Now {
+    /// What the last look found missing, for the next round of the planner. And whether a round knows it already.
+    missing: Option<Words>,
+    is_told: bool,
+    /// What the planner said last.
+    said: Words,
+    brake: Brake,
+    /// Items that wait, since the model of whoever took them was away: how often, and until when.
+    waits: HashMap<NodeId, (usize, Instant)>,
+    /// The same for the planner.
+    planner: (usize, Option<Instant>),
+    /// The worker whose turn it is.
+    turn: usize,
+    /// A change that the planner doesn't know: the first and the last of them.
+    changed: Option<(Instant, Instant)>,
+    quiet_since: Instant,
+    /// An item was done since the last look at the proofs.
+    is_unlooked: bool,
+}
+
+/// When the work ends in whatever way, nothing of it goes on.
+struct Closes(Arc<Hall>);
+
+impl Drop for Closes {
+    fn drop(&mut self) {
+        self.0.stop_all();
+        self.0.meter.closes();
+        self.0.meter.clock.runs(false);
+    }
+}
+
+impl Engine {
+    pub fn task(&self) -> &Task {
+        self.0.task()
+    }
+
+    /// The user ends the work. In another program, [`Task::stop`] does it, which is noticed within seconds.
+    pub fn stop(&self) {
+        self.wish(Wish::Stop);
+    }
+
+    /// The user wants a break. Each worker stops before its next call, and its item goes on in the same session later.
+    pub fn pause(&self) {
+        self.wish(Wish::Pause);
+    }
+
+    fn wish(&self, wish: Wish) {
+        {
+            let mut now = locked(&self.0.wish);
+            // A break doesn't take an end back.
+            if *now != Some(Wish::Stop) {
+                *now = Some(wish);
+            }
+        }
+        self.0.stop_all();
+        self.0.wished.notify_waiters();
+    }
+
+    /// Works until the task ends, is paused, or isn't ours any more, and gives the report.
+    ///
+    /// If this is dropped, or fails since the database is away, the task counts as left behind, and waits for the user like after a crash.
+    pub async fn work(&self) -> Result<Report, Error> {
+        let hall = &self.0;
+        let _closes = Closes(hall.clone());
+        hall.meter.opens();
+        hall.meter.clock.runs(true);
+        let h = hall.clone();
+        let mut ears = aside(move || Ears::new(h.task())).await?;
+        hall.care.offers_limits(true).await;
+        hall.care.looks_over().await;
+        let now = Instant::now();
+        let mut now = Now {
+            missing: None,
+            is_told: false,
+            said: Words::default(),
+            brake: Brake::default(),
+            waits: HashMap::new(),
+            planner: (0, None),
+            turn: 0,
+            // The first round looks at all.
+            changed: Some((now, now)),
+            quiet_since: now,
+            is_unlooked: false,
+        };
+        let mut work: FuturesUnordered<BoxFuture<'static, Came>> = FuturesUnordered::new();
+        let end = loop {
+            let end = self.runs(&mut now, &mut work, &mut ears).await;
+            // What still runs is stopped in order, and what it has is saved.
+            hall.is_over.store(true, Ordering::SeqCst);
+            hall.stop_all();
+            while work.next().await.is_some() {}
+            let end = end?;
+            if end != Some(End::OutOfBudget) || hall.meter.has_wrapped() || locked(&hall.wish).is_some() {
+                break end;
+            }
+            hall.is_over.store(false, Ordering::SeqCst);
+            let end = self.wraps_up(&mut now).await?;
+            // The user can have looked at the goals meanwhile, or allowed more.
+            if let Some(end) = self.at().await?.and_then(|at| at.end) {
+                break Some(end);
+            }
+            let has_money = hall.crew.money.as_ref().is_none_or(|m| !m.is_used_up());
+            if end != Some(End::OutOfBudget) || !has_money || !hall.meter.goes_on().await? {
+                break end;
+            }
+        };
+        hall.meter.closes();
+        hall.meter.clock.runs(false);
+        self.over(end, &now).await
+    }
+
+    /// The loop. It gives how the task ends, or nothing if it goes on elsewhere or later.
+    async fn runs(&self, now: &mut Now, work: &mut FuturesUnordered<BoxFuture<'static, Came>>, ears: &mut Ears) -> Result<Option<End>, Error> {
+        let hall = &self.0;
+        // Who is at work: the planner or a look, of which there is one at a time, and the items.
+        let (mut plans, mut items) = (false, Vec::<NodeId>::new());
+        loop {
+            match hall.meter.save().await {
+                Ok(TaskState::Running) => {}
+                // No model is asked before it is back.
+                Err(Error::Away(_) | Error::Busy(_)) => {}
+                _ => return Ok(None),
+            }
+            match *locked(&hall.wish) {
+                Some(Wish::Stop) => return Ok(Some(End::Stopped)),
+                Some(Wish::Pause) => return Ok(None),
+                None => {}
+            }
+            if hall.meter.was_changed() {
+                hall.care.tell("The budget was changed in the database while the agents worked, and not by you. A command can have done it. It was put back, \
+                                so look at what they ran.", json!({}));
+            }
+            let looked = Instant::now();
+            let at = self.at().await?;
+            if let Some(end) = at.as_ref().and_then(|at| at.end.clone()) {
+                return Ok(Some(end));
+            }
+            // Whoever works in the last round comes to an end, and what they did is looked at.
+            let is_last = hall.meter.lacks_only_rounds() && !hall.has_no_money();
+            let looks_yet = now.is_unlooked && at.as_ref().is_none_or(|at| at.open.is_empty());
+            if (hall.meter.is_used_up() || hall.has_no_money()) && !(is_last && (!work.is_empty() || looks_yet)) {
+                return Ok(Some(End::OutOfBudget));
+            }
+            if let Some(at) = &at {
+                let time = Instant::now();
+                if at.news && !plans {
+                    let last = Instant::now();
+                    now.changed.get_or_insert((time, last));
+                }
+                // The planner first, since it may change what is to be done.
+                let settled = now.changed.is_some_and(|(first, last)| time >= last + SETTLES || time >= first + AT_MOST) || (now.changed.is_some() && now.said.text.is_empty() && items.is_empty());
+                let is_quiet = time >= now.quiet_since + hall.crew.quiet;
+                let is_idle = at.open.is_empty() && items.is_empty();
+                let may = !plans && now.planner.1.is_none_or(|t| time >= t);
+                let round = match () {
+                    _ if !may || is_last => None,
+                    _ if settled => Some(Round::News),
+                    _ if is_idle && now.changed.is_none() && now.missing.is_some() && !now.is_told => Some(Round::Missing),
+                    _ if is_quiet && now.changed.is_none() && !is_idle => Some(Round::Quiet),
+                    _ => None,
+                };
+                if let Some(round) = round {
+                    if hall.meter.begins_round().await? {
+                        (plans, now.changed, now.quiet_since, now.planner.1) = (true, None, time, None);
+                        let missing = now.missing.clone();
+                        now.is_told |= missing.is_some();
+                        let hall = hall.clone();
+                        work.push(Box::pin(async move {
+                            let done = crate::planner::plans(&hall, round, missing).await;
+                            Came::Planned(round, done)
+                        }));
+                    }
+                } else if may && is_idle && (now.changed.is_none() || is_last) {
+                    // The planner has nothing more in mind, so the proofs are looked for.
+                    if now.is_told && !is_last && mode::needs(&now.said.text).is_none() {
+                        let missing = now.missing.as_ref().map(|w| w.text.clone()).unwrap_or_default();
+                        let text = format!("The planner knows of no more work, but a goal is still open. {}\n{}", short(now.said.text.trim(), WHY), missing);
+                        return Ok(Some(End::NeedsUser(hall.reason(&text) + &self.unanswered())));
+                    }
+                    (plans, now.quiet_since, now.planner.1) = (true, time, None);
+                    let (hall, said) = (hall.clone(), now.said.clone());
+                    work.push(Box::pin(async move { Came::Looked(looks(&hall, &said).await) }));
+                }
+                // Then the workers. While the planner thinks about news, no new item begins that it may be about to change. If it is away,
+                // that can take long, and the plan holds. An item that was opened again while a worker is at it waits until that one is gone.
+                let ready = at.open.iter().any(|i| !items.contains(i) && now.waits.get(i).is_none_or(|(_, until)| *until <= time));
+                let is_planned = now.changed.is_none() || now.planner.1.is_some_and(|t| t > time);
+                if !plans && !is_last && is_planned && ready && items.len() < hall.crew.at_once {
+                    let not: Vec<_> = now.waits.iter().filter(|(_, (_, until))| *until > time).map(|(i, _)| *i).chain(items.iter().copied()).collect();
+                    match crate::worker::takes(hall, &mut now.turn, not).await? {
+                        crate::worker::Took::One(hand, claim, ready) => {
+                            if hall.meter.begins_round().await? {
+                                items.push(claim.item());
+                                now.quiet_since = time;
+                                let (hall, item) = (hall.clone(), claim.item());
+                                work.push(Box::pin(async move { Came::Worked(item, crate::worker::works(&hall, &hand, claim, *ready).await) }));
+                            } else {
+                                give_back(claim).await?;
+                            }
+                            // There may be room for one more.
+                            continue;
+                        }
+                        crate::worker::Took::Blocked | crate::worker::Took::None => {}
+                    }
+                }
+            }
+            let next = self.next_time(now, looked);
+            tokio::select! {
+                Some(came) = work.next(), if !work.is_empty() => {
+                    match &came {
+                        Came::Planned(..) | Came::Looked(_) => plans = false,
+                        Came::Worked(item, _) => items.retain(|i| i != item),
+                    }
+                    if let Some(end) = self.came(now, came).await? {
+                        return Ok(Some(end));
+                    }
+                }
+                heard = ears.heard.recv() => {
+                    if heard.is_none() {
+                        tokio::time::sleep(SETTLES).await;
+                    }
+                    let time = Instant::now();
+                    // What it was is looked up at the top. Those that came close behind are one with it.
+                    if let Some((_, last)) = &mut now.changed {
+                        *last = time;
+                    }
+                    while ears.heard.try_recv().is_ok() {}
+                }
+                () = hall.wished.notified() => {}
+                // The top says whether it really is, since the user can have given more just now.
+                () = hall.meter.time_is_over() => {}
+                () = tokio::time::sleep_until(next) => {}
+            }
+        }
+    }
+
+    /// When something is due without anyone saying so. What was due at the last look was dealt with then, or waits for something else.
+    fn next_time(&self, now: &Now, looked: Instant) -> Instant {
+        let time = Instant::now();
+        let settles = now.changed.map(|(first, last)| (last + SETTLES).min(first + AT_MOST));
+        let waits = now.waits.values().map(|(_, until)| *until);
+        let all = waits.chain(settles).chain(now.planner.1).chain([now.quiet_since + self.0.crew.quiet, time + LOOKS]);
+        // Never at once again and again.
+        all.filter(|t| *t > looked).min().unwrap_or(time).max(time + Duration::from_millis(20))
+    }
+
+    /// How the graph stands now. Nothing while the database is away.
+    async fn at(&self) -> Result<Option<At>, Error> {
+        let hall = self.0.clone();
+        let looked = aside(move || {
+            let task = hall.task();
+            task.free_run_out()?;
+            let graph = task.view().graph()?;
+            let goals = || graph.nodes.iter().filter(|n| n.kind == Kind::Goal && n.state != State::Dropped);
+            let end = if goals().next().is_none() {
+                Some(End::Stopped)
+            } else {
+                goals().all(|g| g.state == State::Proven).then_some(End::Done)
+            };
+            let open = graph.nodes.iter().filter(|n| n.kind == Kind::Item && n.state == State::Open).map(|n| n.id).collect();
+            Ok(At { end, open, news: crate::planner::has_news(&task.news()?, hall.given.load(Ordering::SeqCst)) })
+        });
+        match looked.await {
+            Ok(at) => Ok(Some(at)),
+            Err(Error::Away(_) | Error::Busy(_)) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Questions that nobody answered, for the user.
+    fn unanswered(&self) -> String {
+        let all = questions(&self.0.missed.all(), |q| q.to_string());
+        if all.is_empty() { all } else { format!("\nNobody answered:\n{all}") }
+    }
+
+    /// What follows once something came to its end. It can be the end of the task.
+    async fn came(&self, now: &mut Now, came: Came) -> Result<Option<End>, Error> {
+        let hall = &self.0;
+        now.quiet_since = Instant::now();
+        match came {
+            Came::Planned(round, Ok(planned)) => {
+                now.planner = (0, None);
+                if round != Round::Quiet || !planned.answer.text.trim().is_empty() {
+                    now.said = planned.answer;
+                }
+                if now.said.text.is_empty() {
+                    now.said = "The planner said nothing.".into();
+                }
+            }
+            Came::Planned(_, Err(fault)) => {
+                // It did not hear what was new.
+                now.changed = Some((Instant::now(), Instant::now()));
+                now.is_told = false;
+                return Ok(self.fails(now, fault, None));
+            }
+            Came::Worked(item, Ok(worked)) => {
+                now.waits.remove(&item);
+                now.brake.without_change = 0;
+                now.is_unlooked = true;
+                // There is something new to look at.
+                (now.missing, now.is_told) = (None, false);
+                if let Worked::Lost = worked {
+                    hall.care.tell(&format!("The worker at item {item} stopped, since the item was opened again, or its time ran out while the database was away. Another one goes on with it."), json!({"item": item.0}));
+                }
+                hall.care.looks_over().await;
+            }
+            Came::Worked(item, Err(fault)) => {
+                hall.care.looks_over().await;
+                return Ok(self.fails(now, fault, Some(item)));
+            }
+            Came::Looked(looked) => return Ok(self.looked(now, looked)),
+        }
+        Ok(None)
+    }
+
+    /// A session could not do its part. The work waits a while, and at last the user has to help.
+    fn fails(&self, now: &mut Now, fault: Fault, item: Option<NodeId>) -> Option<End> {
+        let hall = &self.0;
+        match fault {
+            // It is noticed at the top.
+            Fault::NoRoom | Fault::Stopped | Fault::Taken => None,
+            Fault::Broken(why) => Some(End::Blocked(hall.reason(&format!("The model can't be asked. {why}")))),
+            Fault::Kept(why) => Some(End::NeedsUser(hall.reason(&why))),
+            Fault::Away(why) => {
+                let tries = item.map_or(now.planner.0, |i| now.waits.get(&i).map_or(0, |(n, _)| *n));
+                let Some(wait) = hall.crew.waits.get(tries).copied() else {
+                    return Some(End::Blocked(hall.reason(&format!("The model can't be asked. {why}"))));
+                };
+                if tries == 0 {
+                    let text = format!("A model can't be asked, so the work waits. It is tried again in {}. {}", in_words(wait), hall.reason(&why));
+                    hall.care.tell(&text, json!({}));
+                }
+                let until = Instant::now() + wait;
+                match item {
+                    Some(item) => drop(now.waits.insert(item, (tries + 1, until))),
+                    None => now.planner = (tries + 1, Some(until)),
+                }
+                None
+            }
+        }
+    }
+
+    /// What follows from a look at the proofs. That all is proven is seen at the top.
+    fn looked(&self, now: &mut Now, looked: Looked) -> Option<End> {
+        let hall = &self.0;
+        now.is_unlooked &= matches!(looked, Looked::Unknown(_));
+        let (words, is_again) = match looked {
+            Looked::Reached => (Words::from("The proof ran, but a goal is still open."), true),
+            Looked::NeedsUser(what) => {
+                let said = mode::needs(&now.said.text).map(|n| hall.reason(n)).filter(|n| *n != what);
+                let text = said.into_iter().chain([hall.reason(&what)]).collect::<Vec<_>>().join("\n");
+                return Some(End::NeedsUser(text + &self.unanswered()));
+            }
+            Looked::Unknown(why) => {
+                let wait = hall.crew.waits.get(now.brake.unknown as usize).copied();
+                now.brake.unknown += 1;
+                // The planner has nothing to do with it, so only the look comes again.
+                let when = wait.map(|w| format!(" It is tried again in {}.", in_words(w))).unwrap_or_default();
+                hall.care.tell(&format!("The proof of the goal could not be looked at: {}{when}", hall.reason(&why)), json!({}));
+                let Some(wait) = wait else {
+                    let text = format!("The proof could not be looked at {} times in a row, so nobody knows whether the goal is reached: {why}", now.brake.unknown);
+                    return Some(End::Blocked(hall.reason(&text)));
+                };
+                now.planner.1 = Some(Instant::now() + wait);
+                return None;
+            }
+            Looked::Not(words) => (words, false),
+            Looked::NotAgain(words) => (words, true),
+        };
+        let b = &mut now.brake;
+        let text = mode::without_times(&words.text);
+        let is_same = b.times > 0 && b.failed == text;
+        b.times = if is_same { b.times + 1 } else { 1 };
+        b.without_change = if is_same || is_again { b.without_change + 1 } else { 1 };
+        (b.failed, b.unknown) = (text, 0);
+        if b.without_change >= FAILURES || b.times >= FAILURES_ALL_THE_SAME {
+            let times = b.times.max(b.without_change);
+            return Some(End::Blocked(hall.reason(&format!("The look at the goal failed {times} times in a row in the same way: {}", words.text))));
+        }
+        (now.missing, now.is_told) = (Some(words), false);
+        None
+    }
+
+    /// One short round in which the planner saves where the work stands.
+    async fn wraps_up(&self, now: &mut Now) -> Result<Option<End>, Error> {
+        let hall = &self.0;
+        hall.meter.wraps_up();
+        match hall.meter.save().await {
+            Ok(TaskState::Running) => {}
+            Err(e @ (Error::Away(_) | Error::Busy(_))) => return Err(e),
+            _ => return Ok(Some(End::OutOfBudget)),
+        }
+        let most = wrap_up_most(&hall.meter.budget());
+        let plans = crate::planner::plans(hall, Round::Last, now.missing.clone());
+        tokio::pin!(plans);
+        let done = tokio::select! {
+            done = &mut plans => Some(done),
+            () = tokio::time::sleep(most) => None,
+        };
+        if done.is_none() {
+            hall.stop_all();
+        }
+        if let Some(Ok(planned)) = done {
+            now.said = planned.answer;
+        }
+        Ok(Some(if *locked(&hall.wish) == Some(Wish::Stop) { End::Stopped } else { End::OutOfBudget }))
+    }
+
+    /// Saves how it ended, and reads the report from what was saved.
+    async fn over(&self, end: Option<End>, now: &Now) -> Result<Report, Error> {
+        let hall = self.0.clone();
+        let saved = hall.meter.save().await;
+        let is_ours = match &saved {
+            Ok(state) => !state.has_ended(),
+            Err(Error::Away(_) | Error::Busy(_)) => true,
+            Err(_) => false,
+        };
+        if is_ours {
+            hall.care.looks_over().await;
+        }
+        let (said, wish) = (short(&now.said.text, SAID), *locked(&hall.wish));
+        let more = match (&end, &hall.crew.money) {
+            (Some(End::OutOfBudget), Some(m)) if m.is_used_up() => format!("The money for this goal is used up: {}.", m.say()),
+            (Some(End::OutOfBudget | End::Blocked(_)), _) if now.is_unlooked => mode::UNLOOKED.into(),
+            _ => String::new(),
+        };
+        aside(move || {
+            if !is_ours {
+                return hall.task().view().report();
+            }
+            let stopped = |wish| (wish == Some(Wish::Stop)).then_some(End::Stopped);
+            let r = finish(&hall.run, &said, end.or(stopped(wish)).as_ref(), &more, wish == Some(Wish::Pause))?;
+            // The end can have come while it was being paused.
+            match stopped(*locked(&hall.wish)).filter(|_| !r.task.state.has_ended()) {
+                Some(end) => finish(&hall.run, "", Some(&end), "", false),
+                None => Ok(r),
+            }
+        })
+        .await
+    }
+}
+
+/// How the graph stands.
+struct At {
+    end: Option<End>,
+    open: Vec<NodeId>,
+    /// Something changed that the planner has not seen.
+    news: bool,
+}
+
+async fn give_back(claim: Arc<Claim>) -> Result<(), Error> {
+    aside(move || claim.end(Left::Open, "")).await
+}
+
+/// Looks for the proofs in a session of its own, which has the tools for the checks and asks no model but the one that judges. `said` is what the
+/// planner said last.
+async fn looks(hall: &Arc<Hall>, said: &Words) -> Looked {
+    let judge = hall.crew.judge.as_ref().unwrap_or(&hall.crew.planner);
+    let ready = match hall.ready(judge).await {
+        Ok(ready) => ready,
+        Err(fault) => return Looked::Unknown(format!("Who judges can't begin: {fault:?}")),
+    };
+    let (h, model, shows, folders) = (hall.clone(), judge.model.clone(), ready.shows.clone(), said.folders.clone());
+    let sees = aside(move || {
+        let tools = h.goals.tools(h.task().id(), Role::Checks, model)?;
+        Ok(shows.into_iter().fold(tools, Tools::shows).may_see(&folders))
+    });
+    let said = match sees.await {
+        Ok(true) => said.text.clone(),
+        // The user hears the words themselves. That it says to need them has to be judged all the same.
+        Ok(false) if mode::needs(&said.text).is_some() => "NEEDS THE USER: What for is in a text that you may not see.".into(),
+        Ok(false) => "What the planner said is in a text that you may not see.".into(),
+        Err(e) => return Looked::Unknown(e.to_string()),
+    };
+    let said = said.as_str();
+    let looks = Arc::new(AtLook { needs: mode::needs(said).map(String::from), shows: ready.shows.clone(), found: Mutex::default() });
+    let _room = if judge.local { hall.local.clone().acquire_owned().await.ok() } else { None };
+    let said = said.to_string();
+    let place = Place {
+        who: "The look at the goals".into(),
+        tools: None,
+        resume: None,
+        looks: Some(looks.clone()),
+        change: Box::new(move |c| {
+            // The model that was made for it is the one that judges.
+            let own = std::mem::replace(&mut c.model, Arc::new(Repeats(said)));
+            // It repeats what the planner said, so it can't review a call either.
+            if matches!(c.review, Some(Review::BySession)) {
+                c.review = Some(Review::By(own.clone()));
+            }
+            c.judge = Some(own);
+            (c.store, c.memory, c.summaries) = (None, None, None);
+            c.off.push(Feature::Memory);
+        }),
+        ready,
+    };
+    let mut seat = match hall.seat(place).await {
+        Ok(seat) => seat,
+        Err(fault) => return Looked::Unknown(format!("The look could not begin: {fault:?}")),
+    };
+    seat.notices.send("Say what was said.");
+    let ended = seat.agent.go_on(&mut |_| {}).await;
+    let found = locked(&looks.found).take();
+    found.unwrap_or_else(|| Looked::Unknown(format!("The look came to no end: {ended:?}")))
+}

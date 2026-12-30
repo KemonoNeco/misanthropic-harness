@@ -15,7 +15,7 @@ use crate::schema;
 use crate::secrets::{has_secret, unescaped, without_keys, LEFT_OUT};
 use crate::model::{Asker, Message, ToolCall};
 use crate::origin::{self, Foreign};
-use crate::plugin::{hooks, Caller, Incoming, Look as Seen, Say, Who};
+use crate::plugin::{hooks, Agreed, Caller, Incoming, Look as Seen, Say, Who};
 use crate::record::{ms, By, Counts, Decided, Entry, Recorder};
 use crate::requests::Requests;
 use crate::settings::{display, fold, more_in, Decision, Paths, Settings, Subject, Taken};
@@ -52,6 +52,8 @@ pub struct Question {
     /// The session had text from the web, a connector or another place outside before, also only what the tools of a connector say
     /// about themselves. The call can be what that wanted.
     pub heard_others: bool,
+    /// Who asks, if more than one session can ask this user, such as a worker on their goal.
+    pub by: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -275,6 +277,21 @@ fn kind_named(name: &str) -> XTool {
     KINDS.iter().find(|(n, _)| *n == name).map_or_else(|| kind_of(name), |(_, k)| *k)
 }
 
+/// One that is known already keeps what is known of it.
+fn note_written(all: &mut Vec<(PathBuf, Option<u64>)>, path: PathBuf) {
+    if !all.iter().any(|(p, _)| *p == path) {
+        all.push((path, None));
+    }
+}
+
+/// Whether a file holds commands for a shell, by its name or its first line.
+fn is_script(path: &Path, text: &str) -> bool {
+    let has = |e: &str| path.extension().is_some_and(|x| x.eq_ignore_ascii_case(e));
+    ["sh", "bash", "zsh", "ps1", "bat", "cmd", "mk"].iter().any(|e| has(e))
+        || path.file_name().is_some_and(|n| n.eq_ignore_ascii_case("makefile"))
+        || text.lines().next().is_some_and(|l| l.starts_with("#!") && l.contains("sh"))
+}
+
 /// What a session knows besides its conversation, for going on with it later.
 #[derive(Default, Deserialize, Serialize)]
 pub(crate) struct Known {
@@ -378,9 +395,18 @@ impl Shared {
             book.user_messages = user_messages;
             book.seen_hosts.extend(known.seen_hosts);
             book.own_hosts.extend(known.own_hosts);
-            book.written = known.written;
+            let before = std::mem::replace(&mut book.written, known.written);
+            for (path, _) in before {
+                note_written(&mut book.written, path);
+            }
         }
         self.adopt(refusals);
+    }
+
+    /// Files that agents of other sessions wrote.
+    pub(crate) fn knows_written(&self, files: &[PathBuf]) {
+        let mut book = self.book();
+        files.iter().for_each(|f| note_written(&mut book.written, f.clone()));
     }
 
     /// What was declined or blocked so far.
@@ -832,7 +858,7 @@ pub(crate) async fn hold_back(
 ) -> Option<String> {
     let says = hidden.hide(plugins.against(&text)?);
     let input = text.input.cloned().unwrap_or_else(|| serde_json::json!({}));
-    let q = Question { tool: text.tool.into(), input, effects: vec![], why: Why::TextByOthers, paths, says: Some(says), heard_others: true };
+    let q = Question { tool: text.tool.into(), input, effects: vec![], why: Why::TextByOthers, paths, says: Some(says), heard_others: true, by: None };
     let no = match user.ask(&q).await {
         Answer::Yes => return None,
         Answer::No => "The user said no to showing it.".into(),
@@ -1337,6 +1363,25 @@ impl Guard {
     }
 
     pub async fn clear(&mut self, tool: Arc<dyn Tool>, call: &ToolCall, msg: u64) -> Result<Cleared, Refused> {
+        self.clear_agreed(tool, call, msg, None).await
+    }
+
+    /// Whether the user agreed beforehand to just this command in just this folder.
+    fn agreed_before(&self, name: &str, plan: &Plan, agreed: Option<&Agreed>) -> bool {
+        let real = |p: &Path| p.canonicalize().ok();
+        let is_it = |a: &&Agreed| {
+            a.tool == name && matches!(&plan.access, Access::Shell(c) if *c == a.command) && real(&a.folder).is_some_and(|f| real(self.settings.project()) == Some(f))
+        };
+        // What the user declined may stand in a script that an agent wrote and that this would run. They did not agree to that.
+        // Nor to a deed in there that is asked about whatever they allow, such as one that can't be undone.
+        let is_other = |f: &Written| {
+            self.shared.refused_deed(&self.hide(f.text.clone())).is_some() || (is_script(&f.path, &f.text) && !effects::of_command(&f.text).is_empty())
+        };
+        agreed.filter(is_it).is_some_and(|a| !self.shared.would_run(&a.command).iter().any(is_other))
+    }
+
+    /// The same with what the user agreed to beforehand. It only stands in for a rule of theirs that allows the call.
+    pub(crate) async fn clear_agreed(&mut self, tool: Arc<dyn Tool>, call: &ToolCall, msg: u64, agreed: Option<&Agreed>) -> Result<Cleared, Refused> {
         self.settings = self.place.now().clone();
         let name = tool.spec().name.as_str();
         if !call.input.is_object() {
@@ -1413,6 +1458,9 @@ impl Guard {
                     };
                 }
             }
+        }
+        if decision == Decision::Unset && self.agreed_before(name, &plan, agreed) {
+            decision = Decision::Allow;
         }
         let mut look = Look::default();
         for c in plan.commands() {
@@ -1837,6 +1885,7 @@ impl Guard {
             paths: plan.access.paths().to_vec(),
             says,
             heard_others: { let b = self.shared.book(); b.heard_others || b.has_connectors },
+            by: None,
         };
         // The question shows the exact call and its effects before the user answers.
         for e in effects {
@@ -2212,6 +2261,9 @@ impl std::fmt::Display for Question {
                 format!(": {paths}{}", self.input)
             }
         };
+        if let Some(by) = &self.by {
+            write!(f, "{by} asks: ")?;
+        }
         write!(f, "{}", self.tool)?;
         if !self.effects.is_empty() {
             write!(f, " {:?}", self.effects)?;

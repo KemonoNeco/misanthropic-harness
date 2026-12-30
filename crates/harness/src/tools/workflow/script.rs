@@ -845,7 +845,7 @@ mod tests {
 
     #[test]
     fn what_a_script_got_from_others_is_remembered_by_the_strictest_of_them() {
-        let gave = |text: &str, ran| Answered { text: text.into(), error: false, images: vec![], ran };
+        let gave = |text: &str, ran| Answered { text: text.into(), error: false, images: vec![], ran, in_plan_mode: false };
         let mut whose = Whose::default();
         whose.hears("Read", &gave("1\tplain, with text from outside", true));
         whose.hears("WebFetch", &gave("The user said no.", false));

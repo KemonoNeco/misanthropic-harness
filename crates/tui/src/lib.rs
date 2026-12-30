@@ -18,6 +18,7 @@
 //!
 //! A program that never wants one leaves the crate out, and with it everything that draws.
 
+mod apart;
 mod app;
 mod ask;
 mod command;
@@ -29,6 +30,7 @@ mod terminal;
 mod text;
 mod view;
 
+pub use apart::{Apart, AtTerminal};
 pub use command::Command;
 #[doc(hidden)]
 pub use text::clean;
@@ -118,6 +120,12 @@ pub trait Program: Send + Sync {
     /// Takes one of these folders back, also while an agent works. Gives what to tell the user.
     fn take_back(&self, _folder: &Path) -> Result<String, String> {
         Err("This program can't take a folder back.".into())
+    }
+
+    /// Something that the program has to say by itself, such as what came of work beside the session. This returns once there is something, and
+    /// loses nothing if it is dropped before that. The user gets to read the text, and the agent doesn't.
+    fn news(&self) -> BoxFuture<'_, String> {
+        Box::pin(std::future::pending())
     }
 
     /// What goes along with the session of the last [`Program::config`]. Asked for once, right before that one starts.
@@ -236,6 +244,7 @@ async fn drive<B: Backend>(terminal: &mut Terminal<B>, mut keys: UnboundedReceiv
     let program = ready.side.program.clone();
     let (mut app, mut running) = Running::new(ready);
     let mut starting: Option<BoxFuture<'static, io::Result<Ready>>> = None;
+    let mut says = program.as_ref().map(|p| p.news());
     let mut worktrees = vec![];
     let mut lost = false;
     let result = loop {
@@ -270,6 +279,10 @@ async fn drive<B: Backend>(terminal: &mut Terminal<B>, mut keys: UnboundedReceiv
                 None => break Ok(()),
             },
             Some(n) = running.news.recv() => app.hear(n),
+            text = async { says.as_mut().expect("only asked when it is there").await }, if says.is_some() => {
+                app.note(text);
+                says = program.as_ref().map(|p| p.news());
+            }
             // It only ends by itself when something in it broke.
             _ = &mut running.work => {
                 lost = true;

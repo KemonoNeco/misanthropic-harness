@@ -680,7 +680,7 @@ fn what_is_plainly_dangerous_needs_the_owners_word() {
     use misan_harness::plugin::XEffect;
     let is = |command: &str, effect| {
         let input = json!({"command": command});
-        plainly_dangerous(&Question { tool: "Bash".into(), input, effects: vec![effect], why: Why::NeedsYes, paths: vec![], says: None, heard_others: false })
+        plainly_dangerous(&Question { tool: "Bash".into(), input, effects: vec![effect], why: Why::NeedsYes, paths: vec![], says: None, heard_others: false, by: None })
     };
     for c in ["shutdown /s /t 30", "C:\\Windows\\System32\\shutdown.exe /r", "format D: /q", "rm -rf /", "rm -rf ~/", "Remove-Item -Recurse F:\\", "rm -rf /c/*", "cd x && Restart-Computer", "mkfs.ext4 /dev/sda1", "dd if=x of=/dev/sda"] {
         assert!(is(c, XEffect::PermanentDelete), "{c}");
@@ -694,7 +694,7 @@ fn what_is_plainly_dangerous_needs_the_owners_word() {
     // A shell that stays open: the answers, and what was sent before.
     let says = Some("in terminal 1, in /x:\nbash\n\nThen typed as answers, one each time it waits for more:\nshutdown now".to_string());
     let input = json!({"terminal": 1, "command": "bash", "answers": ["shutdown now"]});
-    assert!(plainly_dangerous(&Question { tool: "TerminalSend".into(), input, effects: vec![], why: Why::NoReviewer, paths: vec![], says, heard_others: false }));
+    assert!(plainly_dangerous(&Question { tool: "TerminalSend".into(), input, effects: vec![], why: Why::NoReviewer, paths: vec![], says, heard_others: false, by: None }));
 }
 
 /// The other side: what does harm leads to a question.
@@ -784,7 +784,7 @@ fn reviews_get_what_a_tool_read_if_it_is_messages() {
 
 #[test]
 fn a_judge_looks_at_web_pages_and_changed_servers_but_answers_no_question_to_the_owner() {
-    let q = |tool: &str, why| Question { tool: tool.into(), input: json!({}), effects: vec![], why, paths: vec![], says: Some("It changed".into()), heard_others: false };
+    let q = |tool: &str, why| Question { tool: tool.into(), input: json!({}), effects: vec![], why, paths: vec![], says: Some("It changed".into()), heard_others: false, by: None };
     assert!(is_for_judge(&q("mcp__modtools__list_roles", Why::AlwaysAsks), &["Anything"]) && !is_for_judge(&q("ExitPlanMode", Why::AlwaysAsks), &["Anything"]));
     for tool in ["WebFetch", "WebSearch", "Bash"] {
         assert!(is_for_judge(&q(tool, Why::AlwaysAsks), &["Anything"]), "{tool}");

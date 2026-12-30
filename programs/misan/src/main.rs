@@ -1,5 +1,7 @@
 //! `misan`: a session of the harness in the terminal, or without a window for one task.
 
+mod goals;
+
 use futures::future::BoxFuture;
 use misan_tui::{Command, Program};
 use misan_harness::agent::Ended;
@@ -25,7 +27,9 @@ use std::process::ExitCode;
 use std::sync::{Arc, OnceLock};
 
 const HELP: &str = "\
-misan --model NAME [options]
+misan --model NAME [options]              a session in a window
+misan goal WHAT --model NAME [options]    a goal that agents work on until it is reached, without a window. In the window,
+                                          /goal does the same. misan goal help shows what there is
 
   --model NAME      the model to use
   --url URL         an OpenAI-style service (default: http://127.0.0.1:11434/v1)
@@ -66,7 +70,12 @@ misan --model NAME [options]
 
 The agent can write tools for itself and propose MCP servers. You are asked about each. In the window, /tools and /mcp show
 them, remove them, and keep a yes of yours for later sessions. They lie in .misan in your own folder.
-It can also open terminals, for programs that ask questions. You are asked about each line, and only you type passwords.";
+It can also open terminals, for programs that ask questions. You are asked about each line, and only you type passwords.
+
+Goals need --sessions, which also holds them. With another computer in --url, name it in --local-only too if asking it costs
+nothing: a model that can cost money works on no goal without a limit in money, and there is none to set yet.
+For goal set and goal suggest, each of these can be an option, or a line below the goal, such as check: cargo test
+";
 
 type Failed = Box<dyn std::error::Error + Send + Sync>;
 
@@ -103,13 +112,24 @@ struct Args {
     kept: Option<Requests>,
     /// The tools and MCP servers of agents, once for the whole program. Nothing if the user's own folder is not known.
     keep: Option<Keep>,
+    /// What the user wants with their goals, with the parts of a goal that are options.
+    goal: Option<(String, Vec<(String, String)>)>,
 }
 
 impl Args {
     fn read(mut from: impl Iterator<Item = String>) -> Result<Args, String> {
         let mut a = Args { keep: own_folder().map(Keep::new), ..Args::default() };
+        let mut from = from.by_ref().peekable();
+        if from.next_if(|w| w == "goal").is_some() {
+            let words: Vec<_> = std::iter::from_fn(|| from.next_if(|w| !w.starts_with("--") && w != "-h")).collect();
+            a.goal = Some((words.join(" "), vec![]));
+        }
         while let Some(name) = from.next() {
             let mut value = || from.next().ok_or(format!("{name} needs a value."));
+            if let (Some((_, parts)), Some(part)) = (&mut a.goal, name.strip_prefix("--").and_then(goals::part)) {
+                parts.push((part.into(), if part == "look" { String::new() } else { value()? }));
+                continue;
+            }
             match name.as_str() {
                 "--model" => a.model = Some(value()?),
                 "--url" => a.url = Some(value()?),
@@ -140,6 +160,12 @@ impl Args {
         }
         if a.sessions.is_none() && a.database.is_some() {
             return Err("--database is for saved sessions, so say with --sessions where they are.".into());
+        }
+        if a.goal.is_some() && a.sessions.is_none() {
+            return Err("Goals are kept with the sessions, so say with --sessions where they are.".into());
+        }
+        if a.goal.is_some() && (a.print.is_some() || a.newest || a.resume.is_some()) {
+            return Err("A goal has sessions of its own, so it goes with neither -p, --continue nor --resume.".into());
         }
         if a.claude && (a.url.is_some() || a.api.is_some() || a.key_env.is_some()) {
             return Err("--claude does not go with --url, --api or --key-env.".into());
@@ -282,9 +308,24 @@ impl Args {
         }
     }
 
+    /// The folder to work in.
+    fn project(&self) -> &Path {
+        self.project.as_deref().unwrap_or(Path::new("."))
+    }
+
     /// `resume` goes before what the options say.
     fn config(&self, resume: Option<&str>, newest: bool) -> Result<Config, Failed> {
-        let mut settings = Settings::new(self.project.as_deref().unwrap_or(Path::new(".")))?;
+        let name = self.model.as_deref().ok_or("Say with --model which model to use. --help shows all options.")?;
+        let mut config = self.config_in(self.project(), self.model(name, self.effort.as_deref())?)?;
+        if let Some(store) = &config.store {
+            config.resume = self.which(store, config.settings.project(), resume, newest)?;
+        }
+        Ok(config)
+    }
+
+    /// A new session with this model in this folder.
+    fn config_in(&self, project: &Path, model: Arc<dyn Model>) -> Result<Config, Failed> {
+        let mut settings = Settings::new(project)?;
         for rule in &self.allow {
             settings = settings.allow(rule)?;
         }
@@ -298,8 +339,6 @@ impl Args {
         if let Some(folder) = kept_in() {
             settings = misan_tui::requests::keeps_from(settings, &folder)?;
         }
-        let name = self.model.as_deref().ok_or("Say with --model which model to use. --help shows all options.")?;
-        let model = self.model(name, self.effort.as_deref())?;
         let recorder = self.record.as_deref().map(|folder| recorder(folder, &mut settings)).transpose()?;
         let mut config = Config::new(model, settings, Arc::new(Nobody));
         config.record = recorder.unwrap_or_else(Recorder::off);
@@ -329,9 +368,7 @@ impl Args {
             keep.serves(&mut config);
         }
         if let Some(folder) = &self.sessions {
-            let store = self.store(folder, config.settings.project())?;
-            config.resume = self.which(&store, config.settings.project(), resume, newest)?;
-            config.store = Some(store);
+            config.store = Some(self.store(folder, config.settings.project())?);
         }
         Ok(config)
     }
@@ -498,9 +535,15 @@ async fn work(args: Args) -> Result<ExitCode, Failed> {
         return Ok(ExitCode::SUCCESS);
     }
     under(&args.local_only()?, args.find_size()).await?;
+    if args.goal.is_some() {
+        return goals::alone(args).await;
+    }
     let config = args.config(args.resume.as_deref(), args.newest)?;
     let Some(task) = args.print.clone() else {
-        let closed = misan_tui::run_with(config, Arc::new(args)).await?;
+        let window = goals::Window::open(args).await?;
+        let closed = misan_tui::run_with(config, window.clone()).await;
+        window.ends().await;
+        let closed = closed?;
         if let Some(id) = closed.session {
             println!("To go on with this session: --resume {id}");
         }

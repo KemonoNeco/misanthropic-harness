@@ -5,7 +5,7 @@ use crate::facts::Facts;
 use crate::guard::{Cleared, Finished, Guard, Refused};
 use crate::local::LocalOnly;
 use crate::model::{says_no_pictures, stopped, ErrorKind, Message, Model, ModelError, Reply, Request, Stop, ToolCall, ToolResult};
-use crate::plugin::{hooks, Answered, Ask, Called, Caller, Ending, Hooks, Next, Then, Told, CARRIED_BYTES};
+use crate::plugin::{hooks, Agreed, Answered, Ask, Called, Caller, Ending, Hooks, Next, Then, Told, CARRIED_BYTES};
 use crate::record::{self, ms, Asked, Entry, Recorder};
 use crate::origin::LETTER;
 use crate::retry::{self, Retries, Tries, Try};
@@ -359,11 +359,12 @@ async fn clear(
     specs: &[Spec],
     call: &ToolCall,
     msg: u64,
+    agreed: Option<&Agreed>,
 ) -> Result<Cleared, Refused> {
     match tool {
         Some(t) => match waits(guard, t.as_ref(), call).filter(|_| wraps) {
             Some(no) => Err(no),
-            None => guard.clear(t, call, msg).await,
+            None => guard.clear_agreed(t, call, msg, agreed).await,
         },
         None => {
             let names: Vec<_> = specs.iter().map(|s| s.name.as_str()).collect();
@@ -405,6 +406,8 @@ pub struct Agent {
     record: Arc<Recorder>,
     /// The name of a sub-agent.
     name: Option<Arc<str>>,
+    /// It does a side task, and what it takes counts under its name.
+    is_helper: bool,
     /// The service said that the model can't see pictures, so none are sent to it.
     blind: bool,
     /// Only ever added to until it is summed up, so that a service can reuse its cache of the earlier part.
@@ -535,6 +538,7 @@ impl Agent {
             record,
             session: None,
             name: None,
+            is_helper: false,
             messages: vec![],
             words: vec![],
             awaited: false,
@@ -582,6 +586,17 @@ impl Agent {
         self.options.wrap_up = self.options.wrap_up.max(WRAP_UP);
         self.name = Some(name.into());
         self.guard.who.name = self.name.clone();
+        self
+    }
+
+    /// The number by which hooks know this agent.
+    pub(crate) fn id(&self) -> u64 {
+        self.guard.who.id
+    }
+
+    /// Counts what this sub-agent takes for the side task of its name.
+    pub(crate) fn helps(mut self) -> Agent {
+        self.is_helper = true;
         self
     }
 
@@ -1728,7 +1743,7 @@ impl Agent {
         };
         let (model, record, name) = (self.model.clone(), self.record.clone(), self.name.clone());
         let events = self.options.events.clone().filter(|_| !side);
-        let purpose = if side { record::About::Summary } else { record::About::Talk };
+        let purpose = if side { record::About::Summary } else if self.is_helper { record::About::Helper } else { record::About::Talk };
         let mut attempt = 0;
         let mut each = |Try { result, took, heard, wait }: Try<'_>| {
             attempt += 1;
@@ -1834,7 +1849,7 @@ impl Agent {
                 break;
             }
             let tool = self.tool(&call.name).map(|(t, _)| t);
-            match clear(&mut self.guard, self.wraps, tool, &self.specs, &call, self.replies).await {
+            match clear(&mut self.guard, self.wraps, tool, &self.specs, &call, self.replies, None).await {
                 Ok(c) => ready.push((i, call, c)),
                 Err(e) => {
                     let id = call.id.clone();
@@ -1897,7 +1912,7 @@ impl Agent {
             while let Some(ask) = self.may_start().then(|| waiting.pop_front()).flatten() {
                 // As with the calls of a reply: those that have not started wait for what the message wants.
                 if self.steer.has_now() {
-                    let _ = ask.to.send(Answered { text: SKIPPED.into(), error: true, images: vec![], ran: false });
+                    let _ = ask.to.send(Answered { text: SKIPPED.into(), error: true, images: vec![], ran: false, in_plan_mode: false });
                     continue;
                 }
                 let parallel = self.tool(&ask.tool).is_some_and(|(_, parallel)| parallel);
@@ -1912,7 +1927,7 @@ impl Agent {
                 let (mut to, tool) = (ask.to, self.tool(&call.name).map(|(t, _)| t));
                 // Calls at work go on meanwhile: one of them may have a question open, which this one's would wait for.
                 let cleared = {
-                    let clearing = clear(&mut self.guard, self.wraps, tool, &self.specs, &call, self.replies);
+                    let clearing = clear(&mut self.guard, self.wraps, tool, &self.specs, &call, self.replies, ask.agreed.as_ref());
                     tokio::pin!(clearing);
                     loop {
                         tokio::select! {
@@ -1932,15 +1947,16 @@ impl Agent {
                     // The stop or the message came while the guard decided. Who made the call hears which.
                     Some(Ok(_)) if is_stopped || self.steer.has_now() => {
                         let text = if is_stopped { STOPPED } else { SKIPPED };
-                        let _ = to.send(Answered { text: text.into(), error: true, images: vec![], ran: false });
+                        let _ = to.send(Answered { text: text.into(), error: true, images: vec![], ran: false, in_plan_mode: false });
                     }
                     Some(Ok(cleared)) => {
                         (inner, alone) = (inner + 1, !parallel);
                         at_work.push(self.work(None, call, cleared, Some(to)));
                     }
                     Some(Err(e)) => {
+                        let in_plan_mode = e.kind == "plan mode";
                         let text = self.refused(call, e, true);
-                        let _ = to.send(Answered { text, error: true, images: vec![], ran: false });
+                        let _ = to.send(Answered { text, error: true, images: vec![], ran: false, in_plan_mode });
                     }
                     None => {}
                 }
@@ -1964,7 +1980,7 @@ impl Agent {
                         }
                     }
                     Err(e) => for ask in waiting.drain(..) {
-                        let _ = ask.to.send(Answered { text: e.message.clone(), error: true, images: vec![], ran: false });
+                        let _ = ask.to.send(Answered { text: e.message.clone(), error: true, images: vec![], ran: false, in_plan_mode: false });
                     }
                 },
                 ran = at_work.next(), if !(goes_on && at_work.is_empty()) => {
@@ -2035,7 +2051,7 @@ impl Agent {
         if let Some(i) = at {
             self.give(i, ToolResult { id, text: out.text, error: out.error, images: out.images, loaded });
         } else if let Some(to) = to {
-            let _ = to.send(Answered { text: out.text, error: out.error, images: out.images, ran: true });
+            let _ = to.send(Answered { text: out.text, error: out.error, images: out.images, ran: true, in_plan_mode: false });
         }
     }
 
