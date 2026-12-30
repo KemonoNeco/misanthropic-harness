@@ -177,8 +177,11 @@ impl Tool for HandToClaude {
         }
         let start = copy::start(project)?;
         let left = match start.left_behind {
-            0 => String::new(),
-            n => format!(" Not in it: changes in {n} files that are not committed."),
+            None => " Not in it: changes that are not committed. How many there are is not known, since the repository names programs of its own that \
+                Git would start to find out."
+                .into(),
+            Some(0) => String::new(),
+            Some(n) => format!(" Not in it: changes in {n} files that are not committed."),
         };
         let what = match start.prefix.as_str() {
             "" => display(project),

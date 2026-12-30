@@ -53,7 +53,10 @@ fn holds_secret(text: &str) -> bool {
 pub(crate) fn keys(text: &str) -> impl Iterator<Item = &str> {
     text.split(|c: char| !(in_word(c) || matches!(c, '.' | ':'))).flat_map(|run| {
         let whole = if run.contains(['.', ':']) { of_parts(run) } else { vec![] };
-        run.split(['.', ':']).filter(|w| is_key(w)).chain(whole)
+        // It can also stand right behind a short option, as in `-ughp_...`.
+        let behind = |w: &'_ str| w.strip_prefix('-').and_then(|r| r.char_indices().nth(1)).map_or(w.len(), |(at, _)| at + 1);
+        let word = move |w| if is_key(w) { Some(w) } else { Some(&w[behind(w)..]).filter(|w| is_key(w)) };
+        run.split(['.', ':']).filter_map(word).chain(whole)
     })
 }
 

@@ -86,6 +86,10 @@ impl Program {
             settings.env.strip(c, &crate::effects::programs(command));
             // Else `cd -` and `~-` lead to where the user was before, and the check of the command knows nothing of that.
             c.env_remove("OLDPWD");
+            // Nobody can answer a program here.
+            if std::env::var_os("GIT_TERMINAL_PROMPT").is_none() {
+                c.env("GIT_TERMINAL_PROMPT", "0");
+            }
             #[cfg(any(target_os = "linux", target_os = "android"))]
             c.env(MARK, &mark.0);
             if self.is_bash && cfg!(windows) {
@@ -109,8 +113,9 @@ impl Program {
         wrap.wrap(KillOnDrop);
         #[cfg(windows)]
         wrap.wrap(CreationFlags(0x0800_0000)).wrap(JobObject); // no console window
+        // A session of its own has no terminal. Else a program that asks for a password would write over the window and then wait for ever.
         #[cfg(unix)]
-        wrap.wrap(ProcessGroup::leader());
+        wrap.wrap(ProcessSession);
         wrap.spawn().map(|child| Process(child, mark)).map_err(|e| format!("The command could not start: {e}."))
     }
 }
@@ -259,6 +264,20 @@ pub(super) fn kill_each(all: &[u32]) {
 }
 
 pub(super) fn exit_code(s: ExitStatus) -> String {
+    #[cfg(unix)]
+    if let Some(signal) = std::os::unix::process::ExitStatusExt::signal(&s) {
+        let name = match signal {
+            4 => " (illegal instruction)",
+            6 => " (aborted)",
+            8 => " (arithmetic error)",
+            9 => " (killed, maybe since the memory ran out)",
+            11 => " (segmentation fault)",
+            13 => " (broken pipe)",
+            15 => " (terminated)",
+            _ => "",
+        };
+        return format!("unknown, since signal {signal}{name} ended it");
+    }
     s.code().map_or("unknown".into(), |c| c.to_string())
 }
 

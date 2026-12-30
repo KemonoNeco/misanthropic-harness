@@ -630,6 +630,18 @@ fn a_question_hides_nothing() {
     }
 }
 
+/// Issue 198: only the number was shown, and a member can have another number in their name.
+#[test]
+fn a_question_about_moderation_shows_who_and_what_it_is_about() {
+    let q = |tool: &str, input: Value| Question { ..Question::new(tool, input, misan_harness::guard::Why::NoReviewer) };
+    let text = crate::ask::plain(&q("DiscordMember", json!({"action": "add_role", "user": "123", "role": "456", "channel": "789"}))).unwrap();
+    assert!(["user: <@123>", "role: <@&456>", "channel: <#789>"].iter().all(|m| text.contains(m)), "{text}");
+    // Only a plain number is a mention.
+    let text = crate::ask::plain(&q("DiscordMember", json!({"action": "kick", "user": "1> <@2"}))).unwrap();
+    assert!(!text.contains("\nuser: <@"), "{text}");
+    assert!(!crate::ask::plain(&q("Bash", json!({"command": "x", "user": "123"}))).unwrap().contains("<@"));
+}
+
 /// Shows how a real model gets on with the tools. Needs a server: `MISAN_URL=http://127.0.0.1:8080/v1 cargo test -p misan-discord real_model -- --ignored
 /// --nocapture`
 #[tokio::test]

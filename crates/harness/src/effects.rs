@@ -1897,7 +1897,7 @@ const MOST_STARTS: usize = 64;
 const MOST_BYTES: usize = 8 << 20;
 
 /// Each command in the text in its plainest spelling, for the user's deny and ask rules: one space between words, no
-/// quotes, no folder before the program, and nothing before it such as `X=1` or `sudo`.
+/// quotes, and nothing before the program such as `X=1` or `sudo`. Once without the folder of the program, and once with it.
 pub fn plain(text: &str) -> Vec<String> {
     plainly(text).0
 }
@@ -1923,12 +1923,16 @@ pub(crate) fn plainly(text: &str) -> (Vec<String>, bool) {
         }
         for i in at {
             let reading = from(words, i);
-            // The command as it starts is no more than its text, so it always has room.
-            if i > 0 {
-                let Some(left) = room.checked_sub(reading.len()) else { return (unique(found), false) };
-                room = left;
+            // A rule can also name the program as it is written here, such as `./deploy.sh`.
+            let written = (program(&words[i]) != words[i]).then(|| words[i..].join(" "));
+            for reading in std::iter::once(reading).chain(written) {
+                // The command as it starts is no more than its text, so it always has room.
+                if i > 0 {
+                    let Some(left) = room.checked_sub(reading.len()) else { return (unique(found), false) };
+                    room = left;
+                }
+                found.push(reading);
             }
-            found.push(reading);
         }
     }
     (unique(found), true)
@@ -1952,17 +1956,36 @@ fn hear(text: &str, escape: char, depth: u32, all: &mut Vec<Vec<String>>) {
         if words.is_empty() {
             continue;
         }
-        if depth < 4 {
-            let before = &words[..behind_options(&words).end];
-            let scripts = before.iter().any(|w| TAKE_SCRIPTS.contains(&program(w).to_lowercase().as_str()));
-            for w in words.iter().filter(|w| w.contains(char::is_whitespace)) {
-                if scripts || w.contains("$(") || w.contains('`') {
-                    hear(w, escape, depth + 1, all);
+        for words in started_by(&words).into_iter().chain([words]) {
+            if depth < 4 {
+                let before = &words[..behind_options(&words).end];
+                let scripts = before.iter().map(|w| program(w).to_lowercase()).any(|w| w == "trap" || TAKE_SCRIPTS.contains(&w.as_str()));
+                for w in words.iter().filter(|w| w.contains(char::is_whitespace)) {
+                    if scripts || w.contains("$(") || w.contains('`') {
+                        hear(w, escape, depth + 1, all);
+                    }
                 }
             }
+            all.push(words);
         }
-        all.push(words);
     }
+}
+
+/// The commands that a program gets among its own words and starts, as in `find . -exec psql a {} \;` and `trap psql EXIT`.
+fn started_by(words: &[String]) -> Vec<Vec<String>> {
+    let named = |names: &[&str]| words[..starts(words)].iter().position(|w| names.contains(&program(w).to_lowercase().as_str()));
+    let of_fd = named(&["fd", "fdfind"]).is_some();
+    let begins = |w: &str| ["-exec", "-execdir", "-ok", "-okdir"].contains(&w) || (of_fd && ["-x", "-X", "--exec", "--exec-batch"].contains(&w));
+    let mut all = vec![];
+    // Each ends where the next one begins, so that many of them take no longer.
+    for part in words.split(|w| w == ";").flat_map(|p| p.split(|w| begins(w)).skip(1)) {
+        all.extend((!part.is_empty()).then(|| part.to_vec()));
+    }
+    if let Some(at) = named(&["trap"]) {
+        // A text of several words is read as a script.
+        all.extend(words[at + 1..].iter().find(|w| !w.starts_with('-')).filter(|w| !w.contains(char::is_whitespace)).map(|w| vec![w.clone()]));
+    }
+    all
 }
 
 /// The programs that a command seems to start, in lower case.
@@ -2373,6 +2396,11 @@ pub fn of_command(text: &str) -> Vec<XEffect> {
             of_program(program(word), &after, i + 1, &mut found);
         }
     }
+    // Here letter case counts, since `git switch -c` only makes a branch, and `-C` moves one that is there. Only as a shell reads it, so that a
+    // message about such a command is none.
+    if spoken(text).iter().any(|words| forces_git(words)) {
+        found.push(XEffect::DestructiveEdit);
+    }
     if writes_to_device(text) {
         found.push(XEffect::PermanentDelete);
     }
@@ -2385,6 +2413,58 @@ pub fn of_command(text: &str) -> Vec<XEffect> {
         }
     });
     found
+}
+
+/// Whether a command of Git throws work away that can't be had back, or moves a branch away from it. What `of_program` finds by any of its words
+/// is not here.
+fn forces_git(words: &[String]) -> bool {
+    let of = |at: usize| {
+        let rest = &words[at + 1..];
+        // Those of its own options that take the next word.
+        let mut from = 0;
+        while let Some(w) = rest.get(from).filter(|w| w.starts_with('-')) {
+            from += if ["-C", "-c", "--git-dir", "--work-tree", "--namespace", "--config-env", "--super-prefix"].contains(&w.as_str()) { 2 } else { 1 };
+        }
+        let Some((does, args)) = rest.get(from..).and_then(<[_]>::split_first) else { return false };
+        let args = || args.iter().take_while(|w| *w != "--");
+        // Git takes a long option also if it is cut short.
+        let long = |name: &str| args().any(|w| w.len() > 4 && w.starts_with("--") && name.starts_with(w.split('=').next().unwrap_or(w)));
+        let short = |letters: &[char]| args().any(|w| w.starts_with('-') && !w.starts_with("--") && w.contains(letters));
+        let first = args().find(|w| !w.starts_with('-')).map(String::as_str);
+        match does.as_str() {
+            "worktree" => match first {
+                Some("remove" | "move") => short(&['f']) || long("--force"),
+                Some("add") => short(&['B']),
+                _ => false,
+            },
+            "branch" => short(&['f', 'M', 'C']) || long("--force"),
+            "switch" => short(&['C']) || long("--force-create"),
+            "reflog" => matches!(first, Some("expire" | "delete")),
+            "gc" => args().any(|w| w.starts_with("--prune") && w != "--prune=never"),
+            "prune" => !short(&['n']) && !long("--dry-run"),
+            "reset" => long("--merge"),
+            "rm" | "submodule" | "tag" => short(&['f']) || long("--force"),
+            // `-b` only makes a new one.
+            "checkout" => short(&['B', 'f']) || long("--force"),
+            "checkout-index" => short(&['f']) || long("--force"),
+            "read-tree" => long("--reset"),
+            "filter-branch" | "filter-repo" => true,
+            _ => false,
+        }
+    };
+    words.iter().enumerate().any(|(at, w)| program(w).eq_ignore_ascii_case("git") && of(at))
+}
+
+/// Whether a command of Git only makes a branch or shows what was put aside, although its name can also throw changes away. `words` are all
+/// that follow, so nothing else may stand there.
+fn only_adds(words: &[String]) -> bool {
+    let name = |w: &String| !w.is_empty() && !w.starts_with('-') && w.chars().all(|c| c.is_alphanumeric() || "/._-".contains(c));
+    match words {
+        [does, b, new, from @ ..] if does == "checkout" && b == "-b" => name(new) && from.len() < 2 && from.iter().all(name),
+        [does, list, rest @ ..] if does == "stash" && list == "list" => rest.is_empty(),
+        [does, show, rest @ ..] if does == "stash" && show == "show" => rest.iter().all(|w| w == "-p" || w == "--stat"),
+        _ => false,
+    }
 }
 
 /// Whether a word names a disk or another device whose content would be lost, such as `/dev/sda` or `\\.\PhysicalDrive0`.
@@ -2696,7 +2776,7 @@ fn of_program(name: &str, after: &After, from: usize, found: &mut Vec<XEffect>) 
             if skips || any(after.hooks) {
                 found.push(SkipGitHooks);
             }
-            let drops = has("checkout") || has("restore") || has("clean") || has("stash");
+            let drops = (has("checkout") || has("restore") || has("clean") || has("stash")) && !only_adds(after.words.get(from..).unwrap_or_default());
             // Also `-f` and `-d` in a group of options, such as `-qf` and `-Df`.
             let forced = has("--force") || has("--discard-changes") || any(after.force);
             let deletes = has("-d") || has("--delete") || any(after.delete);

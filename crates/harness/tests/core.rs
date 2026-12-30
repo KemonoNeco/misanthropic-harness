@@ -1,6 +1,7 @@
 //! Sub-agents, plan mode, worktrees, tools loaded on demand, notices and long conversations.
 mod common;
 use common::*;
+use futures::future::BoxFuture;
 use misan_harness::agent::*;
 use misan_harness::guard::{Answer, Why};
 use misan_harness::model::*;
@@ -858,4 +859,32 @@ async fn other_users_can_not_read_the_record() {
     let mode = |p: &std::path::Path| p.metadata().unwrap().permissions().mode() & 0o777;
     let file = std::fs::read_dir(&log).unwrap().next().unwrap().unwrap().path();
     assert_eq!((mode(&log), mode(&file)), (0o700, 0o600));
+}
+
+/// Issues 213 and 195: what was finished when a message came was dropped, and only the answer to that message was heard.
+#[tokio::test]
+async fn an_answer_that_was_finished_before_a_message_came_is_not_lost() {
+    struct Writes(Mutex<Option<misan_harness::steer::Steer>>, Mutex<Vec<String>>);
+    impl Model for Writes {
+        fn name(&self) -> &str {
+            "writes"
+        }
+        fn reply<'a>(&'a self, _: Request<'a>, _: &'a mut Heard<'a>) -> BoxFuture<'a, Result<Reply, ModelError>> {
+            let text = self.1.lock().unwrap().remove(0);
+            // It arrives during this reply.
+            if text == "The long report." {
+                self.0.lock().unwrap().as_ref().unwrap().say(misan_harness::steer::When::Now, "and thanks");
+            }
+            Box::pin(async move { says(&text) })
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let model = Arc::new(Writes(Mutex::default(), Mutex::new(["The long report.", "You're welcome.", "Next."].map(String::from).into())));
+    let c = Config::new(model.clone(), Settings::new(dir.path()).unwrap(), Arc::new(Script::default()));
+    let mut agent = session::start(c).await.unwrap();
+    *model.0.lock().unwrap() = Some(agent.steer());
+    let end = agent.say("report", &mut |_| {}).await.unwrap();
+    assert_eq!((end, agent.take_finished()), (Ended::Answer("You're welcome.".into()), vec!["The long report.".to_string()]));
+    agent.say("go on", &mut |_| {}).await.unwrap();
+    assert!(agent.take_finished().is_empty());
 }
