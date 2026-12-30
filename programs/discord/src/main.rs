@@ -2,7 +2,8 @@
 
 use misan_assistant::host::{Setup, Thinks};
 use misan_assistant::connect::{Connection, Kind, OLLAMA};
-use misan_assistant::{search, Choices, Part};
+use misan_assistant::search::{self, Service};
+use misan_assistant::{Choices, Part};
 use misan_discord::ask::{Channel, Desk};
 use misan_discord::bot::{intents, Bot, Posts};
 use misan_discord::front::{Discord, Rooms};
@@ -17,7 +18,6 @@ use misan_harness::tools::mcp::Server;
 use misan_plugin_discord_server::Rest;
 use misan_import::{option_name, Wanted};
 use misan_plugin_gpu_pause::Pause;
-use misan_search::Service;
 use serenity::all::{Client, GatewayError, HttpBuilder};
 use std::path::PathBuf;
 use std::process::ExitCode;
