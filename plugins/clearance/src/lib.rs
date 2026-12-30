@@ -268,7 +268,11 @@ fn named(command: &str, project: &Path) -> Vec<PathBuf> {
     let is_slash = |w: &str| WITH_SLASHES.iter().any(|p| w.to_ascii_lowercase().trim_end_matches(".exe") == *p);
     let has_slashes = words().any(is_slash);
     let mut found = vec![];
+    let is_all = LazyCell::new(|| misan_harness::named::names_all(command));
     for plain in words().flat_map(paths_in) {
+        if misan_harness::named::is_device(&plain) || !plain.is_empty() && plain.trim_matches('/').is_empty() && !*is_all {
+            continue;
+        }
         let b = plain.as_bytes();
         // Git Bash writes a drive as /c/.
         let drive = b.len() > 1 && b[0] == b'/' && b[1].is_ascii_alphabetic() && (b.len() == 2 || b[2] == b'/');
