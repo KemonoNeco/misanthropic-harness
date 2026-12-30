@@ -339,17 +339,21 @@ async fn a_folder_whose_name_goes_on_after_a_space_is_not_the_cleared_one() {
     std::fs::create_dir(&beside).unwrap();
     std::fs::copy(&private, beside.join("a.txt")).unwrap();
     let file = display(&beside.join("a.txt"));
+    let shop = display(&project);
     #[allow(unused_mut)]
     let mut commands = vec![format!("cat '{file}'"), format!("cat \"{file}\"")];
     let name = project.file_name().unwrap().to_str().unwrap();
-    commands.extend([format!("cat ../{name}' (old), 2'/a.txt"), format!("diff ../{name}{{,' (old), 2'}}/a.txt"), format!("tar -xzf../{name} (old), 2/a.txt")]);
+    commands.extend([format!("cat ../{name}' (old), 2'/a.txt"), format!("diff ../{name}{{,' (old), 2'}}/a.txt"), format!("tar -xzf../{name} (old), 2/a.txt"),
+                     format!("S={shop}; cat \"$S (old), 2/a.txt\""), format!("S={shop}; cat \"${{S}} (old), 2/a.txt\""), format!("cat {shop}\\ ?old?,*/a.txt"),
+                     format!("cat \"$(dirname \"$PWD\")/{name} (old), 2/a.txt\""), format!("cat \"{shop}/../{name} (old), 2/a.txt\"")]);
     #[cfg(unix)]
     {
         std::os::unix::fs::symlink(private.parent().unwrap(), project.join("link")).unwrap();
         std::fs::create_dir_all(project.join("sub")).unwrap();
         std::os::unix::fs::symlink(private.parent().unwrap(), project.join("sub/link")).unwrap();
         commands.extend(["cat link/a.txt", "cd sub && cat link/a.txt", "cat sub/li*/a.txt", "cat sub/l'ink'/a.txt",
-                         "(cd sub && cat link/a.txt)", "git -Csub show link/a.txt", "env --chdir=sub cat link/a.txt"].map(String::from));
+                         "(cd sub && cat link/a.txt)", "git -Csub show link/a.txt",
+                         "cat \"$(pwd)/link/a.txt\"", "cat ${PWD}/link/a.txt", "x=link; cat \"$x\"/a.txt", "env --chdir=sub cat link/a.txt"].map(String::from));
     }
     for command in commands {
         let cloud = model("cloud", vec![calls(&[("Bash", json!({"command": command}))])]);
