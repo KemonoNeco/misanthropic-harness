@@ -18,6 +18,7 @@ impl<F: Front> Host<F> {
     pub async fn run(self: Arc<Self>, off: impl Fn() -> bool + Send + Sync) {
         let pause = &self.setup.pause;
         let rests = || pause.is_on() || off();
+        self.goals_that_wait().await;
         let reminders = async {
             loop {
                 tokio::time::sleep(REMINDERS).await;

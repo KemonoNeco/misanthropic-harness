@@ -1,14 +1,17 @@
-//! Goals in the assistant: who works on them, what they get, and what a chat may do with them.
+//! Goals in the assistant: who works on them, what they get, and that they are the same wherever the user talks.
 #![cfg(unix)]
 
 use futures::future::BoxFuture;
-use misan_assistant::{Assistant, Base, Choices};
+use misan_assistant::{host, Assistant, Base, Choices};
 use misan_harness::guard::{Answer, Approver, Question};
 use misan_harness::model::{Heard, Message, Model, ModelError, Reply, Request, Usage};
+use misan_harness::plugin::{Plugin, Registry};
+use misan_harness::session::Config;
 use misan_plugin_budget::Price;
 use misan_plugin_growth::Reviews;
 use misan_testkit::{calls, says};
 use serde_json::json;
+use std::future::Future;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -88,7 +91,7 @@ fn learned(home: &Path) {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_goal_is_worked_on_beside_the_conversations_and_a_chat_only_shows_it() {
+async fn a_goal_is_worked_on_beside_the_conversations() {
     let (home, model, user) = (tempfile::tempdir().unwrap(), Arc::new(Friend::default()), Arc::new(Yes::default()));
     let a = open(home.path(), "http://127.0.0.1:1/v1", &model);
     std::fs::create_dir_all(home.path().join("agents/assistant")).unwrap();
@@ -112,9 +115,7 @@ async fn a_goal_is_worked_on_beside_the_conversations_and_a_chat_only_shows_it()
         assert!(!works.is_empty() && works.iter().all(|s| s.contains(text)) && judges.iter().all(|s| !s.contains(text)), "{text}: {sent:?}");
     }
 
-    let chat = a.goals_shown("").await.unwrap();
-    assert!(chat.command("").await.unwrap().contains("is done: Have a file"));
-    assert!(chat.command("no 1 it isn't").await.is_err());
+    assert!(desk.command("").await.unwrap().contains("is done: Have a file"));
 }
 
 /// Whoever changes how the hands of a goal are made ready: a security test works only by its own rules, so with those tests off, as they are
@@ -298,7 +299,7 @@ async fn a_worker_has_the_tools_that_the_user_agreed_to_where_they_began_the_goa
 /// The goal is paused in the window, and the user stops it from the chat. Then its yes is over, also if they go on with it later from another
 /// conversation.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_goal_that_was_stopped_from_the_chat_brings_no_old_yes_along() {
+async fn a_goal_that_was_stopped_from_another_program_brings_no_old_yes_along() {
     let (home, user) = (tempfile::tempdir().unwrap(), Arc::new(Yes::default()));
     let own = json!({"name": "it", "about": "Gives a word.", "calls": [], "script": "return 'walnut'"});
     let model = Arc::new(Script {
@@ -327,7 +328,8 @@ async fn a_goal_that_was_stopped_from_the_chat_brings_no_old_yes_along() {
     }
     desk.command("pause 1").await.unwrap();
     tokio::time::timeout(Duration::from_secs(60), desk.rests()).await.unwrap();
-    let chat = a.goals_shown("").await.unwrap();
+    // Another program, which began nothing itself.
+    let chat = a.goals("", user.clone(), |_| ()).await.unwrap();
     chat.command("stop 1").await.unwrap();
     assert!(chat.command("show 1").await.unwrap().contains("stopped"));
     let list = a.keep().unwrap().for_tools("").unwrap();
@@ -565,4 +567,188 @@ async fn the_agent_proposes_a_goal_and_learns_from_it_once_it_ended() {
     let drafts = misan_plugin_growth::drafts(&learned);
     assert!(drafts.len() == 1 && drafts[0].evidence == "goal 1" && learned.read("learned/notes/files.md").is_none(), "{drafts:?}");
     assert!(drafts[0].projects.as_ref().unwrap().contains(&home.path().join("workspace").canonicalize().unwrap().display().to_string()), "{drafts:?}");
+}
+
+const OWNER: u64 = 1;
+const GUEST: u64 = 2;
+const CHANNEL: u64 = 10;
+const DIRECT: u64 = 20;
+
+/// A place to talk that is no chat service of this world. Keeps what is posted and asked, and where.
+#[derive(Default)]
+struct Town {
+    posted: Mutex<Vec<(u64, String)>>,
+    asked: Mutex<Vec<(u64, String)>>,
+}
+
+struct AtHome(Arc<Town>);
+struct AsksAt(Arc<Town>, u64);
+struct Quiet;
+
+impl Approver for AsksAt {
+    fn ask<'a>(&'a self, q: &'a Question) -> BoxFuture<'a, Answer> {
+        self.0.asked.lock().unwrap().push((self.1, q.to_string()));
+        Box::pin(async { Answer::Yes })
+    }
+}
+
+impl host::Front for AtHome {
+    type Stage = Quiet;
+
+    fn post<'a>(&'a self, thread: u64, text: &'a str) -> BoxFuture<'a, Result<(), String>> {
+        self.0.posted.lock().unwrap().push((thread, text.into()));
+        Box::pin(async { Ok(()) })
+    }
+    fn remind<'a>(&'a self, thread: u64, _: u64, text: &'a str) -> BoxFuture<'a, Result<(), String>> {
+        self.post(thread, text)
+    }
+    fn direct(&self) -> BoxFuture<'_, Result<u64, String>> {
+        Box::pin(async { Ok(DIRECT) })
+    }
+    fn owner(&self, thread: u64, _: bool, _: host::Cause) -> Arc<dyn Approver> {
+        Arc::new(AsksAt(self.0.clone(), thread))
+    }
+    fn stage(&self, _: u64, _: bool, _: host::Speaker) -> Result<Quiet, String> {
+        Ok(Quiet)
+    }
+    fn shape(&self, _: u64, _: bool, c: Config) -> Result<Config, String> {
+        Ok(c)
+    }
+    fn instructions(&self) -> String {
+        "You talk with people.".into()
+    }
+    fn person(&self) -> &'static str {
+        "the person with the user id"
+    }
+    fn command(&self, text: &str) -> String {
+        format!("`!{text}`")
+    }
+    fn link(&self, thread: u64) -> String {
+        format!("place {thread}")
+    }
+    fn begins_anew(&self) -> &'static str {
+        "Begin anew."
+    }
+}
+
+impl Plugin for Quiet {
+    fn name(&self) -> &str {
+        "quiet"
+    }
+    fn register(&self, _: &mut Registry) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl host::Stage for Quiet {
+    type Came = ();
+
+    fn plugin(self: &Arc<Self>) -> Arc<dyn Plugin> {
+        self.clone()
+    }
+    fn arrives(&self, (): ()) -> String {
+        String::new()
+    }
+    fn task(&self) {}
+    fn begins(&self, _: host::Show) {}
+    fn heard(&self, _: &str) {}
+    fn void(&self) {}
+    fn tell(&self, _: &str) {}
+    fn during<T: Send>(&self, work: impl Future<Output = T> + Send) -> impl Future<Output = T> + Send {
+        work
+    }
+    fn posted(&self) -> bool {
+        false
+    }
+    fn acted(&self) -> bool {
+        false
+    }
+    fn ends(&self, answer: String) -> String {
+        answer
+    }
+}
+
+/// Opens the assistant in this place, as a program for a chat service does.
+fn in_town(dir: &Path, model: &Arc<Talker>, town: &Arc<Town>) -> Arc<host::Host<AtHome>> {
+    let (data, work) = (dir.join("data"), dir.join("work"));
+    std::fs::create_dir_all(&work).unwrap();
+    let home = data.join(format!("assistant-{OWNER}"));
+    std::fs::create_dir_all(&home).unwrap();
+    let base = Base::at(&home, misan_database::testing::place(&home.join("sessions"))).unwrap();
+    let choices = Choices { url: Some("http://127.0.0.1:1/v1".into()), model: Some("friend".into()), ..Choices::default() };
+    let setup = host::Setup { owner: OWNER, model: model.clone(), data, database: misan_import::Wanted::Last, project: None, work: Some(work), mcp: vec![], allow: vec![], choices, key: None, web: false, keys: vec![], thinks: None, efforts: vec![], pause: Default::default() };
+    let host = Arc::new(host::Host::open(setup, Arc::new(AtHome(town.clone())), &base).unwrap());
+    [CHANNEL, DIRECT].iter().for_each(|at| host.keep(*at, *at).unwrap());
+    host
+}
+
+fn said(by: u64, text: &str) -> host::Said<'_, ()> {
+    host::Said { by, name: "Somebody", text, came: Box::pin(async {}), earlier: String::new(), show: host::Show::All, place: None }
+}
+
+/// Discord is such a place, and so is whatever comes next: goals are the same there as in the window, and only the one that they belong to has them.
+#[tokio::test(flavor = "multi_thread")]
+async fn wherever_the_owner_talks_the_agent_proposes_goals_and_others_get_nothing_of_them() {
+    let (dir, town) = (tempfile::tempdir().unwrap(), Arc::new(Town::default()));
+    let model = Arc::new(Talker(Friend::default(), Mutex::default()));
+    let host = in_town(dir.path(), &model, &town);
+    let plays = |all: Vec<Reply>| *model.1.lock().unwrap() = all;
+    let last = || model.0 .0.lock().unwrap().last().unwrap().clone();
+    let goal = || one("GoalPropose", json!({"goal": "Have a file", "check": "test -f made"}));
+
+    // Someone else has the agent want it. The owner isn't even asked.
+    plays(vec![goal()]);
+    host.hear(CHANNEL, said(GUEST, "Make a goal of it")).await;
+    assert!(last().contains("Goals are only for your owner") && town.asked.lock().unwrap().is_empty(), "{}", last());
+
+    plays(vec![goal()]);
+    host.hear(CHANNEL, said(OWNER, "Make a goal of it")).await;
+    assert!(last().contains("The user agreed"), "{}", last());
+    for _ in 0..1_200 {
+        if host.goal("show 1").await.contains("is done") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let shown = host.goal("show 1").await;
+    assert!(shown.contains("is done") && dir.path().join("work/made").exists(), "{shown}");
+    let asked = town.asked.lock().unwrap().clone();
+    let (proposed, worked) = (&asked[0], &asked[1..]);
+    assert!(proposed.0 == CHANNEL && proposed.1.contains("Your agent proposes a goal") && proposed.1.contains("test -f made"), "{asked:?}");
+    assert!(!worked.is_empty() && worked.iter().all(|(at, _)| *at == DIRECT) && worked[0].1.contains("touch made"), "{asked:?}");
+    host.tell_owner().await;
+    let posted = town.posted.lock().unwrap().clone();
+    assert!(posted.iter().any(|(_, t)| t.contains("Goal 1, Have a file, is done.")) && posted.iter().all(|(at, _)| *at == DIRECT), "{posted:?}");
+
+    // How they stand is for nobody else to read.
+    for (at, by, may) in [(CHANNEL, OWNER, false), (DIRECT, GUEST, false), (DIRECT, OWNER, true)] {
+        plays(vec![one("GoalShow", json!({}))]);
+        host.hear(at, said(by, "How do they stand?")).await;
+        assert_eq!(last().rsplit("How do they stand?").next().unwrap().contains("1 is done: Have a file"), may, "{at} {by}: {}", last());
+    }
+}
+
+/// What the owner types does the same as in the window, but for what only they may begin at their computer.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_goal_that_is_typed_elsewhere_begins_pauses_and_waits_after_a_restart() {
+    let (dir, town) = (tempfile::tempdir().unwrap(), Arc::new(Town::default()));
+    let model = Arc::new(Talker(Friend::default(), Mutex::default()));
+    let host = in_town(dir.path(), &model, &town);
+    assert!(host.goal("help").await.contains("!goal set TEXT"));
+    for typed in ["set Security test: my shop", "suggest security test: my shop", "Security test: my own shop"] {
+        assert!(host.goal(typed).await.contains("only begins at your computer"), "{typed}");
+    }
+    assert!(!host.goal("").await.contains("shop"));
+    let text = host.goal("set Have a file\ncheck: test -f made").await;
+    assert!(text.contains("Goal 1"), "{text}");
+    host.goal("pause 1").await;
+    host.close().await;
+    drop(host);
+
+    let host = in_town(dir.path(), &model, &town);
+    let _ = tokio::time::timeout(Duration::from_secs(3), host.clone().run(|| false)).await;
+    host.tell_owner().await;
+    let posted = town.posted.lock().unwrap().clone();
+    assert!(posted.iter().any(|(at, t)| *at == DIRECT && t.contains("Goal 1 waits: Have a file. !goal go 1 goes on")), "{posted:?}");
+    host.close().await;
 }

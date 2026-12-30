@@ -10,6 +10,7 @@
 mod auto;
 mod clock;
 mod front;
+mod goals;
 mod guests;
 mod line;
 mod order;
@@ -192,6 +193,8 @@ struct Door {
     reminds: Mutex<Vec<remind::RemindTool>>,
     owner: u64,
     known: Knows,
+    /// The conversation that this is for, and where only the owner reads.
+    at: (u64, Arc<OnceLock<u64>>),
     /// Without a folder for work, the tools that may post.
     only_look: Option<&'static [&'static str]>,
 }
@@ -215,6 +218,8 @@ impl Plugin for Door {
             };
             (!is_theirs).then(|| "Only your owner can change a long task, with a message of their own.".into())
         });
+        let (known, (at, direct)) = (self.known.clone(), self.at.clone());
+        to.rule(move |call| goals::refuses(call.tool, &known, owner, direct.get() == Some(&at)));
         to.hooks(Hears { owner: self.owner, known: self.known.clone() });
         // At work, the questions to the owner decide, as in the terminal.
         if let Some(posting) = self.only_look {
@@ -374,7 +379,9 @@ pub struct Host<F: Front> {
     /// Searches the web, if the owner set that up.
     search: Option<Service>,
     /// Where only the owner reads, once that is known.
-    direct: OnceLock<u64>,
+    direct: Arc<OnceLock<u64>>,
+    /// See [`Host::goal`]. They are opened once somebody needs them.
+    goals: tokio::sync::OnceCell<misan_plugin_goals::Desk>,
     /// Each on its own, so that one that never arrives holds up no other.
     unsent: tokio::sync::Mutex<Vec<Unsent>>,
     /// It only knows what belongs to the conversation that it made last.
@@ -475,7 +482,7 @@ impl<F: Front> Host<F> {
         }
         // This tells the reports itself, in the direct messages of the owner alone. Others would read them in a channel.
         assistant.iter().filter_map(|a| a.heartbeat()).for_each(|h| h.delivers());
-        Ok(Host { front, direct: OnceLock::new(), unsent: Default::default(), auto: Arc::new(AtomicBool::new(book.auto)), assistant, search: None, making: Arc::default(), told: Mutex::default(), work, line, store, reminders, waiting: Mutex::default(), project, book: Mutex::new(book), rooms: Mutex::default(), lines: Arc::default(), failed: Mutex::default(), for_owner: Arc::default(), outages: Arc::default(), setup })
+        Ok(Host { front, direct: Arc::default(), goals: Default::default(), unsent: Default::default(), auto: Arc::new(AtomicBool::new(book.auto)), assistant, search: None, making: Arc::default(), told: Mutex::default(), work, line, store, reminders, waiting: Mutex::default(), project, book: Mutex::new(book), rooms: Mutex::default(), lines: Arc::default(), failed: Mutex::default(), for_owner: Arc::default(), outages: Arc::default(), setup })
     }
 
     /// Whether the bot made this thread in one of these channels, and so answers in it.
@@ -642,16 +649,7 @@ impl<F: Front> Host<F> {
 
     /// Where only the owner reads. Asked again each time until it works, since some things are told nowhere else.
     async fn direct(&self) -> Option<u64> {
-        if let Some(at) = self.direct.get() {
-            return Some(*at);
-        }
-        match self.front.direct().await {
-            Ok(at) => Some(*self.direct.get_or_init(|| at)),
-            Err(e) => {
-                eprintln!("The direct messages of the owner could not be opened: {e}");
-                None
-            }
-        }
+        goals::direct(self.front.as_ref(), &self.direct).await
     }
 
     /// Posts what plugins told while no message was answered, such as drafts that wait for a yes, in the owner's direct messages.
@@ -717,15 +715,6 @@ impl<F: Front> Host<F> {
             let all = shown.iter().map(|n| n.to_string()).collect::<Vec<_>>().join(", ");
             others.send(format!("Your owner was shown these drafts here, which only count once they agree: {all}. LearnedUndo lists them. If they agree to one, \
                 SelfChange with what=draft puts it into effect. If they don't want it, LearnedUndo with drop_draft drops it."));
-        }
-    }
-
-    /// Shows the goals of the owner, or pauses or stops one. More is for the window on their computer.
-    pub async fn goal(&self, rest: &str) -> String {
-        let Some(a) = &self.assistant else { return "I have no goals here.".into() };
-        match a.goals_shown("").await {
-            Ok(desk) => desk.command(rest).await.unwrap_or_else(|e| e),
-            Err(e) => e,
         }
     }
 
@@ -1021,9 +1010,16 @@ impl<F: Front> Host<F> {
     /// The whole harness, as the window in the terminal has it, for the owner.
     async fn work_config(&self, thread: u64, known: Knows, all: &Assistant, resume: Option<String>) -> Result<(Config, Arc<dyn Beside>), String> {
         let (making, of) = (self.making.clone(), all.clone());
+        // What stands in the goals is only told where the owner reads alone.
+        self.direct().await;
+        // Without them it can still talk.
+        let goals = self.goals().await.map_err(|e| eprintln!("Goals: {e}")).ok().cloned();
+        let user = self.front.owner(thread, true, cause(&known, self.setup.owner));
         let make = move || {
             let _one = lock(&making);
-            of.conversation(resume.as_deref()).map(|c| (c, of.beside()))
+            let mut c = of.conversation(resume.as_deref())?;
+            goals.iter().for_each(|g| of.talks_of_goals(&mut c, g, user.clone()));
+            Ok::<_, String>((c, of.beside()))
         };
         let (mut c, beside) = aside(make).await.map_err(|e| e.to_string())??;
         for rule in self.setup.allow.iter().map(String::as_str).chain(self.front.posting().iter().copied()) {
@@ -1151,7 +1147,7 @@ impl<F: Front> Host<F> {
         };
         let reminds = remind::tools(thread, work, owner, Arc::new(who), &self.reminders);
         let only_look = (!work).then(|| self.front.posting());
-        let door = Arc::new(Door { others: OnceLock::new(), reminds: Mutex::new(reminds.into()), owner, known: known.clone(), only_look });
+        let door = Arc::new(Door { others: OnceLock::new(), reminds: Mutex::new(reminds.into()), owner, known: known.clone(), at: (thread, self.direct.clone()), only_look });
         let mut resume = lock(&self.book).threads.get(&thread).and_then(|t| t.session.clone());
         // One is only in the store once its first message is saved, which can fail after its id was kept here.
         if let Some(id) = resume.clone() {

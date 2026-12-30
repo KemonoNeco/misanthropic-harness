@@ -550,8 +550,11 @@ impl Bot {
                 as_it_is(self.posts.as_ref(), at, said).await.unwrap_or_else(|e| e)
             }
             // How a goal stands says what its owner does.
-            "goal" if !in_private && !["pause", "stop"].iter().any(|w| rest.starts_with(w)) => "I show your goals only in our direct messages, since others can read this.".into(),
-            "goal" => self.rooms.goal(rest).await,
+            "goal" if !in_private && !["pause", "stop"].contains(&rest.split_whitespace().next().unwrap_or_default().to_lowercase().as_str()) => "I show your goals only in our direct messages, since others can read this.".into(),
+            "goal" => {
+                let said = self.rooms.goal(rest).await;
+                as_it_is(self.posts.as_ref(), at, said).await.unwrap_or_else(|e| e)
+            }
             "channels" => self.change_channels(at, in_private, rest),
             "on" if was && self.pause.is_on() => "I'm on, but the graphics card is busy. I go on by myself when it's free.".into(),
             "on" if was => "I'm on already.".into(),
