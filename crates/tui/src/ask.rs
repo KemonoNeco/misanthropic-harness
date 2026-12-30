@@ -74,6 +74,8 @@ pub struct Asking {
     pub reason: Option<TextArea<'static>>,
     to: Option<Sender<Answered>>,
     ready: Instant,
+    /// It comes from work beside the session that the window shows.
+    of_others: bool,
 }
 
 /// Something that only the user can decide.
@@ -104,7 +106,7 @@ impl Open {
             _ => "Allow this?",
         };
         // The harness writes out what could hide a part of it.
-        Open::Asking(Asking::new(title, clean(&q.to_string()), Some(to), now))
+        Open::Asking(Asking { of_others: q.by.is_some(), ..Asking::new(title, clean(&q.to_string()), Some(to), now) })
     }
 
     pub fn password(ask: &SecretAsk, to: Sender<Option<Secret>>, writes: bool, now: Instant) -> Open {
@@ -198,16 +200,17 @@ impl Typing {
 impl Asking {
     fn new(title: &str, body: String, to: Option<Sender<Answered>>, now: Instant) -> Asking {
         let (title, ready) = (title.into(), now + QUIET);
-        Asking { title, body, scroll: 0, most: 0, shown: 0, width: 0, page: 1, seen: false, reason: None, to, ready }
+        Asking { title, body, scroll: 0, most: 0, shown: 0, width: 0, page: 1, seen: false, reason: None, to, ready, of_others: false }
     }
 
     fn answer(&mut self, answer: Answer) {
         self.give(Answered { answer, stops: None });
     }
 
-    /// Says no and ends the turn.
+    /// Says no and ends the turn, if it is that of the session that asked.
     pub fn stop(mut self, steer: Steer) {
-        self.give(Answered { answer: Answer::No, stops: Some(Stops(steer)) });
+        let stops = (!self.of_others).then(|| Stops(steer));
+        self.give(Answered { answer: Answer::No, stops });
     }
 
     fn give(&mut self, a: Answered) {
@@ -255,6 +258,11 @@ impl Asking {
 }
 
 impl Picking {
+    /// It comes from work beside the session that the window shows.
+    pub fn is_of_others(&self) -> bool {
+        self.choices.iter().any(|c| c.by.is_some())
+    }
+
     pub fn choice(&self) -> &Choice {
         &self.choices[self.at]
     }
