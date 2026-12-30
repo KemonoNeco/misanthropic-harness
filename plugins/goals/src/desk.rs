@@ -29,12 +29,19 @@ const LOOKS: Duration = Duration::from_secs(3);
 /// Bytes of a goal in a list, and how many that have ended are in it.
 const TITLE: usize = 100;
 const ENDED: usize = 5;
+/// Goals whose checks are shown when a program starts.
+const SHOWN: usize = 3;
 const CHECK: Duration = Duration::from_secs(600);
 
 /// What a program brings, so that it can work on goals.
 pub trait House: Send + Sync {
-    /// Who works in this project. Asked each time that the work on a goal begins, and it can wait for the database.
-    fn crew(&self, project: &Path) -> Result<Crew, String>;
+    /// Who works in this project, on this goal if there is one already. Asked each time that the work on a goal begins, and before one is
+    /// added. It can wait for the database.
+    fn crew(&self, project: &Path, goal: Option<TaskId>) -> Result<Crew, String>;
+    /// The user just began this goal in this program, or said to go on with it. What they agreed to in the session where they said so can go along.
+    fn begins(&self, _goal: TaskId) {}
+    /// It has ended, so what went along holds no longer. A pause is no end. It can be said more than once.
+    fn is_over(&self, _goal: TaskId) {}
     /// Something that the user should read, while they do something else. It can hold what others wrote.
     fn tell(&self, text: &str);
 }
@@ -445,7 +452,10 @@ impl Desk {
                 match self.at(task.id()) {
                     // It says goodbye itself, with what there is.
                     Some(e) => e.stop(),
-                    None => task.stop().map_err(failed)?,
+                    None => {
+                        task.stop().map_err(failed)?;
+                        self.is_over(task.id());
+                    }
                 }
                 Ok(format!("Goal {} ends. What was done stays.", task.id()))
             }
@@ -566,10 +576,14 @@ impl Desk {
         Ok(out)
     }
 
-    async fn crew(&self, project: &str) -> Result<Crew, String> {
+    fn is_over(&self, id: TaskId) {
+        self.0.house.iter().for_each(|h| h.is_over(id));
+    }
+
+    async fn crew(&self, project: &str, goal: Option<TaskId>) -> Result<Crew, String> {
         let house = self.0.house.clone().ok_or("This program can't work on goals.")?;
         let project = PathBuf::from(project);
-        let made = tokio::task::spawn_blocking(move || house.crew(&project));
+        let made = tokio::task::spawn_blocking(move || house.crew(&project, goal));
         let crew = made.await.unwrap_or_else(|_| Err("Who works on it could not be made ready.".into()))?;
         crew.is_allowed().map_err(failed)?;
         Ok(crew)
@@ -580,7 +594,7 @@ impl Desk {
         if wanted.goal.is_empty() {
             return Err(format!("Say what the goal is: {}set TEXT", self.0.before));
         }
-        let crew = self.crew(&self.0.project).await?;
+        let crew = self.crew(&self.0.project, None).await?;
         let services = services(&crew);
         if suggested == 0 && services.is_empty() {
             *locked(&self.0.draft) = None;
@@ -619,7 +633,7 @@ impl Desk {
         if wanted.goal.is_empty() {
             return Err(format!("Say what the goal is: {}suggest TEXT", self.0.before));
         }
-        let crew = self.crew(&self.0.project).await?;
+        let crew = self.crew(&self.0.project, None).await?;
         let goal = wanted.goal.clone();
         let made = tokio::task::spawn_blocking(move || {
             let hand = &crew.planner;
@@ -668,7 +682,7 @@ impl Desk {
         });
         let (id, waits) = added.await.map_err(failed)?;
         // They typed or saw it all, so it isn't shown again when it goes on.
-        let (me, crew) = (self.clone(), self.crew(&self.0.project).await?);
+        let (me, crew) = (self.clone(), self.crew(&self.0.project, Some(id)).await?);
         aside(move || {
             if let Some(task) = me.0.goals.task(id, "user")? {
                 locked(&me.0.shown).insert(id, me.begins_with(&task, &crew)?.1);
@@ -725,7 +739,7 @@ impl Desk {
 
     /// Agrees to the checks of a goal, if the user saw just these in this program. Else this gives what to show them.
     async fn may_go(&self, task: &Task, project: &str) -> Result<Option<String>, String> {
-        let crew = self.crew(project).await?;
+        let crew = self.crew(project, Some(task.id())).await?;
         let (me, task) = (self.clone(), task.clone());
         let looked = aside(move || {
             let (checks, text) = me.begins_with(&task, &crew)?;
@@ -812,16 +826,27 @@ impl Desk {
         Ok(locked(&self.0.last).is_none_or(|s| s == TaskState::Done))
     }
 
-    /// What waits for the user when a program starts, for them to read. Nothing if there is nothing.
+    /// What waits for the user when a program starts, for them to read. Nothing if there is nothing. It shows what would run without a question, so
+    /// that one word is enough to go on. It waits for the database.
     pub fn waits(&self) -> Result<Option<String>, String> {
         let all = self.0.goals.tasks().map_err(failed)?;
         let line = |t: &TaskInfo| format!("Goal {} waits: {}. {}go {} goes on with it, and {}show {} says how it stands.", t.id, short(&in_one_line(&t.title), TITLE), self.0.before, t.id, self.0.before, t.id);
-        let lines: Vec<_> = all.iter().filter(|t| matches!(t.state, TaskState::Paused | TaskState::Waiting)).map(line).collect();
+        let shows = |t: &TaskInfo| {
+            let crew = self.0.house.as_ref()?.crew(Path::new(&t.project), Some(t.id)).ok()?;
+            let task = self.0.goals.task(t.id, "user").ok()??;
+            let text = self.begins_with(&task, &crew).ok()?.1;
+            locked(&self.0.shown).insert(t.id, text.clone());
+            Some(format!("\n{}", text.trim_end())).filter(|t| t.len() > 1)
+        };
+        let waiting = all.iter().filter(|t| matches!(t.state, TaskState::Paused | TaskState::Waiting));
+        // Of many, nobody would read it all.
+        let lines: Vec<_> = waiting.enumerate().map(|(i, t)| line(t) + &Some(t).filter(|_| i < SHOWN).and_then(shows).unwrap_or_default()).collect();
         Ok((!lines.is_empty()).then(|| lines.join("\n")))
     }
 
     /// From here on the program works on it, as soon as it is its turn.
     fn begins(&self, id: TaskId) {
+        self.0.house.iter().for_each(|h| h.begins(id));
         self.0.mine.send_modify(|m| _ = m.insert(id));
         self.0.woken.notify_one();
         let mut runner = locked(&self.0.runner);
@@ -893,6 +918,7 @@ impl Desk {
                     let waits = |id: &TaskId| all.iter().any(|t| t.id == *id && t.state == TaskState::Waiting);
                     let gone: Vec<_> = mine.iter().filter(|id| !waits(id)).copied().collect();
                     self.0.mine.send_modify(|m| m.retain(|id| !gone.contains(id)));
+                    all.iter().filter(|t| gone.contains(&t.id) && t.state.has_ended()).for_each(|t| self.is_over(t.id));
                     if gone.len() < mine.len() && !std::mem::replace(&mut told_of_other, true) {
                         self.tell("Another program works on a goal just now, and one is worked on at a time. Yours begins once that is over.");
                     }
@@ -916,7 +942,7 @@ impl Desk {
         let ready = async {
             let t = task.clone();
             let project = aside(move || t.view().info()).await.map_err(failed)?.project;
-            let crew = self.crew(&project).await?;
+            let crew = self.crew(&project, Some(id)).await?;
             let (me, tells) = (self.clone(), self.passes_on(id));
             aside(move || me.0.goals.engine(run, crew, tells)).await.map_err(failed)
         };
@@ -938,7 +964,11 @@ impl Desk {
         *locked(&self.0.at_work) = None;
         drop(engine);
         let (me, t) = (self.clone(), task.clone());
-        *locked(&self.0.last) = aside(move || t.view().info()).await.ok().map(|i| i.state).or(Some(TaskState::Paused));
+        let state = aside(move || t.view().info()).await.map_or(TaskState::Paused, |i| i.state);
+        *locked(&self.0.last) = Some(state);
+        if state.has_ended() {
+            self.is_over(id);
+        }
         let text = match done {
             Ok(_) => aside(move || Ok(me.report(&task))).await.map_err(failed).and_then(|r| r),
             Err(e) => Err(format!("The work on goal {id} broke off: {e}\n{}go {id} goes on with it.", self.0.before)),

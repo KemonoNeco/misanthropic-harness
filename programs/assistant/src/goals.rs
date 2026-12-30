@@ -5,7 +5,7 @@ use misan_harness::features::Feature;
 use misan_harness::guard::Approver;
 use misan_harness::plugin::Plugin;
 use misan_harness::settings::display;
-use misan_plugin_goals::{Crew, Desk, Goals, Hand, House, Make, Prepare, Prepared};
+use misan_plugin_goals::{Crew, Desk, Goals, Hand, House, Make, Prepare, Prepared, TaskId};
 use misan_plugin_habits::Habits;
 use misan_plugin_upkeep::Upkeep;
 use std::path::Path;
@@ -21,7 +21,7 @@ struct Rooms {
 }
 
 impl House for Rooms {
-    fn crew(&self, project: &Path) -> Result<Crew, String> {
+    fn crew(&self, project: &Path, _: Option<TaskId>) -> Result<Crew, String> {
         let p = &self.parts;
         let service = p.choices.service();
         if let (Some(c), Some(s)) = (&p.clearance, &service) {
