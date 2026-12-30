@@ -146,6 +146,8 @@ async fn neither_another_database_nor_an_earlier_version_deletes_what_is_kept() 
     let home = Home::new();
     let (of, sessions, database) = (Path::new("--store"), home.at("sessions"), Path::new("--database"));
     let [one, two] = [home.at("sessions-database"), home.at("other")];
+    // Else its server would be fetched.
+    misan_database::testing::bring_programs(&two).unwrap();
     let mut ids = [home.session(home.store(&one)).await, home.session(home.store(&two)).await];
     ids.sort();
     for named in [&one, &two, &one] {
