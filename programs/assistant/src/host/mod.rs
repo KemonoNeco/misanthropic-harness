@@ -39,7 +39,7 @@ use misan_import::Wanted;
 use misan_plugin_gpu_pause::Pause;
 use misan_plugin_growth::Reviews;
 use misan_plugin_heartbeat::{as_notice, Heartbeat, Report};
-use misan_search::Service;
+use misan_plugin_search::Service;
 use misan_tui::Beside;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};

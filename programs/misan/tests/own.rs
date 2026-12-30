@@ -9,7 +9,7 @@ use std::net::{IpAddr, Ipv4Addr};
 use std::path::Path;
 use std::process::Command;
 
-const OLD: &[u8] = include_bytes!("../../import/tests/old-sessions.db");
+const OLD: &[u8] = include_bytes!("../../../crates/import/tests/old-sessions.db");
 /// Without a form that is known, so that only what is done about it keeps it away.
 const PASSWORD: &str = "Zebra-7-stripes";
 const KEY: &str = "Quagga 4 stripes";

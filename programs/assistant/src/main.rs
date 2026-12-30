@@ -41,7 +41,7 @@ misan-assistant requests           whether each request to a model is kept as it
                                    start. Keys are left out, but all else is in there. It is off at first
 misan-assistant costs              what the model at a service cost this month that the assistant can send tasks to. It is set in
                                    cloud.json in its home: see programs/assistant/src/cloud.rs. In the same way, search.json sets a
-                                   service to search the web with: see crates/search/src/settings.rs
+                                   service to search the web with: see plugins/search/src/settings.rs
 misan-assistant clear [SERVICE DIR]
                                    lets a service see what is in a folder, or shows all that may be seen.
                                    unclear SERVICE DIR takes that back
@@ -709,7 +709,7 @@ struct Keys {
     model: Arc<dyn Model>,
     cloud: Option<Cloud>,
     reviewers: Option<Reviewers>,
-    search: Option<misan_search::Service>,
+    search: Option<misan_plugin_search::Service>,
 }
 
 impl Keys {

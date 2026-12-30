@@ -7,7 +7,7 @@ use misan_harness::record::Recorder;
 use misan_harness::session::{self, Config};
 use misan_harness::settings::Settings;
 use misan_harness::tools::web::{Hit, Search};
-use misan_search::Service;
+use misan_plugin_search::Service;
 use misan_testkit::{calls, says, Kit};
 use futures::future::BoxFuture;
 use serde_json::json;

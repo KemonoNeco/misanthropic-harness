@@ -11,7 +11,7 @@
 //!
 //! ```no_run
 //! # fn offer(mut config: misan_harness::session::Config, key: Option<&str>) -> Result<(), String> {
-//! use misan_search::Service;
+//! use misan_plugin_search::Service;
 //! Service::brave(key.map(|k| ("BRAVE_KEY", k)))?.offer(&mut config);
 //! // Or a server of one's own. Its settings.yml must list json under search.formats.
 //! Service::searxng("http://127.0.0.1:8888")?.offer(&mut config);
