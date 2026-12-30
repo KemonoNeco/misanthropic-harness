@@ -4,7 +4,8 @@
 use crate::gate::Gate;
 use crate::findings::hash;
 use crate::store::{Map, Records};
-use crate::targets::{is_name, Host, Target};
+use crate::area::Area;
+use crate::targets::{is_name, Host, Ports, Target};
 use misan_plugin_goals::{Lead, Pointer, Tie};
 use serde_json::Value;
 use std::net::IpAddr;
@@ -36,13 +37,18 @@ impl Asset {
     }
 }
 
+/// Whether this is a port, as `tcp://host:22`, that commands may connect to.
+fn is_open(gate: &Gate, name: &str) -> bool {
+    name.parse::<Ports>().is_ok_and(|p| gate.ports().any(|l| *l == p) || (p.from == p.to && gate.is_open_port(&p.host, p.from)))
+}
+
 /// Whether something in the map of a goal is a target of this test. An earlier test of the same goal can have had another list.
 pub fn is_target(gate: &Gate, kind: &str, name: &str) -> bool {
     let is_url = |u: &str| Url::parse(u).is_ok_and(|u| gate.is_target(&u));
     match kind {
         NAME => gate.is_name_of_target(name),
-        ADDRESS => gate.targets().any(|t| *t.address_or_name() == *name),
-        SERVICE => is_url(name) || gate.ports().any(|p| p.to_string() == name),
+        ADDRESS => name.parse().is_ok_and(|a| gate.is_address_of_target(a)),
+        SERVICE => is_url(name) || is_open(gate, name),
         ENDPOINT => name.split_once(' ').is_some_and(|(_, u)| is_url(u)),
         _ => false,
     }
@@ -63,6 +69,12 @@ pub fn begins(records: &Records, map: &Map, gate: &Gate) -> Result<(), misan_dat
         };
         let host = all.host(gate, &host, None, "");
         all.add(SERVICE, p.to_string(), host, true, "");
+    }
+    for a in gate.areas() {
+        // A range is nothing that one could look at. What is in it is there once it is found.
+        if let Area::Below(name) = a {
+            all.name(gate, name);
+        }
     }
     records.assets(map, &all.all, "the user")?;
     let known = map.task.view().graph()?.things;
@@ -93,9 +105,7 @@ impl Assets {
     fn host(&mut self, gate: &Gate, host: &str, parent: Option<(&'static str, String)>, about: &str) -> Option<(&'static str, String)> {
         match host.parse::<IpAddr>() {
             Ok(a) => {
-                let a = a.to_string();
-                let is_target = gate.targets().any(|t| *t.address_or_name() == *a);
-                Some(self.add(ADDRESS, a, parent, is_target, about))
+                Some(self.add(ADDRESS, a.to_string(), parent, gate.is_address_of_target(a), about))
             }
             Err(_) if is_name(host) => Some(self.add(NAME, host.into(), parent, gate.is_name_of_target(host), about)),
             Err(_) => None,
@@ -198,7 +208,7 @@ fn entry(gate: &Gate, v: &Value, to: &mut Assets) -> bool {
             let is = |s: &str| schemes.iter().any(|t| t.eq_ignore_ascii_case(s));
             let scheme = if is("https") { "https" } else if is("http") { "http" } else { "tcp" };
             let shown = if host.contains(':') { format!("{scheme}://[{host}]:{port}") } else { format!("{scheme}://{host}:{port}") };
-            let is_target = shown.parse().is_ok_and(|t: Target| gate.targets().any(|l| *l == t));
+            let is_target = if scheme == "tcp" { is_open(gate, &shown) } else { Url::parse(&shown).is_ok_and(|u| gate.is_target(&u)) };
             to.add(SERVICE, shown, Some(found.clone()), is_target, &about);
         }
         // An address belongs to the name that stands beside it.

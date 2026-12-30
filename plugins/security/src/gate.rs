@@ -2,6 +2,7 @@
 //! sent from here if it goes to a target of the frozen list. The gate looks up names itself and connects only to the addresses that the
 //! user saw, so nothing that a name leads to later is reached.
 
+use crate::area::{is_public, Area};
 use crate::resolve::Resolver;
 use crate::targets::{Frozen, Host, Pinned, PinnedPorts, Ports, Target};
 use misan_harness::plugin::Events;
@@ -100,6 +101,8 @@ impl std::fmt::Display for No {
 pub struct Gate {
     list: Vec<Pinned>,
     ports: Vec<PinnedPorts>,
+    areas: Vec<Area>,
+    except: Vec<Area>,
     /// Between two connections of commands, and when the next one may begin.
     between: Duration,
     begins: tokio::sync::Mutex<Option<Instant>>,
@@ -127,8 +130,8 @@ impl Gate {
         let apart = pace.map_or(Duration::ZERO, |n| Duration::from_secs(1).mul_f64(1.05) / n.max(1));
         let (used, next, busy) = (Mutex::new(0), Default::default(), Semaphore::new(AT_ONCE));
         let between = scan.map_or(Duration::ZERO, |n| Duration::from_secs(1) / n.max(1));
-        let (list, ports, connecting) = (list.targets, list.ports, Semaphore::new(CONNECTING));
-        Gate { list, ports, between, begins: Default::default(), connecting, resolver, roots, most, apart, answered: Mutex::default(), used, next, busy, events: Mutex::default(), told: Mutex::default() }
+        let (list, ports, areas, except, connecting) = (list.targets, list.ports, list.areas, list.except, Semaphore::new(CONNECTING));
+        Gate { list, ports, areas, except, between, begins: Default::default(), connecting, resolver, roots, most, apart, answered: Mutex::default(), used, next, busy, events: Mutex::default(), told: Mutex::default() }
     }
 
     pub(crate) fn tells(&self, events: Events) {
@@ -149,34 +152,60 @@ impl Gate {
         self.list.iter().map(|p| &p.target)
     }
 
-    /// The targets with how many requests each of them answered.
+    pub fn areas(&self) -> &[Area] {
+        &self.areas
+    }
+
+    /// Whether this host is in an area, and nothing takes it out.
+    fn is_in_area(&self, host: &Host) -> bool {
+        let is_in = |a: &Area| match host {
+            Host::Name(n) => a.has_name(n),
+            Host::Address(at) => a.has_address(*at),
+        };
+        self.areas.iter().any(is_in) && !self.except.iter().any(is_in)
+    }
+
+    /// The targets with how many requests each of them answered, and then those of the areas that did.
     pub fn coverage(&self) -> Vec<(String, u32)> {
         let answered = self.answered.lock().unwrap_or_else(PoisonError::into_inner);
-        self.targets().map(|t| (t.to_string(), answered.get(t).copied().unwrap_or(0))).collect()
+        let others = answered.iter().filter(|(t, _)| !self.targets().any(|l| l == *t)).map(|(t, n)| (t.to_string(), *n));
+        self.targets().map(|t| (t.to_string(), answered.get(t).copied().unwrap_or(0))).chain(others).collect()
     }
 
     /// Whether this address leads to a target. Asks nobody.
     pub fn is_target(&self, url: &Url) -> bool {
-        Target::of(url).is_ok_and(|t| self.targets().any(|l| *l == t))
+        Target::of(url).is_ok_and(|t| self.targets().any(|l| *l == t) || self.is_in_area(&t.host))
     }
 
     /// Whether this name is that of a target.
     pub fn is_name_of_target(&self, name: &str) -> bool {
         self.targets().any(|t| t.name() == Some(name)) || self.ports().any(|p| matches!(&p.host, Host::Name(n) if n == name))
+            || self.is_in_area(&Host::Name(name.into()))
+    }
+
+    /// The same for an address by itself, without a name that leads there.
+    pub fn is_address_of_target(&self, address: IpAddr) -> bool {
+        self.targets().any(|t| t.host == Host::Address(address)) || self.is_in_area(&Host::Address(address))
+    }
+
+    /// Whether commands may connect to this port in any way, once the user agreed to that.
+    pub fn is_open_port(&self, host: &Host, port: u16) -> bool {
+        self.ports().any(|p| p.host == *host && (p.from..=p.to).contains(&port)) || self.is_in_area(host)
     }
 
     /// The target that this leads to, or why it is refused. `changes` says that the call was announced to change something, which the user
     /// then agreed to.
-    pub fn check(&self, s: &Sending, changes: bool) -> Result<&Pinned, String> {
+    pub fn check(&self, s: &Sending, changes: bool) -> Result<(Target, Option<&Pinned>), String> {
         let target = Target::of(&s.url).map_err(|e| format!("Nothing was sent: {e}."))?;
-        let Some(pinned) = self.list.iter().find(|p| p.target == target) else {
-            let all: Vec<_> = self.targets().map(Target::to_string).collect();
+        let pinned = self.list.iter().find(|p| p.target == target);
+        if pinned.is_none() && !self.is_in_area(&target.host) {
+            let all: Vec<_> = self.targets().map(Target::to_string).chain(self.areas.iter().map(Area::to_string)).collect();
             return Err(format!(
                 "Nothing was sent: {target} is not on the user's list of targets for this test. On it are {}. Only the user can change the list, \
                  for a new test. If this one should be tested, tell them.",
                 all.join(", ")
             ));
-        };
+        }
         if s.url.as_str().len() > URL_BYTES {
             return Err(format!("Nothing was sent: the address is longer than {URL_BYTES} bytes."));
         }
@@ -193,7 +222,7 @@ impl Gate {
         if let Some((name, _)) = s.headers.iter().find(|(n, _)| is_among(n, OURS)) {
             return Err(format!("Nothing was sent: the header {name} is set by the harness, since it says where a request goes or how it is sent."));
         }
-        Ok(pinned)
+        Ok((target, pinned))
     }
 
     /// Takes one from what the test may send.
@@ -233,12 +262,14 @@ impl Gate {
             Host::Address(a) => plain.parse() == Ok(*a),
         };
         let found = self.ports.iter().find(|p| is(&p.ports.host) && (p.ports.from..=p.ports.to).contains(&port));
-        let Some(found) = found else {
-            let all: Vec<_> = self.ports().map(Ports::to_string).collect();
+        // By the same rules as for a request, so that no other form of an address gets through.
+        let in_area = || format!("http://{host}:{port}").parse::<Target>().ok().map(|t| t.host).filter(|h| self.is_in_area(h));
+        let Some((to, pinned)) = found.map(|f| (f.ports.host.clone(), Some(&*f.addresses))).or_else(|| Some((in_area()?, None))) else {
+            let all: Vec<_> = self.ports().map(Ports::to_string).chain(self.areas.iter().map(Area::to_string)).collect();
             return Err(No::Refused(format!("Nothing was sent: port {port} of {host} is not on the user's list. On it are {}.", all.join(", "))));
         };
         let _busy = self.connecting.acquire().await.map_err(|e| No::Refused(e.to_string()))?;
-        let addresses = self.addresses(&found.ports.host, &found.addresses).await?;
+        let addresses = self.addresses(&to, pinned).await?;
         Self::turn_of(&self.begins, self.between).await;
         let mut why = String::new();
         for a in addresses {
@@ -262,9 +293,27 @@ impl Gate {
     }
 
     /// The addresses of the target that count now. One that the user did not see is never among them.
-    async fn addresses(&self, host: &Host, pinned: &[IpAddr]) -> Result<Vec<IpAddr>, No> {
-        let Host::Name(name) = host else { return Ok(pinned.to_vec()) };
+    async fn addresses(&self, host: &Host, pinned: Option<&[IpAddr]>) -> Result<Vec<IpAddr>, No> {
+        let name = match host {
+            // One that is taken out was refused before.
+            Host::Address(a) => return Ok(vec![*a]),
+            Host::Name(name) => name,
+        };
         let now = self.resolver.addresses(name).await.map_err(|e| No::Failed(format!("The name {name} can't be looked up now: {e}.")))?;
+        let Some(pinned) = pinned else {
+            // Nobody saw these before. A name of the user can lead to a server that is rented, but one that leads into a network around this
+            // computer could open what nobody meant, so that has to be named.
+            let is_except = |a: &IpAddr| self.except.iter().any(|e| e.has_address(*a));
+            let may = |a: &IpAddr| !is_except(a) && (is_public(*a) || self.areas.iter().any(|r| r.has_address(*a)));
+            let good: Vec<IpAddr> = now.iter().copied().filter(may).collect();
+            if good.is_empty() {
+                let to = now.iter().map(IpAddr::to_string).collect::<Vec<_>>().join(", ");
+                let text = format!("{name} is in an area of the test, but leads to {}, where the test may not go. To test that too, name its addresses.", if to.is_empty() { "nothing" } else { &to });
+                self.tell(&text, "leads elsewhere");
+                return Err(No::Refused(format!("Nothing was sent. The user was told: {text}")));
+            }
+            return Ok(good);
+        };
         let same: Vec<IpAddr> = pinned.iter().filter(|a| now.contains(a)).copied().collect();
         if same.is_empty() {
             let list = |all: &[IpAddr]| all.iter().map(IpAddr::to_string).collect::<Vec<_>>().join(", ");
@@ -282,7 +331,7 @@ impl Gate {
 
     /// Sends this if it may go out. Redirects are not followed: where they lead is for a new request, with the same checks.
     pub async fn send(&self, s: &Sending, changes: bool) -> Result<Got, No> {
-        let pinned = self.check(s, changes).map_err(No::Refused)?;
+        let (target, pinned) = self.check(s, changes).map_err(No::Refused)?;
         let mut headers = HeaderMap::new();
         for (name, value) in &s.headers {
             let wrong = |_| No::Refused(format!("Nothing was sent: {name:?} is no valid header."));
@@ -292,11 +341,11 @@ impl Gate {
         self.count().map_err(No::Refused)?;
         let _busy = self.busy.acquire().await.map_err(|e| No::Refused(e.to_string()))?;
         // First, since a server of names can take its time, and then several would go out together.
-        let addresses = self.addresses(&pinned.target.host, &pinned.addresses).await?;
+        let addresses = self.addresses(&target.host, pinned.map(|p| &*p.addresses)).await?;
         self.turn().await;
-        let failed = |e: reqwest::Error| No::Failed(format!("{} can't be reached: {}.", pinned.target, why(e)));
+        let failed = |e: reqwest::Error| No::Failed(format!("{} can't be reached: {}.", target, why(e)));
         // A new one each time, so that no connection outlives the check of its address.
-        let places: Vec<_> = addresses.iter().map(|a| SocketAddr::new(*a, pinned.target.port)).collect();
+        let places: Vec<_> = addresses.iter().map(|a| SocketAddr::new(*a, target.port)).collect();
         let mut client = Client::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
@@ -309,7 +358,7 @@ impl Gate {
             .connect_timeout(CONNECT)
             .timeout(WHOLE)
             .user_agent("misan-security-test");
-        if let Host::Name(name) = &pinned.target.host {
+        if let Host::Name(name) = &target.host {
             client = client.resolve_to_addrs(name, &places);
         }
         if !self.roots.is_empty() {
@@ -325,7 +374,7 @@ impl Gate {
         // Whoever records the web requests of the session hears of these too.
         let request = request.build().map_err(failed)?;
         let mut r = wire::send(wire::Part::Page, &client, request).await.map_err(failed)?;
-        *self.answered.lock().unwrap_or_else(PoisonError::into_inner).entry(pinned.target.clone()).or_default() += 1;
+        *self.answered.lock().unwrap_or_else(PoisonError::into_inner).entry(target.clone()).or_default() += 1;
         let mut got = Got {
             status: r.status().as_u16(),
             headers: r.headers().iter().map(|(n, v)| (n.to_string(), String::from_utf8_lossy(v.as_bytes()).into_owned())).collect(),
@@ -333,7 +382,7 @@ impl Gate {
             cut: false,
             certificate: r.extensions().get::<TlsInfo>().and_then(|t| t.peer_certificate()).map(<[u8]>::to_vec),
         };
-        while let Some(part) = r.chunk().await.map_err(|e| No::Failed(format!("{} broke off its answer: {}.", pinned.target, why(e))))? {
+        while let Some(part) = r.chunk().await.map_err(|e| No::Failed(format!("{} broke off its answer: {}.", target, why(e))))? {
             let room = BODY - got.body.len();
             got.body.extend_from_slice(&part[..part.len().min(room)]);
             if part.len() > room {

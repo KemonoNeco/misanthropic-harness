@@ -120,8 +120,7 @@ impl Records {
 
     /// Notes a test with its frozen list, and gives its number.
     pub fn begin(&self, task: Task, list: &Frozen) -> Result<(String, Map), Error> {
-        let names = list.targets.iter().map(|p| p.target.to_string()).chain(list.ports.iter().map(|p| p.ports.to_string()));
-        let names = names.collect::<Vec<_>>().join(", ");
+        let names = list.names();
         let (id, list, of) = (format!("T{}", random()), serde_json::to_string(list).unwrap_or_default(), task.id().0);
         self.db.work(|w| w.run("INSERT INTO security_tests (id, task, targets) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING", &[&id, &of, &list]))?;
         // The names in the map are those that targets and others gave.
