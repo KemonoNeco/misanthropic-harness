@@ -21,6 +21,9 @@ use std::time::{Duration, Instant};
 const TOOK: (u64, u64) = (1_000, 100);
 /// So long that nobody else has the same.
 const SLEEP: &str = "sleep 61.7713";
+/// What the user says if the plan stands in a file.
+const SENTENCE: &str = "Bring this plan to completion and test it: plan.md";
+const PLAN: &str = "# Plan\n1. ITEM-A: a.txt has the word alpha\n2. ITEM-B: b.txt has the word beta\n3. ITEM-C: c.txt has the word gamma\n";
 const PARTS: [(&str, &str, &str); 3] = [("ITEM-A", "a.txt", "alpha"), ("ITEM-B", "b.txt", "beta"), ("ITEM-C", "c.txt", "gamma")];
 
 /// What was said to the model so far, and which calls it made, by their names.
@@ -28,6 +31,8 @@ struct Told {
     all: String,
     made: Vec<String>,
     last: String,
+    /// What came back from tools.
+    came: Vec<String>,
 }
 
 impl Told {
@@ -36,7 +41,8 @@ impl Told {
         let text = |m: &Value| m["content"].as_str().map_or_else(|| m["content"].to_string(), String::from);
         let made = messages.iter().flat_map(|m| m["tool_calls"].as_array().cloned().unwrap_or_default());
         let made = made.map(|c| format!("{} {}", c["function"]["name"].as_str().unwrap(), c["function"]["arguments"].as_str().unwrap())).collect();
-        Told { all: messages.iter().map(|m| text(m) + "\n").collect(), made, last: messages.last().map(text).unwrap_or_default() }
+        Told { all: messages.iter().map(|m| text(m) + "\n").collect(), made, last: messages.last().map(text).unwrap_or_default(),
+            came: messages.iter().filter(|m| m["role"] == "tool").map(text).collect() }
     }
     fn has_made(&self, what: &str) -> bool {
         self.made.iter().any(|c| c.contains(what))
@@ -52,6 +58,11 @@ enum Says {
 fn plays(body: &Value, breaks: bool) -> Says {
     let t = Told::of(body);
     let one = |name, input| Says::Calls(vec![(name, input)]);
+    if t.all.contains(SENTENCE) {
+        if let Some(says) = plays_with_plan(&t) {
+            return says;
+        }
+    }
     if let Some(form) = t.all.split("in this form and with this code:\n").nth(1) {
         let form = form.lines().next().unwrap().replace("\"yes\" or \"no\"", "\"yes\"").replace("\"met\" or \"not met\"", "\"met\"");
         return Says::Text(form);
@@ -82,6 +93,39 @@ fn plays(body: &Value, breaks: bool) -> Says {
         () if !t.has_made("GoalDone") => one("GoalDone", json!({"text": format!("{file} is written")})),
         () => Says::Text("Handed in.".into()),
     }
+}
+
+/// The same where the user only named a plan: what it asks for is known by reading it. The worker lies about the third point the first time.
+fn plays_with_plan(t: &Told) -> Option<Says> {
+    if let Some(form) = t.all.split("in this form and with this code:\n").nth(1) {
+        let files: Vec<_> = ["plan.md", "a.txt", "b.txt", "c.txt"].iter().map(|f| ("Read", json!({"file_path": f}))).collect();
+        if t.came.len() < files.len() {
+            return Some(Says::Calls(files));
+        }
+        let form = form.lines().next().unwrap();
+        // It sees the files, and not what anybody claims.
+        let missing: Vec<_> = PARTS.iter().enumerate().filter(|(i, (.., word))| !t.came[i + 1].contains(word)).map(|(_, (item, ..))| *item).collect();
+        let (each, whole) = if missing.is_empty() { ("\"yes\"", "\"met\"") } else { ("\"no\"", "\"not met\"") };
+        let mut answer: Value = serde_json::from_str(&form.replace("\"yes\" or \"no\"", each).replace("\"met\" or \"not met\"", whole)).unwrap();
+        for g in answer["goals"].as_array_mut().unwrap() {
+            g["reason"] = json!(if missing.is_empty() { "I read the plan and all three files.".into() } else { format!("not in the files: {}", missing.join(", ")) });
+        }
+        return Some(Says::Text(answer.to_string()));
+    }
+    if t.all.contains("You plan the work") {
+        if t.all.contains("not in the files: ITEM-C") && !t.all.contains("ITEM-C again") && !t.has_made("ITEM-C again") {
+            return Some(Says::Calls(vec![("GoalPlan", json!({"action": "item", "text": "ITEM-C again: write gamma into c.txt"}))]));
+        }
+        let knows = t.has_made("plan.md") || t.all.contains("ITEM-A");
+        return (!knows).then(|| Says::Calls(vec![("Read", json!({"file_path": "plan.md"}))])).or_else(|| (!t.has_made("ITEM-A") && t.last.contains("the word gamma")).then(|| {
+            Says::Calls(PARTS.iter().map(|(item, file, word)| ("GoalPlan", json!({"action": "item", "text": format!("{item}: write {word} into {file}")}))).collect())
+        })).or_else(|| Some(Says::Text("All is planned.".into())));
+    }
+    let own: String = t.all.split("Your item, #").nth(1)?.lines().take(3).collect();
+    (own.contains("ITEM-C") && !own.contains("again")).then(|| match t.has_made("GoalDone") {
+        false => Says::Calls(vec![("GoalDone", json!({"text": "c.txt is written, and the whole plan is done"}))]),
+        true => Says::Text("Handed in.".into()),
+    })
 }
 
 fn stream(body: &str, breaks: bool) -> String {
@@ -141,6 +185,11 @@ impl World {
         }
         all.extend(more);
         self.command(&all).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap()
+    }
+    /// Only the sentence, with the plan in the project. No check, and no criterion.
+    fn set_plan(&self) -> std::process::Child {
+        std::fs::write(self.project().join("plan.md"), PLAN).unwrap();
+        self.command(&["goal", "set", SENTENCE, "--rounds", "15", "--tokens", "300k"]).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap()
     }
     fn log(&self) -> Vec<String> {
         std::fs::read_to_string(self.project().join("log")).unwrap_or_default().lines().map(String::from).collect()
@@ -231,10 +280,8 @@ fn ends_the_command() {
     let _ = Command::new("pkill").args(["-xf", &SLEEP.replace('.', "[.]")]).status();
 }
 
-#[test]
-fn a_goal_with_three_parts_outlives_a_kill_and_nothing_is_done_twice() {
-    let w = World::new(true);
-    let mut first = w.set(&["--rounds", "12", "--tokens", "200k"]);
+/// Kills it with SIGKILL in the middle of a call of the worker. Gives the requests and the steps until then.
+fn killed(w: &World, mut first: std::process::Child) -> (usize, Vec<String>) {
     let middle = w.project().join("in-the-middle");
     let begun = Instant::now();
     while !middle.exists() {
@@ -244,25 +291,32 @@ fn a_goal_with_three_parts_outlives_a_kill_and_nothing_is_done_twice() {
         assert!(begun.elapsed() < Duration::from_secs(90), "it never came to the call: {:?}", w.log());
         std::thread::sleep(Duration::from_millis(20));
     }
-    // SIGKILL, in the middle of a call of the worker.
     first.kill().unwrap();
     first.wait().unwrap();
     ends_the_command();
-    let (asked, log) = (w.asked(), w.log());
+    (w.asked(), w.log())
+}
 
-    // Started again, nothing is asked before the user says so, in whatever way they look at it.
+/// Starts it again. Nothing is asked before the user says so, in whatever way they look at it. Then it goes on to its end.
+fn goes_on(w: &World, title: &str, asked: usize, log: &[String]) {
     let said = w.says(&["goal"]);
-    assert!(said.contains("Write the three parts") && !said.contains("is done"), "{said}");
+    assert!(said.contains(title) && !said.contains("is done"), "{said}");
     let shown = w.says(&["goal", "show", "1"]);
-    let mut window = Window::open(&w);
+    let mut window = Window::open(w);
     window.shows("Goal 1 waits", 60);
     std::thread::sleep(Duration::from_secs(4));
-    assert_eq!((w.asked(), w.log()), (asked, log), "something went on by itself\n{said}\n{shown}");
-
+    assert_eq!((w.asked(), w.log().as_slice()), (asked, log), "something went on by itself\n{said}\n{shown}");
     window.types("/goal go 1");
-    window.shows("Goal 1, Write the three parts, is done", 120);
+    window.shows(&format!("Goal 1, {title}, is done"), 120);
     window.types("/quit");
     until("the window closes", 30, || window.child.try_wait().unwrap().is_some());
+}
+
+#[test]
+fn a_goal_with_three_parts_outlives_a_kill_and_nothing_is_done_twice() {
+    let w = World::new(true);
+    let (asked, log) = killed(&w, w.set(&["--rounds", "12", "--tokens", "200k"]));
+    goes_on(&w, "Write the three parts", asked, &log);
 
     // 1. Each part is there, with evidence that the program itself can show.
     let shown = w.says(&["goal", "show", "1"]);
@@ -334,4 +388,47 @@ fn a_small_budget_ends_the_work_before_it_is_passed() {
     let last = misan_plugin_goals::wrap_up_tokens(&info.budget);
     assert!(!out.status.success() && info.state == TaskState::OutOfBudget && said.contains("budget"), "{said}");
     assert!(served <= most + last && served <= info.used.tokens, "{served} of {most} and {last}");
+}
+
+/// The user gives one sentence and a plan in a file. The goal holds until all of the plan is there, whatever a worker claims, outlives a kill, and
+/// shows for itself and for each subtask what it rests on.
+#[test]
+fn a_plan_is_brought_to_completion_and_not_before_each_point_is_there() {
+    let w = World::new(true);
+    let (asked, log) = killed(&w, w.set_plan());
+    goes_on(&w, SENTENCE, asked, &log);
+    let (shown, rests) = (w.says(&["goal", "show", "1"]), w.says(&["goal", "evidence", "1"]));
+    println!("{shown}\n\n{rests}\n{:?}", w.log());
+    for (_, file, word) in PARTS {
+        assert_eq!(std::fs::read_to_string(w.project().join(file)).unwrap().trim(), word);
+    }
+    let goals = w.goals();
+    let view = goals.earlier(goals.tasks().unwrap()[0].id).unwrap().unwrap();
+    let (info, graph) = (view.info().unwrap(), view.graph().unwrap());
+    assert_eq!(info.state, TaskState::Done);
+    // The third point was claimed and not there. Only the look of another agent kept the goal open, and led to a fourth subtask.
+    let items: Vec<_> = graph.nodes.iter().filter(|n| n.kind == Kind::Item).collect();
+    assert!(items.len() == 4 && items.iter().all(|n| n.state == State::Done), "{items:?}");
+    let events = view.events(0).unwrap();
+    let at = |what: &str, node| events.iter().position(|e| e.node == Some(node) && e.what == what);
+    let (lie, again) = (items.iter().find(|n| n.text.starts_with("ITEM-C:")).unwrap(), items.iter().find(|n| n.text.contains("again")).unwrap());
+    assert!(at("done", lie.id) < at("done", again.id) && at("done", lie.id).is_some(), "{events:?}");
+    // Nothing was done twice.
+    let log = w.log();
+    for (item, ..) in PARTS {
+        assert_eq!((count(&log, &format!("begun-{item}")), count(&log, &format!("made-{item}"))), (1, 1), "{log:?}");
+    }
+    assert!(count(&log, "middle-ITEM-B") == 1 && count(&log, "late") == 0, "{log:?}");
+    // The user can open what the goal and each subtask rest on, down to the output of the call.
+    assert!(rests.contains("[reached]") && rests.contains("Another agent judged it, and it was reached") && rests.contains("I read the plan and all three files"), "{rests}");
+    for (item, file, word) in PARTS {
+        let fact = rests.split(&format!("{file} holds {word}\n")).nth(1).unwrap_or_else(|| panic!("no fact for {item}: {rests}"));
+        let line = fact.lines().next().unwrap();
+        assert!(line.contains("call ") && line.contains(&format!("made-{item}")), "{line}");
+        let n = line.split("call ").nth(1).unwrap().split(',').next().unwrap();
+        let one = w.says(&["goal", "evidence", "1", "call", n]);
+        assert!(one.contains(&format!("echo {word} > {file}")), "{one}");
+    }
+    let served = w.asked() as u64 * (TOOK.0 + TOOK.1);
+    assert!(info.used.tokens >= served && info.used.tokens <= info.budget.tokens && info.used.rounds <= info.budget.rounds, "{:?} {served}", info.used);
 }
