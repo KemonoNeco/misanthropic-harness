@@ -82,13 +82,13 @@ come after [Order of work](#order-of-work), with an order of their own. Size and
 
 | ID | Feature | Needs | Size | Place | Built |
 |---|---|---|---|---|---|
-| N43 | Wrap-up turns | | small | base | |
-| N44 | A stronger judge | N20 | small | base | |
-| N45 | Ollama and OpenCode | | medium | base | |
-| N46 | A web search service | | small | plugin `search` | |
-| N47 | "Local models only" | N46 | small | base and programs | |
-| N48 | Token use by role, counts of tool use and failures | N20 | small | base | |
-| N49 | Recording exact model requests | | small | base | |
+| N43 | Wrap-up turns | | small | base | yes |
+| N44 | A stronger judge | N20 | small | base | yes, 2.6 is not measured |
+| N45 | Ollama and OpenCode | | medium | base | yes, not yet run with a real Ollama (2.8) |
+| N46 | A web search service | | small | plugin `search` | yes, without one real search |
+| N47 | "Local models only" | N46 | small | base and programs | yes |
+| N48 | Token use by role, counts of tool use and failures | N20 | small | base | yes |
+| N49 | Recording exact model requests | | small | base | yes |
 | N50 | Goal graph with evidence | N10, N17, N65 | large | plugin `goals` | |
 | N51 | Goal and event loop, with workers | N43, N50 | large | plugin `goals` | |
 | N52 | Queue, and tasks that read earlier results | N51 | small | plugin `goals` | |

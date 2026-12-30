@@ -51,6 +51,8 @@ plugin, which `crates/harness/tests/layers.rs` checks.
 | `steer` | Reaching an agent while it works, from the user or another session |
 | `compact`, `facts` | Summing up long conversations, and the exact details that must outlive that |
 | `retry` | Asking again when a reply breaks off |
+| `local` | The switch for local models only |
+| `requests` | Keeps requests to models as they went out, if the user wants that |
 | `store` | Saved sessions, in a [PostgreSQL database](#the-database) or, as before, in one SQLite file |
 | `layers` | The system prompt, from the files of an agent and of the project |
 | `memory` | What agents know from one session to the next |
@@ -71,7 +73,7 @@ plugin, which `crates/harness/tests/layers.rs` checks.
 
 ## The window
 
-`crates/tui` stands beside your program in the picture above, not inside the base. It uses only what every program can use: it is
+`crates/tui` stands beside your program in the picture above, not inside the base. The program `misan` in `programs/misan` is a small one that uses it. It uses only what every program can use: it is
 the `Approver`, it hears `Options::events`, a small plugin tells it about messages and calls, and it reaches the agent
 through `Steer`. The agent runs in a task of its own, so the window never waits for it.
 
@@ -82,6 +84,47 @@ A new session starts beside the old one, which ends only once the new one is the
 
 Two things protect the user's yes. A question takes no keys until none was pressed for half a second, since it can come up in the
 middle of typing. And a call that doesn't fit on the screen can only be allowed once all of it was shown.
+
+## At a limit
+
+A turn has a limit of steps, and a program can set one of time (`Options::max_time`). With `Options::wrap_up`, a note then tells the model to save
+what it has, and it gets that many more replies. What still ran is stopped first. In these replies only calls run that change something in the
+harness itself, such as a memory or a task, or what a plugin [named for it](plugins.md#what-a-plugin-can-add). The others are turned down, which is no "no" of the user, and
+the tool list stays the same. Sub-agents and the rounds of `heartbeat` always have it. The programs set neither for the conversation with the user.
+
+## Who judges a call
+
+If a reviewer is set, it answers in the place of the user: allow, block, or leave it to the user. Only one clear answer counts. No answer, a
+broken one, two that differ, a service that is down and too long a wait all mean that the user is asked, and if nobody is there, the call doesn't
+run. The time limit is longer for a model on this computer. What the reviewer saw is in the record, without keys. If the files don't fit into one
+request, it gets several, and each has to allow the call.
+
+A judge answers only what holds for one call. Which service may see a folder, and what a changed MCP server says about its tool, go to the user. It
+sees the scripts that a command would run, and the calls that the user declined. Its yes stands in the record with the name of its model.
+
+## Ollama, and who goes first
+
+`model::ollama` uses Ollama's own interface, since the other one has no place for the size of the context. Each request says that size, the
+longest reply (16,384 tokens) and how long the model stays loaded (30 minutes). By default the context is 32,768 tokens, or what the model can have. A
+conversation that is too long is an error there and not cut in silence.
+
+All requests of one program to the same server wait in one line, by whatever name or connection. One that somebody waits for goes first: a turn
+of the user, and in Discord of a guest too, with its sub-agents, reviewers and summaries. What the program does by itself waits. If somebody writes to an
+agent whose turn began by itself, that turn counts as awaited from then on, also a request that stands in the line already. Two programs know
+nothing of each other's lines.
+
+OpenCode's gateway gets a header with a random number for each session, which it asks for. No other service gets it.
+
+## Local models only
+
+The switch holds where a connection is made: the address counts that is really connected to, no proxy stands in between, and no redirect is
+followed. So it covers the model, helpers, reviewers, sub-agents, the search, MCP servers and the handover to Claude Code. A connection that can't say where
+it leads is refused. It is saved with the session, and only the user lifts it.
+
+A model of Ollama whose name ends in `:cloud` or `-cloud` runs at ollama.com although the user's own Ollama answers. It counts as a service
+everywhere: for this switch, the clearance, the budget and reviews. If a name hides that and Ollama says so, the request is refused.
+
+Programs on this computer are not held to it, such as commands or an MCP server that is started as one. Nor are web pages.
 
 ## What is saved, and what counts after a restart
 
@@ -111,7 +154,12 @@ gone learns nothing. A copy of the folder names the same port and has the same p
 `postmaster.pid` a random time, and only goes on if the server sees that time. A copy gets a server of its own. If another PostgreSQL has the
 old port after a crash, a new server is started on another one. The programs of the server get only the few variables of the environment that
 they need. The first program starts the server, others join, and the last one stops it, also if its own start failed. If a program
-is killed, the server goes on until the next one ends. A program can also name a server that is there already, on this computer only.
+is killed, the server goes on until the next one ends. Instead, the user can
+name a server that they run, with `--database postgresql://me@localhost:5432/misan`. It has to be on this computer, since the line isn't
+encrypted. The password comes from the variable named with `--database-password-env`, which no command gets. The address and the name of the
+variable are remembered with the sessions, the password never is. It is only sent if the server asks by SCRAM or MD5, and never through a socket.
+With MD5, whoever listens on the port while the server is down gets a sum that they can guess against, so SCRAM is better. Each home of the
+assistant needs a database of its own, and the check for a wrong database holds there too.
 
 **One server for the data.** Two containers that share the folder see neither each other's processes nor ports, and two servers on the same
 data would destroy them. So the server holds a lock on the file `runs` as long as one of its processes lives, which all containers on the same
