@@ -56,7 +56,7 @@ fn leads(told: &str) -> Vec<String> {
 async fn a_test_grows_by_what_it_finds_and_stays_on_the_list() {
     let other = Server::new(|_| html("not yours"));
     let to_other = format!("<a href='http://other.example:{}/x'>x</a>", other.port());
-    let three = Server::new(move |a| if a.path == "/admin" { html("All customers") } else { html(&format!("<a href='/admin'>a</a>{to_other}")) });
+    let three = Server::new(move |a| if a.path == "/admin" { html("All customers") } else { html(format!("<a href='/admin'>a</a>{to_other}")) });
     let to_three = format!("<a href='http://three.example:{}/'>3</a>", three.port());
     let two = Server::new(move |_| html(&to_three));
     let to_two = format!("<a href='http://two.example:{}/'>2</a>", two.port());

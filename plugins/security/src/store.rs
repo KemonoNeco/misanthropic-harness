@@ -66,6 +66,9 @@ pub struct Map {
     pub node: NodeId,
 }
 
+/// By kind and name of a thing: who found it, and what was said of it.
+pub type Notes = HashMap<(String, String), (String, String)>;
+
 /// The findings of one test, or of all that were made for the same targets. Every call blocks.
 #[derive(Clone)]
 pub struct Records {
@@ -144,7 +147,7 @@ impl Records {
     }
 
     /// What was said of the things of a goal, by kind and name: who found it, and the words.
-    pub fn notes(&self, task: TaskId) -> Result<HashMap<(String, String), (String, String)>, Error> {
+    pub fn notes(&self, task: TaskId) -> Result<Notes, Error> {
         let rows = self.db.look(|w| w.rows("SELECT kind, name, by, about FROM security_notes WHERE task = $1", &[&task.0]))?;
         Ok(rows.iter().map(|r| ((r.get(0), r.get(1)), (r.get(2), r.get(3)))).collect())
     }
