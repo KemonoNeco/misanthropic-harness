@@ -329,6 +329,33 @@ async fn commands_count_by_the_folders_that_stand_in_them() {
     }
 }
 
+/// Its whole name counts, and not that of a cleared folder with which it begins. A link in the project counts by where it leads.
+#[tokio::test]
+async fn a_folder_whose_name_goes_on_after_a_space_is_not_the_cleared_one() {
+    let w = World::new();
+    let private = w.at("private/a.txt");
+    let project = w.config(&model("cloud", vec![])).settings.project().to_path_buf();
+    let beside = project.with_file_name(format!("{} (old), 2", project.file_name().unwrap().to_str().unwrap()));
+    std::fs::create_dir(&beside).unwrap();
+    std::fs::copy(&private, beside.join("a.txt")).unwrap();
+    let file = display(&beside.join("a.txt"));
+    #[allow(unused_mut)]
+    let mut commands = vec![format!("cat '{file}'"), format!("cat \"{file}\"")];
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(private.parent().unwrap(), project.join("link")).unwrap();
+        commands.push("cat link/a.txt".into());
+    }
+    for command in commands {
+        let cloud = model("cloud", vec![calls(&[("Bash", json!({"command": command}))])]);
+        let mut c = w.config(&cloud);
+        c.settings = c.settings.allow("Bash").unwrap();
+        say(&mut w.start(c, false).await, "go").await.unwrap();
+        let asked = w.asked();
+        assert!(asked.len() == 1 && asked[0].contains("May cloud see") && !cloud.sent().contains(SECRET), "{command}: {asked:?}");
+    }
+}
+
 #[cfg(windows)]
 #[tokio::test]
 async fn commands_count_in_whatever_way_the_folder_is_written() {
