@@ -24,7 +24,7 @@ use futures::stream::{FuturesUnordered, StreamExt};
 use misan_database::Woken;
 use misan_harness::agent::{Agent, Ended};
 use misan_harness::features::Feature;
-use misan_harness::guard::{Answer, Approver, Choice, Question, Refusals};
+use misan_harness::guard::{Answer, Approver, Choice, Question, Refusals, Secret, SecretAsk};
 use misan_harness::model::{ErrorKind, Heard, Model, ModelError, Reply, Request};
 use misan_harness::plugin::{Called, Ending, Events, Hooks, Look, Plugin, Registry, Then};
 use misan_harness::review::Review;
@@ -264,6 +264,13 @@ impl Approver for Named {
             let _turn = self.turn.lock().await;
             let named: Vec<_> = all.iter().map(|c| Choice { question: format!("{} asks: {}", self.who, c.question), ..c.clone() }).collect();
             self.user.choose(&named).await
+        })
+    }
+
+    fn secret<'a>(&'a self, ask: &'a SecretAsk) -> BoxFuture<'a, Option<Secret>> {
+        Box::pin(async move {
+            let _turn = self.turn.lock().await;
+            self.user.secret(&SecretAsk { what: format!("{} asks: {}", self.who, ask.what), ..ask.clone() }).await
         })
     }
 }

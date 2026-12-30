@@ -130,3 +130,17 @@ fn a_database_that_can_not_be_started_says_how_to_name_another_folder() {
     assert!(!out.status.success() && told.contains("Name another folder") && told.contains("--database"), "{told}");
     assert_eq!(names(dir.path()), ["project"]);
 }
+
+/// Then what the agent writes there would be in the project, and the program still has to work.
+#[test]
+fn it_works_in_the_folder_of_the_user_without_tools_by_agents() {
+    let dir = tempfile::tempdir().unwrap();
+    let (url, sent) = service();
+    let project = dir.path().to_str().unwrap();
+    let (out, said, told) = misan(dir.path(), &["--model", "m", "--url", &url, "--api", "chat", "--project", project, "-p", "hello"]);
+    assert!(out.status.success() && said == "fine\n", "{told}");
+    let there = sent.recv().unwrap();
+    assert!(there.contains("ToolScript") && !there.contains("ToolDraft"));
+    let (_, _, _) = misan(dir.path(), &["--model", "m", "--url", &url, "--api", "chat", "-p", "hello"]);
+    assert!(sent.recv().unwrap().contains("ToolDraft"));
+}

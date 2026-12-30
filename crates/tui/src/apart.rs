@@ -2,7 +2,7 @@
 
 use crate::text::clean;
 use futures::future::BoxFuture;
-use misan_harness::guard::{Answer, Approver, Choice, Question};
+use misan_harness::guard::{Answer, Approver, Choice, Question, Secret, SecretAsk};
 use std::io::{BufRead, IsTerminal, Write};
 use std::sync::{Arc, Mutex, PoisonError};
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
@@ -71,6 +71,18 @@ impl Approver for Apart {
         Box::pin(async move {
             while let Some(user) = self.now() {
                 let answer = user.choose(all).await;
+                if answer.is_some() || !self.has_changed(&user) {
+                    return answer;
+                }
+            }
+            None
+        })
+    }
+
+    fn secret<'a>(&'a self, ask: &'a SecretAsk) -> BoxFuture<'a, Option<Secret>> {
+        Box::pin(async move {
+            while let Some(user) = self.now() {
+                let answer = user.secret(ask).await;
                 if answer.is_some() || !self.has_changed(&user) {
                     return answer;
                 }

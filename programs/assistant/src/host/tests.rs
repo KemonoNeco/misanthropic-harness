@@ -697,6 +697,10 @@ fn what_is_plainly_dangerous_needs_the_owners_word() {
         assert!(!is(c, XEffect::PermanentDelete), "{c}");
     }
     assert!(!is("curl x", XEffect::Download));
+    // A shell that stays open: the answers, and what was sent before.
+    let says = Some("in terminal 1, in /x:\nbash\n\nThen typed as answers, one each time it waits for more:\nshutdown now".to_string());
+    let input = json!({"terminal": 1, "command": "bash", "answers": ["shutdown now"]});
+    assert!(plainly_dangerous(&Question { tool: "TerminalSend".into(), input, effects: vec![], why: Why::NoReviewer, paths: vec![], says, heard_others: false, ..Question::new("", json!({}), Why::AlwaysAsks) }));
 }
 
 /// The other side: what does harm leads to a question.
@@ -1316,4 +1320,28 @@ async fn the_judge_sees_the_script_beside_a_deletion_and_each_no_of_the_owner() 
     let (_, declined) = judged[1].split_once("Calls that the user declined").unwrap();
     assert!(declined.contains("bash x.sh && rm -rf build") && declined.contains("after the user's newest message"), "{declined}");
     assert!(lock(&t.front.asked).is_empty());
+}
+
+/// Types a password. The one in between must neither answer nor hear of it.
+struct Types;
+
+impl Approver for Types {
+    fn ask<'a>(&'a self, _: &'a Question) -> BoxFuture<'a, Answer> {
+        panic!("it is no question about a call")
+    }
+    fn secret<'a>(&'a self, _: &'a misan_harness::guard::SecretAsk) -> BoxFuture<'a, Option<misan_harness::guard::Secret>> {
+        Box::pin(async { Some(misan_harness::guard::Secret::new("walnut".into())) })
+    }
+}
+
+#[tokio::test]
+async fn in_auto_mode_the_user_types_a_password_and_no_model_hears_of_it() {
+    let (model, known) = (Arc::new(Scripted::default()), Knows::default());
+    let auto = Arc::new(Auto::new(Arc::new(AtomicBool::new(true)), model.clone(), OWNER, known));
+    let judged = Judged { auto, owner: Arc::new(Types), project: ".".into(), up_to_owner: &[] };
+    let ask = misan_harness::guard::SecretAsk {
+        what: "sudo".into(), program: "sudo ls".into(), sent: vec![], agent_wrote: vec![], may_show: false, heard_others: false,
+    };
+    assert_eq!(judged.secret(&ask).await.unwrap().reveal(), "walnut");
+    assert!(lock(&model.last).0.is_empty());
 }

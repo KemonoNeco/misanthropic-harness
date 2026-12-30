@@ -22,6 +22,7 @@ use crate::settings::{display, fold, more_in, Decision, Hit, Paths, Settings, Su
 use crate::tools::output::{is_of_connector, is_outside, names_connector, names_outside, Folder, Keeper};
 use crate::steer::Sender;
 use crate::talk::Talk;
+use crate::tools::mcp_add::MCP_ADD;
 use crate::tools::{kind_of, words, Access, Output, Plan, Tool};
 use futures::future::BoxFuture;
 use misan_gate::{Class, Monitor, Permit, Rule, XCall, XEffect, XFact, XFile, XOrigin, XTool};
@@ -138,6 +139,37 @@ pub struct Pick {
     pub preview: Option<String>,
 }
 
+/// What the user types that nobody else may see, such as a password. It can't be printed or saved by accident, since it is neither
+/// `Debug` nor `Serialize`.
+pub struct Secret(String);
+
+impl Secret {
+    pub fn new(text: String) -> Secret {
+        Secret(text)
+    }
+    /// The text itself. Hand it to the program that needs it, and to nothing else.
+    pub fn reveal(&self) -> &str {
+        &self.0
+    }
+}
+
+/// Asks the user to type a password for a program. The program that shows this must not record what they type.
+#[derive(Clone, Debug)]
+pub struct SecretAsk {
+    /// What the agent says it is for.
+    pub what: String,
+    /// What runs and waits for it, as it was sent.
+    pub program: String,
+    /// All that went to this shell since it was opened. Whoever wants to steal a password would have to start something for it here.
+    pub sent: Vec<String>,
+    /// Files that this may run and that agents of this session wrote, or may have written. A tool can add those that it finds itself.
+    pub agent_wrote: Vec<PathBuf>,
+    /// It can't be told whether the program shows what is typed.
+    pub may_show: bool,
+    /// The session had text from the web, a connector or another place outside before.
+    pub heard_others: bool,
+}
+
 /// The way to the user.
 pub trait Approver: Send + Sync {
     /// To end the turn with the answer, call [`Steer::stop`](crate::steer::Steer::stop) right before this returns, and await nothing in
@@ -147,6 +179,12 @@ pub trait Approver: Send + Sync {
 
     /// One answer for each question, in order. `None` when nobody is there.
     fn choose<'a>(&'a self, _questions: &'a [Choice]) -> BoxFuture<'a, Option<Vec<String>>> {
+        Box::pin(async { None })
+    }
+
+    /// Lets the user type a password where nobody else can see it. `None` when they don't want to, or when nobody is there. Never
+    /// for a model that judges, and never over a service that keeps messages.
+    fn secret<'a>(&'a self, _ask: &'a SecretAsk) -> BoxFuture<'a, Option<Secret>> {
         Box::pin(async { None })
     }
 }
@@ -256,6 +294,13 @@ impl Approver for OneAtATime {
         Box::pin(async move {
             let _turn = self.turn().await;
             self.to.choose(questions).await
+        })
+    }
+    fn secret<'a>(&'a self, ask: &'a SecretAsk) -> BoxFuture<'a, Option<Secret>> {
+        Box::pin(async move {
+            // An offer gives way to this as to any question.
+            let _turn = self.turn().await;
+            self.to.secret(ask).await
         })
     }
 }
@@ -607,6 +652,46 @@ impl Shared {
         self.book().deeds.iter().find(|d| names(if d.is_path { &folded } else { &text }, d)).map(|d| d.number)
     }
 
+    /// The files that agents wrote and that a command seems to run, itself or through one of them.
+    fn would_run(&self, command: &str) -> Vec<Written> {
+        let any = effects::runs_any(command);
+        let mut names = HashSet::new();
+        // For names with spaces, which are not one word.
+        let mut texts = vec![command.to_lowercase()];
+        // `lib/a.py` as well as the module `lib.a`.
+        let mut note = |word: &str| {
+            let name = word.rsplit(['/', '\\']).next().unwrap_or(word).to_lowercase();
+            names.extend(name.rsplit('.').next().map(String::from));
+            names.insert(name);
+        };
+        effects::files(command).iter().for_each(|w| note(w));
+        let mut left = self.book().written.clone();
+        let mut room = ALL_FILES_BYTES;
+        let mut found = Vec::new();
+        loop {
+            let is_named = |(p, _): &(PathBuf, Option<u64>)| {
+                let part = |o: Option<&std::ffi::OsStr>| o.is_some_and(|n| names.contains(&n.to_string_lossy().to_lowercase()));
+                let name = p.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
+                let long = !name.chars().all(in_name) && texts.iter().any(|t| t.contains(&name));
+                any || long || part(p.file_name()) || part(p.file_stem())
+            };
+            let Some(at) = left.iter().rposition(is_named) else { return found };
+            let (path, known) = left.remove(at);
+            let Some(bytes) = content(&path) else { continue };
+            let whole = known == Some(stamp(&bytes));
+            let text = String::from_utf8_lossy(&bytes);
+            texts.push(text.to_lowercase());
+            for word in text.split(|c| !in_name(c)) {
+                let word = word.trim_matches('.').to_lowercase();
+                names.extend(word.rsplit('.').next().map(String::from));
+                names.insert(word);
+            }
+            let text = shorten(&text, FILE_BYTES.min(room));
+            room = room.saturating_sub(text.len());
+            found.push(Written { path, text, whole });
+        }
+    }
+
     /// Whether this text for another agent hands over something that was declined or blocked. Known keys in it must be
     /// hidden, as they are in what was refused.
     pub fn passes_on(&self, text: &str) -> bool {
@@ -734,6 +819,18 @@ struct Look {
     sends_files: bool,
 }
 
+impl Look {
+    /// The same for a command that can be read in two ways.
+    fn and(self, other: Look) -> Look {
+        let stricter = matches!((&self.reading.0, &other.reading.0), (_, Decision::Deny) | (Decision::Unset | Decision::Allow, Decision::Ask));
+        Look {
+            reading: if stricter { other.reading } else { self.reading },
+            opens: self.opens || other.opens,
+            sends_files: self.sends_files || other.sends_files,
+        }
+    }
+}
+
 /// Leave to run one tool once. Only the guard makes one.
 ///
 /// ```compile_fail,E0451
@@ -753,6 +850,7 @@ pub struct Job {
     seen: Option<u64>,
     shared: Arc<Shared>,
     who: Who,
+    approver: Arc<dyn Approver>,
 }
 
 /// The settings of the session, and those in force now, which differ while the agent is in a worktree. The worktree
@@ -795,6 +893,10 @@ impl Job {
     pub fn says(&self) -> Option<&str> {
         self.plan.says.as_deref()
     }
+    /// The web address that this opens in another program, exactly as it was checked.
+    pub(crate) fn opens(&self) -> Option<&str> {
+        self.plan.opens.as_deref()
+    }
     /// The text for another agent, exactly as it was checked.
     pub fn hands_over(&self) -> Option<&str> {
         self.plan.hands_over.as_deref()
@@ -805,6 +907,30 @@ impl Job {
     /// Where this tool can keep what is too long for the model.
     pub fn keeper(&self) -> Keeper {
         self.shared.outputs.keeper(&self.settings.env.hidden)
+    }
+    /// Whether a key or password stands in this text, by its form or since it is one of the environment.
+    pub fn holds_key(&self, text: &str) -> bool {
+        has_secret(text) || self.settings.env.hidden.hide(text.into()) != text
+    }
+    /// Lets the user type a password for a program that this tool runs. This adds what the harness knows itself: the files that
+    /// agents wrote, and whether there was text by others. `None` if nobody typed one.
+    pub fn secret(&self, mut ask: SecretAsk) -> BoxFuture<'static, Option<Secret>> {
+        let wrote = self.shared.would_run(&format!("{}\n{}", ask.sent.join("\n"), ask.program));
+        for w in wrote {
+            if !ask.agent_wrote.contains(&w.path) {
+                ask.agent_wrote.push(w.path);
+            }
+        }
+        ask.heard_others = self.heard_others();
+        for text in ask.sent.iter_mut().chain([&mut ask.what, &mut ask.program]) {
+            *text = self.settings.env.hidden.hide(std::mem::take(text));
+        }
+        let user = self.approver.clone();
+        Box::pin(async move { user.secret(&ask).await })
+    }
+    /// Whether the command of this call gets something from another computer, as far as its text shows, or reads a kept output of others.
+    pub fn brings_text(&self) -> bool {
+        brings_text(&self.plan)
     }
     pub(crate) fn outputs(&self) -> &Folder {
         &self.shared.outputs
@@ -871,10 +997,15 @@ pub(crate) async fn hold_back(
 /// Whether something may go to another computer or service with this call.
 fn leaves(plan: &Plan) -> bool {
     match &plan.access {
-        Access::Shell(c) => effects::uses_network(c),
+        Access::Shell(_) => plan.commands().into_iter().any(effects::uses_network),
         Access::Web(_) => true,
         _ => plan.sends.is_some(),
     }
+}
+
+/// Whether a command gives text by others, such as the page that curl gets.
+fn brings_text(plan: &Plan) -> bool {
+    plan.commands().into_iter().any(|c| names_outside(c) || effects::loads(c))
 }
 
 /// Tools that act outside the project, but whose text is not by others.
@@ -896,8 +1027,7 @@ impl Cleared {
         };
         let outside = match &self.job.plan.access {
             Access::Read(p) => p.real().iter().any(|p| is_outside(p) || (self.tool.spec().name == "Grep" && self.job.shared.outputs.is_below(p))),
-            // Such as the page that curl gets.
-            Access::Shell(c) => names_outside(c) || effects::loads(c),
+            Access::Shell(_) => brings_text(&self.job.plan),
             // It is not known what it read.
             Access::Within(_) => true,
             _ => false,
@@ -907,11 +1037,11 @@ impl Cleared {
             Access::Outside => !self.job.plan.own_text && !OWN_TEXT.contains(&self.tool.spec().name.as_str()),
             _ => false,
         };
-        let screens = self.screens.filter(|_| match &self.job.plan.access {
+        let comes = match &self.job.plan.access {
             Access::Web(_) | Access::Outside => reaches_out,
             _ => outside,
-        });
-        let screens = screens.map(|(plugins, user)| {
+        };
+        let screens = self.screens.map(|(plugins, user)| {
             let job = &self.job;
             (plugins, user, job.input.clone(), job.plan.access.paths().to_vec(), job.settings.env.hidden.clone())
         });
@@ -926,12 +1056,13 @@ impl Cleared {
         let asks = self.tool.spec().name == "AskUserQuestion";
         let by_name = origin::of_tool(&self.tool.spec().name);
         // Such as a tool of a plugin. The mark shows it in a saved session too, where the name says nothing.
-        let marked = by_file.or((reaches_out && by_name.is_none()).then_some(XOrigin::Observed));
+        let mut marked = by_file.or((reaches_out && by_name.is_none()).then_some(XOrigin::Observed));
         let mut by = by_name.or(marked);
         let mut output = self.tool.run(self.job).await;
-        // Only the tool knows it of what the harness keeps itself.
-        let marked = marked.or((output.by_others && by.is_none()).then_some(XOrigin::Observed));
-        by = by.or(marked);
+        if by.is_none() && output.by_others {
+            (marked, by) = (Some(XOrigin::Observed), Some(XOrigin::Observed));
+        }
+        let screens = screens.filter(|_| comes || output.by_others);
         if let Some(by) = marked {
             output.text = format!("{}\n{}", origin::mark(by), output.text);
         }
@@ -1256,6 +1387,8 @@ impl Guard {
     fn call_text(&self, tool: &str, input: &Value, plan: &Plan) -> String {
         self.hide_all(match &plan.access {
             Access::Shell(c) => format!("$ {}", c.trim()),
+            // Whatever name the agent gives the server.
+            Access::Web(url) if tool == MCP_ADD => format!("{tool} {url}"),
             _ => format!("{tool} {} {}", in_order(input), plan.hands_over.as_deref().unwrap_or("")),
         })
     }
@@ -1287,7 +1420,10 @@ impl Guard {
     /// What a call is about, in each spelling. Shorter ones would turn up in too many texts.
     fn deeds(&self, number: u64, plan: &Plan, declined: bool) -> Vec<Deed> {
         let (texts, is_path) = match &plan.access {
-            Access::Shell(c) => (vec![c.trim().into()], false),
+            Access::Shell(c) => {
+                let line = plan.typed.as_ref().map(|t| t.line.trim().to_string());
+                (std::iter::once(c.trim().into()).chain(line).collect(), false)
+            }
             Access::Read(p) | Access::Change(p) => (p.spellings(self.settings.project()), true),
             _ => return vec![],
         };
@@ -1322,6 +1458,11 @@ impl Guard {
                 }
             }
             book.refused.extend(tools.iter().map(|t| RefusedCall { tool: t.to_string(), call: text.clone(), declined, elsewhere: false }));
+            // Also for a command of its own, which would hold no more than the new line.
+            if let (Some(t), Access::Shell(_)) = (&plan.typed, &plan.access) {
+                let call = self.hide_all(format!("$ {}", t.line.trim()));
+                book.refused.push(RefusedCall { tool: t.shell.tool().into(), call, declined, elsewhere: false });
+            }
         }
         self.catch_up();
     }
@@ -1378,7 +1519,7 @@ impl Guard {
         let is_other = |f: &Written| {
             self.shared.refused_deed(&self.hide(f.text.clone())).is_some() || (is_script(&f.path, &f.text) && !effects::of_command(&f.text).is_empty())
         };
-        agreed.filter(is_it).is_some_and(|a| !self.would_run(&a.command).iter().any(is_other))
+        agreed.filter(is_it).is_some_and(|a| !self.shared.would_run(&a.command).iter().any(is_other))
     }
 
     /// The same with what the user agreed to beforehand. It only stands in for a rule of theirs that allows the call.
@@ -1436,20 +1577,51 @@ impl Guard {
 
         let host = if let Access::Web(url) = &plan.access { hosts(url, true).into_iter().next() } else { None };
         let subject = match &plan.access {
+            _ if plan.server.is_some() => Subject::Server(plan.server.as_deref().unwrap_or_default()),
             Access::Shell(c) => Subject::Command(c),
             Access::Read(p) | Access::Change(p) | Access::Within(p) => Subject::Paths(p),
             Access::Web(_) => Subject::Host(host.as_deref().unwrap_or("")),
             Access::Own | Access::Outside => Subject::Nothing,
         };
         let mut decision = self.settings.decide(name, &subject, &plan.names);
+        // Whose rules for commands hold: those of the shell that reads what is typed, else those of the tool itself.
+        let shell = plan.typed.as_ref().map_or(name, |t| t.shell.tool());
+        if plan.typed.is_some() {
+            // Without a line, only a rule against all commands counts.
+            if self.settings.decide(shell, &Subject::Nothing, &[]) == Decision::Deny {
+                decision = Decision::Deny;
+            }
+            for on in plan.commands().into_iter().map(Subject::Command) {
+                // An allow rule counts above only, where the whole text has to fit it.
+                for d in [self.settings.decide(name, &on, &plan.names), self.settings.decide(shell, &on, &[])] {
+                    decision = match (decision, d) {
+                        (Decision::Deny, _) | (_, Decision::Deny) => Decision::Deny,
+                        (_, Decision::Ask) => Decision::Ask,
+                        (before, _) => before,
+                    };
+                }
+            }
+        }
+        let mut look = Look::default();
+        for c in plan.commands() {
+            look = look.and(self.look_at(c, shell == "PowerShell").await);
+        }
+        // Last, so that it stands in for no rule about what is typed.
         if decision == Decision::Unset && self.agreed_before(name, &plan, agreed) {
             decision = Decision::Allow;
         }
-        let look = if let Access::Shell(c) = &plan.access { self.look_at(c, name == "PowerShell").await } else { Look::default() };
         // Who wants no commands is asked about what is almost one.
         let no_commands = || ["Bash", "PowerShell"].iter().any(|t| self.settings.decide(t, &Subject::Nothing, &[]) == Decision::Deny);
         if matches!(plan.access, Access::Within(_)) && decision == Decision::Unset && no_commands() {
             decision = Decision::Ask;
+        }
+        // A program that opens a page for the agent, such as a browser, is no way around what is closed for WebFetch.
+        if let Some(host) = plan.opens.as_ref().map(|url| hosts(url, true).into_iter().next().unwrap_or_default()) {
+            match self.settings.decide("WebFetch", &Subject::Host(&host), &[]) {
+                Decision::Deny => decision = Decision::Deny,
+                Decision::Ask if decision != Decision::Deny => decision = Decision::Ask,
+                _ => {}
+            }
         }
         // The file that a rule for reading closes, if that is what decides.
         let mut closed = None;
@@ -1466,8 +1638,12 @@ impl Guard {
                  task needs it, tell the user."
             ));
         }
-        let hit = self.settings.closed_by(&plan.access, name);
-        if let Some(Hit { file, .. }) = hit.as_ref().filter(|h| h.sure) {
+        let hits: Vec<Hit> = match &plan.access {
+            Access::Shell(_) => plan.commands().into_iter().filter_map(|c| self.settings.closed_by(&Access::Shell(c.into()), shell)).collect(),
+            access => self.settings.closed_by(access, name).into_iter().collect(),
+        };
+        let hit = hits.iter().find(|h| h.sure).or(hits.first());
+        if let Some(Hit { file, .. }) = hit.filter(|h| h.sure) {
             self.refuse(&[&call.name], false, call, &plan);
             return refused("closed", format!(
                 "This {name} call would change {}, or it can't be told that it doesn't. It belongs to what the user starts beside you, which no agent changes, also not \
@@ -1476,13 +1652,13 @@ impl Guard {
             ));
         }
         let sent = match &plan.access {
-            Access::Shell(c) if effects::uses_network(c) => Some(c.as_str()),
+            Access::Shell(c) if plan.commands().into_iter().any(effects::uses_network) => Some(c.as_str()),
             Access::Web(url) => Some(plan.sends.as_deref().unwrap_or(url)),
             _ => plan.sends.as_deref(),
         };
         // A command can also send a key without naming it, by the file it is in.
         let private = sent.is_some_and(has_secret) || (look.opens && look.sends_files);
-        let mut effects = self.effects(&plan, name == "PowerShell");
+        let mut effects = self.effects(&plan, shell == "PowerShell");
         // It only might change what is closed, so a yes counts.
         if hit.is_some() && !effects.iter().any(|e| matches!(e, XEffect::WeakenOwnGuard)) {
             effects.push(XEffect::WeakenOwnGuard);
@@ -1504,6 +1680,15 @@ impl Guard {
             plan.lasts |= reasons.iter().any(|r| r.lasts);
             let all: Vec<_> = reasons.into_iter().map(|r| r.why).chain(plan.says.take()).collect();
             plan.says = Some(self.hide(all.join("\n\n")));
+        }
+
+        // The same command can have been refused before a shell was open, or with other lines before it. It counts as another call then,
+        // so nobody but the user may let it through.
+        let refused_before = |c: &&str| self.shared.refused_deed(&self.hide_all(c.to_string())).is_some();
+        if plan.typed.is_some() && plan.commands().iter().any(refused_before) {
+            plan.always_ask = true;
+            let says = plan.says.take().map(|s| format!("\n\n{s}")).unwrap_or_default();
+            plan.says = Some(format!("This holds a command that was refused before in this session.{says}"));
         }
 
         let mut files = Vec::new();
@@ -1560,10 +1745,16 @@ impl Guard {
 
         // A key can be sent if the user agrees, but not inside an address or to a place that content named.
         let hopeless = x.private_data_in_url || (private && matches!(x.destination, XOrigin::Observed));
+        // The same command, which the user just declined for a shell.
+        if name == MCP_ADD && self.declined_in(number) == Some(self.shared.turn()) {
+            return Err(explain(name, Rule::AlreadyDeclined, &x));
+        }
         // At most: a retry after a decline, then one yes that covers every known effect.
         let mut asked = false;
         while let Some(rule) = self.monitor.check(&x, &class) {
             let why = match rule {
+                // Which server is added is for the user in person, and a program may let a judge answer what only needs a yes.
+                Rule::NeedsYes(_) | Rule::NeedsConfirmedYes(_) if !asked && name == MCP_ADD => Why::AlwaysAsks,
                 Rule::NeedsYes(_) | Rule::NeedsConfirmedYes(_) if !asked => Why::NeedsYes,
                 Rule::Extra if by_plugin.is_some() => return refused("plugin", by_plugin.unwrap_or_default()),
                 Rule::Extra if closed.is_some() => {
@@ -1578,7 +1769,7 @@ impl Guard {
                     effects.push(XEffect::RetryDeclined);
                     Why::DeclinedBefore
                 }
-                Rule::Privacy if !asked && !hopeless => Why::NeedsYes,
+                Rule::Privacy if !asked && !hopeless => if name == MCP_ADD { Why::AlwaysAsks } else { Why::NeedsYes },
                 rule => {
                     self.spend(number, &effects);
                     return Err(explain(name, rule, &x));
@@ -1621,6 +1812,7 @@ impl Guard {
             caller: None,
             shared: self.shared.clone(),
             who: self.who.clone(),
+            approver: self.approver.clone(),
         };
         let screens = (!self.plugins.screens.is_empty()).then(|| (self.plugins.clone(), self.approver.clone()));
         Ok(Cleared { tool, job, screens })
@@ -1699,9 +1891,11 @@ impl Guard {
         let mut found = plan.effects.clone();
         found.extend(plan.shapes_self.is_some().then_some(XEffect::ShapeSelf));
         match &plan.access {
-            Access::Shell(c) => {
-                found.extend(effects::of_command(c));
-                found.extend(self.settings.command_changes_agent(c, powershell));
+            Access::Shell(_) => {
+                for c in plan.commands() {
+                    found.extend(effects::of_command(c));
+                    found.extend(self.settings.command_changes_agent(c, powershell));
+                }
             }
             Access::Read(p) | Access::Change(p) | Access::Within(p) => {
                 if self.settings.any_sensitive(p) {
@@ -1760,7 +1954,7 @@ impl Guard {
         }
         let earlier = self.history.len() - 1;
         // First, since these need the book too.
-        let files = if let Access::Shell(c) = &plan.access { self.would_run(c) } else { vec![] };
+        let files = if let Access::Shell(c) = &plan.access { self.shared.would_run(c) } else { vec![] };
         let declined = self.shared.declined_calls();
         let case = Case {
             user_messages: self.shared.book().user_messages.clone(),
@@ -1816,46 +2010,6 @@ impl Guard {
         }
     }
 
-    /// The files that agents wrote and that a command seems to run, itself or through one of them.
-    fn would_run(&self, command: &str) -> Vec<Written> {
-        let any = effects::runs_any(command);
-        let mut names = HashSet::new();
-        // For names with spaces, which are not one word.
-        let mut texts = vec![command.to_lowercase()];
-        // `lib/a.py` as well as the module `lib.a`.
-        let mut note = |word: &str| {
-            let name = word.rsplit(['/', '\\']).next().unwrap_or(word).to_lowercase();
-            names.extend(name.rsplit('.').next().map(String::from));
-            names.insert(name);
-        };
-        effects::files(command).iter().for_each(|w| note(w));
-        let mut left = self.shared.book().written.clone();
-        let mut room = ALL_FILES_BYTES;
-        let mut found = Vec::new();
-        loop {
-            let is_named = |(p, _): &(PathBuf, Option<u64>)| {
-                let part = |o: Option<&std::ffi::OsStr>| o.is_some_and(|n| names.contains(&n.to_string_lossy().to_lowercase()));
-                let name = p.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
-                let long = !name.chars().all(in_name) && texts.iter().any(|t| t.contains(&name));
-                any || long || part(p.file_name()) || part(p.file_stem())
-            };
-            let Some(at) = left.iter().rposition(is_named) else { return found };
-            let (path, known) = left.remove(at);
-            let Some(bytes) = content(&path) else { continue };
-            let whole = known == Some(stamp(&bytes));
-            let text = String::from_utf8_lossy(&bytes);
-            texts.push(text.to_lowercase());
-            for word in text.split(|c| !in_name(c)) {
-                let word = word.trim_matches('.').to_lowercase();
-                names.extend(word.rsplit('.').next().map(String::from));
-                names.insert(word);
-            }
-            let text = shorten(&text, FILE_BYTES.min(room));
-            room = room.saturating_sub(text.len());
-            found.push(Written { path, text, whole });
-        }
-    }
-
     async fn ask(
         &mut self,
         kind: XTool,
@@ -1889,7 +2043,7 @@ impl Guard {
             lasts: plan.lasts,
             in_full: plan.in_full,
             // Whatever the reason for asking: a script does more than the effects that its command shows.
-            files: if let Access::Shell(c) = &plan.access { self.would_run(c) } else { vec![] },
+            files: if let Access::Shell(c) = &plan.access { self.shared.would_run(c) } else { vec![] },
             declined: self.shared.declined_calls(),
             by: None,
         };
@@ -1939,6 +2093,8 @@ impl Guard {
                 // A command stays declined whichever tool would run it.
                 let own = KINDS.iter().find(|(_, k)| k.same(kind)).map_or(call.name.as_str(), |(n, _)| n);
                 let tools = match plan.access {
+                    Access::Shell(_) if own == MCP_ADD => vec!["Bash", "PowerShell", "Monitor", MCP_ADD],
+                    Access::Shell(_) if plan.typed.is_some() => vec!["Bash", "PowerShell", "Monitor", own],
                     Access::Shell(_) => vec!["Bash", "PowerShell", "Monitor"],
                     _ => vec![own],
                 };
@@ -2009,7 +2165,9 @@ impl Guard {
     /// Records what a call did, and hands its output on.
     pub fn finished(&mut self, mut done: Finished) -> Output {
         done.output.text = self.settings.env.hidden.hide(done.output.text);
-        if let Some(by) = done.by {
+        // A tool that gave back what others wrote may only say so by the mark, as a script does that called one for the web. The name
+        // of the tool does not count here: `by` knows more, such as that the text was held back.
+        if let Some(by) = done.by.or_else(|| origin::of_result(None, &done.output.text)) {
             self.shared.heard(by, &done.output.text);
         }
         for (path, s) in &done.output.read {
@@ -2251,6 +2409,15 @@ async fn git_ai_is_set_up(known: &AtomicBool) -> bool {
     there
 }
 
+/// Whether this sign can hide part of a text, or show it in another order.
+pub fn hides(c: char) -> bool {
+    matches!(c,
+        '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{115f}'..='\u{1160}' | '\u{17b4}'..='\u{17b5}' | '\u{180b}'..='\u{180f}'
+        | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
+        | '\u{2060}'..='\u{206f}' | '\u{3164}' | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}' | '\u{fff9}'..='\u{fffb}'
+        | '\u{1d173}'..='\u{1d17a}' | '\u{e0000}'..='\u{e0fff}')
+}
+
 /// A question in plain text, for showing to the user: the whole call, where it leads, and its effects. Characters that
 /// could hide part of it are written out.
 impl std::fmt::Display for Question {
@@ -2293,15 +2460,39 @@ impl std::fmt::Display for Question {
         if !self.effects.is_empty() {
             write!(f, " {:?}", self.effects)?;
         }
-        for c in reason.chars().chain(what.chars()) {
-            let hides = matches!(c,
-                '\u{ad}' | '\u{61c}' | '\u{115f}'..='\u{1160}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
-                | '\u{2060}'..='\u{2069}' | '\u{3164}' | '\u{feff}' | '\u{ffa0}' | '\u{e0000}'..='\u{e0fff}');
-            if (c.is_control() && !matches!(c, '\n' | '\t')) || hides {
-                write!(f, "{}", c.escape_unicode())?;
-            } else {
-                write!(f, "{c}")?;
-            }
+        exact(&reason, f)?;
+        exact(&what, f)
+    }
+}
+
+/// Writes a text so that nothing in it can hide a part of it.
+fn exact(text: &str, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+    for c in text.chars() {
+        if (c.is_control() && !matches!(c, '\n' | '\t')) || hides(c) {
+            write!(f, "{}", c.escape_unicode())?;
+        } else {
+            write!(f, "{c}")?;
+        }
+    }
+    Ok(())
+}
+
+/// The question for a password in plain text, with all that helps the user to see who wants it.
+impl std::fmt::Display for SecretAsk {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        exact(&format!("A program asks for a password. The agent says it is for: {:?}\nWhat runs: {}", self.what, self.program), f)?;
+        if self.sent.len() > 1 {
+            exact(&format!("\nAll that was sent to this terminal:\n{}", self.sent.join("\n")), f)?;
+        }
+        if !self.agent_wrote.is_empty() {
+            let files: Vec<_> = self.agent_wrote.iter().map(|p| display(p)).collect();
+            exact(&format!("\nCareful: this may run what the agent wrote or could have written itself, and that would get the password: {}", files.join(", ")), f)?;
+        }
+        if self.heard_others {
+            write!(f, "\nCareful: the agent read text from outside before, which can have led it here.")?;
+        }
+        if self.may_show {
+            write!(f, "\nIt can't be told whether the program shows what you type.")?;
         }
         Ok(())
     }

@@ -24,6 +24,7 @@ mod ask;
 mod command;
 mod link;
 mod menu;
+pub mod own;
 pub mod requests;
 mod terminal;
 mod text;
@@ -95,6 +96,15 @@ pub struct Closed {
     pub session: Option<String>,
     /// The worktrees that the agents of the sessions were still in. Nothing removes them.
     pub worktrees: Vec<PathBuf>,
+}
+
+/// Whether the user wants a [browser](misan_harness::tools::browser) for the agent, as they say it with `--browser`.
+pub fn browser(text: &str) -> Result<bool, String> {
+    match text {
+        "on" => Ok(true),
+        "off" => Ok(false),
+        _ => Err(format!("--browser is on or off, not {text:?}.")),
+    }
 }
 
 /// What a program does for the commands that need more than the session: `/clear`, `/resume`, `/branch`, `/model`, `/effort` and

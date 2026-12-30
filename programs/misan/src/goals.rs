@@ -14,7 +14,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
-const COMMANDS: &[Command] = &[Command::new("goal", "[what]", "goals that agents work on until they are reached. /goal help shows all")];
+const GOAL: Command = Command::new("goal", "[what]", "goals that agents work on until they are reached. /goal help shows all");
 /// How long the end of the program waits until a goal is paused in order.
 const ENDS: Duration = Duration::from_secs(10);
 
@@ -122,9 +122,18 @@ impl Program for Window {
         self.args.effort()
     }
     fn commands(&self) -> &'static [Command] {
-        if self.desk.is_some() { COMMANDS } else { &[] }
+        const WITH: &[Command] = &[GOAL, misan_tui::own::TOOLS, misan_tui::own::SERVERS];
+        let others = self.args.commands();
+        match (self.desk.is_some(), others.is_empty()) {
+            (false, _) => others,
+            (true, true) => &[GOAL],
+            (true, false) => WITH,
+        }
     }
-    fn command(&self, _: &str, rest: &str) -> BoxFuture<'_, Result<String, String>> {
+    fn command(&self, name: &str, rest: &str) -> BoxFuture<'_, Result<String, String>> {
+        if name != GOAL.name {
+            return self.args.command(name, rest);
+        }
         let rest = rest.to_string();
         Box::pin(async move { self.desk.as_ref().ok_or("Goals need --sessions.")?.command(&rest).await })
     }

@@ -3,7 +3,7 @@
 mod goals;
 
 use futures::future::BoxFuture;
-use misan_tui::Program;
+use misan_tui::{Command, Program};
 use misan_harness::agent::Ended;
 use misan_harness::guard::{Answer, Approver, Question};
 use misan_harness::local::{LocalOnly, Reach};
@@ -15,8 +15,12 @@ use misan_harness::record::{Recorder, Summary};
 use misan_harness::requests::Requests;
 use misan_harness::settings::{display, Settings};
 use misan_harness::store::{Store, Which};
+use misan_harness::tools::browser;
 use misan_import::{has_home, option_name, Opened, Wanted};
+use misan_plugin_keep::Keep;
+use misan_plugin_scripts::Scripts;
 use misan_plugin_search::{settings, Service};
+use misan_plugin_terminal::Terminals;
 use std::future::Future;
 use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
@@ -65,6 +69,9 @@ misan goal WHAT --model NAME [options]    a goal that agents work on until it is
   --local-only WHAT on: only models on this computer are asked, and MCP servers elsewhere are not used. HOST[:PORT],...
                     is the same, with these other computers that you trust as much. It is saved with the session, and
                     only off lifts it, or another list widens it, for the session that the program begins with
+  --browser on|off  let the agent use a browser, with a profile of its own in .misan/browser in your own folder. Yours is not
+                    touched. This starts the MCP server of Playwright, which needs Node.js and Chrome, and is fetched once.
+                    You are asked about each step, unless a rule allows it. Off without this
   -p, --print TASK  no window: do this task, print the answer and end. Nobody is asked, so what
                     needs a yes does not run
   -h, --help        this text
@@ -72,6 +79,10 @@ misan goal WHAT --model NAME [options]    a goal that agents work on until it is
 To let the agent search the web, set a service in .misan/search.json in your own folder: {\"service\": \"searxng\", \"url\":
 \"http://127.0.0.1:8888\"} for a server of your own, or {\"service\": \"brave\", \"key_env\": \"NAME OF THE VARIABLE WITH THE KEY\"}.
 You are asked before each search.
+
+The agent can write tools for itself and propose MCP servers. You are asked about each. In the window, /tools and /mcp show
+them, remove them, and keep a yes of yours for later sessions. They lie in .misan in your own folder.
+It can also open terminals, for programs that ask questions. You are asked about each line, and only you type passwords.
 
 Goals need --sessions, which also holds them. With another computer in --url, name it in --local-only too if asking it costs
 nothing: a model that can cost money works on no goal without a limit in money, and there is none to set yet.
@@ -109,6 +120,7 @@ struct Args {
     resume: Option<String>,
     print: Option<String>,
     reach: Option<Reach>,
+    browser: bool,
     help: bool,
     /// What the service says that its models can hold.
     sizes: Sizes,
@@ -118,11 +130,13 @@ struct Args {
     kept: Option<Requests>,
     /// What the user wants with their goals, with the parts of a goal that are options.
     goal: Option<(String, Vec<(String, String)>)>,
+    /// The tools and MCP servers of agents, once for the whole program. Nothing if the user's own folder is not known.
+    keep: Option<Keep>,
 }
 
 impl Args {
     fn read(mut from: impl Iterator<Item = String>) -> Result<Args, String> {
-        let mut a = Args::default();
+        let mut a = Args { keep: own_folder().map(Keep::new), ..Args::default() };
         let mut from = from.by_ref().peekable();
         if from.next_if(|w| w == "goal").is_some() {
             let words: Vec<_> = std::iter::from_fn(|| from.next_if(|w| !w.starts_with("--") && w != "-h")).collect();
@@ -154,6 +168,7 @@ impl Args {
                 "--continue" => a.newest = true,
                 "--resume" => a.resume = Some(value()?),
                 "--local-only" => a.reach = Some(value()?.parse()?),
+                "--browser" => a.browser = misan_tui::browser(&value()?)?,
                 "-p" | "--print" => a.print = Some(value()?),
                 "-h" | "--help" => a.help = true,
                 _ => return Err(format!("There is no option {}. --help shows them all.", option_name(&name))),
@@ -361,6 +376,7 @@ impl Args {
             // It says who gets what is searched for, and a key.
             settings.guard(&own.join(settings::FILE));
         }
+        self.keep.iter().for_each(|k| k.keeps_from(&mut settings));
         if let Some(folder) = kept_in() {
             settings = misan_tui::requests::keeps_from(settings, &folder)?;
         }
@@ -372,6 +388,29 @@ impl Args {
         if let Some(s) = &self.search {
             s.offer(&mut config);
         }
+        // Then the project could bring along tools that count as the user's, or programs that npx starts for the browser.
+        let is_inside = own_folder().is_some_and(|own| real(&own).starts_with(real(config.settings.project())));
+        match own_folder().map(|f| f.join("browser")) {
+            Some(_) if self.browser && is_inside => {
+                return Err("There can be no browser in this project, since your own folder .misan lies in it. Start in another folder.".into());
+            }
+            Some(folder) if self.browser => {
+                if let Some(why) = browser::missing() {
+                    return Err(why.into());
+                }
+                browser::add(&mut config, &folder)?;
+            }
+            // Another session may have one.
+            Some(folder) => browser::keeps_from(&mut config.settings, &folder)?,
+            None if self.browser => return Err("There can be no browser, since your own folder is not known.".into()),
+            None => {}
+        }
+        config.plugins.push(Arc::new(Scripts));
+        config.plugins.push(Arc::new(Terminals));
+        if let Some(keep) = self.keep.as_ref().filter(|_| !is_inside) {
+            config.plugins.push(Arc::new(keep.tools()));
+            keep.serves(&mut config);
+        }
         if let Some(folder) = &self.sessions {
             config.store = Some(self.store(folder, config.settings.project())?);
         }
@@ -379,14 +418,19 @@ impl Args {
     }
 }
 
+/// Where this program keeps things of the user, whatever the project is.
+fn own_folder() -> Option<PathBuf> {
+    std::env::home_dir().filter(|h| h.is_absolute()).map(|h| h.join(".misan"))
+}
+
+/// Where a path leads, also if its end is not there yet.
+fn real(path: &Path) -> PathBuf {
+    misan_database::real(path).unwrap_or_else(|_| path.into())
+}
+
 /// Where requests to models are kept, if the user wants that.
 fn kept_in() -> Option<PathBuf> {
     own_folder().map(|f| f.join("requests"))
-}
-
-/// Where the user has what they set for this program.
-fn own_folder() -> Option<PathBuf> {
-    std::env::home_dir().filter(|h| h.is_absolute()).map(|h| h.join(".misan"))
 }
 
 /// Keeps the agent away from the model server, whose settings `misan-engine` has in this folder. It holds whatever the user allows.
@@ -470,6 +514,22 @@ impl Program for Args {
     }
     fn effort(&self) -> Option<String> {
         self.effort.clone()
+    }
+    fn commands(&self) -> &'static [Command] {
+        const OWN: &[Command] = &[misan_tui::own::TOOLS, misan_tui::own::SERVERS];
+        if self.keep.is_some() { OWN } else { &[] }
+    }
+    fn command(&self, name: &str, rest: &str) -> BoxFuture<'_, Result<String, String>> {
+        let (keep, name, rest) = (self.keep.clone(), name.to_string(), rest.to_string());
+        Box::pin(async move {
+            // It reads and writes files.
+            let work = move || match (&keep, name.as_str()) {
+                (Some(k), "tools") => k.for_tools(&rest),
+                (Some(k), "mcp") => k.for_servers(&rest),
+                _ => Err(format!("This program does not offer /{name}.")),
+            };
+            tokio::task::spawn_blocking(work).await.unwrap_or_else(|_| Err("It stopped unexpectedly.".into()))
+        })
     }
 }
 
@@ -622,6 +682,24 @@ mod tests {
         std::fs::write(folder.join("until-1000-1-1-1.jsonl"), "old").unwrap();
         assert!(!misan_tui::requests::open(&folder, None).unwrap().unwrap().is_on());
         assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 0);
+    }
+
+    /// Reading the options makes nothing on the disk, and the browser is only there if the user says so.
+    #[test]
+    fn a_browser_is_there_only_if_the_user_says_so_and_what_agents_bring_has_its_commands() {
+        assert!(!read(&["--model", "m"]).unwrap().browser && read(&["--browser", "on"]).unwrap().browser);
+        assert!(!read(&["--browser", "off"]).unwrap().browser && read(&["--browser", "yes"]).is_err());
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = read(&["--model", "m", "--window", "9000", "--project", dir.path().to_str().unwrap()]).unwrap();
+        let c = a.config(None, false).unwrap();
+        assert!(c.mcp_add && c.mcp.iter().all(|s| s.name != "browser"));
+        a.keep = Some(Keep::new(dir.path().join("own")));
+        let names: Vec<_> = Program::commands(&a).iter().map(|c| c.name).collect();
+        assert_eq!(names, ["tools", "mcp"]);
+        let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let said = |name: &str, rest: &str| runtime.block_on(Program::command(&a, name, rest));
+        assert!(said("tools", "").unwrap().contains("no tool") && said("mcp", "").unwrap().contains("no MCP server"));
+        assert!(said("mcp", "keep x").is_err() && said("other", "").is_err() && !dir.path().join("own").exists());
     }
 
     #[test]

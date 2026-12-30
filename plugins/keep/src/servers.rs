@@ -1,0 +1,323 @@
+//! The MCP servers that an agent proposed and the user keeps.
+//!
+//! A kept one starts with each session, exactly as the user agreed to it, but in a folder of its own and not in the project. There an
+//! agent could put files that change what the same command does. Its tools still ask before each call, as any do.
+
+use crate::Keep;
+use misan_harness::plugin::{Plugin, Registry, Shelf};
+use misan_harness::session::Config;
+use misan_harness::settings::{display, Decision, Paths, Settings, Subject};
+use misan_harness::tools::mcp::{At, Server};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use sha2::{Digest, Sha256};
+use std::fs::File;
+use std::io::{self, Read};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
+
+/// Where kept servers start, each in a folder of its name.
+pub const FOLDER: &str = "servers";
+/// `npx` may have to load the program first.
+const CONNECT: Duration = Duration::from_secs(120);
+
+/// The sessions of the program that are open, with their settings.
+pub type Sessions = Arc<Mutex<Vec<(Shelf, Arc<Settings>)>>>;
+
+/// A server that the user keeps.
+#[derive(Clone, Deserialize, Serialize)]
+struct Kept {
+    name: String,
+    #[serde(flatten)]
+    at: Where,
+    /// The files that it names, with what was in them.
+    files: Vec<(PathBuf, String)>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Where {
+    Program(Vec<String>),
+    Url(String),
+}
+
+impl Kept {
+    fn of(s: &Server, home: &Path) -> Result<Kept, String> {
+        let at = match &s.at {
+            At::Command { program, args, .. } => Where::Program(std::iter::once(program).chain(args).cloned().collect()),
+            At::Url { url, .. } => Where::Url(url.clone()),
+        };
+        let mut kept = Kept { name: s.name.clone(), at, files: vec![] };
+        for path in kept.names(home).into_iter().filter(|p| p.is_file()) {
+            let stamp = stamp(&path).map_err(|e| format!("{} can't be read: {e}", path.display()))?;
+            kept.files.push((path, stamp));
+        }
+        Ok(kept)
+    }
+
+    fn server(&self, home: &Path) -> Server {
+        let server = match &self.at {
+            Where::Program(all) => {
+                let (program, args) = all.split_first().map_or(("", &[][..]), |(p, a)| (p.as_str(), a));
+                Server::command(&self.name, program, args)
+            }
+            Where::Url(url) => Server::url(&self.name, url),
+        };
+        let folder = matches!(self.at, Where::Program(_)).then(|| home.join(FOLDER).join(&self.name));
+        Server { connect_time: CONNECT, deferred: Some(true), proposed: true, folder, ..server }
+    }
+
+    /// All that can be a path in its command, also after an option, as in `--config=/a/b`.
+    fn words(&self) -> impl Iterator<Item = &str> {
+        let all = if let Where::Program(all) = &self.at { &all[..] } else { &[] };
+        all.iter().flat_map(|w| [Some(w.as_str()), w.split_once('=').map(|(_, v)| v)]).flatten()
+    }
+
+    /// All files and folders that it names, wherever in a word, as in `--config=/a/b` or a line for a shell, and those that lead
+    /// up from the folder in which it starts.
+    fn names(&self, home: &Path) -> Vec<PathBuf> {
+        let Where::Program(all) = &self.at else { return vec![] };
+        let folder = home.join(FOLDER).join(&self.name);
+        let mut found = vec![];
+        for w in all {
+            for (i, _) in w.match_indices('/') {
+                let rest = &w[i..];
+                let end = rest.find(|c: char| c.is_whitespace() || "\"'`,;:|&<>()".contains(c)).unwrap_or(rest.len());
+                found.extend([PathBuf::from(rest), PathBuf::from(&rest[..end])]);
+            }
+            found.extend(w.match_indices("..").map(|(i, _)| folder.join(&w[i..])));
+            // Those of Windows, which begin with a letter and a colon.
+            let drive = |i: &usize| w[..*i].ends_with(|c: char| c.is_ascii_alphabetic()) && w[*i + 1..].starts_with(['\\', '/']);
+            found.extend(w.match_indices(':').map(|(i, _)| i).filter(drive).map(|i| PathBuf::from(&w[i - 1..])));
+        }
+        found.retain(|p| p.is_absolute() && p.parent().is_some() && p.exists());
+        found.sort();
+        found.dedup();
+        found
+    }
+
+    /// A path that only means something in this project. A kept server doesn't start there.
+    fn only_there(&self, project: &Path) -> Option<&str> {
+        let leads = |w: &&str| [".", ".."].contains(w) || ["./", "../", ".\\", "..\\"].iter().any(|s| w.starts_with(s));
+        self.words().filter(|w| !Path::new(w).is_absolute() && !w.is_empty()).find(|w| leads(w) || project.join(w).is_file())
+    }
+
+    /// Says why it must not start in a session with these settings.
+    fn trouble(&self, home: &Path, settings: &Settings) -> Option<String> {
+        let server = self.server(home);
+        if let Err(e) = server.may_last() {
+            return Some(e);
+        }
+        let line = server.exactly();
+        let host = line.split_once("://").and_then(|(_, r)| r.split(['/', '?', '#']).next()).unwrap_or_default();
+        let subject = match &self.at {
+            Where::Program(_) => Subject::Command(&line),
+            // Without the port, as rules for web pages have it.
+            Where::Url(_) if host.starts_with('[') => Subject::Host(host.split_inclusive(']').next().unwrap_or_default()),
+            Where::Url(_) => Subject::Host(host.split(':').next().unwrap_or_default().trim_end_matches('.')),
+        };
+        let paths = self.names(home);
+        let words: Vec<_> = paths.iter().map(|p| display(p)).collect();
+        let denied = settings.decide("McpAdd", &subject, std::slice::from_ref(&server.name)) == Decision::Deny
+            || settings.decide_reading(&words).0 == Decision::Deny;
+        if denied {
+            return Some("your rules deny it".into());
+        }
+        for (path, word) in paths.iter().zip(&words) {
+            let changes = match Paths::of(settings.project(), [word.as_str()]) {
+                Ok(p) => settings.may_change(&p) || p.real().iter().any(|p| settings.in_project(p)),
+                Err(_) => true,
+            };
+            if changes || settings.in_project(path) {
+                return Some(format!("an agent may change {word} without a question"));
+            }
+        }
+        if let Some(new) = paths.iter().find(|p| p.is_file() && self.files.iter().all(|(f, _)| f != *p)) {
+            return Some(format!("{} was not there as you kept it", display(new)));
+        }
+        // Which of the files there it starts with, and whether that is still the same, can't be told.
+        if let Some(folder) = paths.iter().find(|p| p.is_dir()).filter(|_| server.is_interpreted()) {
+            return Some(format!("it runs what lies in the folder {}. Name the file there", display(folder)));
+        }
+        let is_same = |(path, was): &&(PathBuf, String)| stamp(path).is_ok_and(|now| now == *was);
+        let other = self.files.iter().find(|f| !is_same(f));
+        other.map(|(path, _)| format!("{} changed since you kept it. /mcp remove and a new proposal make it right", display(path)))
+    }
+}
+
+/// Tells the content of a file from every other.
+fn stamp(path: &Path) -> io::Result<String> {
+    let (mut file, mut all, mut part) = (File::open(path)?, Sha256::new(), vec![0; 1 << 16]);
+    loop {
+        match file.read(&mut part)? {
+            0 => return Ok(all.finalize().iter().map(|b| format!("{b:02x}")).collect()),
+            n => all.update(&part[..n]),
+        }
+    }
+}
+
+/// Notes the session, and tells the user which servers did not start.
+struct Here {
+    sessions: Sessions,
+    left_out: Vec<String>,
+}
+
+impl Plugin for Here {
+    fn name(&self) -> &str {
+        "keep"
+    }
+    fn register(&self, to: &mut Registry) -> io::Result<()> {
+        for text in &self.left_out {
+            to.events().tell(text, json!({"left_out": text}));
+        }
+        let mut all = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
+        all.retain(|(shelf, _)| !shelf.is_over());
+        all.push((to.shelf(), to.settings().clone()));
+        Ok(())
+    }
+}
+
+impl Keep {
+    /// Lets the agent of this session propose MCP servers, and starts those that the user keeps. Call it once all rules of the user are
+    /// in the settings, since what they deny doesn't start.
+    pub fn serves(&self, c: &mut Config) {
+        c.mcp_add = true;
+        let mut left_out = vec![];
+        match self.servers.all::<Kept>() {
+            Ok(all) => {
+                for kept in all {
+                    match kept.trouble(&self.home, &c.settings) {
+                        None => c.mcp.push(kept.server(&self.home)),
+                        Some(why) => left_out.push(format!("The MCP server {}, which you keep, did not start: {why}.", kept.name)),
+                    }
+                }
+            }
+            Err(e) => left_out.push(format!("The MCP servers that you keep did not start. {e}")),
+        }
+        c.plugins.push(Arc::new(Here { sessions: self.sessions.clone(), left_out }));
+    }
+
+    /// Those that were added in the open sessions, each with the settings there.
+    fn added(&self) -> Vec<(Server, Shelf, Arc<Settings>)> {
+        let all = self.sessions.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        let of = |(shelf, settings): (Shelf, Arc<Settings>)| -> Vec<_> {
+            shelf.servers().into_iter().map(|s| (s, shelf.clone(), settings.clone())).collect()
+        };
+        all.into_iter().flat_map(of).collect()
+    }
+
+    /// The servers that agents proposed, for the user. This changes nothing.
+    pub fn list_servers(&self) -> Result<String, String> {
+        let kept = self.servers.all::<Kept>()?;
+        let is_kept = |s: &Server| kept.iter().any(|k| k.name == s.name && k.server(&self.home).exactly() == s.exactly());
+        let line = |k: &Kept| format!("{}, starts with each session: {}", k.name, k.server(&self.home).exactly());
+        let mut lines: Vec<_> = kept.iter().map(line).collect();
+        let added = self.added().into_iter().map(|(s, ..)| s).filter(|s| !is_kept(s));
+        lines.extend(added.map(|s| format!("{}, until this session ends: {}", s.name, s.exactly())));
+        if lines.is_empty() {
+            lines.push("There is no MCP server that an agent proposed.".into());
+        }
+        Ok(lines.join("\n"))
+    }
+
+    /// Does what the user typed after `/mcp`, and gives what to tell them. Never for an agent.
+    pub fn for_servers(&self, typed: &str) -> Result<String, String> {
+        match typed.split_whitespace().collect::<Vec<_>>()[..] {
+            [] => Ok(format!(
+                "{}\n\n/mcp show NAME shows what one is, /mcp keep NAME starts one with each later session, and /mcp remove NAME takes one \
+                 away.",
+                self.list_servers()?
+            )),
+            ["show", name] => self.show_server(&full(name)),
+            ["keep", name] => self.keep_server(&full(name)),
+            ["remove", name] => self.remove_server(&full(name)),
+            _ => Err("Say /mcp, or /mcp with show, keep or remove and the name of a server.".into()),
+        }
+    }
+
+    /// The one of this name. Two conversations can each have another one.
+    fn one_added(&self, name: &str) -> Result<(Server, Arc<Settings>), String> {
+        let mut all = self.added().into_iter().filter(|(s, ..)| s.name == name);
+        let (first, _, settings) = all.next().ok_or_else(|| none(name))?;
+        if all.any(|(s, ..)| s.exactly() != first.exactly()) {
+            return Err(format!("Two open conversations have different servers called {name}. /mcp shows both."));
+        }
+        Ok((first, settings))
+    }
+
+    fn show_server(&self, name: &str) -> Result<String, String> {
+        let kept = self.servers.all::<Kept>()?.into_iter().find(|k| k.name == name).map(|k| k.server(&self.home));
+        kept.map_or_else(|| self.one_added(name).map(|(s, _)| s), Ok).map(|s| told(&s))
+    }
+
+    fn keep_server(&self, name: &str) -> Result<String, String> {
+        if self.servers.all::<Kept>()?.iter().any(|k| k.name == name) {
+            return Err(format!("You keep a server {name} already. /mcp remove {name} takes that away first."));
+        }
+        let (server, settings) = self.one_added(name)?;
+        let kept = Kept::of(&server, &self.home)?;
+        if let Some(word) = kept.only_there(settings.project()) {
+            return Err(format!("{name} can't be kept: {word} is a path in this project, and a kept server starts elsewhere. It needs whole paths."));
+        }
+        if let Some(why) = kept.trouble(&self.home, &settings) {
+            return Err(format!("{name} can't be kept: {why}."));
+        }
+        let what = json!(kept).to_string();
+        if !self.was_shown(format!("server {name}"), &what) {
+            let folder = match kept.at {
+                Where::Program(_) => "\nIt starts in a folder of its own then and not in the project, so it needs whole paths. It has all your \
+                                      rights, and the questions about the agent's calls don't cover what it does by itself.",
+                Where::Url(_) => "",
+            };
+            return Ok(format!(
+                "{}{folder}\n\nIt starts with each later session, and without a question, if you type the same once more: /mcp keep {name}",
+                told(&server)
+            ));
+        }
+        self.servers.change(|all: &mut Vec<Kept>| {
+            if all.iter().all(|k| k.name != name) {
+                all.push(kept);
+            }
+        })?;
+        Ok(format!(
+            "{name} starts with each later session, exactly like this. Its tools still ask before they run, unless one of your rules allows \
+             them. /mcp remove {name} takes it away."
+        ))
+    }
+
+    fn remove_server(&self, name: &str) -> Result<String, String> {
+        let ended = self.added().into_iter().filter(|(_, shelf, _)| shelf.end_server(name)).count() > 0;
+        let mut had = false;
+        self.servers.change(|all: &mut Vec<Kept>| {
+            let before = all.len();
+            all.retain(|k| k.name != name);
+            had = all.len() < before;
+        })?;
+        Ok(match (had, ended) {
+            (_, true) => format!("{name} is gone."),
+            (true, false) => format!("{name} does not start any more. If this session began with it, it is there until the session ends."),
+            (false, false) => return Err(none(name)),
+        })
+    }
+}
+
+/// The name as sessions have it.
+fn full(name: &str) -> String {
+    if name.starts_with("added-") { name.into() } else { format!("added-{name}") }
+}
+
+fn none(name: &str) -> String {
+    format!("There is no MCP server {name} that an agent proposed. /mcp shows all.")
+}
+
+/// All that says which server this is.
+fn told(s: &Server) -> String {
+    match &s.at {
+        At::Command { program, args, .. } => {
+            let args: String = args.iter().map(|a| format!("\n  {a:?}")).collect();
+            format!("{} is this program.\nProgram: {program}\nArguments:{}", s.name, if args.is_empty() { " none" } else { &args })
+        }
+        At::Url { url, .. } => format!("{} is at this address: {url}", s.name),
+    }
+}

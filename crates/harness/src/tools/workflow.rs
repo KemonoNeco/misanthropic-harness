@@ -1,6 +1,6 @@
 //! Workflow: a script that leads several agents.
 
-mod script;
+pub mod script;
 
 use super::agents::{is_kind, kinds, report, Make};
 use super::jobs::{Jobs, Notices};
@@ -8,23 +8,16 @@ use super::output::Keeper;
 use super::*;
 use crate::guard::Shared;
 use crate::settings::{display, Decision, Settings, Subject};
-use futures::stream::{FuturesUnordered, StreamExt};
-use script::{Answer, Ask, Event};
+use script::{Answer, Ask};
 use serde::Deserialize;
 use serde_json::json;
 use std::io::Read as _;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
 use tokio::sync::Semaphore;
-use tokio::time::{sleep_until, Instant};
 
 const SCRIPT_BYTES: usize = 200_000;
 const RESULT_BYTES: usize = 50_000;
 /// Agents at work at once, in all workflows of a session.
 const AT_ONCE: usize = 8;
-/// A script stops by itself after `script::TIME`, except inside a slow built-in function. After this, nobody waits for
-/// it any more.
-const PATIENCE: Duration = Duration::from_secs(script::TIME.as_secs() + 2);
 
 /// What the agents of a workflow are made with.
 #[derive(Clone)]
@@ -123,52 +116,13 @@ fn oversize() -> String {
     format!("The script is too long. The most is {SCRIPT_BYTES} bytes. Pass data in args.")
 }
 
-/// Tells the script's thread to stop, however the workflow ended.
-struct Stop(Arc<AtomicBool>);
-
-impl Drop for Stop {
-    fn drop(&mut self) {
-        self.0.store(true, Ordering::Relaxed);
-    }
-}
-
 /// Runs a script to its end, with the agents it asks for. Returns what the notice says after the workflow's name, and whether
 /// it failed.
 async fn lead(crew: Crew, script: String, args: Option<String>) -> (String, bool) {
-    let (to, mut events) = tokio::sync::mpsc::unbounded_channel();
-    let (answer, answers) = std::sync::mpsc::channel();
-    let stop = Stop(Arc::default());
-    if let Err(e) = script::start(script, args, to, answers, stop.0.clone()) {
-        return (format!("did not finish: its thread did not start: {e}."), true);
-    }
     let keeper = crew.keeper.clone();
-    let mut at_work = FuturesUnordered::new();
-    let mut asked = 0;
-    // The turns that the script still has to finish, and when it was last heard of.
-    let (mut turns, mut heard) = (1, Instant::now());
-    let (result, log) = loop {
-        tokio::select! {
-            event = events.recv() => match event {
-                Some(Event::Agent(ask)) => {
-                    asked += 1;
-                    at_work.push(crew.clone().agent(ask));
-                }
-                Some(Event::Waits) => (turns, heard) = (turns - 1, Instant::now()),
-                Some(Event::End { result, log }) => break (result, log),
-                None => break (Err("the script stopped unexpectedly".into()), String::new()),
-            },
-            Some(done) = at_work.next() => {
-                let _ = answer.send(done);
-                if turns == 0 {
-                    heard = Instant::now();
-                }
-                turns += 1;
-            }
-            _ = sleep_until(heard + PATIENCE), if turns > 0 => break (Err(script::too_long()), String::new()),
-        }
-    };
-    let failed = result.is_err();
-    let mut text = match result {
+    let ran = script::run(script, args, script::AGENTS, None, |ask| crew.clone().agent(ask)).await;
+    let (asked, log, failed) = (ran.asked, ran.log, ran.result.is_err());
+    let mut text = match ran.result {
         Ok(r) if r.is_empty() => format!("is done, with {asked} agents. It returned nothing.\n"),
         Ok(r) => {
             let rest = if r.len() > RESULT_BYTES { format!(" {}", keeper.keep(&r, false)) } else { String::new() };
@@ -176,8 +130,8 @@ async fn lead(crew: Crew, script: String, args: Option<String>) -> (String, bool
         }
         Err(e) => format!("did not finish, with {asked} agents: {}.\n", shortened(e.trim_end_matches('.'), script::ERROR_BYTES)),
     };
-    if !at_work.is_empty() {
-        text.push_str(&format!("{} agents still worked and were stopped.\n", at_work.len()));
+    if ran.unfinished > 0 {
+        text.push_str(&format!("{} agents still worked and were stopped.\n", ran.unfinished));
     }
     if !log.is_empty() {
         text.push_str(&format!("Its log:\n{log}"));

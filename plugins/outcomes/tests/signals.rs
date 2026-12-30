@@ -5,12 +5,13 @@ mod common;
 use common::*;
 use futures::future::BoxFuture;
 use misan_harness::agent::Ended;
-use misan_harness::guard::{Answer, Question};
+use misan_harness::guard::{Answer, Approver, Question, Secret, SecretAsk};
 use misan_harness::model::{Reply, Request};
 use misan_harness::settings::Settings;
 use misan_harness::talk::What;
 use misan_plugin_outcomes::log::{Signal, Task, Turned};
 use misan_plugin_outcomes::words::Said;
+use misan_plugin_outcomes::Outcomes;
 use serde_json::json;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -545,7 +546,7 @@ async fn the_time_of_a_task_is_that_of_the_work() {
 /// Takes long to say yes.
 struct Slow;
 
-impl misan_harness::guard::Approver for Slow {
+impl Approver for Slow {
     fn ask<'a>(&'a self, _: &'a Question) -> BoxFuture<'a, Answer> {
         Box::pin(async {
             tokio::time::sleep(Duration::from_secs(3)).await;
@@ -570,4 +571,25 @@ async fn the_time_in_which_the_user_thinks_is_not_that_of_the_model() {
     assert!(start.elapsed() > Duration::from_secs(3) && rig.project().join("a.rs").exists());
     let ms = s.kept().tasks[&1].ms;
     assert!((400..2_500).contains(&ms), "{ms}");
+}
+
+/// Types a password when asked for one.
+struct Types;
+
+impl Approver for Types {
+    fn ask<'a>(&'a self, _: &'a Question) -> BoxFuture<'a, Answer> {
+        Box::pin(async { Answer::No })
+    }
+    fn secret<'a>(&'a self, ask: &'a SecretAsk) -> BoxFuture<'a, Option<Secret>> {
+        Box::pin(async { Some(Secret::new(format!("for {}", ask.program))) })
+    }
+}
+
+/// Else a terminal would say that nobody wanted to type it.
+#[tokio::test]
+async fn a_question_for_a_password_gets_to_the_user() {
+    let rig = Rig::new();
+    let user = Outcomes::new(&rig.project(), rig.options()).unwrap().waits(Arc::new(Types));
+    let ask = SecretAsk { what: "a test".into(), program: "sudo ls".into(), sent: vec![], agent_wrote: vec![], may_show: false, heard_others: false };
+    assert_eq!(user.secret(&ask).await.map(|s| s.reveal().to_string()).as_deref(), Some("for sudo ls"));
 }

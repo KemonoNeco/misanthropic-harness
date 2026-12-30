@@ -4,7 +4,7 @@ use crate::media::Emoji;
 use crate::poll::Poll;
 use crate::text::{exact, length, line, MOST};
 use futures::future::BoxFuture;
-use misan_harness::guard::{Answer, Approver, Choice, Question, Why};
+use misan_harness::guard::{Answer, Approver, Choice, Question, Secret, SecretAsk, Why};
 use misan_harness::settings::display;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -17,6 +17,10 @@ const WAIT: Duration = Duration::from_secs(10 * 60);
 
 /// The same for work of the owner, who can be away for a while.
 const WORK_WAIT: Duration = Duration::from_secs(60 * 60);
+
+/// What the owner is told when a program in a terminal asks for a password.
+const NO_PASSWORD: &str = "A program that I run asks for a password. Please never send me one here: a password in Discord would stay there. So the program \
+    gets none, and this step has to be done at the computer itself.";
 
 /// Questions for one message. Each pings the owner, and someone could else have them called again and again.
 const QUESTIONS: usize = 3;
@@ -306,6 +310,15 @@ pub struct Owner {
 impl Approver for Owner {
     fn ask<'a>(&'a self, q: &'a Question) -> BoxFuture<'a, Answer> {
         Box::pin(self.desk.ask(self.thread, q, self.work))
+    }
+    /// Nobody types a password over a chat, where it would stay. The owner hears why the program gets none.
+    fn secret<'a>(&'a self, _: &'a SecretAsk) -> BoxFuture<'a, Option<Secret>> {
+        Box::pin(async {
+            if let Err(e) = self.desk.channel.post(self.thread, NO_PASSWORD).await {
+                eprintln!("Could not post in {}: {e}", self.thread);
+            }
+            None
+        })
     }
     fn choose<'a>(&'a self, questions: &'a [Choice]) -> BoxFuture<'a, Option<Vec<String>>> {
         Box::pin(async move {

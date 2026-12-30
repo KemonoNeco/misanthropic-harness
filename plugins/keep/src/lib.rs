@@ -1,0 +1,188 @@
+//! What agents bring into their sessions, for the user: the tools that they wrote and the MCP servers that they proposed. The user
+//! can look at them, remove them, and keep a yes to one for later sessions.
+//!
+//! A yes that lasts is made here by the user, and nowhere else. No tool offers it, no agent can change the files that hold it, and it is
+//! tied to what the user was shown: the exact text of a tool, or the exact program with its arguments, or address. A program puts it
+//! together with one [`Keep`] for each home:
+//!
+//! ```no_run
+//! # fn f(mut config: misan_harness::session::Config) -> Result<(), String> {
+//! let keep = misan_plugin_keep::Keep::new("/home/me/.misan");
+//! keep.keeps_from(&mut config.settings);
+//! config.plugins.push(std::sync::Arc::new(keep.tools()));
+//! keep.serves(&mut config);
+//! // What the user types after /tools and /mcp.
+//! println!("{}", keep.for_tools("")?);
+//! # Ok(()) }
+//! ```
+
+mod book;
+mod servers;
+
+use book::Book;
+use misan_harness::settings::{display, Settings};
+use misan_plugin_own_tools::{remove, saved, OwnTools, Saved};
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, PoisonError};
+
+/// The user's yes to a tool.
+#[derive(Deserialize, Serialize)]
+struct Yes {
+    name: String,
+    version: u64,
+    fingerprint: String,
+}
+
+/// All of this for one home. Copies share it.
+#[derive(Clone)]
+pub struct Keep {
+    home: PathBuf,
+    texts: Book,
+    servers: Book,
+    /// What the user was shown last under each name, since a yes can only be kept for that.
+    shown: Arc<Mutex<HashMap<String, String>>>,
+    sessions: servers::Sessions,
+}
+
+impl Keep {
+    /// Everything lies in this folder, which must not lie in a project. Nothing is made there before it is needed.
+    pub fn new(home: impl Into<PathBuf>) -> Keep {
+        let home = home.into();
+        let book = |name: &str, head| Book { file: home.join("kept").join(name), head };
+        let texts = book("tools.txt", "The tools by agents that run without a question. /tools changes this.");
+        let servers = book("servers.txt", "The MCP servers proposed by agents that start with each session. /mcp changes this.");
+        Keep { texts, servers, shown: Arc::default(), sessions: Arc::default(), home }
+    }
+
+    fn folder(&self) -> PathBuf {
+        self.home.join("tools")
+    }
+
+    /// The tools that agents write, as a plugin for one session. They can also change files and run commands, each time as if the agent
+    /// did it itself.
+    pub fn tools(&self) -> OwnTools {
+        let texts = self.texts.clone();
+        // One that can't be read holds no yes.
+        let is_kept = move |print: &str| texts.all::<Yes>().unwrap_or_default().iter().any(|y| y.fingerprint == print);
+        OwnTools::new(self.folder()).that_can_act().keeping_by(is_kept)
+    }
+
+    /// Keeps all agents from changing what the user keeps, and has them ask before they change a tool. For each session that could reach
+    /// the home, also one without the rest of this.
+    pub fn keeps_from(&self, settings: &mut Settings) {
+        settings.close(&self.texts.file);
+        settings.guard(&self.home.join(servers::FOLDER));
+        self.tools().keeps_from(settings);
+    }
+
+    /// Whether the user was shown just this under the name already. If not, they are now.
+    fn was_shown(&self, name: String, what: &str) -> bool {
+        self.shown.lock().unwrap_or_else(PoisonError::into_inner).insert(name, what.into()).is_some_and(|w| w == what)
+    }
+
+    /// Has the user see everything anew before they can keep it, since what was given last did not reach them.
+    pub fn was_not_shown(&self) {
+        self.shown.lock().unwrap_or_else(PoisonError::into_inner).clear();
+    }
+
+    /// The versions of all tools, each tool's newest last, and what is wrong with others.
+    fn all(&self) -> (Vec<Saved>, Vec<String>) {
+        let (fine, wrong): (Vec<_>, Vec<_>) = saved(&self.folder()).into_iter().partition(Result::is_ok);
+        (fine.into_iter().flatten().collect(), wrong.into_iter().filter_map(Result::err).collect())
+    }
+
+    /// The tools that there are, for the user. This changes nothing.
+    pub fn list_tools(&self) -> String {
+        let ((all, wrong), kept) = (self.all(), self.texts.all::<Yes>());
+        let is_kept = |s: &Saved| kept.as_ref().is_ok_and(|k| k.iter().any(|y| y.fingerprint == s.fingerprint));
+        let newest = all.iter().enumerate().filter(|(i, s)| all.get(i + 1).is_none_or(|next| next.name != s.name));
+        let line = |(_, s): (usize, &Saved)| {
+            let asks = if is_kept(s) { "runs without a question" } else { "asks once in each session" };
+            format!("{}, version {}, {asks}: {}", s.name, s.version, s.about)
+        };
+        let mut lines: Vec<_> = newest.map(line).collect();
+        if lines.is_empty() {
+            lines.push("There is no tool that an agent wrote.".into());
+        }
+        lines.extend(wrong);
+        lines.extend(kept.err());
+        lines.join("\n")
+    }
+
+    /// The whole text of a tool, for the user: its newest version, or this one. This changes nothing.
+    pub fn show_tool(&self, name: &str, version: Option<u64>) -> Result<String, String> {
+        let s = self.one(name, version)?;
+        Ok(format!("Version {}\n{}", s.version, s.text))
+    }
+
+    fn one(&self, name: &str, version: Option<u64>) -> Result<Saved, String> {
+        let (all, wrong) = self.all();
+        let name = if name.starts_with("own_") { name.into() } else { format!("own_{name}") };
+        let found = all.into_iter().rfind(|s| s.name == name && version.is_none_or(|v| v == s.version));
+        let why = || wrong.iter().find(|w| w.contains(&name)).cloned();
+        found.ok_or_else(|| why().unwrap_or_else(|| format!("There is no such version of {name}, or no such tool. /tools shows all.")))
+    }
+
+    /// Does what the user typed after `/tools`, and gives what to tell them. Never for an agent.
+    pub fn for_tools(&self, typed: &str) -> Result<String, String> {
+        let words: Vec<_> = typed.split_whitespace().collect();
+        let number = |v: &str| v.parse().map(Some).map_err(|_| format!("{v} is no version. That is a number, such as 2."));
+        match words[..] {
+            [] => Ok(format!(
+                "{}\n\n/tools show NAME [VERSION] shows all of one, /tools keep NAME [VERSION] lets that text run without a question from \
+                 now on, /tools ask NAME takes that back, and /tools remove NAME takes the tool away.",
+                self.list_tools()
+            )),
+            ["show", name] => self.show_tool(name, None),
+            ["show", name, v] => self.show_tool(name, number(v)?),
+            ["keep", name] => self.keep_tool(name, None),
+            ["keep", name, v] => self.keep_tool(name, number(v)?),
+            ["ask", name] => self.ask_again(name),
+            ["remove", name] => {
+                let to = remove(&self.folder(), name)?;
+                let kept = self.ask_again(name).err().filter(|_| self.texts.all::<Yes>().is_err());
+                let more = kept.map(|e| format!("\nBut your yes to it could not be taken back: {e}")).unwrap_or_default();
+                Ok(format!("It is gone, and can't be used any more. Its files are in {} now.{more}", display(&to)))
+            }
+            _ => Err("Say /tools, or /tools with show, keep, ask or remove and the name of a tool.".into()),
+        }
+    }
+
+    fn keep_tool(&self, name: &str, version: Option<u64>) -> Result<String, String> {
+        let s = self.one(name, version)?;
+        let what = format!("{} version {}", s.name, s.version);
+        if self.texts.all::<Yes>()?.iter().any(|y| y.fingerprint == s.fingerprint) {
+            return Ok(format!("{what} runs without a question already."));
+        }
+        if !self.was_shown(what.clone(), &s.fingerprint) {
+            return Ok(format!(
+                "Version {}\n{}\n\nThis runs without a question in all later sessions if you type the same once more: /tools keep {} {}",
+                s.version, s.text, s.name, s.version
+            ));
+        }
+        self.texts.change(|all: &mut Vec<Yes>| {
+            all.push(Yes { name: s.name.clone(), version: s.version, fingerprint: s.fingerprint.clone() });
+        })?;
+        Ok(format!(
+            "{what} runs without a question from now on, as long as not one byte of it changes. What it does is still asked about as if \
+             the agent did it itself. /tools ask {} takes this back.",
+            s.name
+        ))
+    }
+
+    fn ask_again(&self, name: &str) -> Result<String, String> {
+        let name = if name.starts_with("own_") { name.into() } else { format!("own_{name}") };
+        let mut had = false;
+        self.texts.change(|all: &mut Vec<Yes>| {
+            let before = all.len();
+            all.retain(|y| y.name != name);
+            had = all.len() < before;
+        })?;
+        if !had {
+            return Err(format!("There is no yes to {name} that you keep. /tools shows all tools."));
+        }
+        Ok(format!("{name} asks again. A yes that you gave in a session that is open now still holds there."))
+    }
+}

@@ -4,7 +4,7 @@
 use futures::future::BoxFuture;
 use crate::{Beside, Program};
 use misan_harness::agent::{Agent, Compacting, Ended, Event, Listener};
-use misan_harness::guard::{Answer, Approver, Choice, Question};
+use misan_harness::guard::{Answer, Approver, Choice, Question, Secret, SecretAsk};
 use misan_harness::model::{Model, ModelError};
 use misan_harness::plugin::{Called, Ending, Hooks, Look, Plugin, Registry, Then, Told, Who};
 use misan_harness::session::Config;
@@ -30,6 +30,8 @@ pub enum News {
     Event(Event),
     Ask(Box<Question>, oneshot::Sender<Answered>),
     Choose(Vec<Choice>, oneshot::Sender<Option<Vec<String>>>),
+    /// A program asks for a password.
+    Password(Box<SecretAsk>, oneshot::Sender<Option<Secret>>),
     Ended { how: Result<Ended, ModelError>, size: u64, limit: u64 },
     TookBack(Option<String>),
     Compacted { how: Compacting, size: u64, limit: u64 },
@@ -124,6 +126,11 @@ impl Approver for User {
             let _ = self.0.send(News::Choose(questions.to_vec(), to));
             answers.await.ok().flatten()
         })
+    }
+    fn secret<'a>(&'a self, ask: &'a SecretAsk) -> BoxFuture<'a, Option<Secret>> {
+        let (to, typed) = oneshot::channel();
+        let _ = self.0.send(News::Password(Box::new(ask.clone()), to));
+        Box::pin(async { typed.await.ok().flatten() })
     }
 }
 

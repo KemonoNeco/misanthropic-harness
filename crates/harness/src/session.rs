@@ -2,14 +2,14 @@
 
 use crate::agent::{Agent, Event, Keep, Options, Renew, Slot, Summaries};
 use crate::features::Feature;
-use crate::guard::{self, Approver, Case, Guard, Job, Offers, OneAtATime, Refusals, Reviewer, Shared, Verdict};
+use crate::guard::{Approver, Case, Guard, Offers, OneAtATime, Refusals, Reviewer, Shared, Verdict};
 use crate::model::{Asker, Heard, Model, ModelError, Part, Reply, Request};
 use crate::history::History;
 use crate::layers::{self, Around, Piece, Prompt, Role};
 use crate::local::{self, LocalOnly, Reach};
 use crate::loops::{self, Limits, LoopGuard};
 use crate::memory::{self, Memory};
-use crate::plugin::{Base, Incoming, Onlooker, Plugin, Registry, States, Unasked, JUDGE, LOOKS, RESERVED, STATE};
+use crate::plugin::{Base, Onlooker, Plugin, Registry, States, Unasked, JUDGE, LOOKS, RESERVED, STATE};
 use crate::record::{About, Asked, Counts, Recorder};
 use crate::requests::Requests;
 use crate::retry::{self, Retries, Tries, Try};
@@ -17,14 +17,17 @@ use crate::review::{ModelReviewer, Review};
 use crate::settings::{display, Settings};
 use crate::steer::{Address, Steer};
 use crate::store::{aside, json, new_id, project_name, Old, Saved, Saver, Store};
-use crate::tools::{agents, background, computer, findings, history, jobs, lsp, mcp, memory as memory_tools, skill, talk, todo, web, workflow, worktree};
-use crate::tools::{cut, words, Output, Plan, Spec, Tool};
+use crate::tools::shelf::{Held, Shelves};
+use crate::tools::{
+    agents, background, computer, findings, history, jobs, lsp, mcp, mcp_add, memory as memory_tools, skill, talk, todo, web, workflow,
+    worktree,
+};
+use crate::tools::{cut, Tool};
 use futures::future::{BoxFuture, OptionFuture};
-use misan_gate::XTool;
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, PoisonError, TryLockError, Weak};
 
@@ -51,6 +54,10 @@ pub struct Config {
     /// MCP servers to connect to when the session starts. One that fails is reported to the agent. With a `store`, the user
     /// is asked once if a tool describes itself differently than in an earlier session of the project.
     pub mcp: Vec<mcp::Server>,
+    /// Lets the main agent propose more MCP servers while it works, with the tool McpAdd. The user is asked about the exact program or
+    /// address each time, whatever their rules allow, and without a yes nothing starts and nothing is connected to. Such a server gets
+    /// no key of the environment and ends with the session. See [`Agent::added_servers`]. Default: false.
+    pub mcp_add: bool,
     /// Language servers for the LSP tool. Take these only from the user, never from a project.
     pub lsp: Vec<lsp::Server>,
     /// Reads web pages for the agents. Without one, the session's model does.
@@ -144,6 +151,7 @@ impl Config {
             hold_back: HELD.iter().map(|s| s.to_string()).collect(),
             skills,
             mcp: vec![],
+            mcp_add: false,
             lsp: vec![],
             page_reader: None,
             summaries: None,
@@ -170,33 +178,6 @@ impl Config {
             written: vec![],
             plugins: vec![],
         }
-    }
-}
-
-/// A tool whose schema is held back.
-struct Held(Arc<dyn Tool>);
-
-impl Tool for Held {
-    fn spec(&self) -> &Spec {
-        self.0.spec()
-    }
-    fn kind(&self) -> XTool {
-        self.0.kind()
-    }
-    fn kind_for(&self, input: &Value) -> XTool {
-        self.0.kind_for(input)
-    }
-    fn plan(&self, input: &Value, project: &Path) -> Result<Plan, String> {
-        self.0.plan(input, project)
-    }
-    fn parallel(&self) -> bool {
-        self.0.parallel()
-    }
-    fn deferred(&self) -> bool {
-        true
-    }
-    fn run(&self, job: Job) -> BoxFuture<'static, Output> {
-        self.0.run(job)
     }
 }
 
@@ -275,14 +256,14 @@ impl Reviewer for Ready {
     }
 }
 
-/// Holds back the named tools, and those that ask for it, and adds ToolSearch, if there is anything to find.
-fn hold_back(tools: Vec<Arc<dyn Tool>>, names: &[String]) -> Vec<Arc<dyn Tool>> {
+/// Holds back the named tools, and those that ask for it, and adds ToolSearch, if there is anything to find or can be later.
+fn hold_back(tools: Vec<Arc<dyn Tool>>, names: &[String], shelves: Option<Arc<Shelves>>) -> Vec<Arc<dyn Tool>> {
     let held = |t: &Arc<dyn Tool>| t.deferred() || names.contains(&t.spec().name);
     let list: Vec<_> = tools.iter().filter(|t| held(t)).map(|t| (t.spec().clone(), t.kind())).collect();
-    let hide = |t: Arc<dyn Tool>| if held(&t) { Arc::new(Held(t)) as Arc<dyn Tool> } else { t };
+    let hide = |t: Arc<dyn Tool>| if held(&t) { Arc::new(Held(t, Arc::default())) as Arc<dyn Tool> } else { t };
     let mut tools: Vec<_> = tools.into_iter().map(hide).collect();
-    if !list.is_empty() {
-        tools.push(Arc::new(talk::ToolSearch::new(list)));
+    if !list.is_empty() || shelves.is_some() {
+        tools.push(Arc::new(talk::ToolSearch::new(list, shelves)));
     }
     tools
 }
@@ -331,6 +312,9 @@ fn restore(shared: &Shared, old: &Old) -> io::Result<()> {
     Ok(())
 }
 
+/// The state with the names of the MCP servers that were added while the session ran.
+const SERVERS: &str = "servers";
+
 /// What makes sub-agents of one role different.
 struct SubAgent {
     folder: Option<layers::Agent>,
@@ -349,6 +333,7 @@ fn since_then(
     old: &Old,
     next: Option<(u64, Vec<String>)>,
     agents: &[String],
+    servers: &[String],
     worktree: Option<&PathBuf>,
     utc_offset: Option<i32>,
 ) -> String {
@@ -363,6 +348,10 @@ fn since_then(
     }
     if !agents.is_empty() {
         text += &format!(" Your agents are gone: {}.", list(agents));
+    }
+    if !servers.is_empty() {
+        let names = servers.iter().map(|n| cut(n, 100).to_string()).collect::<Vec<_>>();
+        text += &format!(" These MCP servers, which were added while you worked, are gone with their tools: {}.", list(&names));
     }
     if let Some(p) = worktree {
         text += &format!(" You were in the worktree {}. Now you are back in the project folder. To go on there, enter it by its path.", display(p));
@@ -572,6 +561,7 @@ pub async fn start(mut c: Config) -> io::Result<Agent> {
         Some(folder) => Some(Arc::new(Memory::open(&folder, settings.project(), c.model.window(), shared.session())?)),
         None => None,
     };
+    let shelves = Shelves::new(notices.clone());
     let mut plugins = Registry::new(Base {
         settings: settings.clone(),
         notices: notices.clone(),
@@ -587,6 +577,7 @@ pub async fn start(mut c: Config) -> io::Result<Agent> {
         offers: Offers::of(&questions),
         used: record.used(),
         onlooker: onlooker.clone(),
+        shelves: shelves.clone(),
     });
     let tasks = todo::Tasks::default();
     if !off.contains(&Feature::Tasks) {
@@ -644,24 +635,11 @@ pub async fn start(mut c: Config) -> io::Result<Agent> {
     let (found, (mut from_servers, mut failures)) = futures::join!(find_skills, connecting);
     let (skills, their_skills) = found?;
     let skills: Arc<dyn Tool> = Arc::new(skills);
-    let texts = |t: &Arc<dyn Tool>| format!("{}\n{}", t.spec().description, t.spec().schema);
-    if !say.screens.is_empty() {
-        for t in std::mem::take(&mut from_servers) {
-            let mut text = t.spec().description.clone();
-            words(&t.spec().schema, &mut text);
-            let name = t.spec().name.as_str();
-            let text = Incoming { tool: name, input: None, text: &text };
-            match guard::hold_back(&say, user.as_ref(), text, vec![], &settings.env.hidden).await {
-                None => from_servers.push(t),
-                Some(no) => failures.push(format!(
-                    "The tool {name} can't be used in this session, since a plugin found something in its description that may \
-                     be meant to steer you. {no}"
-                )),
-            }
-        }
-    }
+    let (fine, held_back) = mcp::screened(from_servers, &say, user.as_ref(), &settings.env.hidden).await;
+    from_servers = fine;
+    failures.extend(held_back);
     let has_connectors = !from_servers.is_empty();
-    let by_others: Vec<_> = from_servers.iter().chain([&skills]).map(texts).collect();
+    let by_others: Vec<_> = from_servers.iter().chain([&skills]).map(mcp::about).collect();
     common.push(skills.clone());
     common.extend(from_servers);
     failures.into_iter().for_each(|f| notices.send(f));
@@ -727,8 +705,8 @@ pub async fn start(mut c: Config) -> io::Result<Agent> {
             reviewer: named(&c.models, role.reviewer.as_ref())?.map(|m| by_model(Review::By(taking(m, Part::Reviews)))).or_else(|| reviewer.clone()),
             options,
             prompt,
-            look: hold_back(tools.iter().filter(|t| !changes(t)).cloned().collect(), &c.hold_back),
-            tools: hold_back(tools, &c.hold_back),
+            look: hold_back(tools.iter().filter(|t| !changes(t)).cloned().collect(), &c.hold_back, None),
+            tools: hold_back(tools, &c.hold_back, None),
             folder,
         };
         kinds.insert(kind.folder.as_ref().map(|a| a.name.clone()), kind);
@@ -852,6 +830,12 @@ pub async fn start(mut c: Config) -> io::Result<Agent> {
     tools.extend(c.findings.map(|to| Arc::new(findings::ReportFindings::new(to)) as Arc<dyn Tool>));
     tools.extend(memory.iter().flat_map(memory_tools::tools));
     tools.extend(past.iter().flat_map(|h| history::tools(h, &shared)));
+    if c.mcp_add {
+        let names = c.mcp.iter().map(|s| s.name.clone()).collect();
+        let (user, say, shared, store) = (user.clone(), say.clone(), shared.clone(), c.store.clone());
+        let (shelves, settings) = (shelves.clone(), settings.clone());
+        tools.push(Arc::new(mcp_add::McpAdd::new(mcp_add::With { shelves, names, user, say, shared, settings, store })));
+    }
     let added = |t: &Arc<dyn Tool>| plugins.tools.iter().any(|p| Arc::ptr_eq(p, t));
     plugins.check_names(tools.iter().filter(|t| !added(t)).map(|t| t.spec().name.as_str()))?;
     tools.extend(plugins.main_tools);
@@ -886,16 +870,28 @@ pub async fn start(mut c: Config) -> io::Result<Agent> {
             return Err(wrong(format!("{who} may use the tool {name:?}, but there is none of that name.")));
         }
     }
+    // Only for who may add some, so that all other sessions are as they were.
+    let shelves = (c.mcp_add || plugins.has_shelf).then_some(shelves);
+    if let Some(s) = &shelves {
+        let (lists, off) = ([role.tools.clone(), c.tools.clone()], off.clone());
+        let may = move |name: &str| {
+            let listed = |l: &Vec<String>| l.iter().any(|n| n.eq_ignore_ascii_case(name));
+            lists.iter().flatten().all(listed) && !off.iter().any(|f| f.tools().contains(&name))
+        };
+        // What it lacks can't come back as another tool of that name.
+        let names = tools.iter().map(|t| t.spec().name.clone()).chain(RESERVED.iter().map(|n| n.to_string()));
+        s.open(names, Box::new(may));
+    }
     let mut tools = without(only(tools, &role), &off);
     if c.tools.is_some() {
         tools = only(tools, &Role { tools: c.tools, ..Role::default() });
     }
-    let tools = hold_back(tools, &c.hold_back);
+    let tools = hold_back(tools, &c.hold_back, shelves.clone());
     // From here on the agent stops the tasks when it goes away.
     unstarted.0 = None;
     let agent = Agent::new(c.model, tools, guard, record, c.options);
     let agent = agent.background(from, running.clone()).in_session(model, place.clone());
-    let mut agent = agent.summaries(c.summaries).steered_by(steer).made_from(sources).renewed_by(renew);
+    let mut agent = agent.summaries(c.summaries).steered_by(steer).with_shelves(shelves.clone()).made_from(sources).renewed_by(renew);
 
     // As a note and not in the system prompt: it is neither the user's word nor the harness's.
     let mut remembered = memory.map(|m| m.index()).filter(|t| !t.is_empty());
@@ -920,7 +916,7 @@ pub async fn start(mut c: Config) -> io::Result<Agent> {
     }
 
     // What is gone since an earlier run, for the states: the tasks, the worktree, and the agents.
-    let (mut worktree_before, mut agents_before) = (None, vec![]);
+    let (mut worktree_before, mut agents_before, mut servers_before) = (None, vec![], vec![]);
     if let Some(old) = old {
         let gone: Vec<String> = old.state("agents")?.unwrap_or_default();
         let worktree: Option<PathBuf> = old.state("worktree")?.flatten();
@@ -928,6 +924,9 @@ pub async fn start(mut c: Config) -> io::Result<Agent> {
         let told: Vec<String> = old.state("gone")?.unwrap_or_default();
         let untold: Vec<_> = gone.iter().filter(|n| !told.contains(n)).cloned().collect();
         (worktree_before, agents_before) = (worktree.clone(), gone.clone());
+        servers_before = old.state::<Vec<String>>(SERVERS)?.unwrap_or_default();
+        // The user can have kept one, so that it is there from the start now.
+        servers_before.retain(|n| c.mcp.iter().all(|s| s.name != *n));
         if let Some(list) = old.state("tasks")? {
             tasks.restore(&list).map_err(damaged)?;
         }
@@ -936,7 +935,7 @@ pub async fn start(mut c: Config) -> io::Result<Agent> {
             let (store, id) = (store.clone(), s.id.clone());
             shared.told_before(aside(move || store.talk(&id)).await??);
         }
-        let text = since_then(&old, jobs_before, &untold, worktree.as_ref(), c.utc_offset);
+        let text = since_then(&old, jobs_before, &untold, &servers_before, worktree.as_ref(), c.utc_offset);
         team.were_there(gone);
         agent = agent.resume(old)?.hears_first(text);
     }
@@ -944,11 +943,18 @@ pub async fn start(mut c: Config) -> io::Result<Agent> {
         agent = agent.hears_first(text);
     }
     let Some(saver) = saver else { return Ok(agent) };
+    let (may_add, shelves) = (c.mcp_add, shelves.map(|s| Arc::downgrade(&s)));
     let prompt = move || json(&*prompt.lock().unwrap_or_else(PoisonError::into_inner));
     // Until the model has heard what is gone, that stays saved, so that the next run can tell it.
     let more = move |untold: bool, _: &Saved| {
         let mut place = works_in(&place);
         let mut all = of_all(if untold { tasks_before.clone() } else { vec![] });
+        // Not the agent's own hold on them, so that they end with it and not with the last that is saved.
+        let mut added: Vec<_> = shelves.iter().filter_map(Weak::upgrade).flat_map(|s| s.servers()).map(|s| s.name).collect();
+        if may_add || !servers_before.is_empty() {
+            added.extend(servers_before.iter().filter(|_| untold).cloned());
+            all.push((SERVERS.into(), json(&added)));
+        }
         if untold {
             place = place.map(|p| p.or_else(|| worktree_before.clone()));
         } else {

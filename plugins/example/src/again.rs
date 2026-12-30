@@ -2,7 +2,7 @@
 //! the session ends, if they want that. A plugin can't answer for the user, so it stands between them and the agent and listens.
 
 use futures::future::BoxFuture;
-use misan_harness::guard::{Answer, Approver, Choice, Offers, Pick, Question, Why};
+use misan_harness::guard::{Answer, Approver, Choice, Offers, Pick, Question, Secret, SecretAsk, Why};
 use misan_harness::plugin::{Plugin, Registry};
 use misan_harness::settings::Settings;
 use std::io;
@@ -66,5 +66,9 @@ impl Approver for Listens {
 
     fn choose<'a>(&'a self, questions: &'a [Choice]) -> BoxFuture<'a, Option<Vec<String>>> {
         self.0.choose(questions)
+    }
+
+    fn secret<'a>(&'a self, ask: &'a SecretAsk) -> BoxFuture<'a, Option<Secret>> {
+        self.0.secret(ask)
     }
 }

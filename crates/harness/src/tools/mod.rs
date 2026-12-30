@@ -2,6 +2,7 @@
 
 pub mod agents;
 pub mod background;
+pub mod browser;
 pub mod computer;
 #[cfg(all(windows, feature = "computer"))]
 pub mod desktop;
@@ -12,11 +13,14 @@ pub mod lsp;
 pub(crate) mod history;
 pub(crate) mod memory;
 pub mod mcp;
+pub(crate) mod mcp_add;
+mod mcp_schema;
 pub mod notebook;
 pub mod output;
 mod pdf;
 pub mod picture;
 pub mod search;
+pub(crate) mod shelf;
 pub mod shell;
 pub mod skill;
 pub mod talk;
@@ -76,6 +80,11 @@ pub struct Plan {
     pub hands_over: Option<String>,
     /// Text that goes to another computer or program, if that is more than the web address.
     pub sends: Option<String>,
+    /// The web address that another program opens for this call. What the user's rules close or put to a question for WebFetch, they
+    /// also do here. A rule that allows it there does not count.
+    pub opens: Option<String>,
+    /// The MCP server that this goes to, if the agent proposed it. Then a rule only allows the call if it names exactly this.
+    pub server: Option<String>,
     /// Text that goes into the agent's memory, for later sessions.
     pub remembers: Option<String>,
     /// Text by which the agent changes what it wrote about itself, such as how it talks, notes on its work, and skills that
@@ -95,6 +104,51 @@ pub struct Plan {
     /// Names that rules can put in brackets, such as `computer(left_click)` or `Skill(deploy)`. Deny and ask rules look
     /// at all of them, allow rules only at the first, but a look at MCP resources needs one for each server.
     pub names: Vec<String>,
+    /// For a tool that types into an open shell, or into a program that runs there. What the shell remembers belongs in the text of
+    /// [`Access::Shell`], before the new line.
+    pub typed: Option<Typed>,
+}
+
+/// What goes to an open shell. The guard looks at it as it would at a command for that shell: a rule by which the user refuses a
+/// command or wants to be asked holds here too. A rule that allows one does not, since an open shell has other folders and
+/// variables than a command that starts afresh.
+#[derive(Clone, Debug)]
+pub struct Typed {
+    pub shell: ShellKind,
+    /// The new text alone.
+    pub line: String,
+    /// Other ways in which the shell can read the text, such as with its variables filled in. The strictest answer counts.
+    pub also: Vec<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ShellKind {
+    Bash,
+    PowerShell,
+}
+
+impl ShellKind {
+    /// The tool that runs commands with this shell, whose rules hold.
+    pub fn tool(self) -> &'static str {
+        match self {
+            ShellKind::Bash => "Bash",
+            ShellKind::PowerShell => "PowerShell",
+        }
+    }
+}
+
+impl Plan {
+    /// The command of this call in each way in which it can be read, the whole text first. Nothing if it runs none.
+    pub(crate) fn commands(&self) -> Vec<&str> {
+        let Access::Shell(whole) = &self.access else { return vec![] };
+        let mut all = vec![whole.as_str()];
+        for one in self.typed.iter().flat_map(|t| std::iter::once(&t.line).chain(&t.also)) {
+            if !one.trim().is_empty() && !all.contains(&one.as_str()) {
+                all.push(one);
+            }
+        }
+        all
+    }
 }
 
 /// What a call touches. This decides which rules match it and whether it may run without asking.
@@ -145,6 +199,8 @@ impl From<Access> for Plan {
             writes_script: false,
             hands_over: None,
             sends: None,
+            opens: None,
+            server: None,
             remembers: None,
             shapes_self: None,
             says: None,
@@ -152,6 +208,7 @@ impl From<Access> for Plan {
             lasts: false,
             own_text: false,
             names: vec![],
+            typed: None,
         }
     }
 }
@@ -179,8 +236,8 @@ pub struct Output {
     pub loaded: Vec<(String, XTool)>,
     /// What the user answered. Only taken from AskUserQuestion.
     pub user_said: Option<String>,
-    /// Whether some of the text may be by others though the call touched nothing outside, such as what another session kept from a web
-    /// page. It is marked and counts as theirs then, also when an agent copies it. This only ever restricts.
+    /// Whether some of the text may be by others though the call itself did not reach out, such as what another session or an earlier
+    /// command got from a web page. It is marked and counts as theirs then, also when an agent copies it. This only ever restricts.
     pub by_others: bool,
 }
 

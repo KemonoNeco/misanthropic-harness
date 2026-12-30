@@ -1,0 +1,23 @@
+[package]
+name = "misan-plugin-keep"
+version = "0.1.0"
+edition.workspace = true
+publish.workspace = true
+description = "Lets a user look at the tools and MCP servers that agents made or proposed, keep a yes to one for later sessions, and remove them."
+
+[dependencies]
+misan-harness = { path = "../../crates/harness" }
+misan-plugin-own-tools = { path = "../own-tools" }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+sha2 = "0.11.3"
+tempfile = "3.27.0"
+
+[dev-dependencies]
+futures = "0.3.34"
+misan-plugin-terminal = { path = "../terminal" }
+misan-testkit = { path = "../../crates/testkit" }
+tokio = { version = "1.55.0", features = ["rt-multi-thread", "macros", "time", "sync"] }
+
+[lints.rust]
+unsafe_code = "forbid"

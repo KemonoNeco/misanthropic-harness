@@ -79,6 +79,11 @@ fn lossy(s: &OsStr) -> Cow<'_, str> {
 }
 
 impl Env {
+    /// The same without any key that the user passes on, for a program that they did not choose themselves.
+    pub(crate) fn bare(&self) -> Env {
+        Env { pass: vec![], hidden: self.hidden.clone() }
+    }
+
     /// Learns which keys the program itself has.
     pub(crate) fn new() -> Env {
         let env = Env::default();

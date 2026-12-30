@@ -57,6 +57,8 @@ misan-discord --owner ID --model NAME [options]
   --quiet FROM-TO   the hours in which it does not work by itself on long tasks and what it finds useful (default: 23-8).
                     --off tasks or --off initiative ends either
   --allow RULE      what may run there without asking, such as \"Bash(git status)\". Can be repeated
+  --browser on|off  lets the agent use a browser there, with a profile of its own beside its conversations. Yours is not touched. This
+                    starts the MCP server of Playwright, which needs Node.js and Chrome, and is fetched once. Off without this
   --media DIR       a folder with pictures, GIFs, videos and other files that the agent can post
   --web             lets the agent load web pages. You are asked each time.
                     To let it search the web too, with --work or --web, set a service in search.json in the folder for the data:
@@ -111,6 +113,7 @@ struct Args {
     mcp: Option<PathBuf>,
     no_server_tools: bool,
     allow: Vec<String>,
+    browser: bool,
     off: Vec<Part>,
     trust_reviews: bool,
     quiet: Option<(u8, u8)>,
@@ -178,6 +181,12 @@ impl Args {
                 "--trust-reviews" => a.trust_reviews = true,
                 "--quiet" => a.quiet = Some(hours(&value()?)?),
                 "--allow" => a.allow.push(value()?),
+                "--browser" => {
+                    a.browser = misan_assistant::wants_browser(&value()?)?;
+                    if let Some(why) = misan_harness::tools::browser::missing().filter(|_| a.browser) {
+                        return Err(why);
+                    }
+                }
                 "--media" => a.media = Some(value()?.into()),
                 "--web" => a.web = true,
                 "--about" => a.about = Some(value()?.into()),
@@ -392,7 +401,7 @@ async fn run(mut args: Args, taken: Taken) -> Result<(), Failed> {
     let servers_api = server_tools.map(|r| Arc::new(r) as Arc<dyn misan_plugin_discord_server::Api>);
     let keys = [Some(token), key].into_iter().flatten().collect();
     let choices = args.choices();
-    let choices = Choices { window: args.window, sizes: args.sizes, off: args.off, passed: args.trust_reviews, quiet: args.quiet, ..choices };
+    let choices = Choices { window: args.window, sizes: args.sizes, off: args.off, passed: args.trust_reviews, quiet: args.quiet, browser: args.browser, ..choices };
     let channels_file = data.join("channels.json");
     let channels = match std::fs::read(&channels_file) {
         Ok(b) => serde_json::from_slice(&b)?,

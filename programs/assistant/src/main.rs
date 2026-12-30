@@ -73,8 +73,10 @@ It remembers these, so you give them once:
   --off PART        character, skills, kinds (memory of its own about people, projects and tasks), reviews, outcomes,
                     folders (asking for more), undo, scripts (in a fence), clearance (keeping folders from services),
                     rules (offering one for what you allowed several times), git (for folders that it makes itself,
-                    with undo), tasks (long ones that it works on by itself) or initiative (looking for something useful
-                    to do by itself, only with a model on this computer)
+                    with undo), tasks (long ones that it works on by itself), initiative (looking for something useful
+                    to do by itself, only with a model on this computer), tools (writing its own and proposing MCP
+                    servers. You are asked about each. /tools and /mcp in the window show them and keep your yes) or
+                    terminal (for programs that ask questions. You are asked about each line, and only you type passwords)
   --quiet FROM-TO   the hours in which it does not work by itself on those, such as 23-8, which is the default
   --on PART         the same back on
   --local-only WHAT on: only models on this computer are asked, for whatever it does, and no search service, MCP server or
@@ -84,6 +86,9 @@ It remembers these, so you give them once:
                     lets it hand a coding task to Claude Code, with Sonnet or Opus and your own login there. You see
                     the text and are asked each time. PATH is the claude program, if it is not where its installer
                     puts it. Off at first
+  --browser on|off  lets it use a browser in conversations, with a profile of its own in the home. Yours is not touched. This
+                    starts the MCP server of Playwright, which needs Node.js and Chrome, and is fetched once. You are asked
+                    about each step, unless a rule allows it. Off at first
 
   --database DIR    where the database of the conversations lies, if it can't be started in the home. It is a PostgreSQL server of
                     this program, which the first start fetches once (about 30 MB). Or the address of a server that you run on this
@@ -285,6 +290,13 @@ fn read(all: &[String]) -> Result<(Args, PathBuf, Changes), Failure> {
                 };
                 remembered.push(Box::new(move |c| c.handover = claude.clone()));
             }
+            "--browser" => {
+                let on = misan_tui::browser(&value()?)?;
+                if let Some(why) = misan_harness::tools::browser::missing().filter(|_| on) {
+                    return Err(why.into());
+                }
+                remembered.push(Box::new(move |c| c.browser = on));
+            }
             "--home" => args.home = Some(value()?.into()),
             "--database" => args.database = Some(value()?),
             "--database-password-env" => args.password_env = Some(value()?),
@@ -419,16 +431,29 @@ impl Program for Window {
     }
     fn commands(&self) -> &'static [misan_tui::Command] {
         const OWN: &[misan_tui::Command] = &[
+            misan_tui::own::TOOLS,
+            misan_tui::own::SERVERS,
             misan_tui::Command::new("learned", "", "what the assistant learned lately"),
             misan_tui::Command::new("undo-learned", "number", "take back something that it learned"),
         ];
-        if self.0.grows() { OWN } else { &[] }
+        match (self.0.keep().is_some(), self.0.grows()) {
+            (true, true) => OWN,
+            (true, false) => &OWN[..2],
+            (false, true) => &OWN[2..],
+            (false, false) => &[],
+        }
     }
     fn command(&self, name: &str, rest: &str) -> BoxFuture<'_, Result<String, String>> {
         let (assistant, name, rest) = (self.0.clone(), name.to_string(), rest.to_string());
         Box::pin(async move {
             // A review may hold the lock on the files.
-            let work = move || if name == "learned" { Ok(assistant.learned()) } else { assistant.undo_learned(&rest) };
+            let work = move || match (name.as_str(), assistant.keep()) {
+                ("tools", Some(k)) => k.for_tools(&rest),
+                ("mcp", Some(k)) => k.for_servers(&rest),
+                ("learned", _) => Ok(assistant.learned()),
+                ("undo-learned", _) => assistant.undo_learned(&rest),
+                _ => Err(format!("This program does not offer /{name}.")),
+            };
             tokio::task::spawn_blocking(work).await.unwrap_or_else(|_| Err("It stopped unexpectedly.".into()))
         })
     }
@@ -909,7 +934,7 @@ mod tests {
         let c = Choices { url: Some("http://127.0.0.1:1/v1".into()), model: Some("m".into()), ..Choices::default() };
         let window = |c: &Choices| Window(Assistant::open(&base, c.clone(), None, c.model(None, None).unwrap(), None, Reviews::default()).unwrap(), c.clone(), None);
         let w = window(&c);
-        assert_eq!(w.commands().iter().map(|c| c.name).collect::<Vec<_>>(), ["learned", "undo-learned"]);
+        assert_eq!(w.commands().iter().map(|c| c.name).collect::<Vec<_>>(), ["tools", "mcp", "learned", "undo-learned"]);
         assert_eq!(w.command("learned", "").await.unwrap(), "It has learned nothing yet.");
         let learned = Learned::new(&home.path().join("agents/assistant"), 0);
         let why = Why { by: By::Review, reason: "You like it.".into(), evidence: String::new(), session: "s".into(), others: false, batch: None, draft: None };
@@ -919,8 +944,11 @@ mod tests {
         assert!(w.command("undo-learned", "").await.unwrap_err().contains("NUMBER"));
         w.command("undo-learned", &id.to_string()).await.unwrap();
         assert_eq!(learned.read(SELF), None);
-        // With nothing that it could learn, there is no command for it.
-        assert!(window(&Choices { off: vec![Part::Character, Part::Skills], ..c }).commands().is_empty());
+        // With nothing that it could learn, there is no command for it. The same goes for tools.
+        let names = |off| window(&Choices { off, ..c.clone() }).commands().iter().map(|c| c.name).collect::<Vec<_>>();
+        assert!(names(vec![Part::Character, Part::Skills, Part::Tools]).is_empty());
+        assert_eq!(names(vec![Part::Character, Part::Skills]), ["tools", "mcp"]);
+        assert_eq!(names(vec![Part::Tools]), ["learned", "undo-learned"]);
     }
 
     #[test]

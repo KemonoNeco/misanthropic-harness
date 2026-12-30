@@ -20,7 +20,7 @@ mod kind;
 
 use futures::future::BoxFuture;
 use kind::Kind;
-use misan_harness::guard::{Answer, Approver, Choice, Offers, Pick, PutOff, Question, Why};
+use misan_harness::guard::{Answer, Approver, Choice, Offers, Pick, PutOff, Question, Secret, SecretAsk, Why};
 use misan_harness::plugin::{Events, Plugin, Registry};
 use misan_harness::settings::{display, Settings};
 use serde::{Deserialize, Serialize};
@@ -253,5 +253,9 @@ impl Approver for Counts {
 
     fn choose<'a>(&'a self, questions: &'a [Choice]) -> BoxFuture<'a, Option<Vec<String>>> {
         self.user.choose(questions)
+    }
+
+    fn secret<'a>(&'a self, ask: &'a SecretAsk) -> BoxFuture<'a, Option<Secret>> {
+        self.user.secret(ask)
     }
 }
