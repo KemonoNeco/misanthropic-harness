@@ -315,29 +315,6 @@ pub(crate) fn overview(view: &View, most: usize, own: Option<NodeId>, sight: &mu
             p.left_out.push((format!("{others} other items, which are for others"), String::new()));
         }
     }
-    // Names come from where they were found, so they are the words of others.
-    let is_seen = |t: &&Thing| t.by.iter().any(|(id, _)| all_seen.contains(id));
-    let place = |t: &Thing| {
-        let from = t.ties.iter().map(|(tie, _, name)| format!("{} {name}", if *tie == Tie::PartOf { "of" } else { "found by" }));
-        let from = from.take(3).collect::<Vec<_>>().join(", ");
-        within(&format!("{} {}{}", t.what, t.name, if from.is_empty() { from } else { format!(" ({from})") }))
-    };
-    let covered: Vec<_> = graph.coverage().iter().map(|c| within(&c.to_string())).collect();
-    if own.is_none() && !covered.is_empty() {
-        p.line(&format!("\nHow far the map was gone through: {}.", covered.join("; ")));
-    }
-    let outside = graph.things.iter().filter(|t| t.outside).collect();
-    for (title, all) in [("Leads that nobody looked at and no item is about", graph.leads()), ("Found outside of what the user allowed. It waits for them", outside)] {
-        let all: Vec<&Thing> = all.into_iter().filter(is_seen).collect();
-        if own.is_some() || all.is_empty() || !p.line(&format!("\n{title}:")) {
-            continue;
-        }
-        p.out.from_others = true;
-        let shown = all.iter().take(LEADS).take_while(|t| p.line(&format!("- {}", place(t)))).count();
-        if shown < all.len() {
-            p.left_out.push((format!("{} more of them", all.len() - shown), String::new()));
-        }
-    }
     let things = graph.things.iter().filter(|t| t.by.iter().any(|(id, _)| all_seen.contains(id))).count();
     if things > 0 {
         p.line(&format!("\nThe map has {things} files and other things that these are about. GoalLook of a node names them."));
