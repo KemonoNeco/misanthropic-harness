@@ -152,7 +152,7 @@ pub fn list() -> Value {
         tool(
             "search_results",
             "Search results",
-            "Lists what the agents found: the facts of all goals, or of one. With `words`, it finds whatever has all of them, also work items and \
+            "Lists what the agents found: the facts of all goals, or of one. With `words`, or with a `state` alone, it finds whatever fits, also work items and \
              hints. It doesn't look into saved calls.",
             json!({
                 "words": text("The words, or parts of words, up to 1,000 bytes"),

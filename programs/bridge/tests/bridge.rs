@@ -826,3 +826,68 @@ fn an_end_with_much_to_do_leaves_no_server() {
     (0..900).for_each(|i| assert_eq!(c.hear()["id"], i));
     drop(held);
 }
+
+/// What stands in the place of a key is the same for all keys. So a word of it is no way to ask what the key has in it.
+#[test]
+fn a_search_tells_nothing_of_a_hidden_key() {
+    let w = world();
+    let p = w.folder("shop");
+    w.clear(&p);
+    let task = w.goal(&p, "Repair the shop");
+    let of = |part: &str| w.node(&task, Kind::Fact, &format!("Take ghp_{}", part.repeat(10)), &[&p], &[]);
+    let (a, b) = (of("h1Bz"), of("i1Bz"));
+    let mut c = w.client("claude");
+    for words in ["i", "h", "hidden", "key", "[", "1b", "ghp_"] {
+        let text = c.reads("search_results", json!({ "words": words }));
+        assert!(!text.contains(&format!("#{a} ")) && !text.contains(&format!("#{b} ")), "{words}: {text}");
+    }
+    let text = c.reads("search_results", json!({"words": "take"}));
+    assert!(text.contains(&format!("#{a} ")) && text.contains(&format!("#{b} ")) && text.contains("[hidden"));
+    // With a state alone, it is about whatever can have it.
+    let item = w.node(&task, Kind::Item, "Do it", &[&p], &[]);
+    assert!(c.reads("search_results", json!({"state": "open"})).contains(&format!("#{item} ")));
+}
+
+/// Files that nobody read can't be checked, so they are only counted, however large they are.
+#[cfg(unix)]
+#[test]
+fn coverage_does_not_read_what_nobody_checked() {
+    let w = world();
+    let p = w.folder("shop");
+    w.clear(&p);
+    std::fs::write(p.join("a.md"), "a").unwrap();
+    let project: String = p.to_str().unwrap().into();
+    let goals = vec![("All is looked at".to_string(), Proof::Measure { pattern: "*.md".into(), percent: 100 })];
+    let new = NewTask { by: "c".into(), project, title: "Look".into(), goals, criteria: vec![], frozen: vec![], budget: Budget::default(), reads: vec![] };
+    let id = w.goals.add(&new).unwrap().0;
+    // Takes no room on the disk, and hours to read.
+    std::fs::File::create(p.join("big.md")).unwrap().set_len(1 << 42).unwrap();
+    let mut c = w.client("claude");
+    let start = std::time::Instant::now();
+    assert!(c.reads("read_coverage", json!({ "goal": id })).contains("0 of 2 files"));
+    // One that was read and has grown since is not looked through without an end either.
+    w.sql(&format!("INSERT INTO goal_calls(task, by, session, tool, input, output, ran, folders, path, hash)
+                    VALUES({id}, 'x', 's1', 'Read', '{{}}', '', TRUE, ARRAY['{}'], 'big.md', repeat('a', 64))", p.display()));
+    assert!(c.reads("read_coverage", json!({ "goal": id })).contains("could not be looked at"));
+    assert!(start.elapsed() < Duration::from_secs(35), "{:?}", start.elapsed());
+}
+
+/// Without a database, nothing would be left behind, so there is nothing to wait for.
+#[test]
+fn a_home_without_a_database_holds_up_no_end() {
+    let home = misan_testkit::home();
+    let mut child = bridge(home.path(), "claude").spawn().unwrap();
+    let mut input = child.stdin.take().unwrap();
+    use std::io::Write;
+    writeln!(input, r#"{{"jsonrpc":"2.0","id":0,"method":"tools/call","params":{{"name":"list_goals"}}}}"#).unwrap();
+    // Nobody reads the answers, so the bridge gets stuck with them.
+    (0..60).for_each(|i| writeln!(input, r#"{{"jsonrpc":"2.0","id":{i},"method":"tools/list"}}"#).unwrap());
+    drop(input);
+    let start = std::time::Instant::now();
+    while child.try_wait().unwrap().is_none() && start.elapsed() < Duration::from_secs(30) {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let _ = child.kill();
+    child.wait().unwrap();
+    assert!(start.elapsed() < Duration::from_secs(25), "{:?}", start.elapsed());
+}

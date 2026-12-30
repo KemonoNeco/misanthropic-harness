@@ -10,10 +10,12 @@ use misan_harness::local::Reach;
 use misan_harness::settings::display;
 use misan_plugin_goals::*;
 use std::path::PathBuf;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 /// The most bytes of a hint or a reason. A longer one is refused as a whole, so nothing of it is lost unseen.
 const TEXT: usize = 10_000;
+/// How long files are looked at for a count. A call has 40 seconds.
+const COUNTS: Duration = Duration::from_secs(12);
 /// The most bytes to look for.
 const WORDS: usize = 1_000;
 /// Bytes of a text that stands among others.
@@ -461,7 +463,7 @@ impl<'a> Answers<'a> {
             Some(Sort::Hint) => Some(Kind::Hint),
             Some(Sort::Fact) => Some(Kind::Fact),
             // What was found, if nothing says what else.
-            None => words.is_empty().then_some(Kind::Fact),
+            None => (words.is_empty() && state.is_none()).then_some(Kind::Fact),
         };
         let state = match state.map(|s| State::ALL.iter().find(|a| a.name() == s).copied().ok_or(s)).transpose() {
             Ok(state) => state,
@@ -470,7 +472,7 @@ impl<'a> Answers<'a> {
         // As it is shown, so that no search tells what a key begins with.
         let small: Vec<String> = words.iter().map(|w| w.to_lowercase()).collect();
         let fits = |n: &Node| {
-            let text = self.home.clean(&format!("{}\n{}", n.text, n.why)).to_lowercase();
+            let text = without_marks(&self.home.clean(&format!("{}\n{}", n.text, n.why))).to_lowercase();
             small.iter().all(|w| text.contains(w.as_str()))
         };
         let what = Find { words, kind, state, calls: false };
@@ -513,7 +515,7 @@ impl<'a> Answers<'a> {
         for n in all {
             let Some(Proof::Measure { pattern, percent }) = &n.proof else { continue };
             if page.sight.sees(&of_user(&s.project, pattern)) {
-                let c = s.view.counted(n.id, &self.home.settings)?;
+                let c = s.view.counted_within(n.id, &self.home.settings, COUNTS)?;
                 page.line(&format!("#{} of goal {goal}, {}: {} of {} files are checked, and {percent}% are needed.", n.id, n.state, c.checked, c.of));
                 if c.first != (c.checked, c.of) {
                     page.line(&format!("  Of those that were there when it was set: {} of {}.", c.first.0, c.first.1));
@@ -589,6 +591,18 @@ impl<'a> Answers<'a> {
         let text = format!("Item #{item} of goal {goal} is withdrawn. The user can open it again.");
         Ok(done(text))
     }
+}
+
+/// Without what stands in the place of a key. Else a word of that would be found just where the key has it too, since the database looks
+/// through the text as it is.
+fn without_marks(text: &str) -> String {
+    let mut parts = text.split("[hidden: ");
+    let mut out = parts.next().unwrap_or_default().to_string();
+    for part in parts {
+        out.push('\u{fffd}');
+        out += part.split_once(']').map_or("", |(_, rest)| rest);
+    }
+    out
 }
 
 /// Like a node of an agent.

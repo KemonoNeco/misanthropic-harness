@@ -18,6 +18,15 @@ const KEEP: Duration = Duration::from_secs(2);
 /// Whether the database is in use, from before its server is started until after it is stopped. Whoever ends the program then leaves it behind.
 pub static IS_AT_SERVER: AtomicBool = AtomicBool::new(false);
 
+/// Also if the thread breaks down.
+struct Gone;
+
+impl Drop for Gone {
+    fn drop(&mut self) {
+        IS_AT_SERVER.store(false, Ordering::SeqCst);
+    }
+}
+
 fn let_go(base: &mut Option<Base>) {
     *base = None;
     IS_AT_SERVER.store(false, Ordering::SeqCst);
@@ -45,6 +54,8 @@ pub fn start(home: Home) -> std::io::Result<Worker> {
 }
 
 fn run(home: &Home, get: &Receiver<Job>) {
+    // Goes after the base.
+    let _gone = Gone;
     let mut base: Option<Base> = None;
     loop {
         let job = match if base.is_some() { get.recv_timeout(KEEP) } else { get.recv().map_err(RecvTimeoutError::from) } {
@@ -79,7 +90,11 @@ fn answer(home: &Home, base: &mut Option<Base>, ask: &Ask) -> Result<Done, No> {
     }
     if base.is_none() {
         IS_AT_SERVER.store(true, Ordering::SeqCst);
-        *base = Base::open(home).inspect_err(|_| IS_AT_SERVER.store(false, Ordering::SeqCst))?;
+        let opened = Base::open(home);
+        if !matches!(opened, Ok(Some(_))) {
+            IS_AT_SERVER.store(false, Ordering::SeqCst);
+        }
+        *base = opened?;
     }
     let Some(there) = base else { return Err(No("The harness has not saved anything in this home yet.".into(), "no database".into())) };
     Answers::new(home, there, reach).answer(ask)
