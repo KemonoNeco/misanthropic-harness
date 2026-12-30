@@ -225,18 +225,20 @@ async fn the_agent_can_not_change_the_service_in_silence() {
 async fn a_background_turn_that_someone_writes_to_goes_first() {
     for by in [OWNER, GUEST] {
         let model = Ollama::new();
-        let t = work_in(tempfile::tempdir().unwrap(), |s, _| through(s, &model));
+        let t = work_in(tempfile::tempdir().unwrap(), |s, _| {
+            through(s, &model);
+            s.allow.push("Bash".into());
+        });
         let rooms = Arc::new(t.rooms);
         rooms.keep(11, 7).unwrap();
-        let helper = |n: &str, late: bool| ("Agent", json!({"description": "a part", "prompt": format!("{n} work"), "run_in_background": late}));
-        // One ends at once, so there is news in this thread.
-        model.replies([makes(&[helper("short", true)])]);
+        let helper = |n: &str| ("Agent", json!({"description": "a part", "prompt": format!("{n} work"), "run_in_background": true}));
+        // It ends after the turn, so there is news in this thread.
+        model.replies([makes(&[("Bash", json!({"command": "sleep 2", "run_in_background": true}))])]);
         rooms.hear(THREAD, said(OWNER, "start one")).await;
-        until("it has ended", || !model.order(&["short work"]).is_empty()).await;
-        tokio::time::sleep(Duration::from_millis(300)).await;
+        tokio::time::sleep(Duration::from_millis(2_500)).await;
         // Then the line is full of others.
         model.holds("hidden");
-        model.replies([makes(&["hidden a", "hidden b", "hidden c"].map(|n| helper(n, true)))]);
+        model.replies([makes(&["hidden a", "hidden b", "hidden c"].map(helper))]);
         let of = rooms.clone();
         let turn = tokio::spawn(async move { of.hear(11, said(OWNER, "start more")).await });
         until("one is served", || !model.order(&["hidden"]).is_empty()).await;
