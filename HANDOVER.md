@@ -15,7 +15,15 @@ Built, attacked by an independent agent, and repaired. It stands in the base: `c
 | A decision that wasn't saved belongs to a call that didn't start | `decisions_attacks.rs`: `a_call_of_the_model_waits_for_its_line`, `an_inner_call_starts_only_once_its_line_is_saved`, `without_its_table_no_call_runs_that_is_then_in_no_history`; `decisions.rs`: `a_decision_is_saved_before_the_next_question_and_only_once`; `store.rs`: `a_decision_is_there_once_though_the_line_breaks_off_at_any_step` |
 | 1.10: a step is saved within 50 ms | `store.rs`: `saving_a_step_takes_at_most_fifty_milliseconds`, which now saves a decision in each step |
 
-@MEASURED@
+**Time to save a step** (1,000 steps, with the disk written through, on a quiet computer with 4 cores, three runs each in turn). Before is 3913840, and after has a
+decision with a call of 400 words in each step on top:
+
+| | half of the steps | 95 of 100 | the slowest |
+|---|---|---|---|
+| before | 5.7 to 7.5 ms | 12.4 to 13.9 ms | 25 to 34 ms |
+| after | 6.9 to 7.2 ms | 13.3 to 13.4 ms | 26 to 28 ms |
+
+The limit is 50 ms for 95 of 100.
 
 ## What the attack found, and what was changed
 Each has a test that failed before.
