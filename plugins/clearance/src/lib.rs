@@ -318,6 +318,9 @@ fn named(command: &str, project: &Path) -> Vec<PathBuf> {
     let home = std::env::home_dir().unwrap_or_default();
     let command = &misan_harness::named::without_words(command);
     let unknown = LazyCell::new(|| misan_harness::named::unknown(command, project));
+    // This looks at what is really there, so it also finds names that go on after a space or a quote.
+    let there = misan_harness::named::folders(command, project);
+    let command = &misan_harness::named::joined(command);
     let words = || command.split(|c: char| c.is_whitespace() || "\"'`;|&<>(){},=".contains(c)).filter(|w| !w.is_empty());
     let is_slash = |w: &str| WITH_SLASHES.iter().any(|p| w.to_ascii_lowercase().trim_end_matches(".exe") == *p);
     let has_slashes = words().any(is_slash);
@@ -355,16 +358,23 @@ fn named(command: &str, project: &Path) -> Vec<PathBuf> {
             continue;
         };
         // What is not there yet can't be read, but the folder that it will be in can.
-        let Some((there, real)) = path.ancestors().find_map(|p| Some((p, p.canonicalize().ok()?))) else { continue };
+        let Some((up, real)) = path.ancestors().find_map(|p| Some((p, p.canonicalize().ok()?))) else { continue };
+        let rest = path.strip_prefix(up).unwrap_or(Path::new(""));
         let folder = folder_of(&real);
+        // A pattern right in this folder.
+        let is_pattern = rest.iter().next().is_some_and(|n| n.to_string_lossy().contains(['*', '?', '[']));
+        // It was only cut at a space or a pattern, and the look above knows where it leads.
+        let start = display(&real.join(rest)).trim_end_matches('/').to_string();
+        let leads_on = |f: &PathBuf| *f != folder && if is_pattern { f.starts_with(&folder) } else { display(f).starts_with(&start) };
+        if up != path && there.iter().any(leads_on) {
+            continue;
+        }
         // Much looks like a path and is none, such as an option. Then only the root of the drive is there, which was not meant.
-        let is_meant = there == path || plain.contains(['*', '?', '[']);
-        if folder.parent().is_some() || is_meant {
+        if folder.parent().is_some() || up == path || is_pattern {
             found.push(folder);
         }
     }
-    // The words above are cut at each space and quote, but a name can go on after it. This looks at what is really there.
-    found.extend(misan_harness::named::folders(command, project));
+    found.extend(there);
     found
 }
 

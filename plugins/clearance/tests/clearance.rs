@@ -390,6 +390,34 @@ async fn a_variable_with_a_known_value_asks_only_about_that() {
     }
 }
 
+/// A yes is kept, so one to a folder above would clear far more than was meant.
+#[tokio::test]
+async fn a_path_that_is_cut_asks_for_no_folder_above() {
+    let w = World::new();
+    let project = w.config(&model("cloud", vec![])).settings.project().to_path_buf();
+    std::fs::create_dir(project.join("src")).unwrap();
+    std::fs::create_dir(w.at("my private")).unwrap();
+    std::fs::write(w.at("my private").join("a.txt"), SECRET).unwrap();
+    let (at, private, spaced) = (display(&w.at("")).trim_end_matches('/').to_string(), display(&w.at("private")), display(&w.at("my private")));
+    let all = [
+        ("ls \"src\"/*".to_string(), None), ("ls \"$PWD\"/*".into(), None), ("ls {src,x}/*".into(), None), ("ls $(git rev-parse --show-toplevel)/*".into(), None),
+        ("cd \"$(dirname \"$0\")\"/..".into(), None), ("cat > a.c <<'E'\n/* a */\nE".into(), None), ("docker run x ls /not-there/*".into(), None),
+        ("rsync -a \"src\"/ x".into(), None), (format!("ls '{at}'/private/*"), Some(&private)), (format!("cat {at}/{{private,x}}/a.txt"), Some(&private)),
+        (format!("cat {at}/priv*/a.txt"), Some(&private)), (format!("cat '{spaced}'/a.txt"), Some(&spaced)), (format!("cat '{spaced}/a.txt'"), Some(&spaced)),
+        (format!("cat \"${{NOT_SET_x:-{private}}}/a.txt\""), Some(&private)),
+    ];
+    for (command, folder) in &all {
+        let cloud = model("cloud", vec![calls(&[("Bash", json!({"command": command}))])]);
+        let mut c = w.config(&cloud);
+        c.settings = c.settings.allow("Bash").unwrap();
+        say(&mut w.start(c, false).await, "go").await.unwrap();
+        let asked: Vec<_> = w.asked().into_iter().filter(|a| a.contains("May cloud see")).collect();
+        let folders: Vec<_> = asked.iter().flat_map(|a| a.lines().skip(1)).filter(|l| !l.is_empty()).collect();
+        assert_eq!(folders, folder.iter().map(|f| f.as_str()).collect::<Vec<_>>(), "{command}");
+        assert!(!cloud.sent().contains(SECRET), "{command}");
+    }
+}
+
 /// Whoever says yes to this clears all, so it has to be asked where it is meant.
 #[tokio::test]
 async fn a_command_for_the_whole_disk_still_asks() {
