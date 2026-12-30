@@ -127,7 +127,8 @@ impl Names {
     }
 
     /// How many atoms at the start of these are a name.
-    fn at(&self, atoms: &[Atom], gap: &dyn Fn(&Atom, &Atom) -> bool) -> Option<usize> {
+    /// `before` is the word before these, and `joined` says that a sign without a space ties two of them.
+    fn at(&self, before: Option<&Atom>, atoms: &[Atom], gap: &dyn Fn(&Atom, &Atom) -> bool, joined: &dyn Fn(&Atom, &Atom) -> bool) -> Option<usize> {
         let near = |n: usize| atoms[..n].windows(2).all(|w| gap(&w[0], &w[1]));
         let is = |name: &&Vec<String>| {
             atoms.len() >= name.len() && name.iter().zip(atoms).all(|(n, a)| *n == a.text) && near(name.len())
@@ -135,8 +136,14 @@ impl Names {
         let named = self.all.iter().find(is).map(Vec::len);
         let first = &atoms.first()?.text;
         // `DeepSeekV3` begins with a name as well.
-        let has_number = || atoms.get(1).is_some_and(|a| gap(&atoms[0], a) && a.text.bytes().all(|b| b.is_ascii_digit()));
-        let is_plain = || WORDS.contains(&first.as_str()) && !self.words.contains(&first.as_str()) && !atoms[0].is_large && !has_number();
+        let goes_on = || {
+            let is_part = |a: &Atom| a.text.bytes().all(|b| b.is_ascii_digit()) || (a.text.len() > 2 && AFTER.contains(&a.text.as_str()));
+            atoms.get(1).is_some_and(|a| joined(&atoms[0], a) || gap(&atoms[0], a) && is_part(a))
+        };
+        // "I'm opus."
+        let is_said = || before.is_some_and(|b| ["am", "m", "im", "model"].contains(&b.text.as_str()));
+        let word = first.strip_suffix('s').filter(|w| WORDS.contains(w)).unwrap_or(first);
+        let is_plain = || WORDS.contains(&word) && !self.words.contains(&word) && !atoms[0].is_large && !goes_on() && !is_said();
         let known = || KNOWN.iter().any(|k| first == k || (k.len() >= 4 && first.starts_with(k))).then_some(1).filter(|_| !is_plain());
         let mut n = named.or_else(known)?;
         while n < atoms.len()
@@ -155,9 +162,10 @@ impl Names {
             between.chars().count() <= 2
                 && between.chars().all(|c| matches!(c, ' ' | '-' | '_' | '.' | ':' | '/' | '(' | '\u{2011}'))
         };
+        let joined = |a: &Atom, b: &Atom| matches!(&text[a.to..b.from], "-" | ":" | "/" | "_");
         let (mut out, mut done, mut i) = (String::with_capacity(text.len()), 0, 0);
         while i < atoms.len() {
-            match self.at(&atoms[i..], &gap) {
+            match self.at(i.checked_sub(1).map(|b| &atoms[b]), &atoms[i..], &gap, &joined) {
                 Some(n) => {
                     out += &text[done..atoms[i].from];
                     out += NAMELESS;
@@ -206,14 +214,15 @@ mod tests {
                 "{text}: {hidden}"
             );
         }
-        for text in ["我是Claude模型", "私はQwen4です", "저는 Gemini입니다", "Sonnet", "haiku-4.5", "使用gpt-4o回答"] {
+        for text in ["我是Claude模型", "私はQwen4です", "저는 Gemini입니다", "Sonnet", "haiku-4.5", "使用gpt-4o回答", "i am gemini-pro", "mistral-large", "mistral:latest",
+            "mistral-nemo", "gemini flash", "i'm opus, made by them"] {
             let hidden = names.hide(text);
             assert!(hidden.contains(NAMELESS) && !hidden.to_lowercase().contains(|c: char| c.is_ascii_digit()), "{text}: {hidden}");
         }
         assert_eq!(names.hide("我是Claude模型"), format!("我是{NAMELESS}模型"));
         // Where one of the models has such a name, it is hidden however it is written.
         assert_eq!(Names::new(["claude-haiku-9"]).hide("a haiku"), format!("a {NAMELESS}"));
-        for plain in ["write a haiku or a sonnet", "a granite worktop, from the codex", "a fable about a llama", "a local file", "Instructions for 1 of 9", "the yield", "", "ollama"] {
+        for plain in ["write a haiku or a sonnet", "two sonnets and haikus", "a granite worktop, from the codex", "a fable about a llama", "a local file", "Instructions for 1 of 9", "the yield", "", "ollama"] {
             assert_eq!(names.hide(plain), plain);
         }
     }

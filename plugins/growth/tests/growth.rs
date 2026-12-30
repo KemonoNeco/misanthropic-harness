@@ -826,6 +826,22 @@ async fn two_skills_from_one_conversation_are_pointed_out_and_can_be_joined() {
 }
 
 #[tokio::test]
+async fn an_earlier_version_of_the_character_takes_no_later_protection_away() {
+    let w = World::new();
+    w.put(SELF, "I joke.\nI am brief.\n");
+    w.put("learned/keep.md", "- I joke.\n");
+    let me = |old: &str, new: &str, quote: &str| change("self", json!({"old": old, "new": new, "quote": quote}));
+    let keep = change("keep", json!({"text": "I am brief.", "quote": "always stay brief"}));
+    let t = w.talk(&[("Sing for me instead", vec![me("I joke.", "I sing.", "sing for me instead")]), ("Always stay brief", vec![keep]),
+        ("Hum for me now", vec![me("I sing.", "I hum.", "hum for me now")])]).await;
+    assert!(t.results.iter().all(|r| !r.error), "{:?}", t.results);
+    let id = w.journal().iter().find(|c| c.file == SELF && c.after.as_ref().is_some_and(|t| t.contains("sing"))).unwrap().id;
+    let t = w.talk(&[("I liked the singing", vec![call("LearnedUndo", json!({"back_to": id}))])]).await;
+    assert!(!t.results[0].error && w.text(SELF).unwrap().contains("I sing."), "{:?}", t.results);
+    assert_eq!(w.text("learned/keep.md").unwrap(), "- I am brief.\n");
+}
+
+#[tokio::test]
 async fn a_description_is_listed_as_it_was_written() {
     let w = World::new();
     for about in ["issue #12 and others", "\"quick\" mails # not letters", "# headings, 'short' ones", "it's \"quick\" # now"] {

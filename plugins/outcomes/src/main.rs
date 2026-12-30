@@ -194,8 +194,11 @@ fn run() -> Result<(), String> {
             let cleared = Cleared::new(a.all("cleared")).map_err(text)?;
             let how = Export { most: a.number("most", 20)?, names: a.all("name"), ..Export::default() };
             let queue = Queue::of(&log);
-            let n = queue.export(&log, &store, &cleared, &how).map_err(text)?;
+            let (n, held_back) = queue.export_and_count(&log, &store, &cleared, &how).map_err(text)?;
             println!("{n} new cases in {}", queue.folder().display());
+            if held_back > 0 {
+                println!("{held_back} were held back, since the user's verdict on one case would stand in another");
+            }
         }
         Some("next") => next(&Queue::at(Path::new(a.at(1)?)))?,
         Some("save") => {

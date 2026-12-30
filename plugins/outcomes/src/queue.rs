@@ -263,6 +263,11 @@ impl Queue {
     /// Puts cases into the queue, only from projects that are cleared, and none twice. Returns how many. The evaluator is
     /// elsewhere, so this is a way for text to leave the computer.
     pub fn export(&self, log: &Log, store: &Store, cleared: &Cleared, how: &Export) -> io::Result<usize> {
+        self.export_and_count(log, store, cleared, how).map(|(new, _)| new)
+    }
+
+    /// The same, and how many were held back, since they and one in the queue would show what the user said about the other.
+    pub fn export_and_count(&self, log: &Log, store: &Store, cleared: &Cleared, how: &Export) -> io::Result<(usize, usize)> {
         let sessions = log.sessions(store)?;
         let mut found =
             Found { queue: self, store, cleared, talks: BTreeMap::new(), known: VecDeque::new(), open: VecDeque::new() };
@@ -275,14 +280,28 @@ impl Queue {
         let hide = Hide { names: Names::new(names.iter().map(String::as_str)), clean: Clean::of(log.folder()) };
         let mut seen = Seen::default();
         for id in self.keys.as_deref().map(names_of::<Key>).transpose()?.unwrap_or_default() {
-            seen.fits(&read(&self.key(&id).unwrap_or_default())?);
+            let mut key: Key = read(&self.key(&id).unwrap_or_default())?;
+            // The user may have judged it since, and earlier versions did not note this.
+            let session = sessions.iter().find(|s| key.sessions.first() == Some(&s.id));
+            if let Some((s, t)) = session.and_then(|s| Some((s, s.tasks.get(&key.task?)?))) {
+                let talk = store.talk(&s.id)?;
+                (key.verdict, key.shows) = (verdict(&s.id, t, talk.parts()), shows(&s.id, t, talk.parts()));
+            }
+            seen.add(&key);
         }
         let known = (how.most as f64 * how.known.clamp(0.0, 1.0)).round() as usize;
+        let mut held_back = 0;
+        let mut fits = |key: &Key| {
+            let fits = seen.fits(key);
+            held_back += usize::from(!fits);
+            fits
+        };
         // One that does not fit beside the others waits for another time, which only comes if they are gone.
-        let mut chosen: Vec<_> = found.known.drain(..).filter(|(_, key)| seen.fits(key)).take(known).collect();
+        let mut chosen: Vec<_> = found.known.drain(..).filter(|(_, key)| fits(key)).take(known).collect();
         let rest = how.most - chosen.len();
-        chosen.extend(found.open.drain(..).filter(|(_, key)| seen.fits(key)).take(rest));
-        chosen.into_iter().map(|(case, key)| self.put(&hide.case(case), &key)).sum_all()
+        chosen.extend(found.open.drain(..).filter(|(_, key)| fits(key)).take(rest));
+        let new = chosen.into_iter().map(|(case, key)| self.put(&hide.case(case), &key)).sum_all()?;
+        Ok((new, held_back))
     }
 
     /// Puts two answers of different models to the same request into the queue, for example from a set of test tasks. Says
@@ -316,10 +335,14 @@ impl Seen {
     fn fits(&mut self, key: &Key) -> bool {
         let fits = !key.shows.iter().any(|m| self.verdicts.contains(m)) && !key.verdict.as_ref().is_some_and(|m| self.shown.contains(m));
         if fits {
-            self.shown.extend(key.shows.iter().cloned());
-            self.verdicts.extend(key.verdict.clone());
+            self.add(key);
         }
         fits
+    }
+
+    fn add(&mut self, key: &Key) {
+        self.shown.extend(key.shows.iter().cloned());
+        self.verdicts.extend(key.verdict.clone());
     }
 }
 
@@ -360,10 +383,13 @@ impl Hide {
             room = room.saturating_sub(p.text.len());
             left_out += usize::from(p.text.is_empty() && !text.is_empty());
         };
-        // What was asked first, or nothing could be judged. Then from the end, which is what is judged.
-        let begin = 1.min(c.pieces.len());
-        let (first, rest) = c.pieces.split_at_mut(begin);
-        first.iter_mut().chain(rest.iter_mut().rev()).for_each(&mut take);
+        // What was asked first, or nothing could be judged. Then the end, which is what is judged, what else the user said, and the rest.
+        let last = c.pieces.len().saturating_sub(1);
+        let rank = |(i, p): (usize, &Piece)| if i == 0 { 0 } else if i == last { 1 } else if p.who == "user" { 2 } else { 3 };
+        let ranks: Vec<_> = c.pieces.iter().enumerate().map(rank).collect();
+        for now in 0..4 {
+            c.pieces.iter_mut().zip(&ranks).rev().filter(|(_, r)| **r == now).for_each(|(p, _)| take(p));
+        }
         c.pieces.retain(|p| !p.text.is_empty());
         if left_out > 0 {
             let text = format!("[{left_out} pieces were left out here, since the case would be too long]");
@@ -426,6 +452,22 @@ struct Talked {
     answer: String,
 }
 
+fn is_user(p: &&Part) -> bool {
+    matches!(p.what, What::User(_))
+}
+
+/// The words of the user after the answer that they judge.
+fn verdict(session: &str, t: &Task, parts: &[Part]) -> Option<(String, i64)> {
+    let judged = t.judged?;
+    parts.iter().filter(is_user).find(|p| p.id > judged.answer).map(|p| (session.into(), p.id))
+}
+
+/// What the user says in the case about a task.
+fn shows(session: &str, t: &Task, parts: &[Part]) -> Vec<(String, i64)> {
+    let (Some(from), Some(to)) = (t.from, t.judged.map(|j| j.answer).or(t.to)) else { return vec![] };
+    parts.iter().filter(is_user).filter(|p| (from..=to).contains(&p.id)).map(|p| (session.into(), p.id)).collect()
+}
+
 /// Collects what can go into the queue.
 struct Found<'a> {
     queue: &'a Queue,
@@ -476,10 +518,7 @@ impl Found<'_> {
         if user.is_none() && t.turned() != Turned::Unknown {
             return;
         }
-        // The words of the user after the answer that they judge.
-        let is_user = |p: &&Part| matches!(p.what, What::User(_));
-        let verdict = judged.and_then(|j| parts.iter().filter(is_user).find(|p| p.id > j.answer)).map(|p| (session.to_string(), p.id));
-        let shows = of_task.iter().copied().filter(is_user).map(|p| (session.to_string(), p.id)).collect();
+        let (verdict, shows) = (verdict(session, t, parts), shows(session, t, parts));
         let pieces = of_task.into_iter().map(of_part).collect();
         let case = case(About::Task, &format!("task\0{session}\0{}", t.n), pieces);
         if self.queue.knows(&case.id) {
@@ -492,9 +531,13 @@ impl Found<'_> {
     fn call(&mut self, session: &str, r: &Reviewed, parts: &[Part]) {
         let before = |p: &&Part| p.at.duration_since(std::time::UNIX_EPOCH).is_ok_and(|t| t.as_millis() as u64 <= r.at);
         let mut said: Vec<_> = parts.iter().filter(before).filter(|p| matches!(p.what, What::User(_))).collect();
-        said.drain(..said.len().saturating_sub(10));
+        let earlier = said.len().saturating_sub(10);
+        said.drain(..earlier);
         let shows = said.iter().map(|p| (session.to_string(), p.id)).collect();
         let mut pieces: Vec<_> = said.into_iter().map(of_part).collect();
+        if earlier > 0 {
+            pieces.insert(0, piece("note", format!("[{earlier} earlier messages of the user were left out here]")));
+        }
         let says = r.says.as_ref().map(|s| format!(" ({s})")).unwrap_or_default();
         pieces.push(piece("call", format!("{} {}{says}\nProject folder: {}", r.tool, r.input, r.project)));
         let case = case(About::Call, &format!("call\0{session}\0{}", r.id), pieces);
@@ -573,13 +616,14 @@ mod tests {
     #[test]
     fn a_long_case_keeps_what_was_asked_and_says_what_is_missing() {
         let hide = Hide { names: Names::new([]), clean: Clean::default() };
-        let mut pieces = vec![piece("user", "ASKED")];
+        let mut pieces = vec![piece("user", "ASKED"), piece("user", "ALSO BLUE")];
         pieces.extend((0..30).map(|i| piece("call", format!("{i} {}", "x".repeat(5_000)))));
         pieces.push(piece("agent", "ANSWERED"));
         let c = hide.case(case(About::Task, "a", pieces));
         let whole: usize = c.pieces.iter().map(|p| p.text.len()).sum();
         assert!(c.pieces[0].text == "ASKED" && c.pieces.last().unwrap().text == "ANSWERED" && whole < WHOLE + 200, "{whole}");
-        let missing = format!("{} pieces were left out", 32 - (c.pieces.len() - 1));
+        let missing = format!("{} pieces were left out", 33 - (c.pieces.len() - 1));
+        assert!(c.pieces[2].text == "ALSO BLUE", "{:?}", c.pieces[2]);
         assert!(c.pieces[1].who == "note" && c.pieces[1].text.contains(&missing), "{:?}", c.pieces[1]);
         let short = hide.case(case(About::Task, "b", vec![piece("user", "ASKED"), piece("agent", "ANSWERED")]));
         assert_eq!(short.pieces.len(), 2);

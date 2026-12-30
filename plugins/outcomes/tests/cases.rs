@@ -69,6 +69,22 @@ async fn what_the_user_said_about_a_case_does_not_stand_in_another_one() {
     assert!(all.contains("Drip.") && all.contains("Dear Sir.") && !all.contains("Great"), "{all}");
 }
 
+/// One that was exported before the user judged it.
+#[tokio::test]
+async fn a_verdict_that_comes_after_the_export_does_not_get_into_the_queue_either() {
+    let rig = Rig::new();
+    let mut s = rig.start().await;
+    s.say("Write a poem about rain", [says("Drip.")]).await;
+    s.kept();
+    let (log, cleared) = (rig.log(), Cleared::new([rig.project()]).unwrap());
+    let queue = Queue::of(&log);
+    let how = Export { most: 100, ..Export::default() };
+    assert_eq!(queue.export_and_count(&log, &rig.store, &cleared, &how).unwrap(), (1, 0));
+    s.say("Great, now write one about snow", [says("Flake.")]).await;
+    s.kept();
+    assert_eq!(queue.export_and_count(&log, &rig.store, &cleared, &how).unwrap(), (0, 1));
+}
+
 /// F8.
 #[tokio::test]
 async fn no_case_names_its_model_or_says_that_the_user_judged_it() {

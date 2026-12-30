@@ -57,6 +57,9 @@ struct Fixed {
     /// Who might read, write and run each of the files. Nothing on Windows, for one that was not there, and in older proofs.
     #[serde(default)]
     rights: Vec<Option<u32>>,
+    /// Where each of the files led if it was a link, and where it really was. Nothing in older proofs.
+    #[serde(default)]
+    leads: Vec<(Option<PathBuf>, PathBuf)>,
     tasks: PathBuf,
     rules: PathBuf,
     /// Each task with the hash of its files.
@@ -199,6 +202,13 @@ fn give(_: &Path, _: u32) -> io::Result<()> {
     Ok(())
 }
 
+fn make_link(to: &Path, from: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    return std::os::unix::fs::symlink(to, from);
+    #[cfg(windows)]
+    return std::os::windows::fs::symlink_file(to, from);
+}
+
 fn fold(path: &Path) -> PathBuf {
     if cfg!(windows) {
         display(path).to_lowercase().into()
@@ -308,6 +318,7 @@ impl Proof {
             expects: t.expects.into(),
             with: t.with.into(),
             rights: absolute.iter().map(|f| rights(f)).collect(),
+            leads: absolute.iter().map(|f| (std::fs::read_link(f).ok(), real(f))).collect(),
             files: absolute,
             rules_hash: hash_of(&rules)?,
             tasks,
@@ -318,7 +329,8 @@ impl Proof {
             salt: format!("{:016x}", RandomState::new().hash_one(now())),
         };
         let p = Proof { folder, fixed };
-        p.copy("old")?;
+        // What a try that failed leaves would stand in the way of the next one.
+        p.copy("old").inspect_err(|_| drop(std::fs::remove_dir_all(p.folder.join("old"))))?;
         // Last, since with this file the proof is there.
         write_whole(&p.folder.join(FIXED), &serde_json::to_vec_pretty(&p.fixed)?)?;
         Ok(p)
@@ -601,13 +613,29 @@ impl Proof {
     /// Puts the old version back, for a program that has no undo of its own.
     pub fn put_back(&self) -> io::Result<()> {
         for (i, (f, old)) in self.fixed.files.iter().zip(self.kept("old")?).enumerate() {
-            let Some(b) = old else {
+            let lead = self.fixed.leads.get(i);
+            if let Some((link, _)) = lead.filter(|(link, _)| std::fs::read_link(f).ok() != *link) {
+                // The change made a link of it, or another one. What that leads to is none of the proof's.
                 crate::log::remove(f)?;
+                if let Some(to) = link {
+                    make_link(to, f)?;
+                }
+            }
+            let Some(b) = old else {
+                // Of a link that led to nothing, only what is there now goes.
+                match lead {
+                    Some((Some(_), _)) => f.canonicalize().map_or(Ok(()), |there| crate::log::remove(&there))?,
+                    _ => crate::log::remove(f)?,
+                }
                 continue;
             };
+            if lead.is_some_and(|(_, was)| real(f) != *was) {
+                return Err(io::Error::other(format!("{} leads somewhere else now, so nothing was written there.", display(f))));
+            }
             // Into the file itself, so that a link leads to it and it belongs to whom it did. If this is cut off, the old version is still
             // in the folder of the proof, which has not ended then.
-            let is_written = f.exists() && std::fs::write(f, &b).is_ok();
+            let is_there = bytes(f).is_ok_and(|now| now.as_ref() == Some(&b));
+            let is_written = is_there || lead.is_some() && f.exists() && std::fs::write(f, &b).is_ok();
             if !is_written {
                 write_whole(&real(f), &b)?;
             }

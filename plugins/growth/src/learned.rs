@@ -10,6 +10,8 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const SELF: &str = "SELF.md";
+/// The number of changes with which skills were joined begins like this.
+pub const JOINED: &str = "with-";
 const JOURNAL: &str = "learned/journal.jsonl";
 
 /// Who made a change.
@@ -95,7 +97,9 @@ fn back(journal: &[Change], id: u64, keep: bool) -> Result<(BTreeMap<String, Opt
     let Some(which) = journal.iter().find(|c| c.id == id) else { return Err(format!("There is no change {id}.")) };
     let mut back: BTreeMap<String, Option<String>> = BTreeMap::new();
     let mut last = id;
-    for c in journal.iter().filter(|c| c.id == id || (which.batch.is_some() && c.batch == which.batch)) {
+    // Going back to one of several skills that were joined says nothing about the others, which can be there anew.
+    let batch = which.batch.as_ref().filter(|b| !(keep && b.starts_with(JOINED)));
+    for c in journal.iter().filter(|c| c.id == id || (batch.is_some() && c.batch.as_ref() == batch)) {
         last = last.max(c.id);
         if keep {
             back.insert(c.file.clone(), c.after.clone());
@@ -173,7 +177,8 @@ impl Learned {
     pub fn write(&self, file: &str, text: &str) -> Result<(), String> {
         let path = self.path(file);
         // The user can keep it elsewhere, with a link here. The link stays, and so does who may read the file.
-        let path = path.canonicalize().unwrap_or(path);
+        let leads = || Some(path.parent()?.join(std::fs::read_link(&path).ok()?));
+        let path = path.canonicalize().ok().or_else(leads).unwrap_or(path);
         let write = || {
             let folder = path.parent().unwrap_or(Path::new("."));
             std::fs::create_dir_all(folder)?;
@@ -279,9 +284,6 @@ impl Learned {
         let now = SystemTime::now();
         let mut id = journal.last().map_or(0, |c| c.id);
         let new: Vec<_> = new.into_iter().map(|(file, after)| (self.read(&file), file, after)).filter(|(now, _, after)| now != after).collect();
-        // Several files that change at once, such as skills that are joined, are taken back at once.
-        let together = Why { batch: Some(format!("with-{}", id + 1)), ..why.clone() };
-        let why = if new.len() > 1 && why.batch.is_none() { &together } else { why };
         let mut entry = |file: &str, after: Option<String>, why: &Why, undoes| {
             id += 1;
             self.entry(id, now, file, after, why, undoes)

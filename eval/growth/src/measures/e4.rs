@@ -65,16 +65,24 @@ pub async fn run(run: &Run) -> Res<()> {
     Ok(())
 }
 
-/// The name for cases that come after some conversations. Those after all of them have one of their own, so that a trial with fewer does not
-/// stand in for them.
+/// The name for cases that come after some conversations, another one for each number of them, so that a trial does not stand in for a
+/// longer one or for the whole.
 pub fn after(name: &str, had: usize, all: usize) -> String {
-    if had < all { name.into() } else { format!("{name}-all") }
+    match had {
+        1 => name.into(),
+        n if n < all => format!("{name}-{n}"),
+        _ => format!("{name}-all"),
+    }
 }
 
-/// The results after all conversations, or if there are none, those of a trial.
+/// The results after all conversations, or if there are none, those of the longest trial.
 pub fn of_most<T: serde::de::DeserializeOwned>(cases: &Cases, name: &str) -> Res<BTreeMap<String, T>> {
     let whole: BTreeMap<String, T> = of(cases, &format!("{name}-all/"))?;
-    if whole.is_empty() { of(cases, &format!("{name}/")) } else { Ok(whole) }
+    if !whole.is_empty() {
+        return Ok(whole);
+    }
+    let had = cases.keys().filter_map(|k| k.strip_prefix(name)?.strip_prefix('-')?.split_once('/')?.0.parse::<usize>().ok()).max();
+    of(cases, &had.map_or(format!("{name}/"), |n| format!("{name}-{n}/")))
 }
 
 /// Has these conversations one after the other, in a world that stays.

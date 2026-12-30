@@ -742,14 +742,14 @@ async fn a_draft_says_what_it_would_put_away_and_all_that_it_would_write() {
     let told = w.events().join("\n");
     let all = &t.results[0].text;
     for text in [&told, all] {
-        for says in ["It puts away the skill \"mails\".", "It puts away the note \"yard\".", "It puts away the skills \"mails\", which this one replaces.",
+        for says in ["Draft 1 puts away the skill \"mails\".", "Draft 2 puts away the note \"yard\".", "Draft 3 puts away the skills \"mails\", which this one replaces.",
             "THE END", "No GREETING", "Read it ALOUD"] {
             assert!(text.contains(says), "{says}: {text}");
         }
     }
     // The notice is short, but hides neither that it is cut nor what goes.
     let note = t.notes.iter().find(|n| n.contains("left drafts")).unwrap();
-    assert!(note.contains("It puts away the skills \"mails\"") && note.contains("more bytes, which LearnedUndo shows") && !note.contains("THE END"), "{note}");
+    assert!(note.contains("puts away the skills \"mails\"") && note.contains("more bytes, which LearnedUndo shows") && !note.contains("THE END"), "{note}");
     // A model that decides on them is told as well.
     let (_, sent) = w.tidy(vec![], &w.reviews()).await;
     assert!(sent.contains("It puts away the skill") && sent.contains("which this one replaces"), "{sent}");

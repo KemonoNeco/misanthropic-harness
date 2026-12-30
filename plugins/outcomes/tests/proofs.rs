@@ -539,3 +539,38 @@ fn a_file_of_a_task_can_still_be_run() {
     let text = std::fs::read_dir(run.work.join("in")).unwrap().next().unwrap().unwrap();
     assert_eq!(text.metadata().unwrap().permissions().mode() & 0o111, 0);
 }
+
+/// What a link leads to that the change made is none of the proof's.
+#[cfg(unix)]
+#[test]
+fn an_undo_brings_the_link_back_and_writes_into_no_other_file() {
+    use std::os::unix::fs::symlink;
+    let text = |p: PathBuf| std::fs::read_to_string(p).unwrap();
+    for (before, after) in [(Some("v1.md"), Some("v2.md")), (None, Some("v2.md")), (Some("v1.md"), None), (Some("missing.md"), Some("missing.md"))] {
+        let s = Set::new();
+        let skill = s.at("skill/SKILL.md");
+        s.file("skill/v1.md", "old");
+        s.file("skill/v2.md", "weeks of work");
+        let set = |to: Option<&str>, text: &str| {
+            std::fs::remove_file(&skill).unwrap();
+            match to {
+                Some(to) => symlink(to, &skill).unwrap(),
+                None => std::fs::write(&skill, text).unwrap(),
+            }
+        };
+        set(before, "old");
+        let p = s.fix("x").unwrap();
+        set(after, "new");
+        if after == Some("missing.md") {
+            s.file("skill/missing.md", "rejected");
+        }
+        p.start().unwrap();
+        while let Some(run) = p.next().unwrap() {
+            p.grade(&run.id, 5).unwrap();
+        }
+        assert!(!p.finish(|| p.put_back()).unwrap().kept);
+        assert_eq!(std::fs::read_link(&skill).ok(), before.map(PathBuf::from), "{before:?} {after:?}");
+        assert_eq!((text(s.at("skill/v1.md")), text(s.at("skill/v2.md"))), ("old".into(), "weeks of work".into()), "{before:?} {after:?}");
+        assert!(!s.at("skill/missing.md").exists());
+    }
+}

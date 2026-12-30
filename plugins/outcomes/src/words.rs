@@ -235,9 +235,13 @@ const BUT: &[&str] = &["but", "however", "except", "although", "though", "unfort
 /// What is wrong, as it is said after such a word.
 const FAULTS: &[&str] = &[
     "fail", "fails", "failed", "failing", "broken", "breaks", "broke", "error", "errors", "crash", "crashes", "crashed", "bug", "wrong",
-    "missing", "incorrect", "doesnt", "does not", "didnt", "did not", "isnt", "is not", "wont", "cant", "cannot", "not working", "no longer",
+    "missing", "incorrect", "doesnt", "does not", "didnt", "did not", "isnt", "is not", "wont", "cant", "cannot", "not working",
     "too slow", "too long",
 ];
+/// The same when it comes right after a praise, without such a word.
+const FAULTS_NOW: &[&str] = &["fails now", "now fails", "is broken", "broken now", "now broken", "crashes now", "now crashes"];
+/// With one of these, a fault can be one that is gone, or none.
+const NONE: &[&str] = &["no", "dont", "never", "nothing", "none", "without", "any", "longer"];
 /// How long a message can be that only lets the agent go on.
 const SHORT: usize = 5;
 /// How many words after a praise still belong to it.
@@ -288,22 +292,26 @@ pub fn guess(asked: &[String], message: &str) -> Said {
     if wrong {
         return Said::Correction;
     }
-    // "Thanks, but the test fails now." What comes after that word counts.
-    let but = rest.iter().take(AFTER_PRAISE + 6).position(|w| BUT.contains(&w.as_str())).filter(|at| right.is_some() && at + 1 < rest.len());
+    let praised = right.or_else(|| begins(rest, WRONG_START).and_then(|n| Some(n + begins(&rest[n..], RIGHT)?)));
+    // "Thanks, but the test fails now." What comes after that word counts, unless it is a question or may say that a fault is gone.
+    let is_open = !message.contains('?') && praised.is_some_and(|n| !rest[n..].iter().any(|w| NONE.contains(&w.as_str())));
+    let but = rest.iter().take(AFTER_PRAISE + 6).position(|w| BUT.contains(&w.as_str())).filter(|at| is_open && at + 1 < rest.len());
     if let Some(at) = but {
         let what = &rest[at + 1..];
         let first = what.iter().find(|w| !["now", "please", "also", "then", "can", "could", "you"].contains(&w.as_str()));
         let begins_anew = first.is_some_and(|w| DOING.contains(&w.as_str()));
-        return if !begins_anew && holds(what, FAULTS, 12) {
+        return if !begins_anew && holds(what, FAULTS, 6) {
             Said::Correction
-        } else if asks(what) || message.contains('?') {
+        } else if asks(what) {
             Said::RightAndNew
         } else {
             // It takes something back from the praise, and nobody knows what.
             Said::New
         };
     }
-    let praised = right.or_else(|| begins(rest, WRONG_START).and_then(|n| Some(n + begins(&rest[n..], RIGHT)?)));
+    if is_open && holds(rest, FAULTS_NOW, 8) {
+        return Said::Correction;
+    }
     if let Some(n) = praised {
         return if rest.len() <= n + AFTER_PRAISE && !message.contains('?') && !asks(&rest[n..]) {
             Said::Right
@@ -451,6 +459,14 @@ mod tests {
             ("Perfect, except that it crashes on an empty file", Said::Correction),
             ("Great, but now add one for errors too", Said::RightAndNew),
             ("Thanks though", Said::Right),
+            ("Great. The test fails now.", Said::Correction),
+            ("Thanks. Now the build is broken", Said::Correction),
+            ("No, that's right, but the test fails", Said::Correction),
+            ("Perfect, but what does error code 3 mean?", Said::RightAndNew),
+            ("Thanks, but don't worry about the errors", Said::RightAndNew),
+            ("Thanks, although it was slow it no longer crashes", Said::RightAndNew),
+            ("Great, but could we also handle the missing values?", Said::RightAndNew),
+            ("Great, nothing but praise from the team, no errors", Said::RightAndNew),
             ("Thanks, but can you do it for times as well?", Said::RightAndNew),
             ("Nice, but I had hoped for something else", Said::New),
             ("Thanks, that was the only thing", Said::Right),

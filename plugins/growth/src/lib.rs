@@ -374,7 +374,7 @@ fn new_drafts(here: &Here) -> Result<Option<String>, String> {
         t.drafts.extend(new.iter().map(|d| d.id));
     })?;
     for d in &new {
-        here.events.tell(&format!("I would like to keep this, if you agree. {}", d.says()), json!(d));
+        here.events.tell(&format!("I would like to keep this, if you agree. {}", d.says(&here.learned)), json!(d));
     }
     let all = drafts::list(here, &new, 5, 300);
     Ok(Some(format!(

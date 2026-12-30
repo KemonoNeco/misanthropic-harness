@@ -610,7 +610,13 @@ pub fn recent(journal: &[Change]) -> Vec<(&Change, usize)> {
 fn list(here: &Here) -> String {
     let journal = here.learned.journal();
     let line = |(c, n): &(&Change, usize)| match (&c.batch, &c.after) {
-        (Some(_), _) => format!("{} | {} | {n} changes made together, taken back together | {}", c.id, c.when, c.reason),
+        (Some(b), _) => {
+            // Of joined skills, which one was made and which went.
+            let files = journal.iter().filter(|o| b.starts_with(crate::learned::JOINED) && o.batch == c.batch);
+            let files: Vec<_> = files.map(|o| format!("{}{}", o.file, if o.after.is_none() { " (put away)" } else { "" })).collect();
+            let files = if files.is_empty() { String::new() } else { format!(": {}", files.join(", ")) };
+            format!("{} | {} | {n} changes made together, taken back together{files} | {}", c.id, c.when, c.reason)
+        }
         (None, None) => format!("{} | {} | {} (put away) | {}", c.id, c.when, c.file, c.reason),
         (None, Some(_)) => format!("{} | {} | {} | {}", c.id, c.when, c.file, c.reason),
     };

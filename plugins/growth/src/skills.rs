@@ -287,7 +287,7 @@ fn evidence(here: &Here, job: &Job, a: &Args) -> Result<String, String> {
 fn text(a: &Args) -> String {
     let about = crate::topics::line(&a.description);
     // As it is, it would end at a ` #`, and lose quotes around it.
-    let is_plain = !about.contains(" #") && !about.starts_with(['"', '\'', '#', '>', '|']);
+    let is_plain = !about.contains(" #") && !about.starts_with(['"', '\'', '#']);
     let quote = if about.contains('"') && !about.contains('\'') { '\'' } else { '"' };
     let about = if is_plain { about } else { format!("{quote}{}{quote}", if quote == '"' { about.replace('"', "'") } else { about }) };
     let mut text = format!("---\ndescription: {about}\n---\n");
@@ -337,8 +337,14 @@ pub fn apply(here: &Here, a: &Args, evidence: String, others: bool, draft: Optio
     let (made, is_new) = {
         let _held = here.learned.hold()?;
         let is_new = !names(&here.learned).contains(&a.name);
-        let why = Why { draft, ..here.why(&a.reason, evidence, others) };
-        (here.learned.change_held(files(here, a)?, &why, None)?, is_new)
+        let mut why = Why { draft, ..here.why(&a.reason, evidence, others) };
+        let files = files(here, a)?;
+        if files.len() > 1 {
+            // One undo brings all of them back.
+            let last = here.learned.journal().last().map_or(0, |c| c.id);
+            why.batch.get_or_insert_with(|| format!("{}{}", crate::learned::JOINED, last + 1));
+        }
+        (here.learned.change_held(files, &why, None)?, is_new)
     };
     here.tell(&made, false);
     if a.retire {
