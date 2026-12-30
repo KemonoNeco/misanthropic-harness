@@ -228,6 +228,22 @@ fn a_script_that_was_cut_off_pushes_out_no_older_steps() {
 }
 
 #[test]
+fn the_oldest_steps_go_once_there_is_too_much() {
+    let r = rig();
+    std::fs::write(r.2.join("a"), "0").unwrap();
+    let steps = [1, 2, 3].map(|i| r.script(|root| std::fs::write(root.join("a"), i.to_string()).unwrap()));
+    // As if this copy were a large one.
+    let list = r.3.folder().join(steps[1].id.to_string()).join("step.json");
+    let text = std::fs::read_to_string(&list).unwrap();
+    let large = text.replacen("\"size\":1", "\"size\":600000000", 1);
+    assert_ne!(text, large);
+    std::fs::write(&list, large).unwrap();
+    let left: Vec<_> = Store::open(r.1.path()).unwrap().steps().unwrap().iter().map(|s| s.id).collect();
+    assert_eq!(left, [steps[2].id, steps[0].id]);
+    assert!(!r.3.folder().join(steps[1].id.to_string()).exists());
+}
+
+#[test]
 fn an_old_step_that_can_not_be_removed_holds_up_nothing() {
     let r = rig();
     std::fs::write(r.2.join("a"), "a").unwrap();
@@ -266,7 +282,13 @@ fn after_a_cut_the_work_of_the_user_does_not_count_as_that_of_the_script() {
         std::fs::write(elsewhere.path().join(name), "from elsewhere").unwrap();
     }
     let wait = || std::thread::sleep(std::time::Duration::from_millis(50));
-    wait();
+    // With the same content as files that are in the folder: one that stays, and one that the script removes.
+    for (name, like) in [("twin", "by script too"), ("twin of gone", "gone")] {
+        write(like, "");
+        wait();
+        std::fs::write(elsewhere.path().join(name), "").unwrap();
+        wait();
+    }
     let id = r.3.watch("A script", std::slice::from_ref(&r.2), never).unwrap().id();
     wait();
     write("by script", "changed");
@@ -286,18 +308,20 @@ fn after_a_cut_the_work_of_the_user_does_not_count_as_that_of_the_script() {
     let bring = |name: &str, to: &str| std::fs::rename(elsewhere.path().join(name), at(to)).unwrap();
     bring("old", "replaced");
     bring("old too", "brought");
+    bring("twin", "their twin");
+    bring("twin of gone", "their twin of gone");
     let step = r.3.cut_off(id).unwrap().unwrap().done_by(Some(until)).unwrap().unwrap();
     let names: Vec<_> = step.changed().iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect();
     assert!(!names.iter().any(|n| n == "theirs" || n == "a" || n == "their file"), "{names:?}");
     let back = r.3.back(id, None, false).unwrap();
     let left: Vec<_> = back.left.iter().map(|(p, _)| p.clone()).collect();
-    assert_eq!(left, ["both", "brought", "edited", "replaced"].map(at), "{back:?}");
+    assert_eq!(left, ["both", "brought", "edited", "replaced", "their twin", "their twin of gone"].map(at), "{back:?}");
     let read = |name: &str| std::fs::read_to_string(at(name)).unwrap_or_default();
     for (name, text) in [("both", "and by the user"), ("edited", "by the user"), ("theirs/a", "by the user"), ("their file", "by the user"),
-        ("replaced", "from elsewhere"), ("brought", "from elsewhere"), ("by script", "by script"), ("moved", "moved"), ("gone", "gone")] {
+        ("replaced", "from elsewhere"), ("brought", "from elsewhere"), ("by script", "by script"), ("moved", "moved"), ("gone", "")] {
         assert_eq!(read(name), text, "{name}");
     }
-    assert!(!at("new").exists() && !at("moved to").exists());
+    assert!(!at("new").exists() && !at("moved to").exists() && at("gone").exists());
 }
 
 #[test]

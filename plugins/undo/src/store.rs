@@ -532,12 +532,14 @@ impl Watched {
     /// Where a file is not as the script can have left it, how it did is not known.
     fn forget_others(&mut self, until: SystemTime) {
         let since = SystemTime::UNIX_EPOCH + Duration::from_millis(self.step.id);
-        let old: Vec<_> = self.step.files.values().map(|e| e.before.clone()).filter(|b| matches!(b, State::File { .. })).collect();
+        // What is not in its place any more. Its time counts too, since many files have the same content, such as none.
+        let is_gone = |e: &&Entry| matches!(e.before, State::File { .. }) && e.after.as_ref() != Some(&e.before);
+        let gone: Vec<_> = self.step.files.values().filter(is_gone).map(|e| e.before.clone()).collect();
         let is_from_it = |path: &Path, now: &State| {
             let Ok(m) = std::fs::symlink_metadata(path) else { return false };
             let times: Vec<_> = [m.created(), m.modified()].into_iter().flatten().collect();
-            // Neither time changes if a file is moved. One from before the script is from it only if it was in the folder: it reaches no other.
-            times.iter().all(|t| *t <= until) && (times.iter().any(|t| *t >= since) || old.iter().any(|o| o.same(now)))
+            // Neither time changes if a file is moved. One from before the script is from it only if it was in the folder, elsewhere: it reaches no other.
+            times.iter().all(|t| *t <= until) && (times.iter().any(|t| *t >= since) || gone.contains(now))
         };
         for (path, e) in &mut self.step.files {
             let is_other = |now: &State| matches!(now, State::File { .. }) && !now.same(&e.before) && !is_from_it(path, now);

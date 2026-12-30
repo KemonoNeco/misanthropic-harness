@@ -192,6 +192,27 @@ mod tests {
         assert_eq!(over_by(at(700), None), at(700));
     }
 
+    /// This test starts itself again, with a key among its variables. The Python is a script that tells whether it got that.
+    #[cfg(unix)]
+    #[test]
+    fn python_gets_no_key_when_it_is_asked_where_it_lies() {
+        use std::os::unix::fs::PermissionsExt;
+        const KEY: &str = "MISAN_FENCE_TEST_API_KEY";
+        if std::env::var_os(KEY).is_none() {
+            let name = std::thread::current().name().unwrap().to_string();
+            let mut again = Command::new(std::env::current_exe().unwrap());
+            let out = again.args(["--exact", &name]).env(KEY, "aB3xY9kQ7mN2pR5tW8vZ").output().unwrap();
+            let said = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success() && said.contains("1 passed"), "{said}");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let python = dir.path().join("python");
+        write(&python, &format!("#!/bin/sh\necho \"/lies/here${KEY}\"\n"));
+        std::fs::set_permissions(&python, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(home(&python, dir.path()).unwrap(), Path::new("/lies/here"));
+    }
+
     /// With the Python of this computer, since what `-I` leaves in is up to that.
     #[cfg(unix)]
     #[test]
