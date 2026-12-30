@@ -165,14 +165,15 @@ pub(crate) fn add_task(db: &Database, new: &NewTask) -> Result<TaskId, Error> {
     };
     let about = aims.iter().map(|(_, proof, _)| about(proof)).collect::<Result<Vec<_>, _>>()?;
     db.work(|w| {
-        let sql = "INSERT INTO goal_tasks(by, project, title, budget_rounds, budget_tokens, budget_seconds, reads, frozen, alone)
-                   VALUES($1, $2, $3, $4, $5, $6, $7, $8, $9) ON CONFLICT (by) DO NOTHING RETURNING id";
-        let added = w.rows(sql, &[&new.by, &project, &title, &rounds, &tokens, &time, &reads, &frozen, &new.alone])?;
+        let sql = "INSERT INTO goal_tasks(by, project, title, budget_rounds, budget_tokens, budget_seconds, reads, frozen, alone, outside, network)
+                   VALUES($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) ON CONFLICT (by) DO NOTHING RETURNING id";
+        let added = w.rows(sql, &[&new.by, &project, &title, &rounds, &tokens, &time, &reads, &frozen, &new.alone, &new.outside, &new.network])?;
         let Some(id) = added.first().map(|r| TaskId(r.get(0))) else {
             // Somebody may have meant another task, which must not be lost.
             let sql = "SELECT id FROM goal_tasks WHERE by = $1 AND project = $2 AND title = $3 AND budget_rounds = $4
-                       AND budget_tokens = $5 AND budget_seconds = $6 AND reads = $7 AND frozen = $8 AND alone = $9";
-            let same = w.rows(sql, &[&new.by, &project, &title, &rounds, &tokens, &time, &reads, &frozen, &new.alone])?;
+                       AND budget_tokens = $5 AND budget_seconds = $6 AND reads = $7 AND frozen = $8 AND alone = $9
+                       AND outside = $10 AND network = $11";
+            let same = w.rows(sql, &[&new.by, &project, &title, &rounds, &tokens, &time, &reads, &frozen, &new.alone, &new.outside, &new.network])?;
             if let Some(id) = same.first().map(|r| TaskId(r.get(0))) {
                 let all = nodes(w, id, None)?.into_iter().filter(|n| n.kind.is_aim()).collect::<Vec<_>>();
                 let sql = "SELECT from_id, to_id FROM goal_links l JOIN goal_nodes n ON n.task = l.task AND n.id = l.from_id
@@ -237,7 +238,7 @@ pub(crate) fn paths(r: &Row, at: usize) -> Vec<PathBuf> {
 /// All tasks, or this one if it is there.
 pub(crate) fn infos(w: &mut Work, one: Option<TaskId>) -> Result<Vec<TaskInfo>, Error> {
     let sql = "SELECT id, project, title, state, why, budget_rounds, budget_tokens, budget_seconds, reads, made, began, ended,
-                   rounds, tokens, seconds, wrapped, frozen, todo, todo_from_others, todo_folders, alone
+                   rounds, tokens, seconds, wrapped, frozen, todo, todo_from_others, todo_folders, alone, outside, network
                FROM goal_tasks WHERE $1::bigint IS NULL OR id = $1 ORDER BY id";
     let info = |r: &Row| {
         let budget = |at: usize| Budget {
@@ -256,6 +257,8 @@ pub(crate) fn infos(w: &mut Work, one: Option<TaskId>) -> Result<Vec<TaskInfo>, 
             budget: budget(5),
             used: budget(12),
             alone: r.get(20),
+            outside: r.get(21),
+            network: r.get(22),
             wrapped: r.get(15),
             todo: Words { text: r.get(17), from_others: r.get(18), folders: paths(r, 19) },
             reads,
@@ -405,6 +408,13 @@ impl View {
     pub(crate) fn open_items(&self) -> Result<Vec<NodeId>, Error> {
         let sql = "SELECT id FROM goal_nodes WHERE task = $1 AND kind = 'item' AND state IN ('open', 'claimed', 'reported') ORDER BY id";
         Ok(self.db.look(|w| w.rows(sql, &[&self.id.0]))?.iter().map(|r| NodeId(r.get(0))).collect())
+    }
+
+    /// The hints that the user gave and that still hold, with those after this one, the oldest first.
+    pub(crate) fn words_of_user(&self, after: i64) -> Result<Vec<(i64, String)>, Error> {
+        let sql = "SELECT n.id, n.text FROM goal_nodes n JOIN goal_events e ON e.task = n.task AND e.node = n.id AND e.what = 'added'
+                   WHERE n.task = $1 AND n.kind = 'hint' AND n.state = 'open' AND e.who = 'user' AND n.id > $2 ORDER BY n.id";
+        Ok(self.db.look(|w| w.rows(sql, &[&self.id.0, &after]))?.iter().map(|r| (r.get(0), r.get(1))).collect())
     }
 
     /// What was changed below the limits of the user, as [`Task::look_over`] found it, a line for each.

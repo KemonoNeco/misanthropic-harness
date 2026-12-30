@@ -18,6 +18,7 @@
 //!
 //! - `own` is the model of the program, which can have others, such as `cloud`. A list is an order: the next one takes over when one can't be asked.
 //! - `manager` plans and looks at each result before it counts. `planner` only plans. `judge` says whether a goal is reached.
+//! - `containers` can have `"network": true`, for the workers of all goals. Else the user turns it on for one goal, with its part `network`.
 //! - **A model elsewhere** costs money, unless the user counts its computer as theirs, and then needs its price and a limit for the goal. Its service
 //!   has to be cleared for the project, and gets nothing from another folder that isn't.
 //! - **It allows nothing**: calls ask as ever.
@@ -115,6 +116,18 @@ pub fn service(url: Option<&str>) -> Option<String> {
     }
     let rest = url.split_once("://").map_or(url, |(_, r)| r);
     Some(rest.split(['/', '?', '#']).next().unwrap_or_default().rsplit('@').next().unwrap_or_default().to_lowercase())
+}
+
+/// The same for a model that is there. One on this computer can still hand on what it gets, and says so.
+pub fn service_of(model: &dyn Model, url: Option<&str>) -> Option<String> {
+    let unnamed = || (!model.is_local()).then(|| model.address().unwrap_or_else(|| "its service".into()));
+    // Without an address of the user it is Claude, or one that knows its own.
+    if url.is_none() && model.is_local() { None } else { service(url).or_else(unnamed) }
+}
+
+/// The service that the user means, however they write it. Two have a name, and all others are called by their host.
+pub fn meant(name: &str) -> String {
+    ["Anthropic", "OpenAI"].iter().find(|n| n.eq_ignore_ascii_case(name)).map_or(name.to_lowercase(), |n| n.to_string())
 }
 
 impl Choice {
@@ -340,9 +353,12 @@ impl House for Rooms {
         if let Some(boxes) = &setup.containers {
             match self.containers(boxes) {
                 Ok(found) => {
-                    let room = found.room(&goal.map_or("goal".into(), purpose), boxes.network);
-                    let checks = Arc::new(room.clone().only_commands());
-                    crew.inside = Some(Inside { worker: Arc::new(room), checks, tools: TOOLS.map(String::from).into(), run: RUN.into() });
+                    let pair = |network| -> (Arc<dyn Plugin>, Arc<dyn Plugin>) {
+                        let room = found.room(&goal.map_or("goal".into(), purpose), network);
+                        (Arc::new(room.clone()), Arc::new(room.only_commands()))
+                    };
+                    let (worker, checks) = pair(boxes.network);
+                    crew.inside = Some(Inside { worker, checks, with_network: Some(pair(true)), tools: TOOLS.map(String::from).into(), run: RUN.into() });
                 }
                 Err(why) => self.tell_once(&format!("The workers have no containers, so their commands ask as they always do. {why}")),
             }
@@ -387,9 +403,10 @@ impl Rooms {
                 Arc::new(if let Some(key) = key { model.key(key) } else { model })
             }
         };
+        let service = service_of(model.as_ref(), c.url.as_deref());
         let around = p.around.as_ref().filter(|_| model.is_local());
         let model = around.map_or(model.clone(), |a| a(model.clone()));
-        Ok(Own { name: name.into(), model, service: service(c.url.as_deref()), url: c.url.clone(), price: c.price(name)?, sizes: Some((c.window, c.max_output())) })
+        Ok(Own { name: name.into(), model, service, url: c.url.clone(), price: c.price(name)?, sizes: Some((c.window, c.max_output())) })
     }
 
     fn hand(&self, names: &Names, role: &str, goal: Option<TaskId>) -> Result<Hand, String> {

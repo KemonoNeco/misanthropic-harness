@@ -359,8 +359,21 @@ pub struct Inside {
     pub checks: Arc<dyn Plugin>,
     /// The names of the tools of a worker.
     pub tools: Vec<String>,
+    /// The same two with a network, for a goal of which the user wants that. Without them, such a goal has none either.
+    pub with_network: Option<(Arc<dyn Plugin>, Arc<dyn Plugin>)>,
     /// The one for commands, with the text in `command` and the time in `seconds`. It has the shell of a Linux.
     pub run: String,
+}
+
+impl Inside {
+    /// As the user wants it for this goal. Nothing if its work is done on the computer itself.
+    fn of(self, info: &TaskInfo) -> Option<Inside> {
+        if info.outside {
+            return None;
+        }
+        let (worker, checks) = self.with_network.clone().filter(|_| info.network).unwrap_or((self.worker.clone(), self.checks.clone()));
+        Some(Inside { worker, checks, ..self })
+    }
 }
 
 /// Who works on a task: one that plans, and those that do the work.
@@ -401,6 +414,11 @@ impl Crew {
         self.models().find(|h| h.paid).map(|h| h.name.as_str())
     }
 
+    /// As the user wants it for this goal.
+    pub(crate) fn of(self, info: &TaskInfo) -> Crew {
+        Crew { inside: self.inside.and_then(|i| i.of(info)), ..self }
+    }
+
     /// All models that can be asked, also those that only take over.
     pub fn models(&self) -> impl Iterator<Item = &Hand> {
         [&self.planner].into_iter().chain(&self.workers).chain(&self.judge).flat_map(|h| [h].into_iter().chain(&h.then))
@@ -436,6 +454,10 @@ pub struct NewTask {
     pub reads: Vec<TaskId>,
     /// One agent plans and works, without a crew.
     pub alone: bool,
+    /// Its workers work on the computer itself, also where they could have containers, such as for programs of Windows.
+    pub outside: bool,
+    /// The containers of its workers have a network.
+    pub network: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -505,6 +527,10 @@ pub struct TaskInfo {
     pub used: Budget,
     /// As in [`NewTask::alone`].
     pub alone: bool,
+    /// As in [`NewTask::outside`].
+    pub outside: bool,
+    /// As in [`NewTask::network`].
+    pub network: bool,
     /// Whether the last round, for a summary, was given.
     pub wrapped: bool,
     /// What the planner wants to do next.

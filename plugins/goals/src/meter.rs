@@ -879,7 +879,7 @@ mod tests {
     fn task(place: &misan_database::Place, budget: Budget) -> (crate::Goals, TaskId) {
         let goals = crate::Goals::open(&misan_database::Database::open(place.clone()).unwrap()).unwrap();
         let new = NewTask {
-            by: "a".into(), project: "/p".into(), title: "a".into(), goals: vec![("g".into(), Proof::Judged)], criteria: vec![], frozen: vec![], budget, reads: vec![], alone: false,
+            by: "a".into(), project: "/p".into(), title: "a".into(), goals: vec![("g".into(), Proof::Judged)], criteria: vec![], frozen: vec![], budget, reads: vec![], alone: false, outside: false, network: false,
         };
         (goals.clone(), goals.add(&new).unwrap())
     }

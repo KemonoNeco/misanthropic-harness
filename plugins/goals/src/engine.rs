@@ -39,7 +39,7 @@ use misan_harness::tools::jobs::Notices;
 use misan_harness::tools::Access;
 use serde_json::{json, Value};
 use std::future::Future;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
@@ -119,6 +119,9 @@ pub(crate) struct Hall {
     /// The planner was told of all changes up to this one. What it did not come to the end of is told again.
     pub given: AtomicI64,
     steers: Mutex<BTreeMap<u64, Steer>>,
+    /// The sessions that run, and the files that any of them wrote. Each has to know what another one put into a script.
+    addresses: Mutex<BTreeMap<u64, Address>>,
+    wrote: Mutex<BTreeSet<PathBuf>>,
     next: AtomicU64,
     wish: Mutex<Option<Wish>>,
     wished: Notify,
@@ -149,6 +152,7 @@ impl Drop for Seat {
     fn drop(&mut self) {
         locked(&self.hall.steers).remove(&self.id);
         self.slot.ends(&self.hall.meter.clock);
+        locked(&self.hall.addresses).remove(&self.id);
     }
 }
 
@@ -261,6 +265,9 @@ impl Hall {
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         let _ = slot.steer.set(agent.steer());
         locked(&self.steers).insert(id, agent.steer());
+        // First that it hears of new ones, then those from before.
+        locked(&self.addresses).insert(id, agent.address());
+        agent.address().knows_written(&locked(&self.wrote).iter().cloned().collect::<Vec<_>>());
         // It can have ended while this started.
         if self.is_over() {
             agent.steer().stop();
@@ -452,6 +459,12 @@ struct Watch {
 impl Hooks for Watch {
     fn before_run<'a>(&'a self, call: &'a Look<'a>) -> BoxFuture<'a, Result<(), String>> {
         let (is_work, agent) = (!matches!(call.access, Access::Own), call.agent.id);
+        // Before it is written, so that nobody runs it unasked in between.
+        if let Access::Change(files) = call.access {
+            let files = files.real().to_vec();
+            locked(&self.hall.wrote).extend(files.iter().cloned());
+            locked(&self.hall.addresses).values().for_each(|a| a.knows_written(&files));
+        }
         Box::pin(async move {
             self.slot.passes(&self.hall.meter.clock).await;
             if is_work {
@@ -543,7 +556,8 @@ impl Goals {
                 return crate::wrong(format!("{} is not on this computer, and you allow only models that are.", h.name));
             }
         }
-        let (project, run) = (PathBuf::from(run.task().view().info()?.project), Arc::new(run));
+        let info = run.task().view().info()?;
+        let (crew, project, run) = (crew.of(&info), PathBuf::from(info.project), Arc::new(run));
         let project = project.canonicalize().unwrap_or(project);
         let has = run.clone();
         let meter = Arc::new(Meter::new(run.task().clone(), Box::new(move |w| has.held.check(w)))?);
@@ -571,6 +585,8 @@ impl Goals {
             missed: Arc::default(),
             turn: Arc::default(),
             steers: Mutex::default(),
+            addresses: Mutex::default(),
+            wrote: Mutex::default(),
             next: AtomicU64::new(0),
             wish: Mutex::default(),
             wished: Notify::new(),
@@ -639,6 +655,8 @@ struct Now {
     /// What the last look found missing, for the next round of the planner. And whether a round knows it already.
     missing: Option<Words>,
     is_told: bool,
+    /// The items without a decision that the planner heard of last.
+    stuck: Vec<NodeId>,
     /// What the planner said last.
     said: Words,
     brake: Brake,
@@ -741,6 +759,7 @@ impl Engine {
         hall.care.looks_over().await;
         let now = Instant::now();
         let mut now = Now {
+            stuck: vec![],
             missing: None,
             is_told: false,
             said: Words::default(),
@@ -848,6 +867,16 @@ impl Engine {
                         }));
                     }
                 } else if may && is_idle && (now.changed.is_none() || is_last) {
+                    let stuck = if is_last || mode::needs(&now.said.text).is_some() { vec![] } else { at.stuck.clone() };
+                    if stuck != now.stuck {
+                        // Dropped since, or some that nobody decided about: then it is too early for a look.
+                        let all = stuck.iter().map(|i| format!("#{i}")).collect::<Vec<_>>().join(", ");
+                        let text = format!("These items came to no end: {all}. Open each again with a better text, put another one in its place, or drop it with the reason. \
+                                            Until then the proofs are not looked at.");
+                        (now.missing, now.is_told) = ((!stuck.is_empty()).then(|| Words::from(text.as_str())), false);
+                        now.stuck = stuck;
+                        continue;
+                    }
                     // The planner has nothing more in mind, so the proofs are looked for.
                     if now.is_told && !is_last && mode::needs(&now.said.text).is_none() {
                         let missing = now.missing.as_ref().map(|w| w.text.clone()).unwrap_or_default();
@@ -965,7 +994,9 @@ impl Engine {
             let items = |state| graph.nodes.iter().filter(|n| n.kind == Kind::Item && n.state == state).map(|n| n.id).collect();
             // Without a manager they count as soon as their worker is gone.
             let reported = if hall.crew.manager { items(State::Reported) } else { vec![] };
-            Ok(At { end, open: items(State::Open), reported, news: crate::planner::has_news(&task.news()?, hall.given.load(Ordering::SeqCst)) })
+            let is_stuck = |n: &&Node| n.kind == Kind::Item && matches!(n.state, State::Blocked | State::OutOfSteps | State::Stopped);
+            let stuck = graph.nodes.iter().filter(is_stuck).map(|n| n.id).collect();
+            Ok(At { end, open: items(State::Open), reported, stuck, news: crate::planner::has_news(&task.news()?, hall.given.load(Ordering::SeqCst)) })
         });
         match looked.await {
             Ok(at) => Ok(Some(at)),
@@ -1010,6 +1041,7 @@ impl Engine {
                 now.is_unlooked = true;
                 // There is something new to look at.
                 (now.missing, now.is_told) = (None, false);
+                now.stuck.clear();
                 if let Worked::Lost = worked {
                     hall.care.tell(&format!("The worker at item {item} stopped, since the item was opened again, or its time ran out while the database was away. Another one goes on with it."), json!({"item": item.0}));
                 }
@@ -1242,6 +1274,8 @@ struct At {
     open: Vec<NodeId>,
     /// Handed in, and the manager has to look at them.
     reported: Vec<NodeId>,
+    /// Items that came to no end and that nobody decided about.
+    stuck: Vec<NodeId>,
     /// Something changed that the planner has not seen.
     news: bool,
 }

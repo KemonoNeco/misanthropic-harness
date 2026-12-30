@@ -285,4 +285,7 @@ pub(crate) const STEPS: &[&str] = &["
     CREATE TRIGGER goal_stays_whole BEFORE TRUNCATE ON goal_brought FOR EACH STATEMENT EXECUTE FUNCTION goal_graph_stays();
     -- The user wants one agent that plans and works, and no crew.
     ALTER TABLE goal_tasks ADD COLUMN alone BOOLEAN NOT NULL DEFAULT FALSE;
+", "
+    -- Where the workers of a goal work, if they could have containers: on the computer itself, or in some with a network.
+    ALTER TABLE goal_tasks ADD COLUMN outside BOOLEAN NOT NULL DEFAULT FALSE, ADD COLUMN network BOOLEAN NOT NULL DEFAULT FALSE;
 "];

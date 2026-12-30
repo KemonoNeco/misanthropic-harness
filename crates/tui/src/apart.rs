@@ -101,11 +101,14 @@ impl Approver for Apart {
     }
 }
 
+/// A text and how it is said.
+type Later = (String, fn(&str));
+
 /// Asks in the terminal, line by line, for a program without a window.
 pub struct AtTerminal {
     lines: tokio::sync::Mutex<UnboundedReceiver<String>>,
     /// While a question waits: what else there is to say, with how.
-    held: Mutex<Option<Vec<(String, fn(&str))>>>,
+    held: Mutex<Option<Vec<Later>>>,
 }
 
 /// The question is over, so what waited for that is said.

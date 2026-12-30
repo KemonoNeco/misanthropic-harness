@@ -173,3 +173,20 @@ async fn what_the_goal_forbids_holds_for_the_workers_once_the_planner_handed_it_
     assert_eq!(std::fs::read_to_string(t.file("keep.txt")).unwrap(), "as it was");
     assert!(worker.last().contains("keep.txt"), "{}", worker.last());
 }
+
+/// 3.14. A find that no item was ever made of stands in what the judge gets. What lies outside is not the agents' to follow, and files are no leads.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_judge_hears_of_what_nobody_followed() {
+    let t = T::new(&[("Look at all pages", Proof::Judged)], Budget::default());
+    let found = t.task().add(&node("f", Kind::Fact, "The site has these")).unwrap();
+    t.task().finds(found, &[find("ignored", None, false), find("beyond", None, true)]).unwrap();
+    let hidden = t.task().add(&NewNode { from_others: true, folders: vec!["/private".into()], ..node("h", Kind::Fact, "Elsewhere") }).unwrap();
+    t.task().finds(hidden, &[find("secret", None, false)]).unwrap();
+    let judge = Judges::agrees();
+    let c = t.crew(Does::new(|_, _| Ok(says("Nothing more to do."))), Does::new(|_, _| Ok(says("ok"))), User::new(misan_harness::guard::Answer::Yes));
+    let r = t.engine(Crew { judge: Some(Hand { local: false, service: Some("Cloud".into()), ..Hand::local("Judge", judge.clone()) }), ..c }).work().await.unwrap();
+    assert_eq!(r.task.state, TaskState::Done, "it is up to the judge: {r}");
+    let text = &judge.asked.lock().unwrap()[0].text;
+    assert!(text.contains("nobody looked at it or made an item of it") && text.contains("2 in all, such as:\npage ignored\n["), "{text}");
+    assert!(!text.contains("secret") && !text.contains("beyond"), "{text}");
+}

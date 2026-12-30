@@ -522,9 +522,7 @@ fn clears(args: &Args) -> Result<String, Failed> {
     let sessions = args.sessions.as_deref().ok_or("Say with --sessions where the sessions are.")?;
     args.store(sessions, args.project())?;
     let place = args.opened.get().ok_or("The sessions are not open.")?.place.clone();
-    let (lists, service, folder) = (args.clearance(&misan_database::Database::open(place)?)?, service.to_lowercase(), std::path::absolute(folder)?);
-    // As the services are called everywhere.
-    let service = if service == "anthropic" { "Anthropic".into() } else { service };
+    let (lists, service, folder) = (args.clearance(&misan_database::Database::open(place)?)?, misan_plugin_crew::meant(service), std::path::absolute(folder)?);
     if *may {
         lists.allow(&service, &folder)?;
         return Ok(format!("{service} may see what is in {}.", display(&folder)));
