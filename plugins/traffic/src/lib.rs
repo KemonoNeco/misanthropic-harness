@@ -238,7 +238,7 @@ impl Traffic {
 struct Commands {
     recorder: Arc<Recorder>,
     session: String,
-    /// Hosts whose certificate was refused, which the user heard of.
+    /// Hosts whose certificate was refused, and connections that were ended, which the user heard of.
     refused: Mutex<HashSet<String>>,
     /// What the agent hears after its next call.
     notes: Mutex<Vec<String>>,
@@ -258,6 +258,13 @@ impl Ear for Commands {
                 );
                 self.recorder.shared.tell(&text, "unreadable");
                 lock(&self.notes).push(format!("{text} If a command failed because of that, run it again."));
+            }
+            News::Ended(host, what) => {
+                let text = format!("A connection to {host} was ended, since nothing may pass unread there. It was {what}.");
+                if lock(&self.refused).insert(text.clone()) {
+                    self.recorder.shared.tell(&text, "ended");
+                }
+                lock(&self.notes).push(text);
             }
             News::BadCertificate(host, why) => {
                 let text = format!("The certificate of {host} was refused: {why}. Nothing was sent there.");

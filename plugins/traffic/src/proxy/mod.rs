@@ -48,7 +48,8 @@ pub struct Wanted {
     /// Other names for the server that the request itself gives, in its `Host` header or while it started to encrypt. A server can have
     /// several sites, so this one could be meant for another than `host`.
     pub names: Vec<String>,
-    /// Whether what follows can be read. If not, a `CONNECT` is all that is ever asked about this connection, whatever goes over it.
+    /// Whether what follows can be read. If not, this is all that is ever asked about this connection, whatever goes over it. It only comes
+    /// to that if the gate [lets it](Gate::may_pass_unread).
     pub is_readable: bool,
 }
 
@@ -71,6 +72,13 @@ pub enum To {
 pub trait Gate: Send + Sync {
     /// The error says why not. The program that asked gets it as text.
     fn may<'a>(&'a self, wanted: &'a Wanted) -> BoxFuture<'a, Result<To, String>>;
+
+    /// Whether this may pass although nobody can look into what follows: a WebSocket, a host whose program does not take our certificate,
+    /// and what is neither HTTP nor TLS. Without another word it may not. Else a program could get out of the gate's sight on purpose, by
+    /// refusing our certificate once. If it may, [`may`](Self::may) is asked too.
+    fn may_pass_unread(&self, _wanted: &Wanted) -> bool {
+        false
+    }
 }
 
 /// Something that the user should know.
@@ -78,6 +86,8 @@ pub trait Gate: Send + Sync {
 pub enum News {
     /// A program did not take our certificate, so this host and port pass unread from now on.
     PassesUnread(String),
+    /// Something for this host was ended, since the gate lets nothing pass unread, and what it was.
+    Ended(String, &'static str),
     /// The certificate of this host was refused, and why.
     BadCertificate(String, String),
 }

@@ -32,6 +32,8 @@ const CONNECTS: Duration = Duration::from_secs(10);
 const ENCRYPTS: Duration = Duration::from_secs(30);
 /// After this, a program waits for the server to speak first, which neither HTTP nor TLS does.
 const SPEAKS: Duration = Duration::from_secs(3);
+/// Why a host passes unread, for the user.
+const DECLINED: &str = "for a program that does not take the certificate of the proxy";
 /// How a TLS connection begins.
 const HELLO: u8 = 0x16;
 /// Only between two neighbours, so not passed on.
@@ -222,11 +224,28 @@ impl Pass {
         Err(why)
     }
 
+    /// Whether something may pass that nobody can look into. If not, the user is told. `what` says it for them.
+    fn may_pass_unread(&self, wanted: &Wanted, what: &'static str, open: &Open) -> Result<(), String> {
+        if self.gate.as_ref().is_none_or(|g| g.may_pass_unread(wanted)) {
+            return Ok(());
+        }
+        let why = format!("nothing may pass unread here, and this was {what}");
+        self.ear.news(News::Ended(format!("{}:{}", wanted.host, wanted.port), what));
+        open.became(Outcome::Refused(why.clone()));
+        Err(why)
+    }
+
     /// Asks the gate about a connection of which only the start is known. Gives why there is none, as the program gets it.
-    async fn may_connect(&self, target: &Target, sni: Option<&str>, is_readable: bool, open: &Open) -> Result<To, Box<Response<Body>>> {
-        let names = sni.filter(|n| *n != target.plain()).into_iter().map(String::from).collect();
-        let (host, port, sni) = (target.host.clone(), target.port, sni.map(String::from));
-        match self.may(Wanted { host, port, method: "CONNECT".into(), scheme: None, sni, address: target.at(), names, is_readable }).await {
+    async fn may_connect(&self, target: &Target, unread: Option<&'static str>, open: &Open) -> Result<To, Box<Response<Body>>> {
+        let (sni, names, is_readable) = (None, vec![], unread.is_none());
+        let (host, port) = (target.host.clone(), target.port);
+        let wanted = Wanted { host, port, method: "CONNECT".into(), scheme: None, sni, address: target.at(), names, is_readable };
+        if let Some(what) = unread {
+            if let Err(why) = self.may_pass_unread(&wanted, what, open) {
+                return Err(Box::new(says(StatusCode::FORBIDDEN, &format!("Not allowed: {why}"))));
+            }
+        }
+        match self.may(wanted).await {
             Ok(To::Answer(r)) => {
                 open.became(Outcome::Answered);
                 let mut r = r.map(|b| Full::new(b).map_err(|never: Infallible| match never {}).boxed());
@@ -254,7 +273,7 @@ impl Pass {
         // If this ends before it is over, such as when the program goes away.
         open.became(Outcome::Failed("It broke off.".into()));
         let is_unread = self.passes_unread(&target);
-        let to = match self.may_connect(&target, None, !is_unread, &open).await {
+        let to = match self.may_connect(&target, is_unread.then_some(DECLINED), &open).await {
             Ok(to) => to,
             Err(no) => return *no,
         };
@@ -299,7 +318,7 @@ impl Pass {
                 Some((server, _)) => server,
                 None => {
                     // It is another question now that nobody can look into it.
-                    let Ok(to) = self.may_connect(&target, None, false, &open).await else { return };
+                    let Ok(to) = self.may_connect(&target, Some("neither HTTP nor TLS"), &open).await else { return };
                     match Self::dial(&target, to).await {
                         Ok((server, _)) => server,
                         Err(why) => return open.became(Outcome::Failed(why)),
@@ -351,6 +370,12 @@ impl Pass {
             Ok(Ok(program)) => program,
             // Some say why, others just go. So it can also be one that was stopped at this moment, which costs only the record.
             Ok(Err(_)) => {
+                let (host, port, names) = (target.host.clone(), target.port, vec![]);
+                let sni = encrypted.sni.clone();
+                let wanted = Wanted { host, port, method: "CONNECT".into(), scheme: None, sni, address: target.at(), names, is_readable: false };
+                if self.may_pass_unread(&wanted, DECLINED, &open).is_err() {
+                    return;
+                }
                 self.unread.lock().unwrap_or_else(PoisonError::into_inner).insert((target.host.clone(), target.port));
                 self.ear.news(News::PassesUnread(target.at()));
                 return open.became(Outcome::Unreadable("A program did not take the certificate of the recording. The next try passes unread.".into()));
@@ -406,7 +431,13 @@ impl Pass {
         open.reads(Way::Sent, q.headers().clone());
         let scheme = Some(if target.name.is_some() { "https" } else { "http" });
         let (host, port, method, sni) = (target.host.clone(), target.port, q.method().to_string(), target.sni.clone());
-        let to = match self.may(Wanted { host, port, method, scheme, sni, address, names, is_readable: true }).await {
+        let wanted = Wanted { host, port, method, scheme, sni, address, names, is_readable: !is_wanted };
+        if is_wanted {
+            if let Err(why) = self.may_pass_unread(&wanted, "a WebSocket", &open) {
+                return Ok(says(StatusCode::FORBIDDEN, &format!("Not allowed: {why}")));
+            }
+        }
+        let to = match self.may(wanted).await {
             Ok(To::Answer(r)) => {
                 open.became(Outcome::Answered);
                 open.with(|p| p.status = Some(r.status().as_u16()));
