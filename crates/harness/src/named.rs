@@ -4,11 +4,16 @@
 //! reading counts for which something is there. That can be too much, which costs a question at most. Too little would let out what is in a
 //! folder that nobody noted.
 //!
-//! This is no shell. Where one would put a name together (`shop{,-old}`, `sh*`), the folder that it lies in counts, since it may be any in there.
+//! This is no shell. Where one would put a name together (`shop$X`), the folder that it lies in counts, since it may be any in there. A pattern
+//! (`sh*`, `shop{,-old}`) counts by what it stands for just now if that is little, and else by the folder.
+//!
+//! Whoever says yes to a folder clears all in it for good, so no command may ask for more than it names either: a path that only goes on
+//! behind a quote or a bracket (`"$HOME"/*`) begins no new one, and what is above counts only if nothing better is there.
+//!
 //! What isn't on the disk isn't found. **What it can't see**, since the name doesn't stand in the text: what a program reads by itself, what the
 //! output of another command says (`"/a/shop $(echo '(old)')/x"`), and what code puts together (`'/a/shop' + ' (old)/x'`).
 
-use globset::Glob;
+use globset::GlobBuilder;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ffi::OsString;
 use std::ops::Range;
@@ -38,8 +43,9 @@ pub fn folders(text: &str, project: &Path) -> BTreeSet<PathBuf> {
 
 fn folders_from(text: &str, project: &Path, home: Option<&Path>) -> BTreeSet<PathBuf> {
     let (from, home) = (vec![(project.into(), true)], home.map(Path::to_path_buf));
-    let mut disk = Disk { lists: HashMap::new(), left: LOOKS, found: BTreeSet::new(), dirs: vec![], from, home };
+    let mut disk = Disk { lists: HashMap::new(), left: LOOKS, found: BTreeSet::new(), dirs: vec![], above: vec![], is_named: false, from, home };
     // As it stands, and with what its variables stand for: the project by its name, and also as the folder in which the text is by then.
+    let text = &without_remarks(text);
     let mut all = vec![text.to_string()];
     let place = project.to_string_lossy();
     for here in [place.as_ref(), "."] {
@@ -185,8 +191,20 @@ impl Values<'_> {
                     (self.of(name), 1 + name.len())
                 } else if !braced.is_empty() {
                     // What is behind the name there changes the value, such as `%/*`. The whole one is the best guess.
-                    let end = rest.find('}').map_or(rest.len(), |e| e + 1);
-                    let value = self.of(braced);
+                    let mut open = 0;
+                    let ends = |c: char| {
+                        open += (c == '{') as i32 - (c == '}') as i32;
+                        c == '}' && open == 0
+                    };
+                    let end = rest.find(ends).map_or(rest.len(), |e| e + 1);
+                    let mut value = self.of(braced);
+                    // `${a:-/b}` is `/b` if `a` has no value, and `${a:+/b}` if it has one.
+                    let other = rest[2 + braced.len()..end].trim_end_matches('}').trim_start_matches(':');
+                    if let Some(other) = other.strip_prefix(['-', '=', '+']).filter(|_| deep < 4) {
+                        if self.unknown.contains(braced) || rest[2 + braced.len()..].trim_start_matches(':').starts_with('+') {
+                            value = self.put_in(other, deep + 1).trim_matches(['"', '\'']).into();
+                        }
+                    }
                     if end != braced.len() + 3 {
                         self.unknown.insert(braced.into());
                     }
@@ -351,6 +369,144 @@ fn quoted(text: &str) -> Vec<Range<usize>> {
     all
 }
 
+/// Where a path goes on behind a quote, a bracket or what another command says, as in `"$HOME"/a`, `{a,b}/c` and `$(x)/a`. No path begins
+/// at such a slash. If that isn't sure, it isn't among these, since a program can have a path right behind a word (`dofile'/a'`).
+struct Joins {
+    /// Where the slashes are.
+    slashes: HashSet<usize>,
+    /// Those among them behind a bracket, so what stands before is no plain name.
+    cuts: HashSet<usize>,
+    /// The quotes that open right behind a slash, as in `~/"a b"`.
+    opens: HashSet<usize>,
+}
+
+impl Joins {
+    fn new(text: &str) -> Joins {
+        let (mut closing, mut opening) = (HashSet::new(), HashSet::new());
+        let mut parts: Vec<_> = vec![(0..text.len(), 0)];
+        while let Some((part, deep)) = parts.pop() {
+            let start = part.start;
+            for q in quoted(&text[part]) {
+                let q = q.start + start..q.end + start;
+                // One line of a script is no reason to take the next for quoted.
+                if !q.is_empty() && !text[q.clone()].contains('\n') && text[q.end..].starts_with(['"', '\'']) {
+                    closing.insert(q.end);
+                    opening.insert(q.start - 1);
+                }
+                let escaped: Vec<_> = text[q.clone()].match_indices("\\\"").map(|(i, _)| i + q.start + 1).collect();
+                for pair in escaped.as_chunks::<2>().0.iter().filter(|p| !text[p[0]..p[1]].contains('\n')) {
+                    opening.insert(pair[0]);
+                    closing.insert(pair[1]);
+                }
+                if deep < 3 {
+                    parts.push((q, deep + 1));
+                }
+            }
+        }
+        let mut all = Joins { slashes: HashSet::new(), cuts: HashSet::new(), opens: HashSet::new() };
+        let (mut groups, mut ticks, mut goes_on, mut is_cut, mut before) = (vec![], 0, false, false, ' ');
+        // The word so far: where it begins, and whether it has a slash and an open brace.
+        let (mut word, mut has_slash, mut has_brace) = (0, false, false);
+        for (i, c) in text.char_indices() {
+            if c == '/' && goes_on && !(cfg!(windows) && "\"'".contains(before)) {
+                all.slashes.insert(i);
+                if is_cut {
+                    all.cuts.insert(i);
+                }
+            }
+            if before == '/' && opening.contains(&i) {
+                all.opens.insert(i);
+            }
+            (goes_on, is_cut) = match c {
+                '"' | '\'' if closing.contains(&i) => (true, is_cut),
+                '"' | '\'' if opening.contains(&i) => {
+                    // A program can have a path right behind a word (`dofile'/a'`), but hardly a pattern for all.
+                    let is_pattern = text[i + 1..].trim_start_matches('/').starts_with(['*', '?', '[']);
+                    (goes_on || has_slash || is_pattern && i - word > 2, is_cut)
+                }
+                ')' => (groups.pop() == Some(true), true),
+                '`' => (ticks % 2 == 1, true),
+                '}' => (has_brace, true),
+                _ => (false, false),
+            };
+            match c {
+                '(' => groups.push(before == '$'),
+                '`' => ticks += 1,
+                '/' => has_slash = true,
+                '{' => has_brace = true,
+                '}' => has_brace = false,
+                _ => {}
+            }
+            if c.is_whitespace() || ";|&()<>=,`\"'".contains(c) {
+                word = i + 1;
+                has_slash &= "\"'".contains(c);
+                has_brace &= !c.is_whitespace();
+            }
+            before = c;
+        }
+        all
+    }
+}
+
+/// The command with each path in one word that only a quote or a bracket cuts, for whoever splits it at those. What another command says
+/// in front of a path becomes `_`.
+pub fn joined(command: &str) -> String {
+    let command = without_remarks(command);
+    let Joins { slashes, cuts, opens } = Joins::new(&command);
+    let mut out = String::new();
+    for (i, c) in command.char_indices() {
+        if c == '/' && slashes.contains(&i) {
+            let is_cut = cuts.contains(&i);
+            let plain = out.trim_end_matches(|c| "\"'\\".contains(c) || is_cut && ")`}".contains(c));
+            // `${a}/b` is `$a/b`.
+            let name = plain.rfind(|c: char| !c.is_ascii_alphanumeric() && c != '_').map_or(0, |n| n + 1);
+            let is_variable = out[plain.len()..].starts_with('}') && plain[..name].ends_with("${");
+            let len = plain.len();
+            out.truncate(len);
+            if is_variable {
+                out.remove(name - 1);
+            } else if is_cut {
+                out.push_str(" _");
+            }
+        } else if opens.contains(&i) && command[i + 1..].starts_with(|c: char| !c.is_whitespace() && !"\"'".contains(c)) {
+            continue;
+        } else if c == '{' && out.ends_with('/') {
+            // Some of what is in the folder, and not all.
+            out.push('*');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// The text without the signs that begin a remark (`/* so */`) in what a program gets, since these look like a pattern for the whole disk.
+/// Only at the start of a line or behind the end of something, so that `ls /* */` still counts. The same goes for `a + '/*'` in a program.
+fn without_remarks(text: &str) -> String {
+    if !text.contains("/*") {
+        return text.into();
+    }
+    let mut quoted = quoted(text);
+    quoted.sort_by_key(|q| (q.start, std::cmp::Reverse(q.end)));
+    // Only the outer ones, since a script can have quotes of its own.
+    let mut last = 0;
+    quoted.retain(|q| q.end > last && { last = q.end; true });
+    let end = text.rfind("*/").unwrap_or(0);
+    let mut out = text.to_string();
+    for (i, _) in text.match_indices("/*") {
+        let after = text[i + 2..].trim_start_matches('*');
+        let at = quoted.partition_point(|q| q.end <= i);
+        let is_first = quoted.get(at).filter(|q| q.start <= i).is_some_and(|q| {
+            let line = text[q.start..i].trim_end_matches([' ', '\t']);
+            line.is_empty() || line.ends_with(['\n', ';', '{', '}', ',', '('])
+        });
+        let is_sum = text[..i].strip_suffix(['"', '\'']).is_some_and(|b| b.trim_end().ends_with('+'));
+        if is_sum || is_first && after.starts_with(char::is_whitespace) && end > i + 1 {
+            out.replace_range(i..i + 1, " ");
+        }
+    }
+    out
+}
+
 /// The lines after the one in which a program is told the word with which its input ends, which stands here.
 fn input(text: &str, at: usize) -> Option<Range<usize>> {
     let word = text[at..].trim_start_matches('-').trim_start_matches([' ', '"', '\'', '\\']);
@@ -458,6 +614,9 @@ struct Disk {
     found: BTreeSet<PathBuf>,
     /// The folders among them that the text named last.
     dirs: Vec<PathBuf>,
+    /// Where `..` led without the name behind it being there, and whether what the text named last is there from any folder.
+    above: Vec<PathBuf>,
+    is_named: bool,
     /// From where a name can count, and whether the text surely goes there, first the project.
     from: Vec<(PathBuf, bool)>,
     home: Option<PathBuf>,
@@ -487,6 +646,7 @@ impl Disk {
         // Only outside of quotes, a star alone stands for all that is there.
         let quoted = quoted(text);
         let mut quoted = quoted.iter().peekable();
+        let goes_on_at = Joins::new(text).slashes;
         // The word that is read just now, whether it had a slash, and whether the text goes to what comes next.
         let (mut before, mut word, mut has_slash, mut goes) = (' ', 0, false, false);
         for (i, c) in text.char_indices() {
@@ -499,7 +659,7 @@ impl Disk {
             let is_option = text[word..].starts_with('-');
             let is_letter = i == word + 2 && !text[word..].starts_with("--");
             let is_behind = is_option && i > word && (c == '/' && !has_slash || is_letter || text[i..].starts_with("../") || text[i..].starts_with("~/"));
-            if !c.is_whitespace() && !"\"'`".contains(c) && (starts || is_behind) {
+            if !c.is_whitespace() && !"\"'`".contains(c) && (starts || is_behind) && !goes_on_at.contains(&i) {
                 let is_star = c == '*' && quoted.peek().is_some_and(|q| q.contains(&i)) && !text[i + 1..].starts_with(|c: char| !c.is_whitespace());
                 if !is_star {
                     self.begins(&text[i..], before, goes || is_letter && text[word..].starts_with("-C"));
@@ -568,7 +728,11 @@ impl Disk {
             }
         };
         self.dirs.clear();
-        if text.strip_prefix("~/").is_some_and(|r| !r.starts_with(|c: char| !c.is_whitespace() && !"\"'`;|&<>()".contains(c))) {
+        self.above.clear();
+        self.is_named = false;
+        let is_name = |r: &str| r.starts_with(|c: char| !c.is_whitespace() && !"\"'`;|&<>()".contains(c));
+        // `~/"a b"` is read without its quotes too.
+        if text.strip_prefix("~/").is_some_and(|r| !is_name(r) && !(r.starts_with(['"', '\'']) && is_name(&r[1..]))) {
             self.found(&from[0]);
         }
         let project = self.from[0].0.clone();
@@ -582,6 +746,14 @@ impl Disk {
             self.follow(f, rest, 0);
             self.found.retain(|n| n == f || !n.starts_with(f));
             self.found.extend(all);
+        }
+        // Where `..` leads to nothing that is there, the folder further up is meant. Not if the same name is there from another folder to
+        // which the text goes, unless a shell puts the name together.
+        let is_joined = text[..text.ceil_char_boundary(1 << 10)].split(char::is_whitespace).next().is_some_and(|w| w.contains(['$', '`']));
+        for above in std::mem::take(&mut self.above) {
+            if is_joined || !self.is_named {
+                self.found(&above);
+            }
         }
         // Whatever stands before it, the text may go there. No list of commands would ever be whole.
         for new in std::mem::take(&mut self.dirs) {
@@ -603,8 +775,11 @@ impl Disk {
     /// Goes down by all names that are there and with which the text begins. False if nothing is found.
     fn follow(&mut self, folder: &Path, text: &str, deep: usize) -> bool {
         let text = text.trim_start_matches('/');
+        // `'../'"a"/b` is one path.
+        let plain = text.trim_start_matches(['"', '\'']);
+        let text = if plain.starts_with(goes_on) { plain } else { text };
         // Links can lead in circles, with two ways on at each.
-        self.left = self.left.saturating_sub(10);
+        self.left = self.left.saturating_sub(if text.starts_with("..") { 100 } else { 10 });
         if deep > DEEP || self.left == 0 && deep > 8 {
             return self.found(folder);
         }
@@ -618,7 +793,9 @@ impl Disk {
         if let Some(rest) = text.strip_prefix("../") {
             // Else the folder that it leads to is meant.
             for above in [Some(above), real].into_iter().flatten() {
-                let _ = self.follow(above, rest, deep + 1) || self.found(above);
+                if !self.follow(above, rest, deep + 1) {
+                    self.above.push(above.into());
+                }
             }
             return true;
         }
@@ -629,21 +806,26 @@ impl Disk {
         // No longer than a name can be, with the sign behind it.
         let part = &text[..text.ceil_char_boundary(NAME + 1)];
         let part = part.split(['/', '\n']).next().unwrap_or_default();
+        if self.each(folder, part, &text[part.len()..], deep) {
+            return true;
+        }
         let mut is_found = self.patterns(folder, part);
         for (name, len) in self.names(folder, part) {
             let (path, rest) = (folder.join(name), &text[len..]);
             if rest.starts_with(JOINS) && !rest[1..].is_empty() && !is_end(rest) {
                 self.found(folder);
             }
-            // `"/a"/b` is one path. PowerShell takes it for two.
-            let plain = rest.trim_start_matches(['"', '\'']);
-            let rest = if plain.starts_with('/') { plain } else { rest };
-            if rest.len() < text.len() - len && cfg!(windows) {
+            // `"/a"/b` and `"/a/"b` are one path. PowerShell takes the first for two.
+            let plain = rest.trim_start_matches(['"', '\'', '/', '\\']);
+            let is_deeper = rest[..rest.len() - plain.len()].contains('/');
+            if cfg!(windows) && !rest.starts_with('/') && is_deeper {
                 self.found(&path);
             }
             // Only the last one that is there is meant, and not all that lead to it.
-            let goes_on = rest.starts_with('/') && path.is_dir() && self.follow(&path, rest, deep + 1);
-            is_found |= goes_on || is_program(&path) || self.found(&path);
+            let goes_on = is_deeper && path.is_dir() && self.follow(&path, plain, deep + 1);
+            let is_last = !goes_on && (is_program(&path) || self.found(&path));
+            self.is_named |= is_last;
+            is_found |= goes_on || is_last;
         }
         is_found
     }
@@ -687,14 +869,47 @@ impl Disk {
         first.contains(['*', '?', '[', '{']) && self.pattern(folder, first, true) || is_whole
     }
 
-    fn pattern(&mut self, folder: &Path, part: &str, is_sure: bool) -> bool {
+    /// If a pattern has a part of a name in it and stands for a few things, only those are meant, and not all that lies beside them.
+    fn each(&mut self, folder: &Path, part: &str, rest: &str, deep: usize) -> bool {
+        // Up to the first space. A name with one is looked for too.
+        let cut = part.find(|c: char| c.is_whitespace() || ";|&<>)".contains(c)).unwrap_or(part.len());
+        let (whole, part) = (part, &part[..cut]);
+        let rest = if cut < whole.len() { &whole[cut..] } else { rest };
+        // `{1..3}` is no pattern, and what a shell puts together isn't known.
+        if self.left == 0 || part.contains(['"', '\'', '`', '(', '$', '\\']) || part.contains("..") || !part.contains(['*', '?', '[', '{']) || !part.contains(char::is_alphanumeric) {
+            return false;
+        }
+        let all = self.fitting(folder, part).unwrap_or_default();
+        if all.is_empty() || all.len() > 8 {
+            return false;
+        }
+        if cut < whole.len() {
+            self.pattern(folder, whole, false);
+        }
+        for path in all {
+            if is_program(&path) {
+                continue;
+            }
+            let goes_on = rest.starts_with('/') && path.is_dir() && self.follow(&path, rest, deep + 1);
+            if !goes_on {
+                self.is_named |= self.found(&path);
+            }
+        }
+        true
+    }
+
+    /// What is there for a pattern. Nothing if it is none.
+    fn fitting(&mut self, folder: &Path, part: &str) -> Option<Vec<PathBuf>> {
         self.left = self.left.saturating_sub(100);
-        let Ok(glob) = Glob::new(&fold(part)) else { return is_sure && self.found(folder) };
-        let glob = glob.compile_matcher();
+        let glob = GlobBuilder::new(&fold(part)).empty_alternates(true).build().ok()?.compile_matcher();
         let list = self.lists.entry(folder.into()).or_insert_with(|| list(folder));
-        // As in a shell, one with a dot in front has to be named with it.
-        let fits = |(name, _): &(&String, &OsString)| (!name.starts_with('.') || part.starts_with('.')) && glob.is_match(name);
-        let all: Vec<PathBuf> = list.iter().flat_map(|l| &l.names).filter(fits).map(|(_, n)| folder.join(n)).collect();
+        // As in a shell, one with a dot in front has to be named with it, which braces can do.
+        let fits = |(name, _): &(&String, &OsString)| (!name.starts_with('.') || part.starts_with(['.', '{'])) && glob.is_match(name);
+        Some(list.iter().flat_map(|l| &l.names).filter(fits).map(|(_, n)| folder.join(n)).collect())
+    }
+
+    fn pattern(&mut self, folder: &Path, part: &str, is_sure: bool) -> bool {
+        let Some(all) = self.fitting(folder, part) else { return is_sure && self.found(folder) };
         for path in all.iter().filter(|p| p.is_symlink() && !is_program(p)) {
             self.found(path);
         }
@@ -809,6 +1024,10 @@ mod tests {
         folders(&format!("ls {named}\n{}", "Some words, f7 and more. ".repeat(4_000)), &at.join("p"));
         folders(&"../".repeat(100_000), &at.join("p"));
         folders(&"/".repeat(100_000), &at.join("p"));
+        for part in ["\"/* a\" + '/*' ", "x'/* ", "\"$(a \"${b}\"/c)\"/{d,e}/f*/ ", "\\\"../"] {
+            folders(&part.repeat(1_500), &at.join("p"));
+            joined(&part.repeat(1_500));
+        }
         assert!(start.elapsed().as_secs() < 10, "{:?}", start.elapsed());
     }
 
@@ -817,7 +1036,19 @@ mod tests {
         let (_dir, at) = place(&["shop-old/a", "shop (old)/a", "p/src/b", "shop/a"]);
         let (p, x) = (at.join("p"), at.display());
         let of = |text: &str| folders(text, &p);
-        for text in ["cat ../shop{,-old}/a", &format!("cat {x}/shop{{,-old}}/a"), "cat ../sh*/a", "cat ../shop*/a", "cat ../shop?old/a", "cat ../shop$X/a", "cat ../[s]hop/a"] {
+        // What a pattern stands for is all there to see, so each of these counts, and what lies beside them doesn't.
+        let (old, both) = (at.join("shop (old)"), [at.join("shop"), at.join("shop-old")]);
+        for text in ["cat ../shop{,-old}/a", &format!("cat {x}/shop{{,-old}}/a")] {
+            assert_eq!(of(text), BTreeSet::from(both.clone()), "{text}");
+        }
+        for text in ["cat ../sh*/a", "cat ../shop*/a"] {
+            assert_eq!(of(text), both.iter().cloned().chain([old.clone()]).collect(), "{text}");
+        }
+        assert_eq!((of("cat ../shop?old/a"), of("cat ../[s]hop/a")), (BTreeSet::from([both[1].clone()]), BTreeSet::from([both[0].clone()])));
+        std::fs::create_dir(at.join(".shop")).unwrap();
+        assert_eq!(of("cat ../{.shop,shop}/a; x"), BTreeSet::from([at.join(".shop"), at.join("shop")]));
+        assert_eq!(of("ls ../sh*d | head"), BTreeSet::from([at.join("shop-old")]));
+        for text in ["cat ../shop$X/a", "cat ../sh*$X/a", "cat ../no*/a", "cat ../{shop,x{1..3}}/a", "cat ../{shop,'x y'}/a"] {
             assert!(of(text).contains(&at), "{text}: {:?}", of(text));
         }
         for text in ["cat ../shop\"-old\"/a", "cat ../sh'op-old'/a", &format!("cat {x}/shop\"-old\"/a"), "cat ../shop\\-old/a", "tar -xzf../shop-old/a"] {
@@ -901,6 +1132,19 @@ mod tests {
         of(&format!("a={}; {}", "x".repeat(1_000), "b=$a$a; a=$b$b; ".repeat(500)));
     }
 
+    #[test]
+    fn from_where_nothing_has_that_name_no_folder_further_up_counts() {
+        let (_dir, at) = place(&["x/p/sub/b", "x/private/a", "x/shop/a", "y/a"]);
+        let p = at.join("x/p");
+        let of = |text: &str| folders(text, &p).into_iter().filter(|f| !f.starts_with(&p)).collect::<Vec<_>>();
+        assert_eq!(of("cd sub && cat ../../private/a"), [at.join("x/private")]);
+        assert_eq!(of("cat ../../y/a ../shop/a"), [at.join("x/shop"), at.join("y")]);
+        // Here nobody knows better.
+        for (text, folder) in [("cd sub && cat ../../gone/a", "x"), ("cat ../shop/../gone/a", "x"), ("cat ../gone/a ../shop/a", "x"), ("cd sub; cat ../../private$x/a", "x")] {
+            assert!(of(text).contains(&at.join(folder)), "{text}: {:?}", of(text));
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_path_goes_on_behind_a_quote() {
@@ -916,6 +1160,50 @@ mod tests {
         assert_eq!(of(&format!("scp h:\"{}\"/shop/a .", home.display())), [home.join("shop")]);
         for text in ["ls \"$HOME\"/", "ls \"$HOME\"", "ls '../home'/ x", "cat \"$HOME\"/gone", "ls \"$HOME\" /x", "ls \"$HOME\"/'x y'"] {
             assert!(of(text).contains(&home), "{text}: {:?}", of(text));
+        }
+    }
+
+    /// Whoever says yes to a folder clears all that is in it, so no command may ask for more than it names.
+    #[cfg(unix)]
+    #[test]
+    fn a_path_that_is_cut_names_no_folder_above() {
+        let (_dir, at) = place(&["p/src/b", "p/a/b", "home/shop/a", "home/my shop/a", "home/other/a"]);
+        let (p, home) = (at.join("p"), at.join("home"));
+        let of = |text: &str| folders_from(text, &p, Some(&home)).into_iter().filter(|f| !f.starts_with(&p)).collect::<Vec<_>>();
+        for text in ["ls \"src\"/*", "ls \"$PWD\"/*", "ls ${PWD}/*", "ls {src,a}/*", "ls src\"/*\"", "ls $(git rev-parse --show-toplevel)/*", "ls \"$(x)\"/tmp", "ls `x`/*",
+                     "cd \"$(dirname \"$0\")\"/..", "cat <<'E' > a\n/* a */\nx; /* b */\n/**\n * c\n */\nE", "print(glob('src' + '/*'))", "sh -c 'ls \"src\"/*'"] {
+            assert_eq!(of(text), [""; 0].map(PathBuf::from), "{text}");
+        }
+        let shop = home.join("shop");
+        for (text, all) in [("ls \"$HOME\"/*", vec![&home]), ("ls \"$HOME\"/shop/*", vec![&shop]), ("sh -c \"ls \\\"$HOME\\\"/shop/*\"", vec![&shop]),
+                            ("cat ~/{shop,other}/a", vec![&home.join("other"), &shop]), ("cat ~/sho?/a", vec![&shop]), ("cat ~/\"my shop\"/a", vec![&home.join("my shop")]),
+                            ("cat ~/*/a", vec![&home]), ("cat \"$HOME/my shop\"/*", vec![&home.join("my shop")])] {
+            assert_eq!(of(text).iter().collect::<Vec<_>>(), all, "{text}");
+        }
+        for text in ["ls /", "ls /*", "ls \"a\" /*", "ls \"/\"*", "ls 'x'; ls /*", "sh -c 'ls /* */'", "ls $(x) /*", "print(glob(r'/*'))"] {
+            assert!(of(text).contains(&PathBuf::from("/")) || names_all(text), "{text}: {:?}", of(text));
+        }
+        // Behind a word, a program can begin a path without a space.
+        for text in [format!("lua -e \"dofile'{}/a'\"", shop.display()), format!("case x in a){}/a;; esac", shop.display())] {
+            assert_eq!(of(&text), [&*shop], "{text}");
+        }
+    }
+
+    #[test]
+    fn the_value_that_stands_for_a_missing_one_counts() {
+        let (_dir, at) = place(&["p/src/b", "shop/a"]);
+        let (p, shop) = (at.join("p"), at.join("shop"));
+        for text in ["cat \"${NOT_SET_x:-@}/a\"", "cat ${NOT_SET_x-@}/a", "cat \"${NOT_SET_x:=${NOT_SET_y:-@}}\"/a", "cat ${HOME:+@}/a", "D=\"${NOT_SET_x:-@}\"; cat $D/a"] {
+            let text = text.replace('@', &shop.display().to_string());
+            assert!(folders(&text, &p).contains(&shop), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_path_is_one_word_without_what_cuts_it() {
+        for (text, one) in [("ls \"$HOME\"/a", "ls \"$HOME/a"), ("ls ${X}/a \"${X}\"/b", "ls $X/a \"$X/b"), ("ls $(x)/a", "ls $(x _/a"), ("ls ~/\"a b\"", "ls ~/a b\""),
+                            ("ls /a/{b,c}", "ls /a/*{b,c}"), ("ls 'a' /b (c) /d don't /e", "ls 'a' /b (c) /d don't /e")] {
+            assert_eq!(joined(text), one);
         }
     }
 
