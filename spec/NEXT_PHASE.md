@@ -1439,6 +1439,11 @@ was read (N39).
 
 **Must:** one setting that starts the MCP server of Playwright, with a browser profile of its own.
 
+**Without a question:** three looks at the page that is open run without one: `browser_snapshot` (its text), `browser_console_messages` (its messages) and `browser_tabs` with
+`action: "list"` (the list of tabs). This holds only for the harness's own server at its fixed version, and only without an argument that writes a file or any other that isn't known here.
+What comes back is text by others as before, and the user's deny and ask rules come first. It follows from the approved plan, "As few approvals by hand as is safe", by which a tool that only
+reads asks nothing. The developer hasn't confirmed this case by name.
+
 | ID | Done when | How |
 |---|---|---|
 | 5.4 | One setting opens a page and reads its title. The user's own browser profile is not touched | Y |
