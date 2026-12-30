@@ -47,6 +47,7 @@ project.
 | `guard(path)` | A file or folder that no agent changes without asking, such as the settings of the plugin |
 | `close(file)` | The settings of a program that the user starts beside the harness, as JSON. No agent changes its folder, the files that it names, or the libraries beside those, also not with a yes |
 | `deny(rule)` | Calls that are refused, written as the user's own rules: `Bash(some-program *)` |
+| `shelf()` | A handle for tools that come and go while the session runs: `put` and `take`. The agent hears of each change by a notice, and loads the tool with ToolSearch. `Shelf::servers` and `Shelf::end_server` are for a program that shows its user the MCP servers that an agent added |
 | `state()` | A JSON value that is saved with the session and there again when it goes on |
 | `judge()` | The model that the user chose for judging whether something is done |
 | `address()` | Where other sessions can write to this one |
@@ -157,6 +158,12 @@ let found = caller.call("Grep", json!({"pattern": "TODO"})).await;
 - It can call what the agent itself has, but tools that are called this way can't call others.
 - Files that are read this way don't count as read by the model, so it can't edit them before it has looked itself.
 - Dropping the call stops it. The number of calls and the time they take are for the plugin to limit.
+- Once the user sends a message for now, calls that have not started come back as an error that says so.
+
+[plugins/scripts](../plugins/scripts/src/lib.rs) does this. `Job::holds_key` tells whether a text holds a key or password.
+
+A tool that types into an open shell sets `Plan::typed`, with all that the shell remembers in the text of `Access::Shell`. A program that can show a hidden prompt implements
+`Approver::secret`. It must not record what is typed, and no model and no chat service may answer it. Whoever stands between the agent and the user passes it on.
 
 ## Messages to other sessions
 
