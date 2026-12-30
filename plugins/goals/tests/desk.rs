@@ -25,11 +25,13 @@ struct Rooms {
     judge: Arc<Judges>,
     asked: Arc<User>,
     told: Mutex<Vec<String>>,
+    /// Which goals began and are over, as the program heard it.
+    heard: Mutex<Vec<(i64, bool)>>,
     change: fn(&mut Crew),
 }
 
 impl House for Rooms {
-    fn crew(&self, project: &Path) -> Result<Crew, String> {
+    fn crew(&self, project: &Path, _: Option<TaskId>) -> Result<Crew, String> {
         assert_eq!(project, self.dir.join("p").canonicalize().unwrap());
         let mut c = crew::crew(&self.dir, self.planner.clone(), self.worker.clone(), self.asked.clone(), true);
         c.judge = Some(Hand::local("Judge", self.judge.clone()));
@@ -38,6 +40,12 @@ impl House for Rooms {
     }
     fn tell(&self, text: &str) {
         self.told.lock().unwrap().push(text.into());
+    }
+    fn begins(&self, goal: TaskId) {
+        self.heard.lock().unwrap().push((goal.0, true));
+    }
+    fn is_over(&self, goal: TaskId) {
+        self.heard.lock().unwrap().push((goal.0, false));
     }
 }
 
@@ -68,7 +76,7 @@ fn d(command: &'static str, change: fn(&mut Crew)) -> D {
     let (dir, place) = place();
     std::fs::create_dir(dir.path().join("p")).unwrap();
     let (planner, worker) = crew_of(command);
-    let house = Arc::new(Rooms { dir: dir.path().into(), planner, worker, judge: Judges::agrees(), asked: User::new(Answer::Yes), told: Mutex::default(), change });
+    let house = Arc::new(Rooms { dir: dir.path().into(), planner, worker, judge: Judges::agrees(), asked: User::new(Answer::Yes), told: Mutex::default(), heard: Mutex::default(), change });
     let desk = Desk::new(open(&place), &dir.path().join("p"), "/goal ", Some(house.clone()));
     D { dir, place, house, desk }
 }
@@ -137,26 +145,31 @@ async fn after_a_restart_a_goal_waits_until_the_user_saw_its_checks_and_said_so(
     while d.house.asked.asked.lock().unwrap().is_empty() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    // One that never began waits as well.
+    // One that never began waits as well, and a pause is no end.
     assert!(d.says("set And this\ncheck: test -f made").await.contains("once the one before it is over"));
     assert!(d.desk.closes(Duration::from_secs(20)).await);
     assert_eq!((d.state(1), d.state(2)), (TaskState::Paused, TaskState::Waiting));
+    assert_eq!(*d.house.heard.lock().unwrap(), [(1, true), (2, true)]);
 
     let (planner, worker) = crew_of("touch made");
-    let house = Arc::new(Rooms { dir: d.dir.path().into(), planner: planner.clone(), worker: worker.clone(), judge: Judges::agrees(), asked: User::new(Answer::Yes), told: Mutex::default(), change: |_| () });
+    let house = Arc::new(Rooms { dir: d.dir.path().into(), planner: planner.clone(), worker: worker.clone(), judge: Judges::agrees(), asked: User::new(Answer::Yes), told: Mutex::default(), heard: Mutex::default(), change: |_| () });
     let desk = Desk::new(open(&d.place), &d.dir.path().join("p"), "/goal ", Some(house.clone()));
-    let waits = desk.waits().unwrap().unwrap();
-    assert!(waits.contains("/goal go 1 ") && waits.contains("/goal go 2 "), "{waits}");
     let first = desk.command("go 1").await.unwrap();
     assert!(first.contains("test -f made") && first.contains("once more"), "{first}");
     tokio::time::sleep(Duration::from_secs(4)).await;
-    assert_eq!((planner.count(), worker.count(), desk.command("go 2").await.unwrap().contains("once more")), (0, 0, true));
+    assert_eq!((planner.count(), worker.count(), house.heard.lock().unwrap().len()), (0, 0, 0));
     assert_eq!(desk.command("go 1").await.unwrap(), "Goal 1 goes on.");
     tokio::time::timeout(Duration::from_secs(60), desk.rests()).await.unwrap();
     let asked = house.asked.commands();
+    assert_eq!(*house.heard.lock().unwrap(), [(1, true), (1, false)]);
     // The other one still waits, since a yes to one is none to the next.
     assert_eq!((d.state(1), d.state(2)), (TaskState::Done, TaskState::Waiting), "{:?}", house.told.lock().unwrap());
     assert!(asked.iter().all(|a| !a.contains("test -f made")), "{asked:?}");
+    // A program says at its start what waits, with the check, so that one word is enough then.
+    let desk = Desk::new(open(&d.place), &d.dir.path().join("p"), "/goal ", Some(house));
+    let waits = desk.waits().unwrap().unwrap();
+    assert!(waits.contains("/goal go 2 ") && waits.contains("test -f made") && !waits.contains("/goal go 1 "), "{waits}");
+    assert_eq!(desk.command("go 2").await.unwrap(), "Goal 2 goes on.");
 }
 
 /// Such as in a chat that others could write in.
@@ -174,7 +187,8 @@ async fn a_program_that_brings_nobody_only_shows_pauses_and_stops() {
     }
     assert!(chat.command("").await.unwrap().contains("1  is worked on: Make it"));
     assert!(chat.command("show").await.unwrap().starts_with("Goal 1, Make it, is worked on."));
-    chat.command("pause").await.unwrap();
+    // It says nothing that can't be typed there.
+    assert!(!chat.command("pause").await.unwrap().contains("go 1") && !chat.command("show").await.unwrap().contains("!goal"));
     d.over().await;
     assert_eq!(d.state(1), TaskState::Paused, "{}", d.told());
     // The program with the window goes on with it. It knows the check, since the user typed it there.
@@ -229,7 +243,7 @@ async fn a_message_says_what_can_be_done_about_it_and_that_works() {
         _ => says("ok"),
     }));
     let (planner, _) = crew_of("");
-    let house = Arc::new(Rooms { dir: d.dir.path().into(), planner, worker, judge: Judges::agrees(), asked: User::new(Answer::Yes), told: Mutex::default(), change: |_| () });
+    let house = Arc::new(Rooms { dir: d.dir.path().into(), planner, worker, judge: Judges::agrees(), asked: User::new(Answer::Yes), told: Mutex::default(), heard: Mutex::default(), change: |_| () });
     (d.desk, d.house) = (Desk::new(open(&d.place), &d.dir.path().join("p"), "/goal ", Some(house.clone())), house);
     std::fs::create_dir(d.dir.path().join("p/src")).unwrap();
     d.says("set Make it. Don't touch src\ncheck: test -f made").await;
