@@ -105,8 +105,8 @@ impl Goals {
     }
 
     /// The user says yes, in person, to these checks of a task, in these exact words. Until the task ends or the program does, the harness
-    /// runs them in the folder of the task without asking each time. It is no rule for the agent: the same command is asked about when that
-    /// calls it, and so is any other text. What a rule of the user refuses or asks about, and what always asks, still does.
+    /// and the agents of the task run them in its folder without asking each time. Any other text is asked about as ever, and so is the same one
+    /// in another session. What a rule of the user refuses or asks about, and what always asks, still does.
     ///
     /// A program calls it once the user says to go on with a task, with the checks that it showed them. No tool of a model may lead here.
     pub fn agree(&self, task: TaskId, checks: &[Proof]) -> Result<(), Error> {
@@ -118,10 +118,13 @@ impl Goals {
 
     /// Whether the user agreed to this check, and the task didn't end since. If that can't be looked up, they are asked.
     fn has_agreed(&self, task: &View, tool: &str, command: &str) -> bool {
-        let end = task.last_end();
-        let all = self.agreed.lock().unwrap_or_else(PoisonError::into_inner);
-        let is_it = |a: &Agreed| end.is_ok_and(|end| end == a.end) && a.checks.iter().any(|(t, c)| t == tool && c == command);
-        all.get(&task.id()).is_some_and(is_it)
+        let end = {
+            let all = self.agreed.lock().unwrap_or_else(PoisonError::into_inner);
+            let is_it = |a: &&Agreed| a.checks.iter().any(|(t, c)| t == tool && c == command);
+            all.get(&task.id()).filter(is_it).map(|a| a.end)
+        };
+        // Only for what was agreed to at all, since each command of an agent is looked up here.
+        end.is_some_and(|end| task.last_end().is_ok_and(|now| now == end))
     }
 
     fn view(&self, id: TaskId) -> View {

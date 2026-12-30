@@ -1303,8 +1303,16 @@ impl Guard {
             Access::Own | Access::Outside => Subject::Nothing,
         };
         let mut decision = self.settings.decide(name, &subject, &plan.names);
-        if decision == Decision::Unset && self.agreed_before(name, &plan, agreed) {
-            decision = Decision::Allow;
+        if decision == Decision::Unset {
+            let mut own = agreed.cloned();
+            if let (None, Access::Shell(c)) = (&own, &plan.access) {
+                for yes_to in &self.plugins.agreed {
+                    own = own.or(yes_to(name, c).await);
+                }
+            }
+            if self.agreed_before(name, &plan, own.as_ref()) {
+                decision = Decision::Allow;
+            }
         }
         let look = if let Access::Shell(c) = &plan.access { self.look_at(c, name == "PowerShell").await } else { Look::default() };
         // Who wants no commands is asked about what is almost one.

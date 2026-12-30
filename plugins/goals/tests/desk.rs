@@ -137,9 +137,9 @@ async fn what_a_model_suggests_begins_only_once_the_user_agreed_to_it() {
     assert!(d.desk.command("start").await.is_err());
 }
 
-/// 3.8, as the user meets it: nothing is asked of a model before they say so, and they see what will run without a question.
+/// 3.8, as the user meets it: nothing is asked of a model before they say so. To go on is a yes to its checks again, and they stand in the answer.
 #[tokio::test(flavor = "multi_thread")]
-async fn after_a_restart_a_goal_waits_until_the_user_saw_its_checks_and_said_so() {
+async fn after_a_restart_a_goal_waits_until_the_user_says_so_once_and_hears_what_runs() {
     let d = d("sleep 30", |_| ());
     d.says("set Make it\ncheck: test -f made").await;
     while d.house.asked.asked.lock().unwrap().is_empty() {
@@ -154,11 +154,10 @@ async fn after_a_restart_a_goal_waits_until_the_user_saw_its_checks_and_said_so(
     let (planner, worker) = crew_of("touch made");
     let house = Arc::new(Rooms { dir: d.dir.path().into(), planner: planner.clone(), worker: worker.clone(), judge: Judges::agrees(), asked: User::new(Answer::Yes), told: Mutex::default(), heard: Mutex::default(), change: |_| () });
     let desk = Desk::new(open(&d.place), &d.dir.path().join("p"), "/goal ", Some(house.clone()));
-    let first = desk.command("go 1").await.unwrap();
-    assert!(first.contains("test -f made") && first.contains("once more"), "{first}");
     tokio::time::sleep(Duration::from_secs(4)).await;
     assert_eq!((planner.count(), worker.count(), house.heard.lock().unwrap().len()), (0, 0, 0));
-    assert_eq!(desk.command("go 1").await.unwrap(), "Goal 1 goes on.");
+    let goes = desk.command("go 1").await.unwrap();
+    assert!(goes.starts_with("Goal 1 goes on.\nThese run in ") && goes.ends_with("Bash, at most 10 min: test -f made"), "{goes}");
     tokio::time::timeout(Duration::from_secs(60), desk.rests()).await.unwrap();
     let asked = house.asked.commands();
     assert_eq!(*house.heard.lock().unwrap(), [(1, true), (1, false)]);
@@ -169,7 +168,7 @@ async fn after_a_restart_a_goal_waits_until_the_user_saw_its_checks_and_said_so(
     let desk = Desk::new(open(&d.place), &d.dir.path().join("p"), "/goal ", Some(house));
     let waits = desk.waits().unwrap().unwrap();
     assert!(waits.contains("/goal go 2 ") && waits.contains("test -f made") && !waits.contains("/goal go 1 "), "{waits}");
-    assert_eq!(desk.command("go 2").await.unwrap(), "Goal 2 goes on.");
+    assert!(desk.command("go 2").await.unwrap().starts_with("Goal 2 goes on."));
 }
 
 /// Such as in a chat that others could write in.
@@ -191,8 +190,8 @@ async fn a_program_that_brings_nobody_only_shows_pauses_and_stops() {
     assert!(!chat.command("pause").await.unwrap().contains("go 1") && !chat.command("show").await.unwrap().contains("!goal"));
     d.over().await;
     assert_eq!(d.state(1), TaskState::Paused, "{}", d.told());
-    // The program with the window goes on with it. It knows the check, since the user typed it there.
-    assert_eq!(d.says("go").await, "Goal 1 goes on.");
+    // The program with the window goes on with it.
+    assert!(d.says("go").await.starts_with("Goal 1 goes on."));
     while d.state(1) != TaskState::Running {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }

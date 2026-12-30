@@ -2,8 +2,9 @@
 //! suggests, and answer what the work asks. The window, the command line and a chat only pass on what the user typed ([`Desk::command`]).
 //!
 //! - **Only the user types here.** No tool of a model may lead here, since much of it is a yes: to a goal, to its checks, or to more budget.
-//! - **What runs without a question is shown first.** The user's own command counts as they typed it. One that a model suggested, one from before
-//!   a restart, and a service on another computer are shown in full, and nothing begins before the user says so after that.
+//! - **What runs without a question is shown.** The user's own command counts as they typed it, and to go on with a goal is a yes to its checks
+//!   again. They stand in the answer, so that the user can stop it. What a model suggested, a service on another computer, a goal of another
+//!   folder and a command with signs that nobody sees are shown first, and nothing begins before the user says so after that.
 //! - **Nothing begins by itself.** After a start of the program, a goal waits until the user says to go on, also one that never began.
 //! - **Without a [`House`]** a program only shows, pauses and stops goals that others work on.
 
@@ -399,6 +400,14 @@ enum Asks {
     Again,
 }
 
+/// What comes of the wish to go on.
+enum Go {
+    /// This has to be shown first.
+    Asks(String),
+    /// It can begin, and this runs without a question.
+    Goes(String),
+}
+
 /// What was shown to the user and waits for their yes.
 struct Draft {
     wanted: Wanted,
@@ -420,7 +429,7 @@ struct Inner {
     asks: Mutex<Option<Asks>>,
     /// What began since a program without a window was asked for something.
     begun: Mutex<BTreeSet<TaskId>>,
-    /// What the user saw of each goal that would run or be asked without a question.
+    /// What the user saw of each goal that has to be shown before it goes on ([`Desk::to_show`]).
     shown: Mutex<HashMap<TaskId, String>>,
     /// The goals that the user started here, and that are not over.
     mine: watch::Sender<BTreeSet<TaskId>>,
@@ -826,7 +835,8 @@ impl Desk {
         let me = self.clone();
         aside(move || {
             if let Some(task) = me.0.goals.task(id, "user")? {
-                locked(&me.0.shown).insert(id, me.begins_with(&task, &crew)?.1);
+                let shown = me.to_show(&me.0.project, &me.begins_with(&task, &crew)?.0, &crew);
+                locked(&me.0.shown).insert(id, shown);
             }
             Ok(())
         }).await.map_err(failed)?;
@@ -873,9 +883,10 @@ impl Desk {
         if let (Some(most), Some(house)) = (more.money, self.0.house.clone()) {
             tokio::task::spawn_blocking(move || house.allows_money(id, most)).await.unwrap_or_else(|e| Err(e.to_string()))?;
         }
-        if let Some(text) = self.may_go(&task, &info.project).await? {
-            return Ok(text);
-        }
+        let runs = match self.may_go(&task, &info.project).await? {
+            Go::Asks(text) => return Ok(text),
+            Go::Goes(runs) => runs,
+        };
         let me = self.clone();
         let went = aside(move || {
             if more.is_nothing() { task.go_on()? } else { task.go_on_with(&more.on(info.budget))? }
@@ -884,26 +895,36 @@ impl Desk {
         let told = went.await.map_err(failed)?;
         self.begins(id);
         told.map_err(|e| format!("Goal {id} goes on, but what you said was not noted: {e}"))?;
-        Ok(format!("Goal {id} goes on."))
+        Ok(format!("Goal {id} goes on.\n{runs}").trim_end().into())
     }
 
-    /// Agrees to the checks of a goal, if the user saw just these in this program. Else this gives what to show them.
-    async fn may_go(&self, task: &Task, project: &str) -> Result<Option<String>, String> {
+    /// What the user has to see before a goal goes on, though they say to go on with it: where something leaves the computer, commands in a folder
+    /// that isn't the one of this program, and one that looks like another. Nothing if there is nothing like that.
+    fn to_show(&self, project: &str, checks: &[Proof], crew: &Crew) -> String {
+        let hides = |p: &&Proof| matches!(p, Proof::Check { command, .. } if command.chars().any(misan_harness::guard::hides));
+        let is_elsewhere = project != self.0.project;
+        let odd: Vec<String> = checks.iter().filter(|p| is_elsewhere || hides(p)).map(how).collect();
+        let odd = if odd.is_empty() { String::new() } else { format!("{project}\n{}\n", odd.join("\n")) };
+        odd + &services(crew)
+    }
+
+    /// Agrees to the checks of a goal, since the user says to go on with it, and gives them. What they have to see first is asked before.
+    async fn may_go(&self, task: &Task, project: &str) -> Result<Go, String> {
         let crew = self.crew(project, Some(task.id())).await?;
-        let (me, task) = (self.clone(), task.clone());
+        let (me, task, project) = (self.clone(), task.clone(), project.to_string());
         let looked = aside(move || {
             let (checks, text) = me.begins_with(&task, &crew)?;
-            let id = task.id();
-            if !text.is_empty() && locked(&me.0.shown).get(&id) != Some(&text) {
+            let (id, first) = (task.id(), me.to_show(&project, &checks, &crew));
+            if !first.is_empty() && locked(&me.0.shown).get(&id) != Some(&first) {
                 // The sum in it grows, so it is no part of what is compared.
                 let money = crew.money.as_ref().map(|m| format!("\nMoney: {}", m.say())).unwrap_or_default();
                 let says = format!("{}{money}\nSay it once more to go on with goal {id}.", text.trim_end());
-                locked(&me.0.shown).insert(id, text);
+                locked(&me.0.shown).insert(id, first);
                 *locked(&me.0.asks) = Some(Asks::Again);
-                return Ok(Some(says));
+                return Ok(Go::Asks(says));
             }
             me.0.goals.agree(id, &checks)?;
-            Ok(None)
+            Ok(Go::Goes(text))
         });
         looked.await.map_err(failed)
     }
@@ -918,11 +939,14 @@ impl Desk {
             return Ok(format!("Goal {id} is reached already."));
         }
         // One that ended has to go on for that, with all that this means.
-        if has_ended {
-            if let Some(text) = self.may_go(&task, &info.project).await? {
-                return Ok(text);
+        let runs = if has_ended {
+            match self.may_go(&task, &info.project).await? {
+                Go::Asks(text) => return Ok(text),
+                Go::Goes(runs) => format!("\n{runs}"),
             }
-        }
+        } else {
+            String::new()
+        };
         let me = self.clone();
         let done = aside(move || {
             let graph = task.view().graph()?;
@@ -950,7 +974,7 @@ impl Desk {
         }
         Ok(match (yes, has_ended) {
             (true, _) => format!("Noted that you looked at goal {id}. What only tests can show is still looked at."),
-            (false, true) => format!("Goal {id} is open again, and goes on with what you said."),
+            (false, true) => format!("Goal {id} is open again, and goes on with what you said.{runs}").trim_end().into(),
             (false, false) => format!("Noted. Goal {id} is not reached until something was done about it."),
         })
     }
@@ -995,8 +1019,8 @@ impl Desk {
         let shows = |t: &TaskInfo| {
             let crew = self.0.house.as_ref()?.crew(Path::new(&t.project), Some(t.id)).ok()?;
             let task = self.0.goals.task(t.id, "user").ok()??;
-            let text = self.begins_with(&task, &crew).ok()?.1;
-            locked(&self.0.shown).insert(t.id, text.clone());
+            let (checks, text) = self.begins_with(&task, &crew).ok()?;
+            locked(&self.0.shown).insert(t.id, self.to_show(&t.project, &checks, &crew));
             Some(format!("\n{}", text.trim_end())).filter(|t| t.len() > 1)
         };
         let waiting = all.iter().filter(|t| matches!(t.state, TaskState::Paused | TaskState::Waiting));
