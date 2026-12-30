@@ -40,6 +40,8 @@ macro_rules! words {
 words!(Kind {
     /// What the user wants. Each has a [`Proof`].
     Goal = "goal",
+    /// Something that has to be so for a goal to be reached. The user sets it with the goal, and it has a [`Proof`] of its own.
+    Criterion = "criterion",
     /// A piece of work, for one worker.
     Item = "item",
     /// Something that was found.
@@ -49,6 +51,13 @@ words!(Kind {
     /// Stands for older nodes in an overview. They stay.
     Digest = "digest",
 });
+
+impl Kind {
+    /// Whether it is something that the user wants, and so has a proof.
+    pub fn is_aim(self) -> bool {
+        matches!(self, Kind::Goal | Kind::Criterion)
+    }
+}
 
 words!(/// What a node can be in. Which of them its kind can have is up to the database.
 State {
@@ -90,6 +99,17 @@ words!(TaskState {
     NeedsUser = "needs_user",
     OutOfBudget = "out_of_budget",
     Stopped = "stopped",
+});
+
+words!(/// Who looked at whether a goal is reached.
+Looks {
+    /// By running a check or counting files.
+    Harness = "harness",
+    /// Another agent, which judged it.
+    Judge = "judge",
+    User = "user",
+    /// Nobody did. A fact that it rested on was withdrawn, so what was found before counts no longer.
+    Fact = "fact",
 });
 
 words!(LimitState {
@@ -153,7 +173,8 @@ ids! {
     NodeId,
 }
 
-/// How a goal is proven. The user says so when they set it.
+/// How a goal or a criterion is proven. The user says so when they set it. A goal also needs that another agent judges it to be reached,
+/// unless the user looked at it themselves.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Proof {
     /// This command, with this tool, has to end without an error within this time. Kept in whole seconds.
@@ -162,6 +183,15 @@ pub enum Proof {
     Measure { pattern: String, percent: u8 },
     /// The user looks.
     Look,
+    /// No test or number shows it. Another agent looks at the work and judges, or else the user does.
+    Judged,
+}
+
+/// Something that has to be so for a goal to be reached, in the words of the user or ones that they agreed to.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Criterion {
+    pub text: String,
+    pub proof: Proof,
 }
 
 /// What a task may use. Kept in whole seconds.
@@ -263,6 +293,9 @@ pub struct NewTask {
     pub project: String,
     pub title: String,
     pub goals: Vec<(String, Proof)>,
+    /// For the goal at this place in `goals`. All of them have to be proven for it. If a model suggested one, it only belongs here once the
+    /// user agreed to its exact words.
+    pub criteria: Vec<(usize, Criterion)>,
     /// Files and folders that nobody may change while the task is worked on, such as the tests. Taken as they are given here.
     pub frozen: Vec<PathBuf>,
     pub budget: Budget,
@@ -274,7 +307,7 @@ pub struct NewTask {
 pub struct NewNode {
     /// As in [`NewTask::by`], but only for this task.
     pub by: String,
-    /// All but a goal, which only comes with a new task.
+    /// All but a goal and a criterion, which only come with a new task.
     pub kind: Kind,
     /// This and the next two as in [`Words`]. They hold for the names of its things too.
     pub text: String,
@@ -347,7 +380,7 @@ pub struct Node {
     pub session: Option<String>,
     pub made: SystemTime,
     pub changed: SystemTime,
-    /// Of a goal.
+    /// Of a goal or a criterion.
     pub proof: Option<Proof>,
 }
 
@@ -376,6 +409,12 @@ pub struct Graph {
 }
 
 impl Graph {
+    /// What has to be so for this goal, without what the user dropped.
+    pub fn criteria(&self, goal: NodeId) -> Vec<&Node> {
+        let is_part = |n: &Node| self.links.iter().any(|l| l.from == n.id && l.what == What::PartOf && l.to == goal);
+        self.nodes.iter().filter(|n| n.kind == Kind::Criterion && n.state != State::Dropped && is_part(n)).collect()
+    }
+
     /// Whether anyone looked at this thing as it is now, by its checksum. What was withdrawn, turned down or dropped since
     /// doesn't count, nor what was looked at in another version.
     pub fn is_checked(&self, thing: &Thing, now: &str) -> bool {
@@ -453,6 +492,7 @@ pub struct Call {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Try {
     pub passed: bool,
+    pub by: Looks,
     /// What came of it. A part of it can be the output of a command.
     pub said: String,
     /// The call of the harness, for a check.

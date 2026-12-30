@@ -100,15 +100,21 @@ impl W {
     }
 
     async fn session(&self, mode: &Mode, model: Arc<dyn Model>, user: Arc<dyn Approver>) -> Agent {
+        self.session_with(mode, model, user, |_| {}).await
+    }
+
+    async fn session_with(&self, mode: &Mode, model: Arc<dyn Model>, user: Arc<dyn Approver>, change: impl FnOnce(&mut Config)) -> Agent {
         let mut c = Config::new(model, Settings::new(&self.project()).unwrap(), user);
         c.skills.clear();
         c.options.retries = misan_harness::retry::Retries::none();
+        c.judge = Some(Judges::agrees());
         let told = self.told.clone();
         c.options.events = Some(Listener::new(move |e| {
             if let Event::Plugin { text, data, .. } = e {
                 told.lock().unwrap().push((text.clone(), data.clone()));
             }
         }));
+        change(&mut c);
         session::start(mode.prepares(c)).await.unwrap()
     }
 
@@ -153,10 +159,11 @@ async fn one_call_gives_a_session_all_that_belongs_to_a_goal() {
     let r = w.work(model.clone(), user.clone()).await;
     assert_eq!((r.task.state, r.goals[0].state, r.task.used.rounds), (TaskState::Done, State::Proven, 2), "{r}");
     assert!(model.last().contains("1 test failed: a.txt is wrong"), "{}", model.last());
-    // Each run of the check asked, and nothing else did but the commands.
+    // The user agreed to the check when they set the goal, so only the two commands of the agent asked.
     let asked = user.commands();
-    assert_eq!((asked.first().unwrap().as_str(), asked.last().unwrap().as_str(), asked.iter().filter(|c| *c == TEST).count()), (TEST, TEST, 2));
-    assert!(!asked.iter().any(|c| c == "Write"), "{asked:?}");
+    assert!(asked.len() == 2 && asked.last().unwrap() == "echo right > src/a.txt", "{asked:?}");
+    let looks: Vec<_> = w.task().view().tries(r.goals[0].id).unwrap().iter().map(|t| (t.by, t.passed)).collect();
+    assert_eq!(looks, [(Looks::Harness, false), (Looks::Harness, true), (Looks::Judge, true)]);
 
     // The fact rests on the call that was saved.
     let view = w.task().view().clone();
@@ -289,8 +296,9 @@ async fn a_number_that_grows_is_no_standstill() {
 /// Only the user can do something about these, so the agent isn't sent back.
 #[tokio::test(flavor = "multi_thread")]
 async fn what_only_the_user_can_change_ends_as_a_need_for_them() {
-    // Nobody is there to say yes to the check.
+    // The program was started anew, and nobody is there to say yes to the check.
     let w = W::new(&[("Pass", check(TEST))], &[]);
+    w.goals.agree(w.id, &[]).unwrap();
     let done = || Does::new(|_, _| Ok(says("Done.")));
     let r = w.work(done(), User::new(Answer::Nobody)).await;
     assert_eq!((r.task.state, r.task.used.rounds), (TaskState::NeedsUser, 1), "{r}");
@@ -398,7 +406,7 @@ async fn an_item_that_is_done_is_no_word_about_the_goal() {
     }));
     let user = User::new(Answer::Yes);
     let r = w.work(model.clone(), user.clone()).await;
-    assert_eq!((r.task.state, r.task.used.rounds, user.commands().len()), (TaskState::Done, 2, 1), "{r}");
+    assert_eq!((r.task.state, r.task.used.rounds, user.commands().len()), (TaskState::Done, 2, 0), "{r}");
     assert!(model.last().contains(&format!("work items are still open: {second}.")), "{}", model.last());
 }
 
@@ -487,8 +495,10 @@ async fn the_user_can_let_a_process_run_beside_the_checks() {
 /// Goal A is reached. While the task is paused, another session breaks it, and what is left only needs reading.
 #[tokio::test(flavor = "multi_thread")]
 async fn what_changed_in_a_pause_opens_the_goals_again() {
-    let read_b = Proof::Measure { pattern: "src/api/*.txt".into(), percent: 100 };
-    let w = W::new(&[("A", check(TEST)), ("Read b", read_b)], &["tests"]);
+    // The other agent finds that B is still missing.
+    let w = W::new(&[("A", check(TEST)), ("B", Proof::Judged)], &["tests"]);
+    let b = w.task().view().report().unwrap().goals[1].id.0;
+    let judge = Judges::says(move |a| a.answer(&[(b, "There is no B.")], false));
     let mode = w.mode();
     let pause = pause_once(&mode);
     let model = Does::new(move |_, n| Ok(match n {
@@ -499,14 +509,16 @@ async fn what_changed_in_a_pause_opens_the_goals_again() {
             says("Wait.")
         }
     }));
-    let mut agent = w.session(&mode, model, User::new(Answer::Yes)).await;
+    let mut agent = w.session_with(&mode, model, User::new(Answer::Yes), |c| c.judge = Some(judge)).await;
     let r = mode.work(&mut agent, &mut |_| {}).await.unwrap();
     assert_eq!((r.task.state, states(&r)), (TaskState::Paused, vec![State::Proven, State::Open]), "{r}");
     drop((agent, mode));
     std::fs::write(w.project().join("src/a.txt"), "wrong\n").unwrap();
     w.task().go_on().unwrap();
+    // Now another agent would find that all is there.
     let r = w.work(plays(vec![read("src/api/b.txt")]), User::new(Answer::Yes)).await;
-    assert_eq!((r.task.state, states(&r)), (TaskState::Blocked, vec![State::Open, State::Proven]), "{r}");
+    assert_eq!((r.task.state, states(&r)), (TaskState::Blocked, vec![State::Open, State::Open]), "{r}");
+    assert!(r.task.why.contains("1 test failed"), "{r}");
 }
 
 /// The program that `a_program_that_is_killed_in_a_check_leaves_no_goal_proven_that_it_broke` kills.
@@ -519,6 +531,7 @@ async fn a_program_to_be_killed() {
     let mode = goals.mode(goals.start_next(1).unwrap().unwrap()).unwrap();
     let mut c = Config::new(plays(vec![]), Settings::new(&dir.join("p")).unwrap(), User::new(Answer::Yes));
     c.skills.clear();
+    c.judge = Some(Judges::agrees());
     let mut agent = session::start(mode.prepares(c)).await.unwrap();
     let _ = mode.work(&mut agent, &mut |_| {}).await;
 }

@@ -3,8 +3,9 @@
 //!
 //! - **It approves nothing.** Each call asks as in any other session. What nobody answers counts as not allowed, and the agent
 //!   does other work or the task ends as one that needs the user.
-//! - **Done** is only what the database holds as proven, and that is up to the goal's own proof ([`Proves`]). What the agent
-//!   says, and even what a proof answers here, closes nothing.
+//! - **Done** is only what the database holds as proven, and that is up to the goal's own proof and to another agent that judges the work
+//!   ([`Proves`]). What the agent says, such as "that's all for now", ends nothing: it is sent back with what is missing. Nor does it end
+//!   the work by saying that it needs the user, unless a question went unanswered or that other agent agrees.
 //! - **A round** begins when the agent is told to work and ends when it would stop. The budget counts rounds, tokens and time,
 //!   and it holds for all that the session asks models for. At its end the agent gets one short round in which it can only save
 //!   what it has.
@@ -27,12 +28,12 @@ use crate::meter::{locked, questions, short, wrap_up_most, Asks, Meter, Metered,
 use crate::frozen::in_one_line;
 use crate::proof::RUNS;
 use crate::types::*;
-use crate::{note, Error, Goals, Report, Running, Task, Tools};
+use crate::{assess, note, Error, Goals, Report, Running, Task, Tools};
 use futures::future::BoxFuture;
 use misan_harness::agent::{Agent, Ended, WRAP_UP};
 use misan_harness::loops;
 use misan_harness::model::{Message, Model, ModelError};
-use misan_harness::plugin::{Called, Ending, Events, Hooks, Look, Plugin, Registry, Then, Told, Who, CARRIED_BYTES};
+use misan_harness::plugin::{Called, Ending, Events, Hooks, Look, Onlooker, Plugin, Registry, Then, Told, Who, CARRIED_BYTES};
 use misan_harness::review::Review;
 use misan_harness::session::Config;
 use misan_harness::settings::Settings;
@@ -111,6 +112,17 @@ pub trait Proves: Send + Sync {
     /// makes its calls with [`Ending::caller`], so that each asks as the user's rules say. It is dropped if the user stops the
     /// work, or if it takes longer than its checks may, without the time in which the user is asked.
     fn looks<'a>(&'a self, task: &'a Task, turn: &'a Ending<'a>) -> BoxFuture<'a, Looked>;
+
+    /// The same when the agent says that it can't go on without what it `needs` from the user. If the goals are not reached, this decides
+    /// whether it is right ([`Looked::NeedsUser`]) or has to go on. Without a way to tell, it is believed.
+    fn looks_at_need<'a>(&'a self, task: &'a Task, turn: &'a Ending<'a>, needs: &'a str) -> BoxFuture<'a, Looked> {
+        Box::pin(async move {
+            match self.looks(task, turn).await {
+                Looked::Reached => Looked::Reached,
+                _ => Looked::NeedsUser(needs.into()),
+            }
+        })
+    }
 }
 
 /// What the user wants, in this program.
@@ -163,6 +175,7 @@ struct Place {
     settings: Arc<Settings>,
     events: Events,
     tools: Option<Tools>,
+    judges: Onlooker,
 }
 
 /// What a session gets for its goal.
@@ -186,7 +199,7 @@ struct Inner {
     /// The task as it was when this program went on with it.
     task: TaskInfo,
     /// The goals as they were seen last, since the user can drop one at any time.
-    goals: Mutex<Vec<Node>>,
+    goals: Mutex<Vec<Aim>>,
     /// How long a look at the goals may take.
     look: Duration,
     seen: Mutex<Seen>,
@@ -206,26 +219,41 @@ async fn aside<T: Send + 'static>(work: impl FnOnce() -> Result<T, Error> + Send
     tokio::task::spawn_blocking(work).await.unwrap_or_else(|_| Err(Error::Other("A look at the goals stopped unexpectedly.".into())))
 }
 
+/// A goal with its criteria.
+struct Aim {
+    goal: Node,
+    criteria: Vec<Node>,
+}
+
+fn aims(graph: &Graph) -> Vec<Aim> {
+    let goals = graph.nodes.iter().filter(|n| n.kind == Kind::Goal);
+    goals.map(|g| Aim { goal: g.clone(), criteria: graph.criteria(g.id).into_iter().cloned().collect() }).collect()
+}
+
+fn how(proof: Option<&Proof>) -> String {
+    match proof {
+        Some(Proof::Check { tool, command, .. }) => {
+            format!("The harness runs this with {tool}, and it has to end without an error: {command}")
+        }
+        Some(Proof::Measure { pattern, percent }) => format!("{percent}% of the files that fit {pattern} have to be checked."),
+        Some(Proof::Look) | None => "The user looks at it.".into(),
+        Some(Proof::Judged) => "Another agent judges it.".into(),
+    }
+}
+
 /// The goals as the agent gets them, within this many bytes.
-fn told(task: &TaskInfo, goals: &[Node], most: usize) -> String {
-    let open: Vec<_> = goals.iter().filter(|g| g.state == State::Open).collect();
+fn told(task: &TaskInfo, goals: &[Aim], most: usize) -> String {
+    let open: Vec<_> = goals.iter().filter(|a| a.goal.state == State::Open).collect();
     let each = (most / open.len().max(1)).max(300);
     let mut out = String::new();
-    for (i, g) in open.iter().enumerate() {
+    for (i, Aim { goal: g, criteria }) in open.iter().enumerate() {
         if out.len() + each > most.max(each) + 400 {
             out += &format!("[{} more goals are not shown here. If you need them, ask the user for the rest.]\n", open.len() - i);
             break;
         }
-        let how = match &g.proof {
-            Some(Proof::Check { tool, command, .. }) => {
-                format!("The harness runs this with {tool}, and it has to end without an error: {command}")
-            }
-            Some(Proof::Measure { pattern, percent }) => {
-                format!("{percent}% of the files that fit {pattern} have to be checked.")
-            }
-            Some(Proof::Look) | None => "The user looks at it.".into(),
-        };
-        let one = format!("Goal {}: {}\nHow it is proven: {how}", g.id, g.text.trim());
+        let part = |c: &Node| format!("\n- Criterion {}: {}\n  How it is proven: {}", c.id, c.text.trim(), how(c.proof.as_ref()));
+        let parts: String = criteria.iter().map(part).collect();
+        let one = format!("Goal {}: {}\nHow it is proven: {}{parts}", g.id, g.text.trim(), how(g.proof.as_ref()));
         if one.len() > each {
             // Said, so that nobody works on half a goal without knowing it.
             let kept = cut(&one, each.saturating_sub(200));
@@ -318,16 +346,17 @@ impl Mode {
 
     /// With what is saved of the task by now.
     fn with(run: Running, with: With) -> Result<Mode, Error> {
-        let report = run.task().view().report()?;
-        let (task, goals) = (report.task, report.goals);
+        let (task, graph) = (run.task().view().info()?, run.task().view().graph()?);
         let of_one = |g: &Node| match &g.proof {
             Some(Proof::Check { time, .. }) => *time,
             _ => NO_TIME,
         };
         // One can run again if another one changed files after it.
-        let look = goals.iter().map(|g| of_one(g).saturating_mul(RUNS)).fold(SPARE, Duration::saturating_add);
+        let all = graph.nodes.iter().filter(|n| n.kind.is_aim());
+        let look = all.map(|g| of_one(g).saturating_mul(RUNS)).fold(SPARE + assess::LONGEST, Duration::saturating_add);
         let run = Arc::new(run);
-        let meter = Arc::new(Meter::new(run.clone(), &task));
+        let has = run.clone();
+        let meter = Arc::new(Meter::new(run.task().clone(), Box::new(move |w| has.held.check(w)))?);
         Ok(Mode(Arc::new(Inner {
             with,
             model: Mutex::default(),
@@ -336,7 +365,7 @@ impl Mode {
             meter,
             missed: Arc::default(),
             task,
-            goals: Mutex::new(goals),
+            goals: Mutex::new(aims(&graph)),
             look,
             seen: Mutex::default(),
             place: Mutex::default(),
@@ -435,8 +464,12 @@ impl Mode {
                 Next::End(end) => break Some(end),
                 Next::Leave | Next::Again(_) | Next::Listens(..) => break None,
             }
-            me.meter.begins_round();
-            let mut next = me.round(agent, heard).await?;
+            let mut next = match me.meter.begins_round().await {
+                Ok(true) => me.round(agent, heard).await?,
+                // Another agent took the last one just now, or the task isn't ours any more.
+                Ok(false) if me.meter.is_used_up() => me.no_more(),
+                Ok(false) | Err(_) => Next::Leave,
+            };
             while let Next::Again(wait) = next {
                 next = match me.unless_broken(tokio::time::sleep(wait)).await {
                     Ok(()) => me.round(agent, heard).await?,
@@ -634,8 +667,9 @@ impl Inner {
         // At most a tenth of what the model can hold, at about 3 bytes for each token.
         let most = usize::try_from(window.unwrap_or(32_000) * 3 / 10).unwrap_or(usize::MAX).clamp(GOALS.0, GOALS.1);
         self.tell(&format!(
-            "{begin}\n\n{}\nHow this works:\n- When you stop and no work item is open, the harness looks at the proof, and only that \
-             closes a goal. If it is not reached, you go on.\n- The goal allows nothing: calls ask the user as always. If nobody answers, \
+            "{begin}\n\n{}\nHow this works:\n- When you stop and no work item is open, the harness looks at the proof. If that is there, \
+             another agent looks whether the work is complete. Only both together close a goal. If something is missing, you hear what, and go on. So do \
+             all of it: that you say it is done, or enough for now, ends nothing.\n- The goal allows nothing: calls ask the user as always. If nobody answers, \
              do other work for the goal.\n- If only the user can bring it on and nothing else is left to do, begin your answer with \"{NEEDS}\" and say what you need.{tools}\n- You can't \
              change the goal, its proof or its budget. {}",
             told(&self.task, &locked(&self.goals), most),
@@ -890,9 +924,14 @@ impl Inner {
             }
             (s.looked.take(), s.did, s.skipped.clone())
         };
-        if let Some(needs) = needs(answer) {
+        // Another agent agreed, or a question really went unanswered. Else it was sent back, or nobody knows.
+        if let Some(needs) = needs(answer).filter(|_| !missed.is_empty() || matches!(looked, None | Some(Looked::NeedsUser(_)))) {
             let asked = if missed.is_empty() { String::new() } else { format!("\nNobody answered:\n{missed}") };
-            return Next::End(End::NeedsUser(format!("{}{asked}", self.reason(needs))));
+            let more = match &looked {
+                Some(Looked::NeedsUser(what)) if what.trim() != needs => format!("\n{}", self.reason(what)),
+                _ => String::new(),
+            };
+            return Next::End(End::NeedsUser(format!("{}{more}{asked}", self.reason(needs))));
         }
         if let Some(Looked::Unknown(why)) = looked {
             return self.nobody_knows(&why, say);
@@ -925,7 +964,7 @@ impl Inner {
             drop(s);
             if still >= FAILURES || times >= FAILURES_ALL_THE_SAME {
                 let end = self.hide(&words.text);
-                return self.blocked(&format!("The check failed {times} times in a row in the same way: {}", end_of(end.trim(), WHY)));
+                return self.blocked(&format!("The look at the goal failed {times} times in a row in the same way: {}", end_of(end.trim(), WHY)));
             }
         }
         if locked(&self.seen).idle >= FAILURES {
@@ -1009,11 +1048,11 @@ impl Inner {
 
     /// Keeps the goals as they are now, and tells the agent which of them the user dropped.
     fn sees(&self, graph: &Graph) {
-        let now: Vec<_> = graph.nodes.iter().filter(|n| n.kind == Kind::Goal).cloned().collect();
-        let before = std::mem::replace(&mut *locked(&self.goals), now.clone());
-        let was_open = |id| before.iter().any(|g| g.id == id && g.state != State::Dropped);
-        let gone = now.iter().filter(|g| g.state == State::Dropped && was_open(g.id));
-        gone.for_each(|g| self.tell(&format!("The user dropped goal {}, so don't work on it any more.", g.id)));
+        let before = std::mem::replace(&mut *locked(&self.goals), aims(graph));
+        let was_there = |id| before.iter().any(|a| (a.goal.id == id && a.goal.state != State::Dropped) || a.criteria.iter().any(|c| c.id == id));
+        for g in graph.nodes.iter().filter(|n| n.kind.is_aim() && n.state == State::Dropped && was_there(n.id)) {
+            self.tell(&format!("The user dropped {} {}, so don't work on it any more.", g.kind, g.id));
+        }
     }
 
     /// One round in which the agent can only save what it has and say how far it came. It has tokens and time of its own.
@@ -1158,11 +1197,13 @@ impl Plugin for Mode {
                 }
                 tools.register(to)?;
                 // It keeps the background jobs of the session alive, so it belongs to the session and not to the mode.
-                (Arc::new(goals.proofs(id).map_err(io::Error::other)?.watch(to)?), Some(tools))
+                let proofs = goals.proofs(id).map_err(io::Error::other)?;
+                let proofs = locked(&self.0.shows).clone().into_iter().fold(proofs, crate::Proofs::shows);
+                (Arc::new(proofs.watch(to)?), Some(tools))
             }
         };
         let (settings, events) = (to.settings().clone(), to.events());
-        *locked(&self.0.place) = Some(Place { session, notices, jobs, settings, events, tools });
+        *locked(&self.0.place) = Some(Place { session, notices, jobs, settings, events, tools, judges: to.onlooker() });
         to.hooks(Watch(self.0.clone(), proof));
         let me = self.0.clone();
         // It refuses nothing. An agent decides about one call after another, so the ones before are over or have not begun yet, and
@@ -1203,7 +1244,9 @@ impl Hooks for Watch {
     fn after_call<'a>(&'a self, call: &'a Called<'a>) -> BoxFuture<'a, Then> {
         self.0.meter.clock.is_busy(call.agent.id, false);
         let is_new = call.tool == SUGGEST && call.ran && !call.error;
-        if !call.inner {
+        // What the other agent looks at is no work of this one.
+        let is_judge = locked(&self.0.place).as_ref().is_some_and(|p| p.judges.is_one(call.agent));
+        if !call.inner && !is_judge {
             let mut s = locked(&self.0.seen);
             // What it did before a question that nobody answered doesn't show that it found other work.
             s.did = !self.0.missed.is_new() && (s.did || call.ran);
@@ -1227,11 +1270,13 @@ impl Hooks for Watch {
     fn turn_ending<'a>(&'a self, turn: &'a Ending<'a>) -> BoxFuture<'a, Option<String>> {
         Box::pin(async move {
             let me = &self.0;
-            if turn.agent.name.is_some() || needs(turn.answer).is_some() {
+            // A question that nobody answered is enough by itself.
+            let needs = needs(turn.answer);
+            if turn.agent.name.is_some() || (needs.is_some() && !me.missed.all().is_empty()) {
                 return None;
             }
             let claims = me.claims_done();
-            if !(std::mem::take(&mut locked(&me.seen).claims) || claims) {
+            if !(std::mem::take(&mut locked(&me.seen).claims) || claims || needs.is_some()) {
                 // Their news bring the agent back.
                 if me.helpers_work() {
                     return None;
@@ -1255,7 +1300,12 @@ impl Hooks for Watch {
             }
             let limit = me.meter.clock.worked().saturating_add(me.look);
             let looked = tokio::select! {
-                looked = self.1.looks(me.task(), turn) => Some(looked),
+                looked = async {
+                    match needs {
+                        Some(needs) => self.1.looks_at_need(me.task(), turn, needs).await,
+                        None => self.1.looks(me.task(), turn).await,
+                    }
+                } => Some(looked),
                 () = me.meter.clock.reaches(|| limit) => None,
             };
             let mut s = locked(&me.seen);
@@ -1271,7 +1321,7 @@ impl Hooks for Watch {
 
     fn carries(&self, agent: &Who) -> Option<String> {
         let text = || told(&self.0.task, &locked(&self.0.goals), CARRIED_BYTES * 3 / 5);
-        agent.name.is_none().then(|| format!("The user set this goal, and only its proof closes it:\n{}", text()))
+        agent.name.is_none().then(|| format!("The user set this goal, and only its proof closes it, with another agent that judges the work:\n{}", text()))
     }
 
     fn time_limit(&self) -> Duration {

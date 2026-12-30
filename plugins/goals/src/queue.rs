@@ -5,6 +5,7 @@
 
 use crate::calls::{beside, changed, tell};
 use crate::graph::Task;
+use crate::meter::settle;
 use crate::types::*;
 use crate::{lock, wrong, Error, Goals, View};
 use misan_database::Held;
@@ -132,6 +133,7 @@ impl Goals {
                 match lock(w, id)? {
                     TaskState::Running => {
                         changed(w, &task, WHY)?;
+                        settle(w, id, true)?;
                         task.become_(w, TaskState::Paused, "The program that ran it is gone.")
                     }
                     _ => Ok(()),

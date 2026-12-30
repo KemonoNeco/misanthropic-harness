@@ -15,7 +15,7 @@ use crate::schema;
 use crate::secrets::{has_secret, unescaped, without_keys, LEFT_OUT};
 use crate::model::{Asker, Message, ToolCall};
 use crate::origin::{self, Foreign};
-use crate::plugin::{hooks, Caller, Incoming, Look as Seen, Say, Who};
+use crate::plugin::{hooks, Agreed, Caller, Incoming, Look as Seen, Say, Who};
 use crate::record::{ms, By, Counts, Decided, Entry, Recorder};
 use crate::requests::Requests;
 use crate::settings::{display, fold, more_in, Decision, Paths, Settings, Subject, Taken};
@@ -1197,6 +1197,20 @@ impl Guard {
     }
 
     pub async fn clear(&mut self, tool: Arc<dyn Tool>, call: &ToolCall, msg: u64) -> Result<Cleared, Refused> {
+        self.clear_agreed(tool, call, msg, None).await
+    }
+
+    /// Whether the user agreed beforehand to just this command in just this folder.
+    fn agreed_before(&self, name: &str, plan: &Plan, agreed: Option<&Agreed>) -> bool {
+        let real = |p: &Path| p.canonicalize().ok();
+        let is_it = |a: &&Agreed| {
+            a.tool == name && matches!(&plan.access, Access::Shell(c) if *c == a.command) && real(&a.folder).is_some_and(|f| real(self.settings.project()) == Some(f))
+        };
+        agreed.filter(is_it).is_some()
+    }
+
+    /// The same with what the user agreed to beforehand. It only stands in for a rule of theirs that allows the call.
+    pub(crate) async fn clear_agreed(&mut self, tool: Arc<dyn Tool>, call: &ToolCall, msg: u64, agreed: Option<&Agreed>) -> Result<Cleared, Refused> {
         self.settings = self.place.now().clone();
         let name = tool.spec().name.as_str();
         if !call.input.is_object() {
@@ -1255,6 +1269,9 @@ impl Guard {
             Access::Own | Access::Outside => Subject::Nothing,
         };
         let mut decision = self.settings.decide(name, &subject, &plan.names);
+        if decision == Decision::Unset && self.agreed_before(name, &plan, agreed) {
+            decision = Decision::Allow;
+        }
         let look = if let Access::Shell(c) = &plan.access { self.look_at(c, name == "PowerShell").await } else { Look::default() };
         // Who wants no commands is asked about what is almost one.
         let no_commands = || ["Bash", "PowerShell"].iter().any(|t| self.settings.decide(t, &Subject::Nothing, &[]) == Decision::Deny);

@@ -1,7 +1,7 @@
 //! Real sessions that work on a task whose goals the harness proves, one after another in the same project.
 #![allow(dead_code)]
 
-use crate::common::{new, open, place};
+use crate::common::{new, open, place, Judges};
 use futures::future::BoxFuture;
 use misan_database::testing::ask;
 use misan_database::Place;
@@ -139,6 +139,7 @@ impl Proving {
             move |mut c| {
                 let (goals, id) = of(&second);
                 c.plugins.push(Arc::new(goals.tools(id, Role::Alone, c.model.clone()).unwrap()));
+                c.judge = Some(Judges::agrees());
                 let hears = hears.clone();
                 c.options.events = Some(Listener::new(move |e| {
                     if let Event::Plugin { text, .. } = e {
@@ -153,6 +154,8 @@ impl Proving {
         let wanted = proofs.iter().enumerate().map(|(n, p)| (format!("Goal {n}"), p.clone())).collect();
         let (project, frozen) = (project.to_str().unwrap().into(), frozen.iter().map(PathBuf::from).collect());
         let id = goals.add(&NewTask { project, frozen, goals: wanted, ..new("The task") }).unwrap();
+        // As after a restart, before the user said yes to the checks again. So each of them asks.
+        goals.agree(id, &[]).unwrap();
         let running = goals.start_next(1).unwrap().unwrap();
         *now.lock().unwrap() = Some((goals.clone(), id));
         Proving { kit, place, goals, id, running, told, now, _dir: dir }
@@ -162,10 +165,25 @@ impl Proving {
         self.kit.run(replies, answers).await
     }
 
+    /// The sessions after this work with this copy, as another program has it.
+    pub fn through(self, goals: Goals) -> Proving {
+        *self.now.lock().unwrap() = Some((goals.clone(), self.id));
+        Proving { goals, ..self }
+    }
+
+    /// Starts the task again, once it waits.
+    pub fn runs_again(self) -> Proving {
+        let Proving { goals, running, .. } = self;
+        drop(running);
+        let running = goals.start_next(1).unwrap().expect("no task waits");
+        Proving { goals, running, ..self }
+    }
+
     /// Another task that runs beside the first, with this folder as its project. The sessions after this work on it.
     pub fn and_another(&self, project: &Path, proof: Proof) -> (Task, Running) {
         let project = project.to_str().unwrap().into();
         let id = self.goals.add(&NewTask { project, goals: vec![("Other".into(), proof)], ..new("Another task beside it") }).unwrap();
+        self.goals.agree(id, &[]).unwrap();
         let running = self.goals.start_next(2).unwrap().unwrap();
         *self.now.lock().unwrap() = Some((self.goals.clone(), id));
         (self.goals.task(id, "test").unwrap().unwrap(), running)
@@ -196,8 +214,9 @@ impl Proving {
         self.nodes()[0].id
     }
 
+    /// The looks of the harness, without what the other agent said.
     pub fn tries(&self) -> Vec<Try> {
-        self.task().view().tries(self.goal()).unwrap()
+        self.task().view().tries(self.goal()).unwrap().into_iter().filter(|t| t.by != Looks::Judge).collect()
     }
 
     pub fn calls(&self) -> Vec<Call> {

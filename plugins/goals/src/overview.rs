@@ -55,6 +55,7 @@ pub(crate) fn proof(p: &Proof) -> String {
         }
         Proof::Measure { pattern, percent } => format!("{percent} % of the files that fit {} have to be checked", within(pattern)),
         Proof::Look => "the user looks at it".into(),
+        Proof::Judged => "another agent looks at the work and judges it".into(),
     }
 }
 
@@ -177,9 +178,14 @@ pub(crate) fn overview(view: &View, most: usize, sight: &mut Sight) -> Result<Wo
     let plain = |n: &Node| format!("#{} {}{}: {}{}", n.id, n.state, part_of(n), within(&n.text), why(n));
 
     let goals = of(Kind::Goal, &[State::Open]);
-    p.section("Open goals, which only their proof closes", &goals, true, |n| {
+    p.section("Open goals, which only their proof and the judgement of another agent close", &goals, true, |n| {
         let how = n.proof.as_ref().map_or(String::new(), |pr| format!("\n    Proof: {}", proof(pr)));
-        format!("#{}: {}{how}{}", n.id, within(&n.text), why(n))
+        let part = |c: &&Node| {
+            let how = c.proof.as_ref().map_or(String::new(), |pr| format!(" (proof: {})", proof(pr)));
+            format!("\n    Criterion #{} {}: {}{how}{}", c.id, c.state, within(&c.text), why(c))
+        };
+        let parts: String = graph.criteria(n.id).iter().map(part).collect();
+        format!("#{}: {}{how}{}{parts}", n.id, within(&n.text), why(n))
     });
     if !limits.is_empty() {
         let (mut shown, mut others) = (0, 0);
@@ -226,7 +232,7 @@ pub(crate) fn overview(view: &View, most: usize, sight: &mut Sight) -> Result<Wo
     };
     later("Facts, the newest first", of(Kind::Fact, &[State::Reported, State::Counts]));
     later("Digests, the newest first", of(Kind::Digest, &[State::Kept]));
-    later("Closed goals and items, the newest first", seen.iter().copied().filter(|n| matches!(n.state, State::Proven | State::Done)).collect());
+    later("Closed goals and items, the newest first", seen.iter().copied().filter(|n| n.kind != Kind::Criterion && matches!(n.state, State::Proven | State::Done)).collect());
     later("Withdrawn, turned down, used or dropped", seen.iter().copied().filter(|n| {
         matches!(n.state, State::Withdrawn | State::TurnedDown | State::Dropped | State::Used)
     }).collect());
