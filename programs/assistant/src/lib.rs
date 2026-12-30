@@ -294,7 +294,7 @@ struct Parts {
     /// The database, for what programs share.
     shared: Database,
     /// As long as this is there, the home gets no other database.
-    _used: Option<Arc<File>>,
+    _used: Option<Arc<base::Used>>,
     choices: Choices,
     key: Option<String>,
     model: Arc<dyn Model>,

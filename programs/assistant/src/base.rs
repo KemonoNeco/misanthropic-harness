@@ -38,7 +38,17 @@ pub struct Base {
     /// On a line of its own, so that a long save doesn't hold up a request that only wants to count.
     pub(crate) shared: Database,
     /// None in tests.
-    pub(crate) used: Option<Arc<File>>,
+    pub(crate) used: Option<Arc<Used>>,
+}
+
+/// Says that a program uses the home, for as long as this is there.
+pub(crate) struct Used(File);
+
+impl Drop for Used {
+    fn drop(&mut self) {
+        // To close the file is not enough: a program that is being started right now has it too for a moment.
+        let _ = self.0.unlock();
+    }
 }
 
 fn sessions(home: &Path) -> PathBuf {
@@ -148,10 +158,10 @@ fn id(home: &Path) -> io::Result<Option<String>> {
 
 /// Makes sure that the two belong together, and gives both a new id if no other program uses the home. So an old copy of the database
 /// has an old one. The result says that the home is in use.
-fn meet(home: &Path, db: &Database, server: &Path, accept: bool, tell: &dyn Fn(&str)) -> io::Result<File> {
+fn meet(home: &Path, db: &Database, server: &Path, accept: bool, tell: &dyn Fn(&str)) -> io::Result<Used> {
     let _one_by_one = Choices::alone(home)?;
-    let used = File::options().create(true).truncate(false).write(true).open(home.join(USED))?;
-    let is_alone = match used.try_lock() {
+    let used = Used(File::options().create(true).truncate(false).write(true).open(home.join(USED))?);
+    let is_alone = match used.0.try_lock() {
         Ok(()) => true,
         Err(TryLockError::WouldBlock) => false,
         Err(TryLockError::Error(e)) => return Err(e),
@@ -201,10 +211,10 @@ fn meet(home: &Path, db: &Database, server: &Path, accept: bool, tell: &dyn Fn(&
         if ours.is_none() {
             save(Some(""))?;
         }
-        used.unlock()?;
+        used.0.unlock()?;
     }
     // Nobody took it meanwhile, since they come one by one.
-    used.lock_shared()?;
+    used.0.lock_shared()?;
     // It is given anew only while no program uses the home.
     db.place().stays(ID, &shared.read()?);
     Ok(used)
@@ -257,4 +267,22 @@ fn another(home: &Path, server: &Path) -> io::Error {
         display(server)
     );
     io::Error::new(io::ErrorKind::InvalidData, why)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_home_is_free_again_at_once() {
+        let home = misan_testkit::home();
+        let start = || Base::start(home.path(), None, &[], &|_| ()).unwrap();
+        let base = start();
+        let first = id(home.path()).unwrap();
+        // As a program that is being started right then would have it.
+        let _child = base.used.as_ref().unwrap().0.try_clone().unwrap();
+        drop(base);
+        let _base = start();
+        assert_ne!(id(home.path()).unwrap(), first, "it counted as used by another program");
+    }
 }
