@@ -10,7 +10,8 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const SELF: &str = "SELF.md";
-/// The number of changes with which skills were joined begins like this.
+/// The number begins like this of changes that only an undo takes back together: skills that were joined, or a passage that was to stay
+/// for good and was let go with a change of the character.
 pub const JOINED: &str = "with-";
 const JOURNAL: &str = "learned/journal.jsonl";
 
@@ -112,7 +113,7 @@ fn back(journal: &[Change], id: u64, keep: bool) -> Result<(BTreeMap<String, Opt
     let Some(which) = journal.iter().find(|c| c.id == id) else { return Err(format!("There is no change {id}.")) };
     let mut back: BTreeMap<String, Option<String>> = BTreeMap::new();
     let mut last = id;
-    // Going back to one of several skills that were joined says nothing about the others, which can be there anew.
+    // Going back to one of several skills that were joined says nothing about the others, which can be there anew. The same for what stays for good.
     let batch = which.batch.as_ref().filter(|b| !(keep && b.starts_with(JOINED)));
     for c in journal.iter().filter(|c| c.id == id || (batch.is_some() && c.batch.as_ref() == batch)) {
         last = last.max(c.id);
@@ -357,6 +358,11 @@ impl Learned {
         Ok(made)
     }
 
+    /// A new number for changes that are taken back together.
+    pub fn next_joined(&self) -> String {
+        format!("{JOINED}{}", self.journal().last().map_or(0, |c| c.id) + 1)
+    }
+
     /// What the files of a change were before it, or with `keep` right after it. Those that were made together count as one.
     pub fn back(&self, id: u64, keep: bool) -> Result<BTreeMap<String, Option<String>>, String> {
         Ok(back(&self.journal(), id, keep)?.0)
@@ -369,11 +375,15 @@ impl Learned {
         let journal = self.journal();
         let (back, last) = back(&journal, id, keep)?;
         let later = journal.iter().filter(|c| c.id > last && c.undoes.is_none() && back.contains_key(&c.file));
-        let later = later.cloned().collect();
+        let mut later: Vec<_> = later.cloned().collect();
         // Several files come back together once more if this is taken back too.
         let batch = (back.len() > 1).then(|| format!("undo-{}", journal.last().map_or(0, |c| c.id)));
         let why = Why { batch, ..why.clone() };
-        Ok((self.change_held(back.into_iter().collect(), &why, Some(id))?, later))
+        let made = self.change_held(back.into_iter().collect(), &why, Some(id))?;
+        // What the user wrote by hand since got its line in the journal only now.
+        let newest = journal.last().map_or(0, |c| c.id);
+        later.extend(self.journal().into_iter().filter(|c| c.id > newest && c.by == By::User));
+        Ok((made, later))
     }
 
     /// Puts texts back that were tried in place of others: each file with the old text and the tried one. The tried one gets a line in the

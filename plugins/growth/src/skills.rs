@@ -186,6 +186,7 @@ pub fn changes(input: &Value) -> Vec<String> {
 
 pub fn plan(here: &Here, input: &Value) -> Result<(Plan, Vec<String>), String> {
     let a: Args = args(NAME, input)?;
+    drafts::has_no_key(input)?;
     if !a.joins.iter().chain([&a.name]).all(|n| is_name(n)) {
         return Err("A skill has a short name of small letters, digits and hyphens.".into());
     }
@@ -347,8 +348,7 @@ pub fn apply(here: &Here, a: &Args, evidence: String, others: bool, draft: Optio
         let files = files(here, a)?;
         if files.len() > 1 {
             // One undo brings all of them back.
-            let last = here.learned.journal().last().map_or(0, |c| c.id);
-            why.batch.get_or_insert_with(|| format!("{}{}", crate::learned::JOINED, last + 1));
+            why.batch.get_or_insert_with(|| here.learned.next_joined());
         }
         (here.learned.change_held(files, &why, None)?, is_new)
     };

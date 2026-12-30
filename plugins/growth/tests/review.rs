@@ -750,7 +750,44 @@ async fn a_draft_says_what_it_would_put_away_and_all_that_it_would_write() {
     // The notice is short, but hides neither that it is cut nor what goes.
     let note = t.notes.iter().find(|n| n.contains("left drafts")).unwrap();
     assert!(note.contains("puts away the skills \"mails\"") && note.contains("more bytes, which LearnedUndo shows") && !note.contains("THE END"), "{note}");
-    // A model that decides on them is told as well.
+    // One that goes into a skill that is there, one that only changes it, and one that only takes out.
+    let w = World::new();
+    w.put(SELF, "I joke a lot. I like tea.\n");
+    let begin = ("Begin", vec![]);
+    let learn = |name: &str| skill(name, &format!("{name} to clients"), show.clone());
+    w.talk(&[begin.clone(), ("Leave out the greeting", vec![learn("mails")]), ("Leave out the greeting", vec![skill("ropes", "knots on a boat", json!({"quote": "leave out the greeting", "corrects": "answer to begin", "steps": "Tie a bowline twice"}))])]).await;
+    let id = w.ids().remove(0);
+    w.talk(&[begin, ("Leave out the greeting", vec![])]).await;
+    let id = w.ids().into_iter().find(|i| *i != id).unwrap();
+    let list = vec![
+        skill("mails", "all letters", json!({"quote": "leave out the greeting", "corrects": "answer to begin", "joins": ["mails", "ropes"]})),
+        skill("mails", "short letters", show.clone()),
+        change("self", json!({"old": "I joke a lot. ", "new": "", "quote": "leave out the greeting"})),
+    ];
+    w.review(&id, list, &Reviews { passed: false, ..w.reviews() }).await.0.unwrap();
+    w.events();
+    w.talk(&[("Hello", vec![])]).await;
+    let told = w.events().join("\n");
+    for says in ["Draft 1 puts away the skills \"ropes\", which this one replaces, and replaces the skill \"mails\" that is there.",
+        "Draft 2 replaces the skill \"mails\" that is there.", "takes out: I joke a lot."] {
+        assert!(told.contains(says), "{says}: {told}");
+    }
+    // Of what it rests on, only the evidence is kept.
+    let kept = w.text("learned/drafts.json").unwrap();
+    assert!(!kept.contains("\"corrects\"") && !kept.contains("\"quote\""), "{kept}");
+}
+
+#[tokio::test]
+async fn a_model_that_decides_on_drafts_is_told_what_they_put_away() {
+    let w = World::new();
+    let show = json!({"quote": "leave out the greeting", "corrects": "answer to begin"});
+    w.talk(&[("Begin", vec![]), ("Leave out the greeting", vec![skill("mails", "mails to clients", show.clone())])]).await;
+    let id = w.ids().remove(0);
+    w.talk(&[("Begin", vec![]), ("Leave out the greeting", vec![])]).await;
+    let id = w.ids().into_iter().find(|i| *i != id).unwrap();
+    let joined = json!({"quote": "leave out the greeting", "corrects": "answer to begin", "joins": ["mails"]});
+    let list = vec![skill("mails", "mails to clients", json!({"retire": true})), skill("letters", "all letters", joined)];
+    w.review(&id, list, &Reviews { passed: false, ..w.reviews() }).await.0.unwrap();
     let (_, sent) = w.tidy(vec![], &w.reviews()).await;
     assert!(sent.contains("It puts away the skill") && sent.contains("which this one replaces"), "{sent}");
 }

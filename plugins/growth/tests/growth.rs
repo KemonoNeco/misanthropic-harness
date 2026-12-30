@@ -823,6 +823,64 @@ async fn two_skills_from_one_conversation_are_pointed_out_and_can_be_joined() {
     assert!(!t.results[0].error, "{:?}", t.results);
     let there = |n: &str| w.text(&format!("learned/skills/{n}/SKILL.md")).is_some();
     assert!(there("greetings") && there("owner-lines") && !there("mails"));
+    // To go back to the joined one says nothing about the others, which are there anew.
+    let t = w.talk(&[("The joined one too", vec![call("LearnedUndo", json!({"back_to": id}))])]).await;
+    assert!(!t.results[0].error && there("greetings") && there("owner-lines") && there("mails"), "{:?}", t.results);
+}
+
+#[tokio::test]
+async fn an_undo_of_joined_skills_names_what_the_user_wrote_since() {
+    let w = World::new();
+    learn(&w, "greetings", "greetings").await;
+    let both = json!({"name": "mails", "reason": "r", "description": "mails", "steps": "Owner first", "quote": "leave out the greeting", "corrects": "Answer to Begin", "joins": ["greetings"]});
+    assert!(!w.talk(&[("Begin", vec![]), ("Leave out the greeting", vec![call("SkillSave", both)])]).await.results[0].error);
+    w.put("learned/skills/greetings/SKILL.md", "By hand.");
+    let id = w.journal().iter().find(|c| c.file.contains("mails")).unwrap().id;
+    w.user.answers.lock().unwrap().push_back(Answer::Yes);
+    let t = w.talk(&[("Not joined, please", vec![call("LearnedUndo", json!({"undo": id}))])]).await;
+    let by_hand = w.journal().into_iter().find(|c| c.after.as_deref() == Some("By hand.")).unwrap().id;
+    let text = &t.results[0].text;
+    assert!(!t.results[0].error && text.contains(&format!("Later changes of the same files are gone too: {by_hand}.")), "{text}");
+    // And it can be had back, as the text says.
+    let id = w.journal().last().unwrap().id;
+    w.user.answers.lock().unwrap().push_back(Answer::Yes);
+    w.talk(&[("Mine again", vec![call("LearnedUndo", json!({"undo": id}))])]).await;
+    assert_eq!(w.text("learned/skills/greetings/SKILL.md").as_deref(), Some("By hand."));
+}
+
+#[tokio::test]
+async fn what_was_to_stay_for_good_comes_back_with_the_character() {
+    let w = World::new();
+    w.put(SELF, "I joke a lot. I like tea.\n");
+    w.put("learned/keep.md", "- I joke a lot.\n");
+    let gone = change("self", json!({"old": "I joke a lot. ", "new": "", "quote": "stop joking"}));
+    assert!(!w.talk(&[("Please stop joking", vec![gone])]).await.results[0].error && w.text("learned/keep.md").is_none());
+    let id = w.journal().iter().rev().find(|c| c.file == SELF).unwrap().id;
+    let t = w.talk(&[("Joke again", vec![call("LearnedUndo", json!({"undo": id}))])]).await;
+    assert!(!t.results[0].error, "{:?}", t.results);
+    assert_eq!((w.text(SELF).as_deref(), w.text("learned/keep.md").as_deref()), (Some("I joke a lot. I like tea.\n"), Some("- I joke a lot.\n")));
+}
+
+/// Whatever part of a call it stands in, also one that means nothing for this kind of change.
+#[tokio::test]
+async fn a_key_gets_into_no_draft_and_no_text() {
+    let key = format!("sk-ant-api03-{}", "aB3x".repeat(20));
+    let w = World::new();
+    w.put(SELF, "I am Ada.\n");
+    let me = |field: &str| {
+        let mut input = json!({"what": "self", "new": "I am brief.", "quote": "be brief", "reason": "r"});
+        input[field] = json!(key);
+        call("SelfChange", input)
+    };
+    let skill = |field: &str| {
+        let mut input = json!({"name": "mails", "reason": "r", "description": "d", "steps": "s", "quote": "be brief", "corrects": "Answer to Begin"});
+        input[field] = if field == "joins" { json!([key]) } else { json!(key) };
+        call("SkillSave", input)
+    };
+    let calls: Vec<_> = ["old", "quote", "name", "text"].map(me).into_iter().chain(["quote", "corrects", "failed", "check", "joins"].map(skill)).collect();
+    let t = w.talk(&[("Begin", vec![]), ("Be brief", calls)]).await;
+    assert!(t.results.len() == 9 && t.results.iter().all(|r| r.error && !r.text.contains("aB3xaB3x")), "{:?}", t.results);
+    assert!(w.journal().is_empty() && misan_plugin_growth::drafts(&w.learned()).is_empty());
 }
 
 #[tokio::test]

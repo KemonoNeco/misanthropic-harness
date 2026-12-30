@@ -195,6 +195,7 @@ fn changes(a: &Args) -> Vec<String> {
 
 pub fn plan(here: &Here, input: &Value) -> Result<(Plan, Vec<String>), String> {
     let a: Args = args(NAME, input)?;
+    drafts::has_no_key(input)?;
     let part = match a.what {
         What::Myself | What::Keep | What::Observation | What::Together => here.character,
         What::Note => here.skills,
@@ -364,7 +365,10 @@ fn apply(here: &Here, a: &Args, evidence: String, others: bool, draft: Option<St
         What::Together => vec![(topics::TOGETHER.into(), Some(topics::with_together(here, &a.text)?))],
         _ => files(here, a)?,
     };
-    let why = Why { draft, ..here.why(&a.reason, evidence, others) };
+    let mut why = Why { draft, ..here.why(&a.reason, evidence, others) };
+    if new.iter().any(|(f, _)| f == SELF) && new.iter().any(|(f, _)| f == KEEP) {
+        why.batch.get_or_insert_with(|| here.learned.next_joined());
+    }
     let made = here.learned.change_held(new, &why, None)?;
     drop(held);
     here.tell(&made, false);

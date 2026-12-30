@@ -242,6 +242,9 @@ const FAULTS: &[&str] = &[
 const FAULTS_NOW: &[&str] = &["fails now", "now fails", "is broken", "broken now", "now broken", "crashes now", "now crashes"];
 /// With one of these, a fault can be one that is gone, or none.
 const NONE: &[&str] = &["no", "dont", "never", "nothing", "none", "without", "any", "longer"];
+/// What says that a fault is over, unless one of `NOT` stands there too.
+const OVER: &[&str] = &["gone", "fixed", "solved", "resolved", "disappeared", "away"];
+const NOT: &[&str] = &["not", "isnt", "arent", "wasnt", "still", "yet", "again", "new"];
 /// How long a message can be that only lets the agent go on.
 const SHORT: usize = 5;
 /// How many words after a praise still belong to it.
@@ -300,7 +303,8 @@ pub fn guess(asked: &[String], message: &str) -> Said {
         let what = &rest[at + 1..];
         let first = what.iter().find(|w| !["now", "please", "also", "then", "can", "could", "you"].contains(&w.as_str()));
         let begins_anew = first.is_some_and(|w| DOING.contains(&w.as_str()));
-        return if !begins_anew && holds(what, FAULTS, 6) {
+        let has = |all: &[&str]| what.iter().any(|w| all.contains(&w.as_str()));
+        return if !begins_anew && holds(what, FAULTS, 6) && !(has(OVER) && !has(NOT)) {
             Said::Correction
         } else if asks(what) {
             Said::RightAndNew
@@ -455,6 +459,9 @@ mod tests {
             ("No, that's right", Said::Right),
             ("Great, now add one for times", Said::RightAndNew),
             ("Thanks, but the test fails now", Said::Correction),
+            ("Thanks, but the old error is gone", Said::New),
+            ("Thanks, but the error isn't gone", Said::Correction),
+            ("Thanks, but the old error is gone and a new error is there", Said::Correction),
             ("Looks good, however the header is missing", Said::Correction),
             ("Perfect, except that it crashes on an empty file", Said::Correction),
             ("Great, but now add one for errors too", Said::RightAndNew),

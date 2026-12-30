@@ -4,6 +4,7 @@ use crate::learned::Learned;
 use crate::review::may_see;
 use crate::Here;
 use misan_harness::guard::Job;
+use misan_harness::secrets::has_secret;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::PathBuf;
@@ -54,7 +55,10 @@ impl Draft {
         let joins: Vec<_> = joins.map(|n| format!("\"{n}\"")).collect();
         match self.input["what"].as_str() {
             _ if self.skill && self.input["retire"] == true => Some(format!("puts away the skill \"{name}\"")),
-            _ if self.skill && !joins.is_empty() => Some(format!("puts away the skills {}, which this one replaces", joins.join(", "))),
+            _ if self.skill && !joins.is_empty() => {
+                let also = if is_there(crate::skills::file(name)) { format!(", and replaces the skill \"{name}\" that is there") } else { String::new() };
+                Some(format!("puts away the skills {}, which this one replaces{also}", joins.join(", ")))
+            }
             _ if self.skill && is_there(crate::skills::file(name)) => Some(format!("replaces the skill \"{name}\" that is there")),
             Some("note") if is_empty => Some(format!("puts away the note \"{name}\"")),
             Some("note") if is_there(crate::voice::note_file(name)) => Some(format!("replaces the note \"{name}\" that is there")),
@@ -127,9 +131,39 @@ pub fn get(here: &Here, id: u64) -> Result<Draft, String> {
     waiting(here).into_iter().find(|d| d.id == id).ok_or_else(|| format!("There is no draft {id}."))
 }
 
+/// All strings in the arguments of a call.
+fn strings(input: &Value) -> Vec<&str> {
+    match input {
+        Value::String(t) => vec![t],
+        Value::Array(all) => all.iter().flat_map(strings).collect(),
+        Value::Object(all) => all.values().flat_map(strings).collect(),
+        _ => vec![],
+    }
+}
+
+/// Refuses a call with a key in it. Every part of it can get into a draft, the window and the next prompt, also a wrong one.
+pub fn has_no_key(input: &Value) -> Result<(), String> {
+    if strings(input).iter().any(|t| has_secret(t)) {
+        return Err("This holds a key or password, and those are not kept in what you write about yourself. Leave it out.".into());
+    }
+    Ok(())
+}
+
+/// Only what the draft needs to take effect. What it rests on is in the evidence.
+fn needed(skill: bool, input: &Value) -> Value {
+    let names: &[&str] = match input["what"].as_str() {
+        _ if skill && input["retire"] == true => &["name", "retire", "reason"],
+        _ if skill => &["name", "description", "when", "steps", "corrected", "check", "joins", "reason"],
+        Some("self") => &["what", "old", "new", "topics", "reason"],
+        _ => &["what", "name", "text", "reason"],
+    };
+    input.as_object().into_iter().flatten().filter(|(k, _)| names.contains(&k.as_str())).map(|(k, v)| (k.clone(), v.clone())).collect()
+}
+
 pub fn add(here: &Here, skill: bool, job: &Job, evidence: &str, others: bool) -> Result<String, String> {
+    let input = needed(skill, job.input());
     here.learned.keep(FILE, |d: &mut Drafts| {
-        if d.all.iter().any(|o| o.input == *job.input()) {
+        if d.all.iter().any(|o| o.input == input) {
             return Err("This draft is there already.".to_string());
         }
         if d.all.len() >= MOST {
@@ -137,7 +171,7 @@ pub fn add(here: &Here, skill: bool, job: &Job, evidence: &str, others: bool) ->
         }
         d.last += 1;
         let id = d.last;
-        d.all.push(Draft { id, skill, input: job.input().clone(), evidence: evidence.into(), session: here.session.clone(), projects: here.mode.projects(), others });
+        d.all.push(Draft { id, skill, input, evidence: evidence.into(), session: here.session.clone(), projects: here.mode.projects(), others });
         Ok(format!("Kept as draft {id}. It takes effect once a stronger model or the user agrees."))
     })?
 }

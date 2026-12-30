@@ -228,10 +228,12 @@ async fn a_session_that_goes_on_later_still_knows_its_task_and_its_open_correcti
 
 #[tokio::test]
 async fn a_task_that_goes_on_after_a_restart_keeps_its_kind() {
-    for (file, is) in [("src/a.rs", Kind::Feature), ("notes.md", Kind::Docs)] {
+    for (file, is) in [("src/a.rs", Kind::Feature), ("notes.md", Kind::Docs), ("", Kind::Run)] {
         let rig = Rig::new();
+        rig.fake_tests();
         let mut s = rig.start().await;
-        s.say("Do the thing", [write(file, "x"), says("ok")]).await;
+        let work = if file.is_empty() { call("Bash", json!({"command": "./pytest 0"})) } else { write(file, "x") };
+        s.say("Do the thing", [work, says("ok")]).await;
         assert_eq!(s.kept().tasks[&1].kind, is);
         let id = s.id.clone();
         drop(s);

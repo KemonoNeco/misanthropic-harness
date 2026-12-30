@@ -69,6 +69,26 @@ async fn what_the_user_said_about_a_case_does_not_stand_in_another_one() {
     assert!(all.contains("Drip.") && all.contains("Dear Sir.") && !all.contains("Great"), "{all}");
 }
 
+/// A case about a call or two answers shows messages of the user too, which can be what they said about another one.
+#[tokio::test]
+async fn each_kind_of_case_knows_which_messages_of_the_user_it_shows() {
+    let rig = Rig::new();
+    fill(&rig).await;
+    let (log, cleared) = (rig.log(), Cleared::new([rig.project()]).unwrap());
+    let queue = Queue::of(&log);
+    queue.export(&log, &rig.store, &cleared, &Export { most: 100, ..Export::default() }).unwrap();
+    let mut kinds = BTreeSet::new();
+    for id in queue.open().unwrap() {
+        let case = queue.case(&id).unwrap();
+        let key: serde_json::Value = serde_json::from_slice(&std::fs::read(log.folder().join(format!("keys/{id}.json"))).unwrap()).unwrap();
+        // One request stands for both answers of a comparison.
+        let shown = case.pieces.iter().filter(|p| p.who == "user").count() * if case.about == About::Comparison { 2 } else { 1 };
+        assert!(shown > 0 && key["shows"].as_array().unwrap().len() == shown, "{case:?} {key}");
+        kinds.insert(case.about);
+    }
+    assert_eq!(kinds.len(), 3, "{kinds:?}");
+}
+
 /// One that was exported before the user judged it.
 #[tokio::test]
 async fn a_verdict_that_comes_after_the_export_does_not_get_into_the_queue_either() {
