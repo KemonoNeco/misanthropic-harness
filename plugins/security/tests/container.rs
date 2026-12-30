@@ -225,3 +225,119 @@ async fn a_command_that_changes_something_always_asks() {
     assert!(run.results[0].error && !no_curl.project().join("made").exists(), "{}", run.results[0].text);
     none_left(&own);
 }
+
+/// The name of the container of this folder, once a command in it wrote this file.
+fn running(own: &Path, sign: &Path) -> String {
+    let start = Instant::now();
+    while !sign.exists() {
+        assert!(start.elapsed() < Duration::from_secs(60), "the command did not begin");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    docker(&["ps", "--format", "{{.Names}}", "--filter", &format!("label=misan.place={}", own.display())])
+}
+
+/// The relay enforces nothing: once it is gone and something else is in its place, there is still no network. The test kills it from
+/// outside, since a command can't.
+#[tokio::test(flavor = "multi_thread")]
+async fn without_its_relay_a_container_reaches_nothing_at_all() {
+    if !there("without_its_relay_a_container_reaches_nothing_at_all") {
+        return;
+    }
+    let other = Server::on("0.0.0.0:0", |_| text("secret"));
+    let datagrams = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+    datagrams.set_nonblocking(true).unwrap();
+    let h = Home::new(&[&format!("http://127.0.0.1:{}", other.port())]);
+    let (kit, own) = kit(&h, |s| s).await;
+    let gateway = docker(&["network", "inspect", "bridge", "--format", "{{(index .IPAM.Config 0).Gateway}}"]);
+    let script = r#"
+import os, socket, sys, time
+tcp, udp = int(sys.argv[1]), int(sys.argv[2])
+open("begun", "w").close()
+while not os.path.exists("killed"): time.sleep(0.05)
+s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(("127.0.0.1", 3128)); s.listen()
+print("in its place")
+for h in ["127.0.0.1", "localhost", "host.docker.internal", *sys.argv[3:]]:
+    try: socket.create_connection((h, tcp), 2); print("REACHED", h)
+    except OSError: pass
+    try: socket.socket(socket.AF_INET, socket.SOCK_DGRAM).sendto(b"x", (h, udp))
+    except OSError: pass
+print("done")
+"#;
+    let (place, begun, killed) = (own.clone(), kit.project().join("begun"), kit.project().join("killed"));
+    let kill = std::thread::spawn(move || {
+        let name = running(&place, &begun);
+        let script = "import os,signal\nfor p in filter(str.isdigit, os.listdir('/proc')):\n  if int(p) != os.getpid() and os.stat('/proc/'+p).st_uid == 65532: os.kill(int(p), signal.SIGKILL); print('killed')";
+        let said = docker(&["exec", "--user", "65532:65532", &name, "python3", "-I", "-c", script]);
+        std::fs::write(killed, "").unwrap();
+        said
+    });
+    let said = python(&kit, "alone.py", script, &format!("{} {} {gateway}", other.port(), datagrams.local_addr().unwrap().port())).await;
+    assert_eq!(kill.join().unwrap(), "killed");
+    assert!(said.contains("in its place") && said.contains("done") && !said.contains("REACHED"), "{said}");
+    assert_eq!(other.connections(), 0);
+    assert!(datagrams.recv_from(&mut [0; 8]).is_err(), "a datagram came out");
+    none_left(&own);
+}
+
+/// The way out needs python3 in the image. Without it nothing runs, and nothing takes its place.
+#[tokio::test]
+async fn an_image_without_python_runs_nothing() {
+    if !there("an_image_without_python_runs_nothing") || docker(&["image", "inspect", "--format", "{{.Id}}", "alpine:3"]).is_empty() {
+        return;
+    }
+    let h = Home::new(&["http://127.0.0.1:9"]);
+    let own = h.dir.path().canonicalize().unwrap().join("containers");
+    let room = Containers::find(&own, "alpine:3").await.unwrap().room("test", false);
+    let kit = h.kit_in(Some(room), |s| s, allowed(&["TargetRun", "Bash"]));
+    let run = kit.run([calls(&[("TargetRun", json!({"command": "touch made"}))])], []).await;
+    assert!(run.results[0].error && run.results[0].text.contains("needs python3"), "{}", run.results[0].text);
+    assert!(!kit.project().join("made").exists());
+    none_left(&own);
+}
+
+/// A program that is killed without a word when this is dropped, also if a test fails.
+struct Killed(std::process::Child);
+
+impl Drop for Killed {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// The program is this test itself, started once more and killed in the middle of a command.
+#[tokio::test]
+async fn after_a_crash_nothing_is_left() {
+    if !there("after_a_crash_nothing_is_left") {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let place = dir.path().canonicalize().unwrap();
+    let mut c = Command::new(std::env::current_exe().unwrap());
+    c.args(["--exact", "helper_that_is_killed", "--ignored", "--nocapture"]).env("MISAN_CRASH", &place);
+    let program = Killed(c.spawn().unwrap());
+    let own = place.join("containers");
+    assert!(!running(&own, &place.join("begun")).is_empty());
+    drop(program);
+    // Without the help of a next start.
+    none_left(&own);
+}
+
+/// Not a test. Another one starts this and kills it.
+#[tokio::test]
+#[ignore]
+async fn helper_that_is_killed() {
+    let Ok(place) = std::env::var("MISAN_CRASH") else { return };
+    let h = Home::new(&["http://127.0.0.1:9"]);
+    let room = Containers::find(&Path::new(&place).join("containers"), &IMAGE).await.unwrap().room("test", false);
+    let kit = h.kit_in(Some(room), |s| s, allowed(&["TargetRun"]));
+    let sign = Path::new(&place).join("begun");
+    let begun = kit.project().join("begun");
+    std::thread::spawn(move || {
+        while !begun.exists() {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        std::fs::write(sign, "").unwrap();
+    });
+    kit.run([calls(&[("TargetRun", json!({"command": "touch begun; sleep 1000"}))])], []).await;
+}
