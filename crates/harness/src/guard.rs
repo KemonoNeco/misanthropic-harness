@@ -59,6 +59,8 @@ pub struct Question {
     pub files: Vec<Written>,
     /// The same as in a [`Case`].
     pub declined: Vec<String>,
+    /// Who asks, if more than one session can ask this user, such as a worker on their goal.
+    pub by: Option<String>,
 }
 
 impl Question {
@@ -66,7 +68,7 @@ impl Question {
     pub fn new(tool: &str, input: Value, why: Why) -> Question {
         let (tool, says) = (tool.into(), None);
         let (effects, paths, files, declined) = (vec![], vec![], vec![], vec![]);
-        Question { tool, input, effects, why, paths, says, heard_others: false, lasts: false, in_full: false, files, declined }
+        Question { tool, input, effects, why, paths, says, heard_others: false, lasts: false, in_full: false, files, declined, by: None }
     }
 }
 
@@ -330,6 +332,21 @@ fn kind_named(name: &str) -> XTool {
     KINDS.iter().find(|(n, _)| *n == name).map_or_else(|| kind_of(name), |(_, k)| *k)
 }
 
+/// One that is known already keeps what is known of it.
+fn note_written(all: &mut Vec<(PathBuf, Option<u64>)>, path: PathBuf) {
+    if !all.iter().any(|(p, _)| *p == path) {
+        all.push((path, None));
+    }
+}
+
+/// Whether a file holds commands for a shell, by its name or its first line.
+fn is_script(path: &Path, text: &str) -> bool {
+    let has = |e: &str| path.extension().is_some_and(|x| x.eq_ignore_ascii_case(e));
+    ["sh", "bash", "zsh", "ps1", "bat", "cmd", "mk"].iter().any(|e| has(e))
+        || path.file_name().is_some_and(|n| n.eq_ignore_ascii_case("makefile"))
+        || text.lines().next().is_some_and(|l| l.starts_with("#!") && l.contains("sh"))
+}
+
 /// What a session knows besides its conversation, for going on with it later.
 #[derive(Default, Deserialize, Serialize)]
 pub(crate) struct Known {
@@ -435,9 +452,18 @@ impl Shared {
             book.user_messages = user_messages;
             book.seen_hosts.extend(known.seen_hosts);
             book.own_hosts.extend(known.own_hosts);
-            book.written = known.written;
+            let before = std::mem::replace(&mut book.written, known.written);
+            for (path, _) in before {
+                note_written(&mut book.written, path);
+            }
         }
         self.take_over(refusals, false);
+    }
+
+    /// Files that agents of other sessions wrote.
+    pub(crate) fn knows_written(&self, files: &[PathBuf]) {
+        let mut book = self.book();
+        files.iter().for_each(|f| note_written(&mut book.written, f.clone()));
     }
 
     /// What was declined or blocked so far.
@@ -1348,8 +1374,11 @@ impl Guard {
             a.tool == name && matches!(&plan.access, Access::Shell(c) if *c == a.command) && real(&a.folder).is_some_and(|f| real(self.settings.project()) == Some(f))
         };
         // What the user declined may stand in a script that an agent wrote and that this would run. They did not agree to that.
-        let runs_declined = |a: &Agreed| self.would_run(&a.command).iter().any(|f| self.shared.refused_deed(&self.hide(f.text.clone())).is_some());
-        agreed.filter(is_it).is_some_and(|a| !runs_declined(a))
+        // Nor to a deed in there that is asked about whatever they allow, such as one that can't be undone.
+        let is_other = |f: &Written| {
+            self.shared.refused_deed(&self.hide(f.text.clone())).is_some() || (is_script(&f.path, &f.text) && !effects::of_command(&f.text).is_empty())
+        };
+        agreed.filter(is_it).is_some_and(|a| !self.would_run(&a.command).iter().any(is_other))
     }
 
     /// The same with what the user agreed to beforehand. It only stands in for a rule of theirs that allows the call.
@@ -1862,6 +1891,7 @@ impl Guard {
             // Whatever the reason for asking: a script does more than the effects that its command shows.
             files: if let Access::Shell(c) = &plan.access { self.would_run(c) } else { vec![] },
             declined: self.shared.declined_calls(),
+            by: None,
         };
         // The question shows the exact call and its effects before the user answers.
         for e in effects {
@@ -2256,6 +2286,9 @@ impl std::fmt::Display for Question {
             Some(says) if self.in_full => format!(": {says}"),
             Some(says) => format!(": {says}\nThe call{call}"),
         };
+        if let Some(by) = &self.by {
+            write!(f, "{by} asks: ")?;
+        }
         write!(f, "{}", self.tool)?;
         if !self.effects.is_empty() {
             write!(f, " {:?}", self.effects)?;

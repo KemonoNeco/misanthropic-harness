@@ -516,6 +516,12 @@ fn is_readable(path: &Path) -> bool {
 }
 
 impl View {
+    /// The folders that the calls of this session had to do with.
+    pub(crate) fn read_in(&self, session: &str) -> Result<Vec<PathBuf>, Error> {
+        let sql = "SELECT DISTINCT unnest(folders) FROM goal_calls WHERE task = $1 AND session = $2";
+        Ok(self.db().look(|w| w.rows(sql, &[&self.id().0, &session]))?.iter().map(|r| PathBuf::from(r.get::<_, String>(0))).collect())
+    }
+
     /// The calls of this task that were saved after the one with this number, the oldest first.
     pub fn calls(&self, after: i64) -> Result<Vec<Call>, Error> {
         self.calls_where("id > $2", after)

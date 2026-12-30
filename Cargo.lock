@@ -2143,6 +2143,7 @@ dependencies = [
  "misan-database",
  "misan-harness",
  "misan-import",
+ "misan-plugin-goals",
  "misan-plugin-search",
  "misan-testkit",
  "misan-tui",

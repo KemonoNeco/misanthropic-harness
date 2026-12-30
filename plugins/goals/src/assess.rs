@@ -18,6 +18,8 @@ use misan_harness::tools::cut;
 use serde::Deserialize;
 use serde_json::Value;
 use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -79,13 +81,20 @@ pub(crate) struct Judge {
     who: Onlooker,
     model: Arc<dyn Model>,
     tools: Tools,
+    /// Something that it was shown or read was by others.
+    others: Arc<AtomicBool>,
 }
 
 impl Judge {
     pub fn new(goals: &Goals, task: TaskId, shows: Option<Shows>, to: &Registry) -> Result<Judge, Error> {
         let (who, model) = (to.onlooker(), to.judge());
         let tools = goals.tools(task, Role::Checks, model.clone())?;
-        Ok(Judge { who, model, tools: shows.into_iter().fold(tools, Tools::shows) })
+        Ok(Judge { who, model, tools: shows.into_iter().fold(tools, Tools::shows), others: Arc::default() })
+    }
+
+    /// Whether it saw text by others so far, and the folders that it had to do with.
+    pub fn heard(&self) -> (bool, Vec<PathBuf>) {
+        (self.others.load(Ordering::SeqCst), self.tools.read())
     }
 
     /// Asks for a judgement. An error says why there is none.
@@ -102,12 +111,14 @@ impl Judge {
         let asks_need = case.needs.is_some();
         let form = form(&code, &ids, asks_need);
         let (tools, end, most) = (self.tools.clone(), form.clone(), room(self.model.window()));
-        let text = tokio::task::spawn_blocking(move || text(&case, &tools, &seen, most, &end)).await;
+        let others = self.others.clone();
+        let text = tokio::task::spawn_blocking(move || text(&case, &tools, &seen, most, &end, &others)).await;
         let text = text.map_err(|_| "What it needs to know could not be put together.".to_string())?.map_err(|e| e.to_string())?;
         let agent = self.who.start(TASK, vec![self.tools.looker()], STEPS);
         let mut agent = agent.ok_or("The session has not begun, or is over.")?;
         let mut answer = said(agent.say(&text, &mut |_| {}).await, &agent)?;
         for tries in 0.. {
+            self.others.fetch_or(agent.address().heard_others(), Ordering::SeqCst);
             match read(&answer, &code, &ids, asks_need) {
                 Ok(judged) => return Ok(judged),
                 Err(why) if tries == AGAIN => return Err(format!("It gave no clear answer: {why}")),
@@ -154,7 +165,7 @@ fn part(mark: &str, title: &str, text: &str) -> String {
 }
 
 /// What it is told, within about this many bytes.
-fn text(case: &Case, tools: &Tools, seen: &Seen, most: usize, form: &str) -> Result<String, Error> {
+fn text(case: &Case, tools: &Tools, seen: &Seen, most: usize, form: &str, others: &AtomicBool) -> Result<String, Error> {
     let view = seen.task.view();
     let (info, graph, mark) = (view.info()?, view.graph()?, crate::mark()?[..8].to_string());
     let hide = |t: &str| seen.settings.for_saving(t);
@@ -182,7 +193,14 @@ fn text(case: &Case, tools: &Tools, seen: &Seen, most: usize, form: &str) -> Res
                 }
             };
             // What the user found missing the last time.
-            let why = if n.state == State::Open && !n.why.trim().is_empty() { format!("\nWhy it is open: {}", cut(&hide(&n.why), each.min(600))) } else { String::new() };
+            let why = match n.state == State::Open && !n.why.trim().is_empty() {
+                true if tools.may_see(&n.folders) => {
+                    others.fetch_or(n.from_others, Ordering::SeqCst);
+                    format!("\nWhy it is open: {}", cut(&hide(&n.why), each.min(600)))
+                }
+                true => "\nWhy it is open is in a text that you may not see.".into(),
+                false => String::new(),
+            };
             wanted.push(format!("{kind} {}: {words}\n{how}{why}", n.id));
         }
     }
@@ -198,7 +216,7 @@ fn text(case: &Case, tools: &Tools, seen: &Seen, most: usize, form: &str) -> Res
     if !broken.is_empty() {
         out += &part(&mark, "Changed though the user said that nobody may. Perhaps they did it themselves", cut(&broken.join("\n"), 2_000));
     }
-    let facts = facts(view, tools, &graph, most / 6)?;
+    let facts = facts(view, tools, &graph, most / 6, others)?;
     if !facts.is_empty() {
         out += &part(&mark, "Facts that agents recorded, with the calls that they rest on", &hide(&facts));
     }
@@ -260,7 +278,7 @@ fn changed(view: &View, tools: &Tools, most: usize) -> Result<String, Error> {
 }
 
 /// The newest facts, each with the calls that it rests on.
-fn facts(view: &View, tools: &Tools, graph: &crate::Graph, most: usize) -> Result<String, Error> {
+fn facts(view: &View, tools: &Tools, graph: &crate::Graph, most: usize, others: &AtomicBool) -> Result<String, Error> {
     let is_fact = |n: &&Node| n.kind == Kind::Fact && matches!(n.state, State::Reported | State::Counts);
     let (mut out, mut left) = (String::new(), 0);
     for n in graph.nodes.iter().rev().filter(is_fact).take(FACTS) {
@@ -274,6 +292,7 @@ fn facts(view: &View, tools: &Tools, graph: &crate::Graph, most: usize) -> Resul
         if out.len() + one.len() > most || !tools.may_see(&n.folders) {
             left += 1;
         } else {
+            others.fetch_or(n.from_others, Ordering::SeqCst);
             out += &one;
         }
     }
