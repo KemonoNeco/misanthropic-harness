@@ -41,10 +41,11 @@ pub fn store(folder: &Path) -> Store {
 pub fn home() -> tempfile::TempDir {
     let _server = testing::server();
     let mut new = tempfile::Builder::new();
-    // As root, the server runs as another user, who can't enter most temporary folders.
+    // Not in the folder of the build: that mostly lies in the repository, and then all in it counts as the project of an agent.
+    // As root, the server runs as another user, who has to be able to enter this.
     #[cfg(unix)]
     new.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o711));
-    let home = new.prefix("home-").tempdir_in(testing::folder()).expect("a home");
+    let home = new.prefix("home-").tempdir().expect("a home");
     testing::bring_programs(&home.path().join("sessions-database")).expect("the program files");
     home
 }
