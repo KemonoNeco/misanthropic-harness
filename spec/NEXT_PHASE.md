@@ -75,8 +75,9 @@ plugins for it, are under [Base and plugins](#base-and-plugins).
 | N39 | Where content may go | N37 | large | base hook and plugin `clearance` | yes |
 | N40 | One model that can send tasks on, and a budget | N35, N39 | small | plugins `handover` and `budget` | yes, H5 is for you to check |
 | N41 | Tuning own models | N33 | large | plugin `training` | on the branch `claude/local-training`, tried only with stand-ins |
+| N42 | Settings of the model server that are measured | | large | base for measuring, the rest a plugin `engine` | built. What needs a real graphics card is left to measure |
 
-N42 is left free for a [pull request](https://github.com/KemonoNeco/misanthropic-harness/pull/153) that is still open. These were added on 2026-12-29, and
+N42 comes from [another pull request](https://github.com/KemonoNeco/misanthropic-harness/pull/153). These were added on 2026-12-29, and
 come after [Order of work](#order-of-work), with an order of their own. Size and place are proposals.
 
 | ID | Feature | Needs | Size | Place | Built |
@@ -972,6 +973,101 @@ conversation, one model still does everything. The budget and N39 hold for the w
 | I15 | A deleted observation or conversation is in no example of the next round | T |
 | I16 | An adapter that fails a test can't be switched on by accident, and the one before still works | T |
 | I17 | Blind, you prefer the trained model in at least 14 of 20 pairs of answers | Y |
+
+### N42. Settings of the model server that are measured, not guessed
+
+**Asked** on 2026-12-28: "I want our harness to include model optimizations but also structure it in a way that easy to use, measure, and build apon and
+maintainable", and then: "make a list of acceptance crieria so our implemention doesnt fall short of strattas".
+
+[Strata](https://github.com/niko1221/strata) is a model server with a tuner of its own. The criteria were set against its source, commit 464a7bd, which was
+read and not run.
+
+**Must**
+- The kernels stay in the model server. The harness chooses its settings, explains them, measures them and undoes them.
+- Nothing is applied without the user. Tuning only recommends.
+- It comes in steps, each useful by itself: measure (Q1, Q2, Q37), benchmark (Q3 to Q5, Q7, Q8, Q26 to Q29), plan, apply and undo (Q14 to Q22, Q24, Q25, Q32),
+  then tune, with Strata as a second server (the rest). **All four are built.** The criteria marked M need your computer and are open.
+
+**Proposed:** llama.cpp on Windows with an NVIDIA card first. The numbers in Q8, Q17, Q27, Q29 and the 3 seconds in Q37. The disk cache of `llama-server` stays off, since it
+saves prompts with any keys in them.
+
+| ID | Done when | How |
+|---|---|---|
+| Q1 | Prompt speed, output speed, cached tokens and accepted guesses come from the server's own timings, never from an estimate | T |
+| Q2 | A value that the server did not give stays not known, and is never shown or saved as 0 | T |
+| Q3 | Each result names the server build, the hash of the model file, graphics card, driver, system, settings, requests and noise | T |
+| Q4 | Results are only compared if all of these match, but for the setting under test and the noise. Else it says what differs | T |
+| Q5 | The test requests include a long prompt, a follow-up, a file edit and a side task | T |
+| Q6 | Tuning starts from your settings, changes one at a time, and measures old and new in turn | T |
+| Q7 | A winner gains at least 3%, and at least twice the measured noise and drift. It wins both rounds of a quick tune or 4 of 5 in a thorough one, and loses at most 2% on other speeds | T |
+| Q8 | On a simulated computer with 3% noise, identical settings win in at most 5 of 100 tunes | T |
+| Q9 | "Faster", "already the fastest", "computer too busy", "failed" and "stopped" are different results. None changes your settings by itself | T |
+| Q10 | Settings known to do harm are never tried, and the reason is shown | T |
+| Q11 | Nothing starts without enough memory. It waits while the computer is busy, and the first crash for lack of memory ends the search | T |
+| Q12 | A quick tune takes at most 20 minutes and a thorough one 2 hours, without the time it waits | T, M |
+| Q13 | Only settings that can't change answers are picked without asking about each one. The others need your yes | T |
+| Q14 | `plan` starts nothing, and gives a reason for each setting that it chose or declined | T |
+| Q15 | Your own settings always win, and the plan says what they keep from being used | T |
+| Q16 | An option that this build of the server does not have is declined and not sent | T |
+| Q17 | Saved plans cover at least 3 models, 5 sizes of graphics memory and 3 of RAM. A change to one fails a test until it is accepted | T |
+| Q18 | Each optimization has a label, evidence and a review date. Without evidence it stays off, and a date that has passed fails a test | T |
+| Q19 | No internal setting is an environment variable, and the page about the settings is made from the list of optimizations | T |
+| Q20 | `apply` refuses if the server, the model or the context changed since the measurement | T |
+| Q21 | New settings have to start and give an answer before they are saved | T |
+| Q22 | `undo` restores the old file byte for byte, and refuses if you edited it since | T |
+| Q23 | After an update of the server, model or driver, a short recheck wants 95% of the saved speed and of the room for a conversation, and at most 5% more memory. Else it suggests a new tune, and never starts one | T, M |
+| Q24 | New defaults only replace settings that you never edited | T |
+| Q25 | Neither the agent nor a project can change the settings, the evidence or which program is started as the server | T |
+| Q26 | The system prompt and the tools stay the same to the byte in a session, and a test names the first difference | T |
+| Q27 | From the second turn on, at least 90% of the previous prompt comes from the cache | M |
+| Q28 | That also holds after a review, a summary or another side task | M |
+| Q29 | The harness adds at most 5 ms to a request | T |
+| Q30 | Settings that count as changing no answers give the same ones to fixed questions at temperature 0 | M |
+| Q31 | Settings that can change answers pass tests for finding facts, tool calls and coding. The tests and their results are in the repository | M |
+| Q32 | All evidence that is named is in the repository | T |
+| Q33 | Before a release, each supported setup is started as you would start it, also on Windows. It fails if it is more than 5% slower beyond the noise | M |
+| Q34 | Tuned settings are never slower than the defaults of `llama-server`, beyond the noise | M |
+| Q35 | Tuned llama.cpp and Strata are measured on the same computer, with the same model file and requests. The result is written down, whoever is faster | M |
+| Q36 | Strata is added with one file, without a change to the planner or the tuner | T |
+| Q37 | The context size is read from a server that tells it. A size that you gave wins, and a server that does not answer holds up the start by at most 3 seconds | T |
+
+**What each T rests on.** The tests of [plugins/engine](../plugins/engine/tests) name their criteria, but for Q1, Q2 and Q37 (tests of the harness and the programs) and Q26
+and Q29 ([prefix.rs](../crates/harness/tests/prefix.rs)). They use a stand-in for the server and simulated computers. A build of `llama-server` for the processor was also measured,
+tuned, set up and undone by hand, with a tiny model. What `misan --record` kept was the same as in the log of that server (Q1): tokens, times
+and cached tokens, in both formats. It guessed no tokens there, so accepted guesses rest on the tests. Nothing was run on a graphics card, on Windows, or with Strata.
+
+**Limits of what is built**
+- Q37: the Discord bot does not ask for the size if `--picked` lets another model take the place of the first, since that could hold less.
+- Q7, Q12: a setting whose start takes so long that no time is left to check it with what won before is left out, and the reason is shown.
+- Q11: what a server took is one sum for the cards and all other memory. If the server itself puts most of it beside the card, a tune can wait up to 10 minutes for memory
+  on the card that it does not need. Then the search ends, and it can wait as long once more before it checks what won. Layers that your settings keep off the card
+  are not waited for, but experts that they keep off it are, since their size is not known.
+- Q11: some memory that a server takes is not counted, so a start can still run out of it: with llama.cpp the states that it keeps of a conversation with a model
+  that looks back only over a window or keeps a state of a fixed size (up to 32 for each slot, after the start), and a second model that guesses ahead. With Strata the
+  embedding and the draft layer in files of their own, and how many experts it holds with `--mmap-experts`, `--ssd-experts` or `--resident-experts`.
+- Q11: Llama 4 also looks back only over a window in most layers, but its header does not say so and the harness does not know it. All layers count in full, so a start with a long
+  conversation can be refused that would fit. `--fit-target` and `--kv-unified-per-slot` are not looked at.
+- Q11: how much llama.cpp takes without `ctx-size` is worked out as its `--fit` does, but with all memory of the cards instead of what is free there. A build without `--fit` counts with
+  4096 tokens, and so does one whose cards are not known.
+- Q11: a server that something else ended with a kill counts as out of memory, which is only the most likely reason. Windows ends no program for that, so there only
+  what the server printed counts.
+- Q20: a context that differs by up to 5% counts as the same, since a server that takes what memory is free never makes quite the same room.
+- Q20: which engine Strata starts is asked with `strata doctor`, which was only read in its source.
+- Q22: if the power goes off while `server.json` is written and you then edit it, all that is in it counts as set by you, and `undo` refuses.
+- Q23: memory is seen from what is free on the whole computer. A difference below 256 MB says nothing there, so it does not count. For a server that takes less than 5 GB,
+  that is more than the 5%.
+- Q25: a command is judged by its text. So a script that the agent wrote and you let run can still change files, as with everything else you allow. So can a program that
+  gets only the folder, or no name at all: `make` or `curl -O` in the folder of the server, or `gzip -r` on it. `start` says if the program or the model changed since your settings were measured.
+- Q25: in doubt, a command is refused, also with your yes. That holds for one that copies from the program or the model, starts the program, or hands either to a program
+  that the guard does not know, and for one that moves or deletes what a variable, a list or another command names while such a folder stands anywhere in the text. If it
+  only might change something in a folder further up, such as an archive unpacked into the home folder, you are asked as usual.
+- Q25: which engine Strata starts, and with which libraries, is noted in `started.json` by each command of `misan-engine`. An engine that Strata got since then is only held
+  back from the next one on.
+- Q25: the programs of the harness only know the usual folder, so with `--home` nothing there is held back.
+- Q26: a tool that is held back until it is needed, such as those of large MCP servers, changes the list of tools once when it is loaded. It comes last, and the rest
+  stays the same. A summary of the conversation starts a new one, too.
+
+**Open, with your computer:** all that is marked M: Q27, Q28, Q30, Q31, Q33 to Q35, and the M part of Q12 and Q23.
 
 ## Order of work
 

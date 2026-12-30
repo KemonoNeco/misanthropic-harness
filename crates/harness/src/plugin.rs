@@ -155,6 +155,8 @@ pub struct Registry {
     pub(crate) main_tools: Vec<Arc<dyn Tool>>,
     pub(crate) instructions: String,
     pub(crate) guarded: Vec<PathBuf>,
+    pub(crate) closed: Vec<PathBuf>,
+    pub(crate) denied: Vec<String>,
     pub(crate) sections: Vec<Section>,
     pub(crate) skills: Vec<Skills>,
     pub(crate) kinds: Vec<MemoryKind>,
@@ -195,6 +197,8 @@ impl Registry {
             main_tools: vec![],
             instructions: String::new(),
             guarded: vec![],
+            closed: vec![],
+            denied: vec![],
             sections: vec![],
             skills: vec![],
             kinds: vec![],
@@ -234,6 +238,16 @@ impl Registry {
     /// programs. The user is always asked before an agent changes it.
     pub fn guard(&mut self, path: &Path) {
         self.guarded.push(path.into());
+    }
+
+    /// Closes the settings of a program that the user starts beside the harness, with all that they name. See [`Settings::close`].
+    pub fn close(&mut self, file: &Path) {
+        self.closed.push(file.into());
+    }
+
+    /// Refuses calls by a rule such as the user has them: `Bash(some-program *)`. It holds whatever the user allows.
+    pub fn deny(&mut self, rule: &str) {
+        self.denied.push(rule.into());
     }
 
     /// The session's settings, such as its project folder.

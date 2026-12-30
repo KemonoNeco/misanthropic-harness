@@ -16,7 +16,7 @@ use crate::model::{Message, ToolCall};
 use crate::origin::{self, Foreign};
 use crate::plugin::{hooks, Caller, Incoming, Look as Seen, Say, Who};
 use crate::record::{ms, By, Decided, Entry, Recorder};
-use crate::settings::{display, fold, more_in, Decision, Paths, Settings, Subject, Taken};
+use crate::settings::{display, fold, more_in, Decision, Hit, Paths, Settings, Subject, Taken};
 use crate::tools::output::{is_of_connector, is_outside, names_connector, names_outside, Folder, Keeper};
 use crate::steer::Sender;
 use crate::talk::Talk;
@@ -1208,6 +1208,15 @@ impl Guard {
                  task needs it, tell the user."
             ));
         }
+        let hit = self.settings.closed_by(&plan.access, name);
+        if let Some(Hit { file, .. }) = hit.as_ref().filter(|h| h.sure) {
+            self.refuse(&[&call.name], false, call, &plan);
+            return refused("closed", format!(
+                "This {name} call would change {}, or it can't be told that it doesn't. It belongs to what the user starts beside you, which no agent changes, also not \
+                 with a yes. {ROUND} Tell the user what to do instead.",
+                display(file)
+            ));
+        }
         let sent = match &plan.access {
             Access::Shell(c) if effects::uses_network(c) => Some(c.as_str()),
             Access::Web(url) => Some(plan.sends.as_deref().unwrap_or(url)),
@@ -1216,6 +1225,10 @@ impl Guard {
         // A command can also send a key without naming it, by the file it is in.
         let private = sent.is_some_and(has_secret) || (look.opens && look.sends_files);
         let mut effects = self.effects(&plan, name == "PowerShell");
+        // It only might change what is closed, so a yes counts.
+        if hit.is_some() && !effects.iter().any(|e| matches!(e, XEffect::WeakenOwnGuard)) {
+            effects.push(XEffect::WeakenOwnGuard);
+        }
         if private {
             effects.push(XEffect::SharePrivateData);
         } else if look.opens {

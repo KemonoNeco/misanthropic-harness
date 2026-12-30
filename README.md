@@ -98,7 +98,8 @@ A few things that a program can set in its `Config`:
 | `utc_offset` | The user's time zone in minutes, so that "today" and "tomorrow" are right |
 | `options.events` | Hears when a reply starts over, a conversation was summed up, or saving failed |
 
-For a service with an OpenAI-style API, say with `Http::window` how much the model can hold. While a turn runs, `Agent::steer()`
+For a service with an OpenAI-style API, say with `Http::window` how much the model can hold. llama.cpp says it itself: `Sizes`
+asks for it. While a turn runs, `Agent::steer()`
 hands the agent a message before its next step, keeps one for later, or stops it.
 
 The tools of small MCP servers are there from the start. Those of large ones are loaded when the agent searches for them, which can
@@ -151,8 +152,47 @@ In the window, `/` shows the commands and Tab completes them:
 Sessions are only saved with `--sessions DIR`. An app gets `/clear`, `/resume`, `/branch`, `/model` and `/effort` if it calls
 `misan_tui::run_with` with its own `misan_tui::Program`, which says how it makes sessions and models.
 
+`--record DIR` keeps a record of what was said and done, in a folder outside the project. Known keys are left out, but it holds
+prompts and files, so treat it like the project itself. `--stats DIR` shows from it how fast each model read and wrote, how much
+came from its cache, and what side tasks such as reviews and summaries used:
+
+```bash
+cargo run -p misan-tui -- --model your-model --record ../misan-record
+cargo run -p misan-tui -- --stats ../misan-record
+```
+
+The speeds are those that the server measured, which llama.cpp sends along. What a service doesn't say is shown as not known, never
+as 0. The assistant always keeps a record, and `misan-assistant stats` shows its figures.
+
 `--help` lists the options, such as the address of the service. Without a window nobody is
 asked, so calls that need a yes don't run unless `--allow` covers them. For Claude, build with `--features claude` and pass `--claude`.
+
+### Make a local model faster
+
+`misan-engine` chooses the settings of the model server on your computer, says why, measures them and undoes what it changed. The server
+does the work, so it has to be installed already: `llama-server` of llama.cpp, or Strata.
+
+```bash
+cargo install --path plugins/engine
+misan-engine setup --program /path/to/llama-server --model /path/to/model.gguf
+misan-engine plan          # what it would set, and why. Starts nothing
+misan-engine apply plan    # asks you, starts the server once to see that it works, then saves
+misan-engine tune --also ubatch-size --also spec-type   # measures what is faster here, for at most 20 minutes
+misan-engine apply tune
+misan-engine start
+```
+
+Your settings are in `~/.misan/engine/server.json`. You can edit them at any time, and what you set yourself is never replaced. `undo` puts the file
+back to the byte. End your server before you measure, since both would need the memory.
+
+- What can change the answers of the model is only tried if you name it with `--also`. If the whole model is on the graphics card, nothing else is left to
+  try. [All settings](docs/engine-settings.md)
+- `bench` measures once and names everything that the result depends on. `compare` refuses results from different set-ups.
+- After an update of the server, the model or the driver, `recheck` measures whether your settings are still as good.
+- No agent of `misan`, the assistant or the Discord bot can change these settings, the results, or the program that is started, also not with your yes. A
+  script that an agent wrote and you let run is not held back, and nothing is if you keep all this in another folder with `--home`.
+
+It was tried with a build of llama.cpp for the processor. On a graphics card, and with Strata, it was not run yet.
 
 ### Agents
 
@@ -267,6 +307,7 @@ The parts are crates of their own, for use in other programs:
 | [plugins/undo](plugins/undo) | Keeps files as they were before a change, and puts them back. Can give new folders Git |
 | [plugins/habits](plugins/habits) | Offers once to make a rule of what you allowed several times |
 | [plugins/clearance](plugins/clearance) | Keeps what is in a folder from services that you have not cleared for it |
+| [plugins/engine](plugins/engine) | [`misan-engine`](#make-a-local-model-faster) for the settings of the model server, and a guard that keeps agents away from them |
 | [plugins/budget](plugins/budget) | Keeps a limit on what a model costs in a month |
 | [plugins/gpu-pause](plugins/gpu-pause) | Has a local model give way while a game or the like needs the graphics card |
 | [plugins/discord-server](plugins/discord-server) | Tools for moderating and looking after Discord servers, which the Discord bot has for its owner |

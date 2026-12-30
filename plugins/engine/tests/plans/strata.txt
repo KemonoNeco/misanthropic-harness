@@ -1,0 +1,584 @@
+## dense-8b-q4, no card, 16 GB of memory
+left    max-context: The setup of Strata chose it for this computer.
+chosen  conversation-spill-mib 0: By itself, Strata can write conversations to disk, with any keys in them.
+left    prefill: What it brings depends on the computer, and no value is known that could be better on this one.
+left    spec: What it brings depends on the computer, and it can change answers. Tuning tries it with --also spec.
+The server would get: conversation-spill-mib 0
+Tuning could try: spec 3, spec 4
+
+## dense-8b-q4, no card, 32 GB of memory
+left    max-context: The setup of Strata chose it for this computer.
+chosen  conversation-spill-mib 0: By itself, Strata can write conversations to disk, with any keys in them.
+left    prefill: What it brings depends on the computer, and no value is known that could be better on this one.
+left    spec: What it brings depends on the computer, and it can change answers. Tuning tries it with --also spec.
+The server would get: conversation-spill-mib 0
+Tuning could try: spec 3, spec 4
+
+## dense-8b-q4, no card, 64 GB of memory
+left    max-context: The setup of Strata chose it for this computer.
+chosen  conversation-spill-mib 0: By itself, Strata can write conversations to disk, with any keys in them.
+left    prefill: What it brings depends on the computer, and no value is known that could be better on this one.
+left    spec: What it brings depends on the computer, and it can change answers. Tuning tries it with --also spec.
+The server would get: conversation-spill-mib 0
+Tuning could try: spec 3, spec 4
+
+## dense-8b-q4, a card with 8 GB, 16 GB of memory
+left    max-context: The setup of Strata chose it for this computer.
+chosen  conversation-spill-mib 0: By itself, Strata can write conversations to disk, with any keys in them.
+left    prefill: What it brings depends on the computer, and no value is known that could be better on this one.
+left    spec: What it brings depends on the computer, and it can change answers. Tuning tries it with --also spec.
+The server would get: conversation-spill-mib 0
+Tuning could try: spec 3, spec 4
+
+## dense-8b-q4, a card with 8 GB, 32 GB of memory
+left    max-context: The setup of Strata chose it for this computer.
+chosen  conversation-spill-mib 0: By itself, Strata can write conversations to disk, with any keys in them.
+left    prefill: What it brings depends on the computer, and no value is known that could be better on this one.
+left    spec: What it brings depends on the computer, and it can change answers. Tuning tries it with --also spec.
+The server would get: conversation-spill-mib 0
+Tuning could try: spec 3, spec 4
+
+## dense-8b-q4, a card with 8 GB, 64 GB of memory
+left    max-context: The setup of Strata chose it for this computer.
+chosen  conversation-spill-mib 0: By itself, Strata can write conversations to disk, with any keys in them.
+left    prefill: What it brings depends on the computer, and no value is known that could be better on this one.
+left    spec: What it brings depends on the computer, and it can change answers. Tuning tries it with --also spec.
+The server would get: conversation-spill-mib 0
+Tuning could try: spec 3, spec 4
+
+## dense-8b-q4, a card with 12 GB, 16 GB of memory
+left    max-context: The setup of Strata chose it for this computer.
+chosen  conversation-spill-mib 0: By itself, Strata can write conversations to disk, with any keys in them.
+left    prefill: What it brings depends on the computer, and no value is known that could be better on this one.
+left    spec: What it brings depends on the computer, and it can change answers. Tuning tries it with --also spec.
+The server would get: conversation-spill-mib 0
+Tuning could try: spec 3, spec 4
+
+## dense-8b-q4, a card with 12 GB, 32 GB of memory
+left    max-context: The setup of Strata chose it for this computer.
+chosen  conversation-spill-mib 0: By itself, Strata can write conversations to disk, with any keys in them.
+left    prefill: What it brings depends on the computer, and no value is known that could be better on this one.
+left    spec: What it brings depends on the computer, and it can change answers. Tuning tries it with --also spec.
+The server would get: conversation-spill-mib 0
+Tuning could try: spec 3, spec 4
+
+## dense-8b-q4, a card with 12 GB, 64 GB of memory
+left    max-context: The setup of Strata chose it for this computer.
+chosen  conversation-spill-mib 0: By itself, Strata can write conversations to disk, with any keys in them.
+left    prefill: What it brings depends on the computer, and no value is known that could be better on this one.
+left    spec: What it brings depends on the computer, and it can change answers. Tuning tries it with --also spec.
+The server would get: conversation-spill-mib 0
+Tuning could try: spec 3, spec 4
+
+## dense-8b-q4, a card with 16 GB, 16 GB of memory
+left    max-context: The setup of Strata chose it for this computer.
+chosen  conversation-spill-mib 0: By itself, Strata can write conversations to disk, with any keys in them.
+left    prefill: What it brings depends on the computer, and no value is known that could be better on this one.
+left    spec: What it brings depends on the computer, and it can change answers. Tuning tries it with --also spec.
+The server would get: conversation-spill-mib 0
+Tuning could try: spec 3, spec 4
+
+## dense-8b-q4, a card with 16 GB, 32 GB of memory
+left    max-context: The setup of Strata chose it for this computer.
+chosen  conversation-spill-mib 0: By itself, Strata can write conversations to disk, with any keys in them.
+left    prefill: What it brings depends on the computer, and no value is known that could be better on this one.
+left    spec: What it brings depends on the computer, and it can change answers. Tuning tries it with --also spec.
+The server would get: conversation-spill-mib 0
+Tuning could try: spec 3, spec 4
+
+## dense-8b-q4, a card with 16 GB, 64 GB of memory
+left    max-context: The setup of Strata chose it for this computer.
+chosen  conversation-spill-mib 0: By itself, Strata can write conversations to disk, with any keys in them.
+left    prefill: What it brings depends on the computer, and no value is known that could be better on this one.
+left    spec: What it brings depends on the computer, and it can change answers. Tuning tries it with --also spec.
+The server would get: conversation-spill-mib 0
+Tuning could try: spec 3, spec 4
+
+## dense-8b-q4, a card with 24 GB, 16 GB of memory
+left    max-context: The setup of Strata chose it for this computer.
+chosen  conversation-spill-mib 0: By itself, Strata can write conversations to disk, with any keys in them.
+left    prefill: What it brings depends on the computer, and it can change answers. Tuning tries it with --also prefill.
+left    spec: What it brings depends on the computer, and it can change answers. Tuning tries it with --also spec.
+The server would get: conversation-spill-mib 0
+Tuning could try: prefill auto:16384, prefill auto:32768, spec 3, spec 4
+
+## dense-8b-q4, a card with 24 GB, 32 GB of memory
+left    max-context: The setup of Strata chose it for this computer.
+chosen  conversation-spill-mib 0: By itself, Strata can write conversations to disk, with any keys in them.
+left    prefill: What it brings depends on the computer, and it can change answers. Tuning tries it with --also prefill.
+left    spec: What it brings depends on the computer, and it can change answers. Tuning tries it with --also spec.
+The server would get: conversation-spill-mib 0
+Tuning could try: prefill auto:16384, prefill auto:32768, spec 3, spec 4
+
+## dense-8b-q4, a card with 24 GB, 64 GB of memory
+left    max-context: The setup of Strata chose it for this computer.
+chosen  conversation-spill-mib 0: By itself, Strata can write conversations to disk, with any keys in them.
+left    prefill: What it brings depends on the computer, and it can change answers. Tuning tries it with --also prefill.
+left    spec: What it brings depends on the computer, and it can change answers. Tuning tries it with --also spec.
+The server would get: conversation-spill-mib 0
+Tuning could try: prefill auto:16384, prefill auto:32768, spec 3, spec 4
+
+## dense-8b-q4, a card with 48 GB, 16 GB of memory
+left    max-context: The setup of Strata chose it for this computer.
+chosen  conversation-spill-mib 0: By itself, Strata can write conversations to disk, with any keys in them.
+left    prefill: What it brings depends on the computer, and it can change answers. Tuning tries it with --also prefill.
+left    spec: What it brings depends on the computer, and it can change answers. Tuning tries it with --also spec.
+The server would get: conversation-spill-mib 0
+Tuning could try: prefill auto:16384, prefill auto:32768, spec 3, spec 4
+
+## dense-8b-q4, a card with 48 GB, 32 GB of memory
+left    max-context: The setup of Strata chose it for this computer.
+chosen  conversation-spill-mib 0: By itself, Strata can write conversations to disk, with any keys in them.
+left    prefill: What it brings depends on the computer, and it can change answers. Tuning tries it with --also prefill.
+left    spec: What it brings depends on the computer, and it can change answers. Tuning tries it with --also spec.
+The server would get: conversation-spill-mib 0
+Tuning could try: prefill auto:16384, prefill auto:32768, spec 3, spec 4
+
+## dense-8b-q4, a card with 48 GB, 64 GB of memory
+left    max-context: The setup of Strata chose it for this computer.
+chosen  conversation-spill-mib 0: By itself, Strata can write conversations to disk, with any keys in them.
+left    prefill: What it brings depends on the computer, and it can change answers. Tuning tries it with --also prefill.
+left    spec: What it brings depends on the computer, and it can change answers. Tuning tries it with --also spec.
+The server would get: conversation-spill-mib 0
+Tuning could try: prefill auto:16384, prefill auto:32768, spec 3, spec 4
+
+## mixture-30b-q4, no card, 16 GB of memory
+left    max-context: The setup of Strata chose it for this computer.
+chosen  conversation-spill-mib 0: By itself, Strata can write conversations to disk, with any keys in them.
+left    prefill: What it brings depends on the computer, and no value is known that could be better on this one.
+left    spec: What it brings depends on the computer, and it can change answers. Tuning tries it with --also spec.
+The server would get: conversation-spill-mib 0
+Tuning could try: spec 3, spec 4
+
+## mixture-30b-q4, no card, 32 GB of memory
+left    max-context: The setup of Strata chose it for this computer.
+chosen  conversation-spill-mib 0: By itself, Strata can write conversations to disk, with any keys in them.
+left    prefill: What it brings depends on the computer, and no value is known that could be better on this one.
+left    spec: What it brings depends on the computer, and it can change answers. Tuning tries it with --also spec.
+The server would get: conversation-spill-mib 0
+Tuning could try: spec 3, spec 4
+
+## mixture-30b-q4, no card, 64 GB of memory
+left    max-context: The setup of Strata chose it for this computer.
+chosen  conversation-spill-mib 0: By itself, Strata can write conversations to disk, with any keys in them.
+left    prefill: What it brings depends on the computer, and no value is known that could be better on this one.
+left    spec: What it brings depends on the computer, and it can change answers. Tuning tries it with --also spec.
+The server would get: conversation-spill-mib 0
+Tuning could try: spec 3, spec 4
+
+## mixture-30b-q4, a card with 8 GB, 16 GB of memory
+left    max-context: The setup of Strata chose it for this computer.
+chosen  conversation-spill-mib 0: By itself, Strata can write conversations to disk, with any keys in them.
+left    prefill: What it brings depends on the computer, and no value is known that could be better on this one.
+left    spec: What it brings depends on the computer, and it can change answers. Tuning tries it with --also spec.
+The server would get: conversation-spill-mib 0
+Tuning could try: spec 3, spec 4
+
+## mixture-30b-q4, a card with 8 GB, 32 GB of memory
+left    max-context: The setup of Strata chose it for this computer.
+chosen  conversation-spill-mib 0: By itself, Strata can write conversations to disk, with any keys in them.
+left    prefill: What it brings depends on the computer, and no value is known that could be better on this one.
+left    spec: What it brings depends on the computer, and it can change answers. Tuning tries it with --also spec.
+The server would get: conversation-spill-mib 0
+Tuning could try: spec 3, spec 4
+
+## mixture-30b-q4, a card with 8 GB, 64 GB of memory
+left    max-context: The setup of Strata chose it for this computer.
+chosen  conversation-spill-mib 0: By itself, Strata can write conversations to disk, with any keys in them.
+left    prefill: What it brings depends on the computer, and no value is known that could be better on this one.
+left    spec: What it brings depends on the computer, and it can change answers. Tuning tries it with --also spec.
+The server would get: conversation-spill-mib 0
+Tuning could try: spec 3, spec 4
+
+## mixture-30b-q4, a card with 12 GB, 16 GB of memory
+left    max-context: The setup of Strata chose it for this computer.
+chosen  conversation-spill-mib 0: By itself, Strata can write conversations to disk, with any keys in them.
+left    prefill: What it brings depends on the computer, and no value is known that could be better on this one.
+left    spec: What it brings depends on the computer, and it can change answers. Tuning tries it with --also spec.
+The server would get: conversation-spill-mib 0
+Tuning could try: spec 3, spec 4
+
+## mixture-30b-q4, a card with 12 GB, 32 GB of memory
+left    max-context: The setup of Strata chose it for this computer.
+chosen  conversation-spill-mib 0: By itself, Strata can write conversations to disk, with any keys in them.
+left    prefill: What it brings depends on the computer, and no value is known that could be better on this one.
+left    spec: What it brings depends on the computer, and it can change answers. Tuning tries it with --also spec.
+The server would get: conversation-spill-mib 0
+Tuning could try: spec 3, spec 4
+
+## mixture-30b-q4, a card with 12 GB, 64 GB of memory
+left    max-context: The setup of Strata chose it for this computer.
+chosen  conversation-spill-mib 0: By itself, Strata can write conversations to disk, with any keys in them.
+left    prefill: What it brings depends on the computer, and no value is known that could be better on this one.
+left    spec: What it brings depends on the computer, and it can change answers. Tuning tries it with --also spec.
+The server would get: conversation-spill-mib 0
+Tuning could try: spec 3, spec 4
+
+## mixture-30b-q4, a card with 16 GB, 16 GB of memory
+left    max-context: The setup of Strata chose it for this computer.
+chosen  conversation-spill-mib 0: By itself, Strata can write conversations to disk, with any keys in them.
+left    prefill: What it brings depends on the computer, and no value is known that could be better on this one.
+left    spec: What it brings depends on the computer, and it can change answers. Tuning tries it with --also spec.
+The server would get: conversation-spill-mib 0
+Tuning could try: spec 3, spec 4
+
+## mixture-30b-q4, a card with 16 GB, 32 GB of memory
+left    max-context: The setup of Strata chose it for this computer.
+chosen  conversation-spill-mib 0: By itself, Strata can write conversations to disk, with any keys in them.
+left    prefill: What it brings depends on the computer, and no value is known that could be better on this one.
+left    spec: What it brings depends on the computer, and it can change answers. Tuning tries it with --also spec.
+The server would get: conversation-spill-mib 0
+Tuning could try: spec 3, spec 4
+
+## mixture-30b-q4, a card with 16 GB, 64 GB of memory
+left    max-context: The setup of Strata chose it for this computer.
+chosen  conversation-spill-mib 0: By itself, Strata can write conversations to disk, with any keys in them.
+left    prefill: What it brings depends on the computer, and no value is known that could be better on this one.
+left    spec: What it brings depends on the computer, and it can change answers. Tuning tries it with --also spec.
+The server would get: conversation-spill-mib 0
+Tuning could try: spec 3, spec 4
+
+## mixture-30b-q4, a card with 24 GB, 16 GB of memory
+left    max-context: The setup of Strata chose it for this computer.
+chosen  conversation-spill-mib 0: By itself, Strata can write conversations to disk, with any keys in them.
+left    prefill: What it brings depends on the computer, and it can change answers. Tuning tries it with --also prefill.
+left    spec: What it brings depends on the computer, and it can change answers. Tuning tries it with --also spec.
+The server would get: conversation-spill-mib 0
+Tuning could try: prefill auto:16384, prefill auto:32768, spec 3, spec 4
+
+## mixture-30b-q4, a card with 24 GB, 32 GB of memory
+left    max-context: The setup of Strata chose it for this computer.
+chosen  conversation-spill-mib 0: By itself, Strata can write conversations to disk, with any keys in them.
+left    prefill: What it brings depends on the computer, and it can change answers. Tuning tries it with --also prefill.
+left    spec: What it brings depends on the computer, and it can change answers. Tuning tries it with --also spec.
+The server would get: conversation-spill-mib 0
+Tuning could try: prefill auto:16384, prefill auto:32768, spec 3, spec 4
+
+## mixture-30b-q4, a card with 24 GB, 64 GB of memory
+left    max-context: The setup of Strata chose it for this computer.
+chosen  conversation-spill-mib 0: By itself, Strata can write conversations to disk, with any keys in them.
+left    prefill: What it brings depends on the computer, and it can change answers. Tuning tries it with --also prefill.
+left    spec: What it brings depends on the computer, and it can change answers. Tuning tries it with --also spec.
+The server would get: conversation-spill-mib 0
+Tuning could try: prefill auto:16384, prefill auto:32768, spec 3, spec 4
+
+## mixture-30b-q4, a card with 48 GB, 16 GB of memory
+left    max-context: The setup of Strata chose it for this computer.
+chosen  conversation-spill-mib 0: By itself, Strata can write conversations to disk, with any keys in them.
+left    prefill: What it brings depends on the computer, and it can change answers. Tuning tries it with --also prefill.
+left    spec: What it brings depends on the computer, and it can change answers. Tuning tries it with --also spec.
+The server would get: conversation-spill-mib 0
+Tuning could try: prefill auto:16384, prefill auto:32768, spec 3, spec 4
+
+## mixture-30b-q4, a card with 48 GB, 32 GB of memory
+left    max-context: The setup of Strata chose it for this computer.
+chosen  conversation-spill-mib 0: By itself, Strata can write conversations to disk, with any keys in them.
+left    prefill: What it brings depends on the computer, and it can change answers. Tuning tries it with --also prefill.
+left    spec: What it brings depends on the computer, and it can change answers. Tuning tries it with --also spec.
+The server would get: conversation-spill-mib 0
+Tuning could try: prefill auto:16384, prefill auto:32768, spec 3, spec 4
+
+## mixture-30b-q4, a card with 48 GB, 64 GB of memory
+left    max-context: The setup of Strata chose it for this computer.
+chosen  conversation-spill-mib 0: By itself, Strata can write conversations to disk, with any keys in them.
+left    prefill: What it brings depends on the computer, and it can change answers. Tuning tries it with --also prefill.
+left    spec: What it brings depends on the computer, and it can change answers. Tuning tries it with --also spec.
+The server would get: conversation-spill-mib 0
+Tuning could try: prefill auto:16384, prefill auto:32768, spec 3, spec 4
+
+## dense-32b-q5, no card, 16 GB of memory
+left    max-context: The setup of Strata chose it for this computer.
+chosen  conversation-spill-mib 0: By itself, Strata can write conversations to disk, with any keys in them.
+left    prefill: What it brings depends on the computer, and no value is known that could be better on this one.
+left    spec: What it brings depends on the computer, and it can change answers. Tuning tries it with --also spec.
+The server would get: conversation-spill-mib 0
+Tuning could try: spec 3, spec 4
+
+## dense-32b-q5, no card, 32 GB of memory
+left    max-context: The setup of Strata chose it for this computer.
+chosen  conversation-spill-mib 0: By itself, Strata can write conversations to disk, with any keys in them.
+left    prefill: What it brings depends on the computer, and no value is known that could be better on this one.
+left    spec: What it brings depends on the computer, and it can change answers. Tuning tries it with --also spec.
+The server would get: conversation-spill-mib 0
+Tuning could try: spec 3, spec 4
+
+## dense-32b-q5, no card, 64 GB of memory
+left    max-context: The setup of Strata chose it for this computer.
+chosen  conversation-spill-mib 0: By itself, Strata can write conversations to disk, with any keys in them.
+left    prefill: What it brings depends on the computer, and no value is known that could be better on this one.
+left    spec: What it brings depends on the computer, and it can change answers. Tuning tries it with --also spec.
+The server would get: conversation-spill-mib 0
+Tuning could try: spec 3, spec 4
+
+## dense-32b-q5, a card with 8 GB, 16 GB of memory
+left    max-context: The setup of Strata chose it for this computer.
+chosen  conversation-spill-mib 0: By itself, Strata can write conversations to disk, with any keys in them.
+left    prefill: What it brings depends on the computer, and no value is known that could be better on this one.
+left    spec: What it brings depends on the computer, and it can change answers. Tuning tries it with --also spec.
+The server would get: conversation-spill-mib 0
+Tuning could try: spec 3, spec 4
+
+## dense-32b-q5, a card with 8 GB, 32 GB of memory
+left    max-context: The setup of Strata chose it for this computer.
+chosen  conversation-spill-mib 0: By itself, Strata can write conversations to disk, with any keys in them.
+left    prefill: What it brings depends on the computer, and no value is known that could be better on this one.
+left    spec: What it brings depends on the computer, and it can change answers. Tuning tries it with --also spec.
+The server would get: conversation-spill-mib 0
+Tuning could try: spec 3, spec 4
+
+## dense-32b-q5, a card with 8 GB, 64 GB of memory
+left    max-context: The setup of Strata chose it for this computer.
+chosen  conversation-spill-mib 0: By itself, Strata can write conversations to disk, with any keys in them.
+left    prefill: What it brings depends on the computer, and no value is known that could be better on this one.
+left    spec: What it brings depends on the computer, and it can change answers. Tuning tries it with --also spec.
+The server would get: conversation-spill-mib 0
+Tuning could try: spec 3, spec 4
+
+## dense-32b-q5, a card with 12 GB, 16 GB of memory
+left    max-context: The setup of Strata chose it for this computer.
+chosen  conversation-spill-mib 0: By itself, Strata can write conversations to disk, with any keys in them.
+left    prefill: What it brings depends on the computer, and no value is known that could be better on this one.
+left    spec: What it brings depends on the computer, and it can change answers. Tuning tries it with --also spec.
+The server would get: conversation-spill-mib 0
+Tuning could try: spec 3, spec 4
+
+## dense-32b-q5, a card with 12 GB, 32 GB of memory
+left    max-context: The setup of Strata chose it for this computer.
+chosen  conversation-spill-mib 0: By itself, Strata can write conversations to disk, with any keys in them.
+left    prefill: What it brings depends on the computer, and no value is known that could be better on this one.
+left    spec: What it brings depends on the computer, and it can change answers. Tuning tries it with --also spec.
+The server would get: conversation-spill-mib 0
+Tuning could try: spec 3, spec 4
+
+## dense-32b-q5, a card with 12 GB, 64 GB of memory
+left    max-context: The setup of Strata chose it for this computer.
+chosen  conversation-spill-mib 0: By itself, Strata can write conversations to disk, with any keys in them.
+left    prefill: What it brings depends on the computer, and no value is known that could be better on this one.
+left    spec: What it brings depends on the computer, and it can change answers. Tuning tries it with --also spec.
+The server would get: conversation-spill-mib 0
+Tuning could try: spec 3, spec 4
+
+## dense-32b-q5, a card with 16 GB, 16 GB of memory
+left    max-context: The setup of Strata chose it for this computer.
+chosen  conversation-spill-mib 0: By itself, Strata can write conversations to disk, with any keys in them.
+left    prefill: What it brings depends on the computer, and no value is known that could be better on this one.
+left    spec: What it brings depends on the computer, and it can change answers. Tuning tries it with --also spec.
+The server would get: conversation-spill-mib 0
+Tuning could try: spec 3, spec 4
+
+## dense-32b-q5, a card with 16 GB, 32 GB of memory
+left    max-context: The setup of Strata chose it for this computer.
+chosen  conversation-spill-mib 0: By itself, Strata can write conversations to disk, with any keys in them.
+left    prefill: What it brings depends on the computer, and no value is known that could be better on this one.
+left    spec: What it brings depends on the computer, and it can change answers. Tuning tries it with --also spec.
+The server would get: conversation-spill-mib 0
+Tuning could try: spec 3, spec 4
+
+## dense-32b-q5, a card with 16 GB, 64 GB of memory
+left    max-context: The setup of Strata chose it for this computer.
+chosen  conversation-spill-mib 0: By itself, Strata can write conversations to disk, with any keys in them.
+left    prefill: What it brings depends on the computer, and no value is known that could be better on this one.
+left    spec: What it brings depends on the computer, and it can change answers. Tuning tries it with --also spec.
+The server would get: conversation-spill-mib 0
+Tuning could try: spec 3, spec 4
+
+## dense-32b-q5, a card with 24 GB, 16 GB of memory
+left    max-context: The setup of Strata chose it for this computer.
+chosen  conversation-spill-mib 0: By itself, Strata can write conversations to disk, with any keys in them.
+left    prefill: What it brings depends on the computer, and it can change answers. Tuning tries it with --also prefill.
+left    spec: What it brings depends on the computer, and it can change answers. Tuning tries it with --also spec.
+The server would get: conversation-spill-mib 0
+Tuning could try: prefill auto:16384, prefill auto:32768, spec 3, spec 4
+
+## dense-32b-q5, a card with 24 GB, 32 GB of memory
+left    max-context: The setup of Strata chose it for this computer.
+chosen  conversation-spill-mib 0: By itself, Strata can write conversations to disk, with any keys in them.
+left    prefill: What it brings depends on the computer, and it can change answers. Tuning tries it with --also prefill.
+left    spec: What it brings depends on the computer, and it can change answers. Tuning tries it with --also spec.
+The server would get: conversation-spill-mib 0
+Tuning could try: prefill auto:16384, prefill auto:32768, spec 3, spec 4
+
+## dense-32b-q5, a card with 24 GB, 64 GB of memory
+left    max-context: The setup of Strata chose it for this computer.
+chosen  conversation-spill-mib 0: By itself, Strata can write conversations to disk, with any keys in them.
+left    prefill: What it brings depends on the computer, and it can change answers. Tuning tries it with --also prefill.
+left    spec: What it brings depends on the computer, and it can change answers. Tuning tries it with --also spec.
+The server would get: conversation-spill-mib 0
+Tuning could try: prefill auto:16384, prefill auto:32768, spec 3, spec 4
+
+## dense-32b-q5, a card with 48 GB, 16 GB of memory
+left    max-context: The setup of Strata chose it for this computer.
+chosen  conversation-spill-mib 0: By itself, Strata can write conversations to disk, with any keys in them.
+left    prefill: What it brings depends on the computer, and it can change answers. Tuning tries it with --also prefill.
+left    spec: What it brings depends on the computer, and it can change answers. Tuning tries it with --also spec.
+The server would get: conversation-spill-mib 0
+Tuning could try: prefill auto:16384, prefill auto:32768, spec 3, spec 4
+
+## dense-32b-q5, a card with 48 GB, 32 GB of memory
+left    max-context: The setup of Strata chose it for this computer.
+chosen  conversation-spill-mib 0: By itself, Strata can write conversations to disk, with any keys in them.
+left    prefill: What it brings depends on the computer, and it can change answers. Tuning tries it with --also prefill.
+left    spec: What it brings depends on the computer, and it can change answers. Tuning tries it with --also spec.
+The server would get: conversation-spill-mib 0
+Tuning could try: prefill auto:16384, prefill auto:32768, spec 3, spec 4
+
+## dense-32b-q5, a card with 48 GB, 64 GB of memory
+left    max-context: The setup of Strata chose it for this computer.
+chosen  conversation-spill-mib 0: By itself, Strata can write conversations to disk, with any keys in them.
+left    prefill: What it brings depends on the computer, and it can change answers. Tuning tries it with --also prefill.
+left    spec: What it brings depends on the computer, and it can change answers. Tuning tries it with --also spec.
+The server would get: conversation-spill-mib 0
+Tuning could try: prefill auto:16384, prefill auto:32768, spec 3, spec 4
+
+## dense-70b-q4, no card, 16 GB of memory
+left    max-context: The setup of Strata chose it for this computer.
+chosen  conversation-spill-mib 0: By itself, Strata can write conversations to disk, with any keys in them.
+left    prefill: What it brings depends on the computer, and no value is known that could be better on this one.
+left    spec: What it brings depends on the computer, and it can change answers. Tuning tries it with --also spec.
+The server would get: conversation-spill-mib 0
+Tuning could try: spec 3, spec 4
+
+## dense-70b-q4, no card, 32 GB of memory
+left    max-context: The setup of Strata chose it for this computer.
+chosen  conversation-spill-mib 0: By itself, Strata can write conversations to disk, with any keys in them.
+left    prefill: What it brings depends on the computer, and no value is known that could be better on this one.
+left    spec: What it brings depends on the computer, and it can change answers. Tuning tries it with --also spec.
+The server would get: conversation-spill-mib 0
+Tuning could try: spec 3, spec 4
+
+## dense-70b-q4, no card, 64 GB of memory
+left    max-context: The setup of Strata chose it for this computer.
+chosen  conversation-spill-mib 0: By itself, Strata can write conversations to disk, with any keys in them.
+left    prefill: What it brings depends on the computer, and no value is known that could be better on this one.
+left    spec: What it brings depends on the computer, and it can change answers. Tuning tries it with --also spec.
+The server would get: conversation-spill-mib 0
+Tuning could try: spec 3, spec 4
+
+## dense-70b-q4, a card with 8 GB, 16 GB of memory
+left    max-context: The setup of Strata chose it for this computer.
+chosen  conversation-spill-mib 0: By itself, Strata can write conversations to disk, with any keys in them.
+left    prefill: What it brings depends on the computer, and no value is known that could be better on this one.
+left    spec: What it brings depends on the computer, and it can change answers. Tuning tries it with --also spec.
+The server would get: conversation-spill-mib 0
+Tuning could try: spec 3, spec 4
+
+## dense-70b-q4, a card with 8 GB, 32 GB of memory
+left    max-context: The setup of Strata chose it for this computer.
+chosen  conversation-spill-mib 0: By itself, Strata can write conversations to disk, with any keys in them.
+left    prefill: What it brings depends on the computer, and no value is known that could be better on this one.
+left    spec: What it brings depends on the computer, and it can change answers. Tuning tries it with --also spec.
+The server would get: conversation-spill-mib 0
+Tuning could try: spec 3, spec 4
+
+## dense-70b-q4, a card with 8 GB, 64 GB of memory
+left    max-context: The setup of Strata chose it for this computer.
+chosen  conversation-spill-mib 0: By itself, Strata can write conversations to disk, with any keys in them.
+left    prefill: What it brings depends on the computer, and no value is known that could be better on this one.
+left    spec: What it brings depends on the computer, and it can change answers. Tuning tries it with --also spec.
+The server would get: conversation-spill-mib 0
+Tuning could try: spec 3, spec 4
+
+## dense-70b-q4, a card with 12 GB, 16 GB of memory
+left    max-context: The setup of Strata chose it for this computer.
+chosen  conversation-spill-mib 0: By itself, Strata can write conversations to disk, with any keys in them.
+left    prefill: What it brings depends on the computer, and no value is known that could be better on this one.
+left    spec: What it brings depends on the computer, and it can change answers. Tuning tries it with --also spec.
+The server would get: conversation-spill-mib 0
+Tuning could try: spec 3, spec 4
+
+## dense-70b-q4, a card with 12 GB, 32 GB of memory
+left    max-context: The setup of Strata chose it for this computer.
+chosen  conversation-spill-mib 0: By itself, Strata can write conversations to disk, with any keys in them.
+left    prefill: What it brings depends on the computer, and no value is known that could be better on this one.
+left    spec: What it brings depends on the computer, and it can change answers. Tuning tries it with --also spec.
+The server would get: conversation-spill-mib 0
+Tuning could try: spec 3, spec 4
+
+## dense-70b-q4, a card with 12 GB, 64 GB of memory
+left    max-context: The setup of Strata chose it for this computer.
+chosen  conversation-spill-mib 0: By itself, Strata can write conversations to disk, with any keys in them.
+left    prefill: What it brings depends on the computer, and no value is known that could be better on this one.
+left    spec: What it brings depends on the computer, and it can change answers. Tuning tries it with --also spec.
+The server would get: conversation-spill-mib 0
+Tuning could try: spec 3, spec 4
+
+## dense-70b-q4, a card with 16 GB, 16 GB of memory
+left    max-context: The setup of Strata chose it for this computer.
+chosen  conversation-spill-mib 0: By itself, Strata can write conversations to disk, with any keys in them.
+left    prefill: What it brings depends on the computer, and no value is known that could be better on this one.
+left    spec: What it brings depends on the computer, and it can change answers. Tuning tries it with --also spec.
+The server would get: conversation-spill-mib 0
+Tuning could try: spec 3, spec 4
+
+## dense-70b-q4, a card with 16 GB, 32 GB of memory
+left    max-context: The setup of Strata chose it for this computer.
+chosen  conversation-spill-mib 0: By itself, Strata can write conversations to disk, with any keys in them.
+left    prefill: What it brings depends on the computer, and no value is known that could be better on this one.
+left    spec: What it brings depends on the computer, and it can change answers. Tuning tries it with --also spec.
+The server would get: conversation-spill-mib 0
+Tuning could try: spec 3, spec 4
+
+## dense-70b-q4, a card with 16 GB, 64 GB of memory
+left    max-context: The setup of Strata chose it for this computer.
+chosen  conversation-spill-mib 0: By itself, Strata can write conversations to disk, with any keys in them.
+left    prefill: What it brings depends on the computer, and no value is known that could be better on this one.
+left    spec: What it brings depends on the computer, and it can change answers. Tuning tries it with --also spec.
+The server would get: conversation-spill-mib 0
+Tuning could try: spec 3, spec 4
+
+## dense-70b-q4, a card with 24 GB, 16 GB of memory
+left    max-context: The setup of Strata chose it for this computer.
+chosen  conversation-spill-mib 0: By itself, Strata can write conversations to disk, with any keys in them.
+left    prefill: What it brings depends on the computer, and it can change answers. Tuning tries it with --also prefill.
+left    spec: What it brings depends on the computer, and it can change answers. Tuning tries it with --also spec.
+The server would get: conversation-spill-mib 0
+Tuning could try: prefill auto:16384, prefill auto:32768, spec 3, spec 4
+
+## dense-70b-q4, a card with 24 GB, 32 GB of memory
+left    max-context: The setup of Strata chose it for this computer.
+chosen  conversation-spill-mib 0: By itself, Strata can write conversations to disk, with any keys in them.
+left    prefill: What it brings depends on the computer, and it can change answers. Tuning tries it with --also prefill.
+left    spec: What it brings depends on the computer, and it can change answers. Tuning tries it with --also spec.
+The server would get: conversation-spill-mib 0
+Tuning could try: prefill auto:16384, prefill auto:32768, spec 3, spec 4
+
+## dense-70b-q4, a card with 24 GB, 64 GB of memory
+left    max-context: The setup of Strata chose it for this computer.
+chosen  conversation-spill-mib 0: By itself, Strata can write conversations to disk, with any keys in them.
+left    prefill: What it brings depends on the computer, and it can change answers. Tuning tries it with --also prefill.
+left    spec: What it brings depends on the computer, and it can change answers. Tuning tries it with --also spec.
+The server would get: conversation-spill-mib 0
+Tuning could try: prefill auto:16384, prefill auto:32768, spec 3, spec 4
+
+## dense-70b-q4, a card with 48 GB, 16 GB of memory
+left    max-context: The setup of Strata chose it for this computer.
+chosen  conversation-spill-mib 0: By itself, Strata can write conversations to disk, with any keys in them.
+left    prefill: What it brings depends on the computer, and it can change answers. Tuning tries it with --also prefill.
+left    spec: What it brings depends on the computer, and it can change answers. Tuning tries it with --also spec.
+The server would get: conversation-spill-mib 0
+Tuning could try: prefill auto:16384, prefill auto:32768, spec 3, spec 4
+
+## dense-70b-q4, a card with 48 GB, 32 GB of memory
+left    max-context: The setup of Strata chose it for this computer.
+chosen  conversation-spill-mib 0: By itself, Strata can write conversations to disk, with any keys in them.
+left    prefill: What it brings depends on the computer, and it can change answers. Tuning tries it with --also prefill.
+left    spec: What it brings depends on the computer, and it can change answers. Tuning tries it with --also spec.
+The server would get: conversation-spill-mib 0
+Tuning could try: prefill auto:16384, prefill auto:32768, spec 3, spec 4
+
+## dense-70b-q4, a card with 48 GB, 64 GB of memory
+left    max-context: The setup of Strata chose it for this computer.
+chosen  conversation-spill-mib 0: By itself, Strata can write conversations to disk, with any keys in them.
+left    prefill: What it brings depends on the computer, and it can change answers. Tuning tries it with --also prefill.
+left    spec: What it brings depends on the computer, and it can change answers. Tuning tries it with --also spec.
+The server would get: conversation-spill-mib 0
+Tuning could try: prefill auto:16384, prefill auto:32768, spec 3, spec 4
+
+## nothing is known
+left    max-context: The setup of Strata chose it for this computer.
+chosen  conversation-spill-mib 0: By itself, Strata can write conversations to disk, with any keys in them.
+left    prefill: What it brings depends on the computer, and no value is known that could be better on this one.
+left    spec: What it brings depends on the computer, and it can change answers. Tuning tries it with --also spec.
+The server would get: conversation-spill-mib 0
+Tuning could try: spec 3, spec 4
+

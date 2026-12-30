@@ -1,6 +1,6 @@
 //! Each connection against a stand-in server on this computer. No outside service is contacted.
 mod common;
-use misan_harness::model::http::{Api, Http};
+use misan_harness::model::http::{Api, Http, Sizes};
 use misan_harness::model::*;
 use misan_harness::retry::{Patient, Retries};
 use misan_harness::tools::Spec;
@@ -124,7 +124,7 @@ async fn responses_reads_text_calls_and_usage() {
     assert_eq!((heard.as_str(), r.text.as_str()), ("Lét me", "Lét me"));
     assert_eq!(r.calls, [ToolCall { id: "c1".into(), name: "Read".into(), input: json!({"file_path": "a"}) }]);
     assert_eq!(r.stop, Stop::Tools);
-    assert_eq!(r.usage, Usage { input: 90, cached: 60, output: 5 });
+    assert_eq!(r.usage, Usage { input: 90, cached: Some(60), output: 5 });
     let (head, sent) = s.got.lock().unwrap()[0].clone();
     assert!(head.starts_with("POST /v1/responses") && !head.to_lowercase().contains("authorization"));
     assert_eq!(sent["store"], false);
@@ -183,7 +183,7 @@ async fn chat_joins_the_pieces_of_several_calls() {
     assert_eq!(r.calls[0].input, json!({"file_path": "x"}));
     assert_eq!(r.calls[1].input, json!("{oops"), "broken JSON is kept as text");
     assert!(!r.calls[1].id.is_empty(), "a missing id is made up");
-    assert_eq!(r.usage, Usage { input: 40, cached: 0, output: 9 });
+    assert_eq!(r.usage, Usage { input: 40, cached: None, output: 9 });
     let (head, sent) = s.got.lock().unwrap()[0].clone();
     assert!(head.starts_with("POST /v1/chat/completions") && head.contains("Bearer sk-test"));
     assert_eq!(sent["messages"][0], json!({"role": "system", "content": "Be brief."}));
@@ -329,7 +329,7 @@ async fn claude_keeps_thinking_blocks_and_caches_the_conversation() {
     let ask = |messages| Request { system: "Be brief.", tools: &tools, messages, max_output: Some(500) };
     let first = m.reply(ask(&hi), &mut |_: &str| {}).await.unwrap();
     assert_eq!(first.calls[0].input, json!({"file_path": "a"}));
-    assert_eq!(first.usage, Usage { input: 45, cached: 30, output: 12 });
+    assert_eq!(first.usage, Usage { input: 45, cached: Some(30), output: 12 });
     let result = ToolResult { id: "t1".into(), text: "gone".into(), error: true, images: vec![], loaded: vec![] };
     let talk = [Message::User("hi".into()), Message::Assistant(first), Message::Results(vec![result])];
     m.reply(ask(&talk), &mut |_: &str| {}).await.unwrap();
@@ -667,6 +667,26 @@ async fn openai_is_asked_for_what_only_it_takes() {
     assert!(got[5].1.get("include").is_none());
     assert_eq!(got[6].1["max_tokens"], 500);
     assert!(got[6].1.get("max_completion_tokens").is_none());
+}
+
+/// The conversation and the key of a model on this computer would go to the proxy otherwise.
+#[tokio::test]
+async fn a_model_on_this_computer_is_asked_without_a_proxy() {
+    const INSIDE: &str = "MISAN_TEST_PAST_PROXY";
+    let hi = [Message::User("hi".into())];
+    if let Ok(url) = std::env::var(INSIDE) {
+        ask(&Http::new(Api::ChatCompletions, &url, "m"), &hi).await.0.unwrap();
+        return;
+    }
+    let (here, proxy) = (server(vec![(200, CHAT_OK.into())]).await, server(vec![(200, CHAT_OK.into())]).await);
+    let through = proxy.url.trim_end_matches("/v1").to_string();
+    let mut child = tokio::process::Command::new(std::env::current_exe().unwrap());
+    child.args(["--exact", "a_model_on_this_computer_is_asked_without_a_proxy"]).env(INSIDE, &here.url);
+    child.env("http_proxy", &through).env("HTTP_PROXY", &through);
+    child.env_remove("no_proxy").env_remove("NO_PROXY").env_remove("REQUEST_METHOD");
+    let out = child.output().await.unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stdout));
+    assert_eq!((here.got.lock().unwrap().len(), proxy.got.lock().unwrap().len()), (1, 0));
 }
 
 #[test]
@@ -1330,4 +1350,94 @@ mod claude {
         ask(&m, &[Message::User("hi".into())]).await.unwrap();
         assert_eq!(api.requests()[1].json()["output_config"]["effort"], "high");
     }
+}
+
+fn timings() -> Value {
+    json!({"cache_n": 60, "prompt_n": 30, "prompt_ms": 20.0, "predicted_n": 5, "predicted_ms": 50.0,
+        "prompt_per_second": 1500.0, "predicted_per_second": 100.0, "draft_n": 4, "draft_n_accepted": 3})
+}
+
+/// llama.cpp puts them beside what the format has, in the last event.
+#[tokio::test]
+async fn the_speed_that_the_server_measured_comes_along_in_both_formats() {
+    let end = |timings: Value| {
+        let mut last = json!({"type": "response.completed", "response": {"status": "completed", "output": call_items(),
+            "usage": {"input_tokens": 90, "output_tokens": 5}}});
+        last["timings"] = timings;
+        events(&[last])
+    };
+    let chat_end = |timings: Value| {
+        let mut last = json!({"choices": [], "usage": {"prompt_tokens": 90, "completion_tokens": 5}});
+        last["timings"] = timings;
+        events(&[chat(json!({"content": "hi"}), Value::Null), chat(json!({}), json!("stop")), last]) + "data: [DONE]\n\n"
+    };
+    let whole = Speed { read: 30, read_ms: 20.0, wrote: 5, wrote_ms: 50.0, drafted: Some(4), accepted: Some(3) };
+    assert_eq!((whole.reads(), whole.writes()), (Some(1500.0), Some(100.0)));
+    let plain = json!({"prompt_n": 0, "prompt_ms": 0.0, "predicted_n": 5, "predicted_ms": 50.0});
+    let cases = [
+        (timings(), Some(whole)),
+        (plain, Some(Speed { wrote: 5, wrote_ms: 50.0, ..Speed::default() })),
+        (Value::Null, None),
+        // Half of it is not enough to work out a speed.
+        (json!({"prompt_n": 30, "predicted_n": 5}), None),
+    ];
+    for (given, want) in cases {
+        for (api, body) in [(Api::Responses, end(given.clone())), (Api::ChatCompletions, chat_end(given.clone()))] {
+            let s = server(vec![(200, body)]).await;
+            let r = ask(&Http::new(api, &s.url, "m"), &[Message::User("hi".into())]).await.0.unwrap();
+            assert_eq!(r.speed, want, "{api:?} {given}");
+            assert_eq!(r.usage, Usage { input: 90, cached: None, output: 5 }, "{api:?}");
+        }
+    }
+    // No rate is made up where nothing was read.
+    assert_eq!(Speed::default().reads(), None);
+}
+
+#[tokio::test]
+async fn how_much_a_model_can_hold_is_asked_for_and_silence_is_no_error() {
+    async fn find(status: &str, list: Value) -> Sizes {
+        let answer = format!("HTTP/1.1 {status}\r\nconnection: close\r\n\r\n{list}");
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/v1", l.local_addr().unwrap());
+        tokio::spawn(async move {
+            let (mut s, _) = l.accept().await.unwrap();
+            let _ = s.read(&mut [0; 4096]).await.unwrap();
+            s.write_all(answer.as_bytes()).await.unwrap();
+        });
+        let sizes = Sizes::default();
+        sizes.find(&Http::new(Api::ChatCompletions, &url, "mine")).await;
+        sizes
+    }
+    let one = |id: &str, size: u64| json!({"id": id, "meta": {"n_ctx": size, "n_ctx_train": 262_144}});
+    let cases = [
+        (json!({"data": [one("other", 4_096), one("mine", 65_536)]}), Some(65_536)),
+        // A server with a single model takes any name for it.
+        (json!({"data": [one("model.gguf", 32_768)]}), Some(32_768)),
+        (json!({"data": [one("a", 4_096), one("b", 8_192)]}), None),
+        // Ollama, or a router whose model is not loaded.
+        (json!({"data": [{"id": "mine", "object": "model"}]}), None),
+        (json!({"data": [one("mine", 0)]}), None),
+        (json!("odd"), None),
+    ];
+    for (list, want) in cases {
+        assert_eq!(find("200 OK", list.clone()).await.of("mine"), want, "{list}");
+    }
+    assert_eq!(find("500 X", json!({})).await.of("mine"), None);
+    // Nobody is there.
+    let sizes = Sizes::default();
+    sizes.find(&Http::new(Api::Responses, "http://127.0.0.1:1/v1", "mine")).await;
+    assert_eq!(sizes, Sizes::default());
+}
+
+/// Q37 of `spec/NEXT_PHASE.md`: at most 3 seconds.
+#[tokio::test]
+async fn a_service_that_never_answers_does_not_hold_up_the_start() {
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let m = Http::new(Api::Responses, &format!("http://{}/v1", l.local_addr().unwrap()), "mine");
+    let sizes = Sizes::default();
+    let began = std::time::Instant::now();
+    sizes.find(&m).await;
+    // A busy computer can take a little longer to notice.
+    assert!(began.elapsed() < Duration::from_millis(3_500), "{:?}", began.elapsed());
+    assert_eq!(sizes.of("mine"), None);
 }

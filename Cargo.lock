@@ -2144,6 +2144,7 @@ dependencies = [
  "misan-harness",
  "misan-plugin-budget",
  "misan-plugin-clearance",
+ "misan-plugin-engine",
  "misan-plugin-fence",
  "misan-plugin-folders",
  "misan-plugin-gpu-pause",
@@ -2293,6 +2294,23 @@ dependencies = [
  "percent-encoding",
  "reqwest 0.13.5",
  "serde_json",
+ "tokio",
+]
+
+[[package]]
+name = "misan-plugin-engine"
+version = "0.1.0"
+dependencies = [
+ "futures",
+ "jiff",
+ "misan-harness",
+ "misan-testkit",
+ "process-wrap",
+ "reqwest 0.13.5",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "tempfile",
  "tokio",
 ]
 

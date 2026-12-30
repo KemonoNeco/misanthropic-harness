@@ -16,6 +16,7 @@ jiff = { version = "1.1", features = ["serde"] }
 misan-harness = { path = "../../crates/harness" }
 misan-plugin-budget = { path = "../../plugins/budget" }
 misan-plugin-clearance = { path = "../../plugins/clearance" }
+misan-plugin-engine = { path = "../../plugins/engine" }
 misan-plugin-fence = { path = "../../plugins/fence" }
 misan-plugin-folders = { path = "../../plugins/folders" }
 misan-plugin-gpu-pause = { path = "../../plugins/gpu-pause" }

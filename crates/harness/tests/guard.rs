@@ -2248,7 +2248,7 @@ async fn a_command_that_changes_guarded_files_in_any_way_asks() {
         // By way of a folder above them.
         "mv other .claude", "mv .claude x", "cp -r other/. .claude", "rm -rf .claude", "rsync -a other/ .claude/",
         "bash -c 'mv other .claude'", "find other -exec mv {} .claude ;", "cd .claude && rm -r .",
-        "mv .claude /tmp/x", "rm -rf .", "git mv .claude x",
+        "mv .claude /tmp/x", "rm -rf .", "git mv .claude x", "env /bin/mv .claude x", "nohup /bin/rm -rf .claude",
         // Into the folder that they are in.
         "cp other/CLAUDE.md .", "mv other/CLAUDE.md .", "cp -r other/. .", "cp -r other/.claude .", "cp other/* .",
         "rsync -a other/ .", "rsync -a --delete other/ ./", "cp -t . other/CLAUDE.md", "cd sub && cp ../other/CLAUDE.md ..",

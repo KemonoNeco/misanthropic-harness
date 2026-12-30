@@ -25,7 +25,7 @@ impl Model for Friend {
         let is_review = matches!(r.messages, [.., Message::Note(t)] if t.contains("Go over the conversation"));
         let input = json!({"what": "together", "text": "We talked about boats.", "reason": "It was fun."});
         let mut reply = if is_review { calls(&[("SelfChange", input)]) } else { says("Ahoy!") };
-        reply.usage = Usage { input: 500, cached: 0, output: 20 };
+        reply.usage = Usage { input: 500, cached: Some(0), output: 20 };
         Box::pin(async { Ok(reply) })
     }
 }
@@ -654,7 +654,7 @@ impl Model for Far {
     fn reply<'a>(&'a self, r: Request<'a>, _: &'a mut Heard<'a>) -> BoxFuture<'a, Result<Reply, ModelError>> {
         self.0.lock().unwrap().push(format!("{}{:?}", r.system, r.messages));
         let mut reply = says("Done far away.");
-        reply.usage = Usage { input: 1_000, cached: 0, output: 10 };
+        reply.usage = Usage { input: 1_000, cached: Some(0), output: 10 };
         Box::pin(async { Ok(reply) })
     }
 }
@@ -875,7 +875,7 @@ impl Model for Tries {
             Some(Message::Results(_)) if self.endless => calls(&[("MemorySave", json!({"name": format!("boat-{count}"), "description": "a boat", "text": format!("Boat {count}")}))]),
             _ => says("ok"),
         };
-        reply.usage = Usage { input: self.costs, cached: 0, output: 0 };
+        reply.usage = Usage { input: self.costs, cached: Some(0), output: 0 };
         Box::pin(async { Ok(reply) })
     }
 }
