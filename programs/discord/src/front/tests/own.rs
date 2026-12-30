@@ -124,7 +124,7 @@ async fn an_urgent_request_that_comes_third_is_served_second() {
         if before == 2 {
             model.lets_go();
         }
-        turn.await.unwrap();
+        tokio::time::timeout(Duration::from_secs(30), turn).await.expect("the turn waits behind its own helpers").unwrap();
         until("the next is served", || model.order(&texts).len() == before).await;
         if works {
             rooms.keep(11, 7).unwrap();
