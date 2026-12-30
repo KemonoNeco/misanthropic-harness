@@ -23,6 +23,7 @@
 mod area;
 mod assets;
 mod certificate;
+mod desk;
 mod findings;
 mod gate;
 mod page;
@@ -37,7 +38,8 @@ mod tools;
 pub use area::Area;
 pub use resolve::{Kind, Resolver, System};
 pub use store::{Finding, Map, Records, Try};
-pub use targets::{Frozen, Pinned, PinnedPorts, Ports, Target, Targets};
+pub use desk::{as_goal, Tests};
+pub use targets::{Frozen, Limits, Pinned, PinnedPorts, Ports, Target, Targets};
 
 use gate::Gate;
 use misan_database::Database;
@@ -58,11 +60,6 @@ use url::Url;
 const BESIDE: [&str; 17] = [
     "GoalPlan", "GoalNote", "GoalDone", "GoalSuggest", "GoalLook", "GoalWithdraw", "Read", "Glob", "Grep", "Write", "Edit", "TaskCreate", "TaskGet", "TaskUpdate", "TaskList", "AskUserQuestion", "ToolSearch",
 ];
-/// Requests that a test may send in all and in a second, if the user sets nothing else.
-const MOST: u32 = 2_000;
-const PACE: u32 = 5;
-/// Connections of commands to ports in a second, unless the user sets another number.
-const SCAN: u32 = 200;
 
 fn wrong(why: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, why.into())
@@ -108,7 +105,8 @@ pub struct Security {
 impl Security {
     /// Without a `room`, where Docker is missing for example, a test has no commands. All else works.
     pub fn new(targets: Targets, db: Database, room: Option<Room>) -> Security {
-        Security { targets, db, room, resolver: Arc::new(System::new()), roots: vec![], most: Some(MOST), pace: Some(PACE), scan: Some(SCAN), import: None }
+        let limits = Limits::default();
+        Security { targets, db, room, resolver: Arc::new(System::new()), roots: vec![], most: limits.most, pace: limits.pace, scan: limits.scan, import: None }
     }
 
     /// Asks this for names instead of the one that this computer uses.

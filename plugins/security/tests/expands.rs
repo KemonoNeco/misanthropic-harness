@@ -12,6 +12,7 @@ use misan_harness::model::{Heard, Message, Model, ModelError, Reply, Request};
 use misan_harness::session::Config;
 use misan_harness::settings::Settings;
 use misan_plugin_goals::*;
+use misan_plugin_security::Tests;
 use misan_testkit::{calls, says};
 use serde_json::json;
 use std::sync::{Arc, Mutex};
@@ -156,4 +157,55 @@ async fn a_new_test_of_a_goal_goes_by_its_own_list() {
     h.targets.remove(&"http://127.0.0.1:81".parse().unwrap()).unwrap();
     begin().await;
     assert_eq!(inside(), ["http://127.0.0.1:82"]);
+}
+
+/// A program only sets the goal and goes on with it. The question comes with the work, once, and a goal that is no test is left as it is.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_program_runs_tests_as_goals() {
+    let site = Server::new(|_| html("<title>Shop</title>"));
+    let h = Home::new(&[&format!("http://127.0.0.1:{}", site.port())]);
+    let project = h.dir.path().canonicalize().unwrap().join("p");
+    std::fs::create_dir(&project).unwrap();
+    let goals = h.goals();
+    let add = |by: &str, title: &str| {
+        let new = NewTask {
+            by: by.into(), project: project.to_str().unwrap().into(), title: title.into(), criteria: vec![], frozen: vec![], reads: vec![],
+            goals: vec![(title.into(), Proof::Judged)], budget: Budget::default(),
+        };
+        goals.add(&new).unwrap()
+    };
+    let user = Arc::new(Window::says(Answer::Yes));
+    let told: Arc<Mutex<Vec<String>>> = Arc::default();
+    let hears = told.clone();
+    let tests = Tests::new(h.targets.clone(), h.db.clone(), goals.clone(), user.clone(), move |t| hears.lock().unwrap().push(t.into()));
+    let tests = Arc::new(tests);
+    h.targets.limit(|l| l.image = "no-such-image".into()).unwrap();
+
+    let ready = |id: TaskId| {
+        let hand = tests.around(id, Hand::local("x", Made::new(|_, _| says("x"))).prepare);
+        let (project, user) = (project.clone(), user.clone());
+        let work = move || hand(Config::new(Made::new(|_, _| says("x")), Settings::new(&project).unwrap(), user), &[]).map(|p| p.config);
+        tokio::task::spawn_blocking(work)
+    };
+    let other = ready(add("a", "Write a security test: a file")).await.unwrap().unwrap();
+    assert!(other.tools.is_none() && other.plugins.is_empty() && user.1.lock().unwrap().is_empty());
+    let id = add("b", "Security test: look at my shop");
+    let (one, two) = (ready(id), ready(id));
+    for c in [one.await.unwrap().unwrap(), two.await.unwrap().unwrap()] {
+        assert!(c.plugins.iter().any(|p| p.name() == "security") && c.tools.unwrap().contains(&"TargetSite".to_string()));
+    }
+    assert_eq!(user.1.lock().unwrap().len(), 1, "two sessions at once asked twice");
+    assert!(told.lock().unwrap()[0].contains("goes on without commands"), "{told:?}");
+    // The user goes on with it later: it asks again only if something is new.
+    tests.is_over(id);
+    ready(id).await.unwrap().unwrap();
+    assert_eq!(user.1.lock().unwrap().len(), 1);
+    h.targets.command("add 127.0.0.1", None).unwrap();
+    tests.is_over(id);
+    ready(id).await.unwrap().unwrap();
+    assert_eq!(user.1.lock().unwrap().len(), 2);
+    // Without the rules of a test, no agent works on such a goal.
+    h.targets.turn(false).unwrap();
+    assert!(ready(id).await.unwrap().err().unwrap().contains("those are off"));
+    assert!(h.targets.command(&format!("offers {id}"), Some(&goals)).unwrap().contains("nothing outside"));
 }

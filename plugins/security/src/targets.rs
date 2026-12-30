@@ -233,6 +233,31 @@ fn names(_: &std::fs::Metadata) -> u64 {
     1
 }
 
+/// How much a test may do, and where its commands run. The user sets them, and they count for the tests that start from then on.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Limits {
+    /// Requests in all, and in a second. None is no limit.
+    pub most: Option<u32>,
+    pub pace: Option<u32>,
+    /// Connections of commands to ports in a second.
+    pub scan: Option<u32>,
+    pub image: String,
+}
+
+impl Default for Limits {
+    fn default() -> Limits {
+        Limits { most: Some(2_000), pace: Some(5), scan: Some(200), image: "misan-security".into() }
+    }
+}
+
+impl fmt::Display for Limits {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        let n = |n: Option<u32>| n.map_or("no limit".into(), |n| n.to_string());
+        write!(f, "Limits of a test: most {}, pace {} in a second, scan {} in a second. Commands run in the image {}.", n(self.most), n(self.pace), n(self.scan), self.image)
+    }
+}
+
 /// What the file holds.
 #[derive(Debug, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -249,6 +274,8 @@ struct Listed {
     /// What nobody may test, wherever else it is in.
     #[serde(default)]
     except: BTreeSet<Area>,
+    #[serde(default)]
+    limits: Limits,
     /// What the user said yes to, each as a checksum of the goal with all that they were shown. The newest is the last.
     #[serde(default)]
     agreed: Vec<String>,
@@ -265,6 +292,11 @@ impl Targets {
     /// `home` is the folder of the harness, which lies in no project.
     pub fn in_home(home: &Path) -> Targets {
         Targets { file: home.join("security").join("targets.json") }
+    }
+
+    /// The one list of this user, for all programs, so that each of them keeps its agents from it. None if nobody knows where their home is.
+    pub fn of_user() -> Option<Targets> {
+        std::env::home_dir().filter(|h| h.is_absolute()).map(|h| Targets::in_home(&h.join(".misan")))
     }
 
     pub fn file(&self) -> &Path {
@@ -413,6 +445,17 @@ impl Targets {
         self.change(|l| Ok(l.except.remove(what)))
     }
 
+    pub fn limits(&self) -> Result<Limits, String> {
+        Ok(self.read()?.limits)
+    }
+
+    pub fn limit(&self, change: impl FnOnce(&mut Limits)) -> Result<(), String> {
+        self.change(|l| {
+            change(&mut l.limits);
+            Ok(())
+        })
+    }
+
     /// For **every** session of the program, also those that test nothing: closes the list, so that no agent of theirs can change it.
     /// It adds nothing else.
     pub fn keeper(&self) -> Arc<dyn Plugin> {
@@ -437,7 +480,9 @@ impl Plugin for Keeper {
         "security-list"
     }
     fn register(&self, to: &mut Registry) -> io::Result<()> {
-        self.0.close(to)
+        // Somebody can work in their home. Then the file is as closed as elsewhere, only no test can run there.
+        to.close(&self.0.file);
+        Ok(())
     }
 }
 

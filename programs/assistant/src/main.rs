@@ -462,6 +462,7 @@ impl Program for Window {
             misan_tui::Command::new("learned", "", "what the assistant learned lately"),
             misan_tui::Command::new("undo-learned", "number", "take back something that it learned"),
             misan_tui::Command::new("goal", "[what]", "goals that agents work on until they are reached. /goal help shows all"),
+            misan_tui::Command::new("targets", "[what]", "what of yours may be tested for weaknesses, and such tests. /targets help shows all"),
         ];
         match (self.0.grows(), self.3.is_some()) {
             (true, true) => OWN,
@@ -472,9 +473,12 @@ impl Program for Window {
     }
     fn command(&self, name: &str, rest: &str) -> BoxFuture<'_, Result<String, String>> {
         let (assistant, name, rest) = (self.0.clone(), name.to_string(), rest.to_string());
-        let goals = self.3.as_ref().filter(|_| name == "goal").map(|g| g.0.clone());
+        let goals = self.3.as_ref().filter(|_| ["goal", "targets"].contains(&&*name)).map(|g| g.0.clone());
         Box::pin(async move {
             if let Some(goals) = goals {
+                if name == "targets" {
+                    return assistant.targets(&rest, &goals).await;
+                }
                 return goals.command(&rest).await;
             }
             // A review may hold the lock on the files.

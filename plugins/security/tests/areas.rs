@@ -142,3 +142,35 @@ for h in ["a.shop.example", "127.0.0.1", "pay.shop.example", "badshop.example", 
     assert!(done.asked.is_empty() && !done.results[0].text.contains("raw a.shop.example reached") && done.results[0].text.contains("web a.shop.example reached"), "{:?}", done.results);
     assert!(h.names.looked_up.load(Ordering::SeqCst) > 0);
 }
+
+/// The command of the window, line by line as the user types it.
+#[tokio::test]
+async fn the_user_changes_the_list_by_what_they_type() {
+    let dir = tempfile::tempdir().unwrap();
+    let t = misan_plugin_security::Targets::in_home(dir.path());
+    let does = |typed: &str| t.command(typed, None);
+    assert!(does("").unwrap().contains("is off") && !t.file().exists());
+    does("on").unwrap();
+    let said = does("add https://a.example tcp://a.example:22 *.b.example 192.0.2.0/24 c.example 192.0.2.7").unwrap();
+    assert_eq!(said.matches("may be tested now").count(), 6, "{said}");
+    does("except *.pay.b.example mail.b.example").unwrap();
+    let shown = does("").unwrap();
+    for line in ["- https://a.example:443", "- tcp://a.example:22", "- *.b.example", "- 192.0.2.0/24", "- 192.0.2.7/32", "- https://c.example:443", "And never these:\n- *.pay.b.example\n- mail.b.example"] {
+        assert!(shown.contains(line), "{line}: {shown}");
+    }
+    // A mistake in one of them takes none of them.
+    let before = std::fs::read_to_string(t.file()).unwrap();
+    for wrong in ["add https://d.example *.com", "add d.example ftp://x", "add", "except https://a.example", "most", "most -1", "most 0", "pace x", "nonsense", "offers x", "on now", "image"] {
+        assert!(does(wrong).is_err(), "{wrong}");
+    }
+    assert_eq!(std::fs::read_to_string(t.file()).unwrap(), before);
+    assert!(does("remove *.b.example c.example").unwrap().matches("is off the list").count() == 2 && does("allow mail.b.example").unwrap().contains("no exception any more"));
+    does("most none").unwrap();
+    let said = does("pace 20").unwrap();
+    assert!(said.contains("most no limit, pace 20"), "{said}");
+    does("image my-tools").unwrap();
+    let limits = t.limits().unwrap();
+    assert_eq!((limits.most, limits.pace, limits.scan, &*limits.image), (None, Some(20), Some(200), "my-tools"));
+    assert_eq!(misan_plugin_security::as_goal("test Look at my shop").as_deref(), Some("set Security test: Look at my shop"));
+    assert!(misan_plugin_security::as_goal("test ").is_none() && misan_plugin_security::as_goal("testing x").is_none());
+}

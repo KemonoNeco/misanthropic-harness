@@ -730,6 +730,8 @@ impl Parts {
         settings = requests::keeps_from(settings, &self.home)?;
         let mut c = Config::new(self.model.clone(), settings, Arc::new(Nobody));
         c.requests = self.requests.clone();
+        // What may be tested is up to the user alone, in each session.
+        c.plugins.extend(misan_plugin_security::Targets::of_user().map(|t| t.keeper()));
         cloud::agent(&self.home, self.cloud.get())?;
         (c.agents, c.agent) = (Some(self.home.join("agents")), Some(AGENT.into()));
         (c.store, c.memory) = (Some(self.store.clone()), Some(self.home.join("memory")));

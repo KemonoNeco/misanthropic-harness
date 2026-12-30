@@ -10,13 +10,17 @@ use misan_harness::session::Config;
 use misan_harness::plugin::Plugin;
 use misan_plugin_budget::{Budget, Paid, Price};
 use misan_plugin_goals::{Crew, Desk, Goals, Hand, House, Limited, Make, Money, Order, TaskId, Wanted};
+use misan_plugin_security::{as_goal, Targets, Tests};
 use misan_tui::{Apart, AtTerminal, Beside, Command, Program};
 use std::path::Path;
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
-const COMMANDS: &[Command] = &[Command::new("goal", "[what]", "goals that agents work on until they are reached. /goal help shows all")];
+const COMMANDS: &[Command] = &[
+    Command::new("goal", "[what]", "goals that agents work on until they are reached. /goal help shows all"),
+    Command::new("targets", "[what]", "what of yours may be tested for weaknesses, and such tests. /targets help shows all"),
+];
 /// How long the end of the program waits until a goal is paused in order.
 const ENDS: Duration = Duration::from_secs(10);
 
@@ -67,7 +71,9 @@ struct Rooms {
     /// The switch for local models only, also one that the first session was saved with.
     local: Option<LocalOnly>,
     user: Arc<dyn Approver>,
-    tell: Box<dyn Fn(&str) + Send + Sync>,
+    tell: Arc<dyn Fn(&str) + Send + Sync>,
+    /// Goals that are security tests. None if nobody knows where the home of the user is.
+    tests: Option<Arc<Tests>>,
 }
 
 impl Rooms {
@@ -122,8 +128,21 @@ impl House for Rooms {
             None => None,
         };
         let hand = Hand { local: is_local, service, paid, ..Hand::local(name, model) };
+        let hand = match (goal, &self.tests) {
+            (Some(goal), Some(tests)) => Hand { prepare: tests.around(goal, hand.prepare.clone()), ..hand },
+            _ => hand,
+        };
         let crew = Crew::new(make, Hand { name: format!("{name} as the planner"), ..hand.clone() }, vec![Hand { name: format!("{name} as the worker"), ..hand }]);
         Ok(Crew { money, ..crew })
+    }
+
+    fn begins(&self, goal: TaskId) {
+        // Its list is taken anew each time that the user says to go on.
+        self.is_over(goal);
+    }
+
+    fn is_over(&self, goal: TaskId) {
+        self.tests.iter().for_each(|t| t.is_over(goal));
     }
 
     fn tell(&self, text: &str) {
@@ -133,7 +152,7 @@ impl House for Rooms {
 
 impl Args {
     /// The goals that lie with the saved sessions.
-    async fn desk(self: &Arc<Self>, before: &'static str, user: Arc<dyn Approver>, tell: Box<dyn Fn(&str) + Send + Sync>) -> Result<Desk, Failed> {
+    async fn desk(self: &Arc<Self>, before: &'static str, user: Arc<dyn Approver>, tell: Arc<dyn Fn(&str) + Send + Sync>) -> Result<(Desk, Goals), Failed> {
         let args = self.clone();
         let made = tokio::task::spawn_blocking(move || {
             let folder = args.sessions.as_deref().ok_or("Goals need --sessions.")?;
@@ -143,7 +162,10 @@ impl Args {
             let goals = Goals::open(&db)?;
             let local = args.local_only()?;
             let project = args.project().to_path_buf();
-            Ok::<_, Failed>(Desk::new(goals, &project, before, Some(Arc::new(Rooms { db, args, local, user, tell }))))
+            let says = tell.clone();
+            let tests = Targets::of_user().map(|t| Arc::new(Tests::new(t, db.clone(), goals.clone(), user.clone(), move |t| says(t))));
+            let rooms = Rooms { db, args, local, user, tell, tests };
+            Ok::<_, Failed>((Desk::new(goals.clone(), &project, before, Some(Arc::new(rooms))), goals))
         });
         made.await?
     }
@@ -153,7 +175,7 @@ impl Args {
 pub struct Window {
     args: Arc<Args>,
     apart: Arc<Apart>,
-    desk: Option<Desk>,
+    desk: Option<(Desk, Goals)>,
 }
 
 impl Window {
@@ -161,10 +183,10 @@ impl Window {
         let (args, apart) = (Arc::new(args), Arc::<Apart>::default());
         let to = apart.clone();
         let desk = match args.sessions.is_some() {
-            true => Some(args.desk("/goal ", apart.clone(), Box::new(move |t| to.say(t))).await?),
+            true => Some(args.desk("/goal ", apart.clone(), Arc::new(move |t: &str| to.say(t))).await?),
             false => None,
         };
-        if let Some(desk) = desk.clone() {
+        if let Some((desk, _)) = desk.clone() {
             if let Some(waits) = tokio::task::spawn_blocking(move || desk.waits()).await?? {
                 apart.say(&waits);
             }
@@ -174,7 +196,7 @@ impl Window {
 
     /// The window is closed.
     pub async fn ends(&self) {
-        if let Some(desk) = &self.desk {
+        if let Some((desk, _)) = &self.desk {
             if desk.closes(ENDS).await {
                 println!("The goal that was worked on is paused. /goal go in the window goes on with it.");
             }
@@ -201,9 +223,19 @@ impl Program for Window {
     fn commands(&self) -> &'static [Command] {
         if self.desk.is_some() { COMMANDS } else { &[] }
     }
-    fn command(&self, _: &str, rest: &str) -> BoxFuture<'_, Result<String, String>> {
-        let rest = rest.to_string();
-        Box::pin(async move { self.desk.as_ref().ok_or("Goals need --sessions.")?.command(&rest).await })
+    fn command(&self, name: &str, rest: &str) -> BoxFuture<'_, Result<String, String>> {
+        let (is_targets, rest) = (name == "targets", rest.to_string());
+        Box::pin(async move {
+            let (desk, goals) = self.desk.as_ref().ok_or("Goals need --sessions.")?;
+            if !is_targets {
+                return desk.command(&rest).await;
+            }
+            if let Some(goal) = as_goal(&rest) {
+                return desk.command(&goal).await;
+            }
+            let (targets, goals) = (Targets::of_user().ok_or("Nobody knows where your home folder is, and the list is kept there.")?, goals.clone());
+            tokio::task::spawn_blocking(move || targets.command(&rest, Some(&goals))).await.map_err(|e| e.to_string())?
+        })
     }
     fn news(&self) -> BoxFuture<'_, String> {
         Box::pin(self.apart.next())
@@ -237,7 +269,7 @@ pub async fn alone(mut args: Args) -> Result<ExitCode, Failed> {
     let order = Order::of(&text, &parts)?;
     let terminal = AtTerminal::new().map(Arc::new);
     let user: Arc<dyn Approver> = terminal.clone().map_or_else(|| Arc::new(Nobody) as _, |t| t as _);
-    let desk = Arc::new(args).desk("misan goal ", user, Box::new(says)).await?;
+    let (desk, _) = Arc::new(args).desk("misan goal ", user, Arc::new(says)).await?;
     let asks = async |text: &str| match &terminal {
         Some(t) => t.line(text).await,
         None => None,
@@ -287,7 +319,7 @@ mod tests {
             let args = read(&[&["--model", "m", "--url", url][..], more].concat()).unwrap();
             let local = args.local_only().unwrap();
             let db = Database::open(misan_database::testing::place(&dir.path().join("db"))).unwrap();
-            Rooms { db, args: Arc::new(args), local, user: Arc::new(Nobody), tell: Box::new(|_| ()) }.crew(dir.path(), None).unwrap()
+            Rooms { db, args: Arc::new(args), local, user: Arc::new(Nobody), tell: Arc::new(|_: &str| ()), tests: None }.crew(dir.path(), None).unwrap()
         };
         let c = crew("http://127.0.0.1:1/v1", &[]);
         assert!(!c.planner.paid && c.planner.service.is_none() && c.planner.local);
