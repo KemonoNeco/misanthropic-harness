@@ -290,6 +290,8 @@ fn cut(text: &str) -> String {
 /// nobody behind it is asked.
 fn held_back(e: &ModelError) -> Option<Why> {
     match e.kind {
+        // The budget puts its reason after a colon.
+        ErrorKind::NotAllowed if e.message.starts_with("Nothing was sent: ") => Some(Why::Refused),
         ErrorKind::NotAllowed => Some(Why::Held),
         ErrorKind::Rejected if e.message.starts_with("Nothing was sent, since ") => Some(Why::Held),
         ErrorKind::Rejected if e.message.starts_with("Nothing was sent") => Some(Why::Refused),

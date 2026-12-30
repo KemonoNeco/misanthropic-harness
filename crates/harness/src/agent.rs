@@ -1108,8 +1108,20 @@ impl Agent {
         self.close_open_calls();
         self.steer.begin();
         // What the user wrote can be about the news that came before it.
+        let from = self.messages.len();
         self.tell_news();
+        let to = self.messages.len();
         if let (_, Some(end)) = self.take_messages(true).await {
+            // The model heard nothing, so the news is still to be told.
+            let mut news = vec![];
+            for at in (from..to.min(self.messages.len())).rev() {
+                if let Message::Note(text) = &self.messages[at] {
+                    news.push(text.clone());
+                    self.leave_out(at);
+                }
+            }
+            news.reverse();
+            self.untold.splice(0..0, news);
             return Ok(end);
         }
         self.proceed(heard).await

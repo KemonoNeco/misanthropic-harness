@@ -779,3 +779,28 @@ async fn a_summary_that_the_user_asked_for_can_be_stopped() {
     assert!(how == Compacting::Stopped && s.agent.messages().len() == 2);
     assert_eq!(s.say("more").await.unwrap(), Ended::Answer("Hello.".into()));
 }
+
+/// Issue 175: a server that is only full says so once, so the block has to fit at the first try.
+#[tokio::test]
+async fn a_full_model_gets_a_block_for_its_size() {
+    for sums_up in [true, false] {
+        let model = Does::new(move |r, _| {
+            let size = |m: &Message| if let Message::User(t) | Message::Note(t) = m { t.len() } else { format!("{m:?}").len() };
+            let all: usize = r.messages.iter().map(size).sum();
+            let usage = Usage { input: (all / 3) as u64, output: 100, ..Usage::default() };
+            if last_of(r).starts_with("Sum up") {
+                let none = || Err(ModelError::new(ErrorKind::Service, "no"));
+                return if sums_up { says(&"summary ".repeat(1_500)) } else { none() };
+            }
+            Ok(match all > 24_000 {
+                true => Reply { text: "The answer is".into(), stop: Stop::MaxTokens, full: true, usage, ..Reply::default() },
+                false => Reply { text: format!("ANSWER {}", "word ".repeat(300)), usage, ..Reply::default() },
+            })
+        });
+        let mut s = set(model.clone(), |c| c.options.retries = no_retries().retries).await;
+        for i in 0..40 {
+            let end = s.say(&format!("turn {i} {}", "asks a lot ".repeat(100))).await;
+            assert!(matches!(&end, Ok(Ended::Answer(_))), "{sums_up} {i}: {end:?}");
+        }
+    }
+}

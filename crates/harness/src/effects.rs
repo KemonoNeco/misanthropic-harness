@@ -1931,7 +1931,8 @@ pub(crate) fn plainly(text: &str) -> (Vec<String>, bool) {
             // A rule can also name the program as it is written here, such as `./deploy.sh`.
             let written = (program(&words[i]) != words[i]).then(|| words[i..].join(" "));
             // The same file in its shortest spelling. A shell also takes a script without `./`.
-            let shortest = shortest(&words[i], i > 0).filter(|w| *w != words[i]).map(|w| std::iter::once(w.as_str()).chain(words[i + 1..].iter().map(String::as_str)).collect::<Vec<_>>().join(" "));
+            let shortest = shortest(&words[i], i > 0).filter(|w| *w != words[i]);
+            let shortest = shortest.map(|w| [&[w], &words[i + 1..]].concat().join(" "));
             for reading in std::iter::once(reading).chain(written).chain(shortest) {
                 // The command as it starts is no more than its text, so it always has room.
                 if i > 0 {
@@ -2002,7 +2003,9 @@ fn started_by(words: &[String]) -> Vec<Vec<String>> {
     for (at, w) in words.iter().enumerate().filter(|_| of_fd) {
         let given = ["--exec=", "--exec-batch="].iter().find_map(|o| w.strip_prefix(o)).filter(|v| !v.is_empty());
         let group = w.len() > 2 && w.starts_with('-') && !w.starts_with("--") && w.ends_with(['x', 'X']);
-        all.extend(given.map(|v| [&[v.to_string()], &words[at + 1..]].concat()).or_else(|| group.then(|| words[at + 1..].to_vec())).filter(|c| !c.is_empty()).filter(|_| all.len() < MOST_STARTS));
+        let started = given.map(|v| [&[v.to_string()], &words[at + 1..]].concat());
+        let started = started.or_else(|| group.then(|| words[at + 1..].to_vec()));
+        all.extend(started.filter(|c| !c.is_empty() && all.len() < MOST_STARTS));
     }
     // Programs of Git that start one for each folder or commit.
     let git = named(&["git"]).map(|at| behind_git(&words[at + 1..]));
@@ -2823,7 +2826,8 @@ fn of_program(name: &str, after: &After, from: usize, found: &mut Vec<XEffect>) 
             if skips || any(after.hooks) {
                 found.push(SkipGitHooks);
             }
-            let drops = (has("checkout") || has("restore") || has("clean") || has("stash")) && !only_adds(after.written.get(from..).unwrap_or_default());
+            let written = after.written.get(from..).unwrap_or_default();
+            let drops = ["checkout", "restore", "clean", "stash"].iter().any(|n| has(n)) && !only_adds(written);
             // Also `-f` and `-d` in a group of options, such as `-qf` and `-Df`.
             let forced = has("--force") || has("--discard-changes") || any(after.force);
             let deletes = has("-d") || has("--delete") || any(after.delete);

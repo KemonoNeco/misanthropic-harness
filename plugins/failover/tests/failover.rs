@@ -334,7 +334,7 @@ async fn a_budget_that_is_used_up_leads_to_nobody_who_costs_more() {
     // In the first place, it is what the user has to hear, and nobody takes over.
     let one = Order::new(vec![dear, next(&c)], |_| true).unwrap();
     let e = patiently(&one, "hello").await.unwrap_err();
-    assert!(e.kind == ErrorKind::Rejected && e.message.contains("Nothing was sent") && e.message.contains("can cost"), "{e}");
+    assert!(e.kind == ErrorKind::NotAllowed && e.message.contains("Nothing was sent") && e.message.contains("can cost"), "{e}");
     assert_eq!((b.asked(), c.asked()), (0, 0));
 }
 
