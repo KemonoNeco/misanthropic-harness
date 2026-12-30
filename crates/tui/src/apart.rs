@@ -95,6 +95,18 @@ impl Approver for Apart {
 /// Asks in the terminal, line by line, for a program without a window. Nobody types a password here, since the line would show it.
 pub struct AtTerminal {
     lines: tokio::sync::Mutex<UnboundedReceiver<String>>,
+    /// While a question waits: what else there is to say, with how.
+    held: Mutex<Option<Vec<(String, fn(&str))>>>,
+}
+
+/// The question is over, so what waited for that is said.
+struct Free<'a>(&'a AtTerminal);
+
+impl Drop for Free<'_> {
+    fn drop(&mut self) {
+        let held = self.0.held.lock().unwrap_or_else(PoisonError::into_inner).take();
+        held.into_iter().flatten().for_each(|(text, say)| say(&text));
+    }
 }
 
 impl AtTerminal {
@@ -112,12 +124,26 @@ impl AtTerminal {
                 }
             }
         });
-        Some(AtTerminal { lines: lines.into() })
+        Some(AtTerminal::of(lines))
+    }
+
+    fn of(lines: UnboundedReceiver<String>) -> AtTerminal {
+        AtTerminal { lines: lines.into(), held: Mutex::default() }
+    }
+
+    /// Says this now, or once no question waits for its answer.
+    pub fn when_free(&self, text: &str, say: fn(&str)) {
+        match &mut *self.held.lock().unwrap_or_else(PoisonError::into_inner) {
+            Some(held) => held.push((text.into(), say)),
+            None => say(text),
+        }
     }
 
     /// Shows this, and gives the line that the user types after it. Nothing once nobody is there any more. What they typed before was about something else, and must not answer it.
     pub async fn line(&self, text: &str) -> Option<String> {
         let mut lines = self.lines.lock().await;
+        *self.held.lock().unwrap_or_else(PoisonError::into_inner) = Some(vec![]);
+        let _free = Free(self);
         while lines.try_recv().is_ok() {}
         eprint!("\n{} ", clean(text));
         let _ = std::io::stderr().flush();
@@ -189,6 +215,23 @@ mod tests {
         assert_eq!(apart.ask(&q).await, Answer::Nobody);
         apart.say("done");
         assert_eq!(apart.next().await, "done");
+    }
+
+    #[tokio::test]
+    async fn nothing_is_said_between_a_question_and_its_answer_and_what_was_typed_before_is_none() {
+        static SAID: Mutex<Vec<String>> = Mutex::new(vec![]);
+        let say = |t: &str| SAID.lock().unwrap().push(t.into());
+        let (to, lines) = unbounded_channel();
+        let t = Arc::new(AtTerminal::of(lines));
+        to.send("y".to_string()).unwrap();
+        t.when_free("before", say);
+        let asks = tokio::spawn({ let t = t.clone(); async move { t.line("May it?").await } });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        t.when_free("Bash: ls. Allow this?", say);
+        assert!(!asks.is_finished() && *SAID.lock().unwrap() == ["before"]);
+        to.send("n".to_string()).unwrap();
+        assert_eq!(asks.await.unwrap().as_deref(), Some("n"));
+        assert_eq!(*SAID.lock().unwrap(), ["before", "Bash: ls. Allow this?"]);
     }
 
     #[test]

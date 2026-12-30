@@ -33,7 +33,7 @@ use misan_harness::steer::{Address, Steer};
 use misan_harness::tools::jobs::Notices;
 use misan_harness::tools::Access;
 use serde_json::json;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
@@ -99,6 +99,8 @@ pub(crate) struct Hall {
     pub care: Arc<Care>,
     /// What the user set, from before any agent of this program could change it.
     wanted: Arc<Mutex<Wanted>>,
+    /// What the looks at the proofs told the user.
+    told: Mutex<HashSet<String>>,
     refused: Mutex<Refusals>,
     /// One question at a time, whoever asks.
     turn: Arc<tokio::sync::Mutex<()>>,
@@ -301,7 +303,13 @@ impl Plugin for Sits {
     fn register(&self, to: &mut Registry) -> io::Result<()> {
         self.hall.meter.counts(to.used());
         let mut proofs: Proofs = self.hall.goals.proofs(self.hall.task().id()).map_err(io::Error::other)?;
-        proofs = proofs.wants(self.hall.wanted.clone());
+        let hall = self.hall.clone();
+        // Each look is a session of its own, and what one of them told is not told again by the next.
+        proofs = proofs.wants(self.hall.wanted.clone()).tells(Arc::new(move |text, data| {
+            if locked(&hall.told).insert(text.to_string()) {
+                hall.care.tell(text, data);
+            }
+        }));
         if let Some(looks) = &self.looks {
             proofs = looks.shows.clone().into_iter().fold(proofs, Proofs::shows);
         }
@@ -356,7 +364,7 @@ impl Hooks for Watch {
                 }
                 let hall = self.hall.clone();
                 if let Err(e) = aside(move || hall.task().add_refused(&refusals)).await {
-                    self.events.tell(&format!("What was refused could not be kept for later sessions of this goal: {e}"), json!({}));
+                    self.hall.care.tell(&format!("What was refused could not be kept for later sessions of this goal: {e}"), json!({}));
                 }
             }
             if is_new {
@@ -423,6 +431,7 @@ impl Goals {
         let wanted = Arc::new(Mutex::new(Wanted::of(run.task().view())?));
         Ok(Engine(Arc::new(Hall {
             wanted,
+            told: Mutex::default(),
             care: Care::new(run.task().clone(), project, tells),
             refused: Mutex::new(run.task().refused()?),
             local: Arc::new(Semaphore::new(crew.local_at_once)),
