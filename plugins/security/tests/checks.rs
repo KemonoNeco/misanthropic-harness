@@ -393,3 +393,39 @@ async fn records_are_read_from_a_real_answer() {
     assert!(r.records("a.example/x y", Kind::A).await.is_err());
     assert_eq!(count.load(Ordering::SeqCst), 6);
 }
+
+/// What a goal can rest on: only what the harness confirmed, as long as it is there, and by what it claims.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_confirmed_finding_is_evidence_until_it_is_gone() {
+    use misan_harness::evidence::Evidence;
+    let (server, shop) = shop();
+    let url = format!("http://127.0.0.1:{}", server.port());
+    let h = Home::new(&[&url]);
+    let kit = h.kit(|s| s, allowed(ALL));
+    kit.run(planted(&url).iter().map(|c| calls(std::slice::from_ref(c))), []).await;
+    kit.run([calls(&[finding("The database is open", format!("{url}/db"), json!({"status": 200, "text": "root"}))])], []).await;
+    let all = testing::ask(h.db.place(), "SELECT id FROM security_findings ORDER BY place");
+    let sessions = testing::ask(h.db.place(), "SELECT session FROM security_findings ORDER BY place");
+    let records = misan_plugin_security::Records::open(h.db.clone()).unwrap();
+    let e: &dyn Evidence = &records;
+    // The agent that proposed them can name them, the newest first, and nobody else gets a list.
+    let newest = e.newest(&sessions[0], 10).unwrap();
+    assert_eq!(newest.iter().map(|(id, _)| id).collect::<Vec<_>>(), [&all[2], &all[1], &all[0]]);
+    assert!(newest[1].1.contains("The admin page needs no sign-in") && e.newest("another", 10).unwrap().is_empty() && e.newest(&sessions[0], 1).unwrap().len() == 1);
+    assert!(e.newest(&sessions[3], 10).unwrap().is_empty(), "one that was never confirmed was offered");
+    let sum = e.keep(&all[1], "task 1").unwrap();
+    let shown = e.check(&all[1][..6], "task 1").unwrap();
+    assert_eq!((&shown.id, &shown.sha256, shown.from_others, shown.folders), (&all[1], &sum, true, vec!["/p".into()]));
+    for wrong in ["", "F", "nothing", &all[3]] {
+        assert!(e.check(wrong, "task 1").is_err(), "{wrong}");
+    }
+    // Seen once more, it is the same. Once it is gone, nothing rests on it any more.
+    let retest = || [calls(&[("FindingRetest", json!({ "finding": all[1] }))])];
+    kit.run(retest(), []).await;
+    assert_eq!(e.check(&all[1], "task 1").unwrap().sha256, sum);
+    shop.signs_in.store(true, Ordering::SeqCst);
+    kit.run(retest(), []).await;
+    assert!(e.check(&all[1], "task 1").unwrap_err().contains("gone"));
+    e.release("task 1").unwrap();
+    assert!(e.check(&all[0], "task 1").is_ok());
+}

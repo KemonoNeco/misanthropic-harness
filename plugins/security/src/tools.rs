@@ -795,9 +795,10 @@ async fn add(shared: &Arc<Shared>, job: &Job, a: AddArgs, s: Sending, changes: b
     findings::repeatable(&settings, &s, &a.check)?;
     let tried = judged(&settings, &s, &a.check, shared.gate.send(&s, changes).await).await?;
     let (title, about) = (clean(&settings, &a.title), clean(&settings, &a.about));
+    let session = job.sender().session;
     let (kept, again, sent) = (tried.clone(), Again { sending: s.clone(), check: a.check.clone(), changes }, s.clone());
     let id = shared
-        .records(move |shared| shared.records.propose(&shared.test, &title, &a.severity, &about, &Saved::of(&s), &a.check, changes, &kept))
+        .records(move |shared| shared.records.propose(&shared.test, &session, &title, &a.severity, &about, &Saved::of(&s), &a.check, changes, &kept))
         .await?;
     shared.known.lock().unwrap_or_else(PoisonError::into_inner).insert(id.clone(), again);
     shared.tells(&id, &sent, &tried).await?;

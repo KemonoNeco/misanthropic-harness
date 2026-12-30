@@ -4,6 +4,7 @@ use crate::assets::Asset;
 use crate::findings::{hash, Check, Saved, Tried, Verdict};
 use crate::targets::Frozen;
 use misan_database::{random, Database, Error};
+use misan_harness::evidence::{Evidence, Shown};
 use misan_plugin_goals::{Kind, NewNode, NodeId, Pointer, State, Task, TaskId, What, Words};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -58,6 +59,9 @@ const STEPS: &[&str] = &["
         CHECK (evidence IS NULL OR (hash IS NOT NULL AND hash = encode(sha256(convert_to(evidence, 'UTF8')), 'hex')))
     );
     ALTER TABLE security_findings ADD FOREIGN KEY (proof, id, proof_verdict) REFERENCES security_tries (id, finding, verdict);
+", "
+    -- The session in which the agent proposed it, so that the same agent can name it as evidence later.
+    ALTER TABLE security_findings ADD COLUMN session text NOT NULL DEFAULT '';
 "];
 
 /// Where a test puts what it finds: the graph of its goal, and the node there that says that it was this test.
@@ -175,14 +179,14 @@ impl Records {
 
     /// Keeps what the agent proposes, and what came of the harness's own try. Only one that is there makes it confirmed. Gives its number.
     #[allow(clippy::too_many_arguments)]
-    pub fn propose(&self, test: &str, title: &str, severity: &str, about: &str, request: &Saved, check: &Check, changes: bool, tried: &Tried) -> Result<String, Error> {
+    pub fn propose(&self, test: &str, session: &str, title: &str, severity: &str, about: &str, request: &Saved, check: &Check, changes: bool, tried: &Tried) -> Result<String, Error> {
         let id = format!("F{}", &random()[..10]);
         let (request, check) = (serde_json::to_string(request).unwrap_or_default(), serde_json::to_string(check).unwrap_or_default());
         let number = random();
         self.db.work(|w| {
-            let sql = "INSERT INTO security_findings (id, test, title, severity, about, request, looks_for, changes, state) \
-                       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'proposed') ON CONFLICT DO NOTHING";
-            w.run(sql, &[&id, &test, &plain(title), &severity, &plain(about), &request, &check, &changes])?;
+            let sql = "INSERT INTO security_findings (id, test, title, severity, about, request, looks_for, changes, state, session) \
+                       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'proposed', $9) ON CONFLICT DO NOTHING";
+            w.run(sql, &[&id, &test, &plain(title), &severity, &plain(about), &request, &check, &changes, &session])?;
             tried_it(w, &number, &id, test, tried, None)
         })?;
         Ok(id)
@@ -220,6 +224,57 @@ impl Records {
         let rows = self.db.look(|w| w.rows(sql, &[&finding]))?;
         Ok(rows.iter().map(|r| Try { finding: r.get(0), at: r.get(1), verdict: r.get(2), why: r.get(3), evidence: r.get(4), hash: r.get(5), note: r.get(6) }).collect())
     }
+}
+
+/// Findings that the harness confirmed, for whatever rests on them, such as a fact of a goal. None is thrown away by its age, so nothing has to be
+/// held for that. A finding goes with its own goal, and then proves nothing any more.
+impl Evidence for Records {
+    fn what(&self) -> &str {
+        "finding"
+    }
+
+    fn newest(&self, session: &str, most: usize) -> Result<Vec<(String, String)>, String> {
+        let sql = format!("SELECT {FINDING} FROM security_findings WHERE session = $1 AND state = 'confirmed' ORDER BY place DESC LIMIT $2");
+        let most = i64::try_from(most).unwrap_or(i64::MAX);
+        let rows = self.db.look(|w| w.rows(&sql, &[&session, &most])).map_err(|e| e.to_string())?;
+        Ok(rows.iter().map(finding).map(|f| (f.id.clone(), in_line(&f))).collect())
+    }
+
+    fn keep(&self, id: &str, goal: &str) -> Result<String, String> {
+        self.check(id, goal).map(|s| s.sha256)
+    }
+
+    fn check(&self, id: &str, _: &str) -> Result<Shown, String> {
+        let sql = format!("SELECT {FINDING} FROM security_findings WHERE starts_with(id, $1) ORDER BY place LIMIT 2");
+        let sql_of = "SELECT g.project FROM security_findings f JOIN security_tests t ON t.id = f.test JOIN goal_tasks g ON g.id = t.task WHERE f.id = $1";
+        let id = id.trim();
+        let found = self.db.look(|w| w.rows(&sql, &[&id])).map_err(|e| e.to_string())?;
+        let f = match found.as_slice() {
+            _ if id.is_empty() => return Err("Name a finding.".into()),
+            [one] => finding(one),
+            [] => return Err(format!("There is no finding {id}.")),
+            _ => return Err(format!("Several findings begin with {id}. Give more of it.")),
+        };
+        match f.state.as_str() {
+            "confirmed" => {}
+            "gone" => return Err(format!("Finding {} was gone at its last retest.", f.id)),
+            _ => return Err(format!("Finding {} was never confirmed by the harness.", f.id)),
+        }
+        let rows = self.db.look(|w| w.rows(sql_of, &[&f.id])).map_err(|e| e.to_string())?;
+        // What it claims and not its last answer, which can differ each time that it is there.
+        let sha256 = hash(&serde_json::json!([f.id, f.title, f.severity, f.request, f.looks_for]).to_string());
+        let folders = rows.iter().map(|r| PathBuf::from(r.get::<_, String>(0))).collect();
+        Ok(Shown { line: in_line(&f), id: f.id, sha256, from_others: true, folders })
+    }
+
+    fn release(&self, _: &str) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+fn in_line(f: &Finding) -> String {
+    let title: String = f.title.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
+    format!("{} ({}, {}): {title}", f.id, f.severity, f.state)
 }
 
 fn finding(r: &misan_database::Row) -> Finding {
