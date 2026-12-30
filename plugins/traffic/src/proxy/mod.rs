@@ -19,16 +19,19 @@ pub use exchange::{Outcome, Passed};
 pub use front::{Answers, Asked, Front, Reply};
 
 use certificates::Certificates;
+use bytes::Bytes;
 use futures::future::BoxFuture;
+use hyper::Response;
 use hyper_util::rt::TokioIo;
-use pass::Pass;
+use pass::{Pass, Stream};
 use rustls::pki_types::CertificateDer;
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::Duration;
-use tokio::sync::oneshot;
+use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::sync::{mpsc, oneshot};
 
 /// What a program wants to send, before anything of it goes out.
 #[derive(Clone, Debug, PartialEq)]
@@ -36,29 +39,48 @@ pub struct Wanted {
     /// The computer that would be connected to, in small letters, an IPv6 address in brackets.
     pub host: String,
     pub port: u16,
-    /// `CONNECT` for a new encrypted connection, of which nothing else is known yet. Each request on it is asked about again.
+    /// `CONNECT` for a connection of its own, of which nothing else is known yet. Each request on it is asked about again.
     pub method: String,
+    /// `http` or `https`. Nothing for `CONNECT`, since that can become anything.
+    pub scheme: Option<&'static str>,
+    /// The name that the program gave while it started to encrypt, if it did. The certificate is checked for this one.
+    pub sni: Option<String>,
     /// The whole address, with all that is in it, so it can hold a key. For `CONNECT`, only the host and port.
     pub address: String,
-    /// Other names for the server that the request itself gives, in its `Host` header or while it starts to encrypt. A server can have
+    /// Other names for the server that the request itself gives, in its `Host` header or while it started to encrypt. A server can have
     /// several sites, so this one could be meant for another than `host`.
     pub names: Vec<String>,
+    /// Whether what follows can be read. If not, this is all that is ever asked about this connection, whatever goes over it. It only comes
+    /// to that if the gate [lets it](Gate::may_pass_unread).
+    pub is_readable: bool,
 }
 
 /// Where a request may go.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 pub enum To {
     /// Where the name leads, as this computer looks it up.
     Named,
     /// Only to one of these, tried in this order. The name isn't looked up again, so it can't lead elsewhere meanwhile.
     At(Vec<SocketAddr>),
+    /// Nowhere. The program gets this answer. For `CONNECT` it has to be an error, so any other becomes 403.
+    Answer(Box<Response<Bytes>>),
 }
 
-/// Decides about each request before it goes out: for `CONNECT` before anything is connected, for a request on such a connection before
-/// a byte of it is sent. If it panics, nothing goes out.
+/// Decides about each request, before its name is looked up or anything is connected for it.
+///
+/// With a gate, no server is connected to for a `CONNECT` alone, only for the first request on it that may go out. So the program has its
+/// encrypted connection before the certificate of the server was checked. If that turns out to be bad, the connection breaks off, and
+/// nothing of the request was sent. If the gate panics, nothing goes out either.
 pub trait Gate: Send + Sync {
     /// The error says why not. The program that asked gets it as text.
     fn may<'a>(&'a self, wanted: &'a Wanted) -> BoxFuture<'a, Result<To, String>>;
+
+    /// Whether this may pass although nobody can look into what follows: a WebSocket, a host whose program does not take our certificate,
+    /// and what is neither HTTP nor TLS. Without another word it may not. Else a program could get out of the gate's sight on purpose, by
+    /// refusing our certificate once. If it may, [`may`](Self::may) is asked too.
+    fn may_pass_unread(&self, _wanted: &Wanted) -> bool {
+        false
+    }
 }
 
 /// Something that the user should know.
@@ -66,6 +88,8 @@ pub trait Gate: Send + Sync {
 pub enum News {
     /// A program did not take our certificate, so this host and port pass unread from now on.
     PassesUnread(String),
+    /// Something for this host was ended, since the gate lets nothing pass unread, and what it was.
+    Ended(String, &'static str),
     /// The certificate of this host was refused, and why.
     BadCertificate(String, String),
 }
@@ -91,6 +115,7 @@ pub struct Proxy {
     password: String,
     authority: String,
     stop: Option<oneshot::Sender<()>>,
+    more: mpsc::UnboundedSender<Box<dyn Stream>>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -112,17 +137,17 @@ impl Proxy {
         let at = listener.local_addr()?;
         // On a thread of its own, so that it answers while the program is busy.
         let run = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
-        let (stop, stopped) = oneshot::channel();
+        let ((stop, stopped), (more, brought)) = (oneshot::channel(), mpsc::unbounded_channel());
         let pass = Arc::new(Pass::new(o.ear, o.gate, certificates, &format!("{USER}:{password}")));
         let work = move || {
             run.block_on(async {
-                tokio::select! { _ = stopped => {}, _ = accept(listener, pass) => {} }
+                tokio::select! { _ = stopped => {}, _ = accept(listener, brought, pass) => {} }
             });
             // Not waiting for a name that is just being looked up.
             run.shutdown_background();
         };
         let thread = std::thread::Builder::new().name("traffic proxy".into()).spawn(work)?;
-        Ok(Proxy { at, password, authority, stop: Some(stop), thread: Some(thread) })
+        Ok(Proxy { at, password, authority, stop: Some(stop), more, thread: Some(thread) })
     }
 
     /// The certificate of the authority, as text. Programs have to trust it.
@@ -136,7 +161,19 @@ impl Proxy {
 
     /// The address for `HTTPS_PROXY` and the like, with the password.
     pub fn address(&self) -> String {
-        format!("http://{USER}:{}@{}", self.password, self.at)
+        self.address_by(&self.at.to_string())
+    }
+
+    /// The same for programs that get here by another host and port, whose connections are then given to [`serve`](Self::serve).
+    pub fn address_by(&self, at: &str) -> String {
+        format!("http://{USER}:{}@{at}", self.password)
+    }
+
+    /// Serves a connection that came another way, such as through the input and output of a program. It needs the password like any other.
+    /// The runtime that the stream belongs to has to go on.
+    pub fn serve(&self, stream: impl AsyncRead + AsyncWrite + Send + Unpin + 'static) {
+        // If the proxy has stopped, the stream is dropped, which ends it.
+        let _ = self.more.send(Box::new(stream));
     }
 }
 
@@ -149,10 +186,17 @@ impl Drop for Proxy {
     }
 }
 
-async fn accept(listener: std::net::TcpListener, pass: Arc<Pass>) {
+async fn accept(listener: std::net::TcpListener, mut brought: mpsc::UnboundedReceiver<Box<dyn Stream>>, pass: Arc<Pass>) {
     let Ok(listener) = tokio::net::TcpListener::from_std(listener) else { return };
     loop {
-        let Ok((stream, _)) = listener.accept().await else {
+        let came = tokio::select! {
+            came = listener.accept() => came,
+            Some(stream) = brought.recv() => {
+                tokio::spawn(pass.clone().serve(TokioIo::new(stream)));
+                continue;
+            }
+        };
+        let Ok((stream, _)) = came else {
             // Too many open files, perhaps.
             tokio::time::sleep(Duration::from_millis(50)).await;
             continue;

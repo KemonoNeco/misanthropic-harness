@@ -6,12 +6,13 @@ use common::*;
 use misan_database::{testing, Database};
 use misan_harness::wire::{Exchange, Half, Part};
 use misan_plugin_traffic::clean::Body;
-use misan_plugin_traffic::{Store, Tidied, Traffic, KEEP};
+use misan_plugin_traffic::{Limits, Store, Tidied, Traffic};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+const KEEP: Duration = Duration::from_secs(7 * 24 * 3600);
 const HOUR: Duration = Duration::from_secs(3600);
 
 /// A clock that only goes on when it is told to.
@@ -46,7 +47,7 @@ impl Home {
 
     fn open(&self) -> Store {
         let clock = self.clock.clone();
-        Store::with_clock(&self.db, &self.folder(), KEEP, move || clock.now()).unwrap()
+        Store::with(&self.db, &self.folder(), Limits::default(), move || clock.now()).unwrap()
     }
 
     fn ask(&self, sql: &str) -> Vec<String> {
@@ -175,7 +176,8 @@ fn records_until_it_is_killed() {
     let mut c = misan_harness::session::Config::new(Arc::new(Quiet), misan_harness::settings::Settings::new(&dir).unwrap(), Arc::new(Quiet));
     t.offer(&mut c);
     let _agent = run.block_on(misan_harness::session::start(c)).unwrap();
-    for round in 0.. {
+    let mut told = false;
+    loop {
         for size in [10, 200_000, 70_000] {
             let half = Half { body: Some(vec![b'x'; size]), size: size as u64, whole: true, ..Half::default() };
             t.wire().went(Exchange {
@@ -184,7 +186,7 @@ fn records_until_it_is_killed() {
             });
         }
         t.flush();
-        if round == 0 {
+        if !std::mem::replace(&mut told, true) {
             println!("begins");
         }
     }
@@ -235,7 +237,7 @@ fn a_killed_program_leaves_nothing_that_can_not_be_deleted() {
     assert!(orphans < 100 && files(&h.folder()) > 4 * 12, "{orphans} {}", files(&h.folder()));
     // Each start took away the one that the program before had left.
     assert_eq!(std::fs::read_dir(h.folder().join("certificates")).unwrap().count(), 1);
-    let store = Store::with_clock(&h.db, &h.folder(), KEEP, || SystemTime::now() + KEEP + HOUR).unwrap();
+    let store = Store::with(&h.db, &h.folder(), Limits::default(), || SystemTime::now() + KEEP + HOUR).unwrap();
     assert_eq!((h.ask("SELECT id FROM misan.traffic").len(), files(&h.folder())), (0, 0));
     assert_eq!(store.trouble(), None);
 }
@@ -250,6 +252,22 @@ fn a_file_that_is_just_being_written_and_those_of_others_stay() {
     }
     assert_eq!(store.tidy().unwrap(), Some(Tidied { requests: 0, files: 1 }));
     assert_eq!(files(&h.folder()), 3);
+}
+
+#[test]
+fn time_and_sizes_can_be_set() {
+    let h = Home::new();
+    let clock = h.clock.clone();
+    let limits = Limits { keep: HOUR, in_table: 10, most: 100 };
+    let store = Store::with(&h.db, &h.folder(), limits, move || clock.now()).unwrap();
+    page(&store, &h.clock, "short", "short");
+    page(&store, &h.clock, "file", &"x".repeat(50));
+    page(&store, &h.clock, "size", &"x".repeat(101));
+    assert_eq!(files(&h.folder()), 1);
+    let sizes: Vec<_> = store.newest(None, 9).unwrap().iter().filter(|k| matches!(k.what.got.body, Body::Not(_))).map(|k| k.what.got.size).collect();
+    assert_eq!(sizes, [101]);
+    h.clock.goes_on(HOUR + HOUR);
+    assert_eq!(store.tidy().unwrap(), Some(Tidied { requests: 3, files: 1 }));
 }
 
 #[test]

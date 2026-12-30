@@ -189,6 +189,7 @@ impl Cleaner {
         end(&mut method);
         let outcome = match p.outcome {
             Outcome::Read => Outcome::Read,
+            Outcome::Answered => Outcome::Answered,
             Outcome::Unreadable(why) => Outcome::Unreadable(hide(last.over(why))),
             Outcome::Refused(why) => Outcome::Refused(hide(last.over(why))),
             Outcome::Failed(why) => Outcome::Failed(hide(last.over(why))),

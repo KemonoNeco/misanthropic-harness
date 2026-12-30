@@ -8,6 +8,7 @@
 
 use crate::clean::{Body, Clean, Side};
 use crate::proxy::Outcome;
+use misan_harness::wire::MOST;
 use misan_database::{random, Database, Error, Row, Work};
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -21,10 +22,23 @@ use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-/// How long a request is kept that is no evidence.
-pub const KEEP: Duration = Duration::from_secs(7 * 24 * 60 * 60);
-/// A longer body becomes a file.
-const LONG: usize = 64 << 10;
+/// What the user can set.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Limits {
+    /// How long a request is kept that is no evidence. Default: 7 days.
+    pub keep: Duration,
+    /// A body with more bytes becomes a file. Default: 64 KB.
+    pub in_table: usize,
+    /// Of a body with more bytes, only the size is kept. More than 10 MB are never kept. Default: 10 MB.
+    pub most: usize,
+}
+
+impl Default for Limits {
+    fn default() -> Limits {
+        Limits { keep: Duration::from_secs(7 * 24 * 60 * 60), in_table: 64 << 10, most: MOST }
+    }
+}
+
 const HOUR: Duration = Duration::from_secs(60 * 60);
 /// How long the claim to delete holds without a word. It is renewed after each piece of the work.
 const CLAIM: Duration = Duration::from_secs(10 * 60);
@@ -37,7 +51,7 @@ const STEPS: &[&str] = &["
         id TEXT PRIMARY KEY, at BIGINT NOT NULL, session TEXT,
         by TEXT NOT NULL CHECK (by IN ('model', 'page', 'search', 'mcp', 'command')),
         method TEXT NOT NULL, address TEXT NOT NULL, status INTEGER, took_ms BIGINT NOT NULL,
-        outcome TEXT NOT NULL CHECK (outcome IN ('read', 'unreadable', 'refused', 'failed')), why TEXT,
+        outcome TEXT NOT NULL CHECK (outcome IN ('read', 'unreadable', 'refused', 'answered', 'failed')), why TEXT,
         sent_headers TEXT NOT NULL, sent_size BIGINT NOT NULL, sent_body TEXT, sent_file TEXT, sent_none TEXT,
         got_headers TEXT NOT NULL, got_size BIGINT NOT NULL, got_body TEXT, got_file TEXT, got_none TEXT);
     CREATE INDEX traffic_at ON traffic(at);
@@ -102,7 +116,7 @@ struct Inner {
 struct Shelf {
     db: Database,
     folder: PathBuf,
-    keep: Duration,
+    limits: Limits,
     clock: Arc<Clock>,
     /// Files that are too old and could not be deleted, and looks that failed in a row.
     stuck: Arc<AtomicU64>,
@@ -166,16 +180,16 @@ fn written(name: &str) -> Option<i64> {
 impl Store {
     /// The folder is for this alone and must not lie in a project. It belongs to this database: files that no row there names are deleted.
     pub fn open(db: &Database, folder: &Path) -> io::Result<Store> {
-        Store::with_clock(db, folder, KEEP, SystemTime::now)
+        Store::with(db, folder, Limits::default(), SystemTime::now)
     }
 
-    /// With another time to keep requests, and a clock of its own for tests.
-    pub fn with_clock(db: &Database, folder: &Path, keep: Duration, clock: impl Fn() -> SystemTime + Send + Sync + 'static) -> io::Result<Store> {
+    /// With other limits, and a clock of its own for tests.
+    pub fn with(db: &Database, folder: &Path, limits: Limits, clock: impl Fn() -> SystemTime + Send + Sync + 'static) -> io::Result<Store> {
         db.migrate(TABLE, STEPS)?;
         let folder = std::path::absolute(folder)?;
         make(&folder.join("bodies"))?;
         make(&folder.join("certificates"))?;
-        let shelf = Shelf { db: db.clone(), folder: folder.canonicalize()?, keep, clock: Arc::new(clock), stuck: Arc::default(), failed: Arc::default() };
+        let shelf = Shelf { db: db.clone(), folder: folder.canonicalize()?, limits, clock: Arc::new(clock), stuck: Arc::default(), failed: Arc::default() };
         // What fails now is tried again, and told by `trouble`.
         let _ = shelf.tidy();
         let (stop, stopped) = channel::<()>();
@@ -196,6 +210,10 @@ impl Store {
     /// Where our own database server lies.
     pub fn server(&self) -> Option<&Path> {
         self.0.shelf.db.folder()
+    }
+
+    pub fn limits(&self) -> Limits {
+        self.0.shelf.limits
     }
 
     /// Saves a request under a new id.
@@ -299,6 +317,7 @@ fn sum(k: &Kept) -> String {
 fn outcome(o: &Outcome) -> (&'static str, Option<&str>) {
     match o {
         Outcome::Read => ("read", None),
+        Outcome::Answered => ("answered", None),
         Outcome::Unreadable(why) => ("unreadable", Some(why)),
         Outcome::Refused(why) => ("refused", Some(why)),
         Outcome::Failed(why) => ("failed", Some(why)),
@@ -327,7 +346,7 @@ impl Shelf {
         let mut side = |s: &Side, name: &str| -> Result<_, Error> {
             let headers = plain(&json!(s.headers).to_string());
             let (body, file, none) = match &s.body {
-                Body::Text(t) if t.len() > LONG => {
+                Body::Text(t) if t.len() > self.limits.in_table => {
                     let file = format!("{now}-{}-{name}.txt", k.id);
                     files.push(self.bodies().join(&file));
                     let mut f = new_file(&self.bodies().join(&file)).map_err(text)?;
@@ -375,6 +394,7 @@ impl Shelf {
         let why = || r.get::<_, Option<String>>(9).unwrap_or_default();
         let outcome = match r.get(8) {
             "read" => Outcome::Read,
+            "answered" => Outcome::Answered,
             "unreadable" => Outcome::Unreadable(why()),
             "refused" => Outcome::Refused(why()),
             _ => Outcome::Failed(why()),
@@ -398,7 +418,7 @@ impl Shelf {
 
     /// `goes_on` says after each piece whether this program still has the claim.
     fn tidy_with(&self, goes_on: impl Fn() -> Result<bool, Error>) -> Result<Tidied, Error> {
-        let (now, keep) = (ms((self.clock)()), i64::try_from(self.keep.as_millis()).unwrap_or(i64::MAX));
+        let (now, keep) = (ms((self.clock)()), i64::try_from(self.limits.keep.as_millis()).unwrap_or(i64::MAX));
         let mut done = Tidied::default();
         // Also what a clock that was wrong put into the future, which else would stay for years.
         let (oldest, newest) = (now.saturating_sub(keep), now.saturating_add(keep));

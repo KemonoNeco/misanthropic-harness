@@ -138,15 +138,169 @@ fn the_gate_refuses_before_anything_is_connected_and_says_where_to() {
     // A name that nobody could look up leads where the gate says, and its certificate is still checked by that name.
     assert_eq!(text(&way.curl(&["https://SHOP.example./a?b"]).stdout), "hello");
     let asked = gate.asked.lock().unwrap().split_off(4);
-    let names = vec![];
-    let connect = Wanted { host: "shop.example".into(), port: 443, method: "CONNECT".into(), address: "shop.example:443".into(), names: names.clone() };
+    let connect = Wanted {
+        host: "shop.example".into(), port: 443, method: "CONNECT".into(), scheme: None, sni: None, address: "shop.example:443".into(), names: vec![], is_readable: true,
+    };
     assert_eq!(asked[0], connect);
-    assert_eq!(asked[1], Wanted { method: "GET".into(), address: "https://shop.example/a?b".into(), ..connect });
+    let sni = Some("shop.example".into());
+    assert_eq!(asked[1], Wanted { method: "GET".into(), scheme: Some("https"), sni, address: "https://shop.example/a?b".into(), ..connect });
     // On a connection that is there, each request is asked about, and none of a refused one gets out.
-    let before = shop.heard().len();
+    let before = (shop.heard().len(), shop.connections());
     let done = way.curl(&["-X", "DELETE", "-d", "gone", "https://shop.example/a"]);
     assert_eq!(text(&done.stdout), "Not allowed: not on the list\n");
-    assert_eq!(shop.heard().len(), before);
+    assert_eq!((shop.heard().len(), shop.connections()), before);
+}
+
+/// A gate made of one function.
+struct Says<F>(F);
+
+impl<F: Fn(&Wanted) -> Result<To, String> + Send + Sync> Gate for Says<F> {
+    fn may<'a>(&'a self, w: &'a Wanted) -> BoxFuture<'a, Result<To, String>> {
+        let says = self.0(w);
+        Box::pin(async move { says })
+    }
+}
+
+#[test]
+fn the_gate_can_answer_by_itself_and_then_nothing_is_looked_up() {
+    let way = Way::new(&[], |o| {
+        o.gate = Some(Arc::new(Says(|w: &Wanted| match w.method.as_str() {
+            "CONNECT" if w.host == "closed.example" => Ok(To::Answer(Box::default())),
+            // Such a name leads nowhere, so an attempt to look it up would fail.
+            "CONNECT" => Ok(To::Named),
+            _ => Ok(To::Answer(Box::new(hyper::Response::builder().status(201).header("x-by", "gate").body("made up".into()).unwrap()))),
+        })));
+    });
+    for url in ["http://nowhere.invalid/a", "https://nowhere.invalid/a"] {
+        let done = way.curl(&["-i", url]);
+        assert!(text(&done.stdout).contains("201") && text(&done.stdout).ends_with("made up"), "{} {}", text(&done.stdout), text(&done.stderr));
+    }
+    // An answer to CONNECT never counts as a connection.
+    assert!(text(&way.curl(&["https://closed.example/"]).stderr).contains("403"));
+    let all = way.heard.all(3);
+    assert!(all.iter().all(|p| p.outcome == Outcome::Answered), "{all:?}");
+    assert_eq!((all[1].got.body.as_deref(), all[1].status), (Some(&b"made up"[..]), Some(201)));
+}
+
+#[test]
+fn a_bad_certificate_is_refused_behind_a_gate_too() {
+    let (trusted, other) = (Authority::new(), Authority::new());
+    for config in [self_signed("localhost"), other.server("localhost", 2090), trusted.server("localhost", 2021), trusted.server("other.example", 2090)] {
+        let server = Server::tls(config, hello);
+        let at = server.at;
+        let way = Way::new(&[&trusted], |o| o.gate = Some(Arc::new(Says(move |_: &Wanted| Ok(To::At(vec![at]))))));
+        let done = way.curl(&["-k", "-d", "secret", &format!("https://localhost:{}/", server.port())]);
+        assert!(!done.status.success() && done.stdout.is_empty(), "{}", text(&done.stdout));
+        assert_eq!(server.heard(), Vec::<String>::new());
+        assert!(matches!(&way.heard.all(1)[0].outcome, Outcome::Failed(why) if why.contains("certificate")));
+        assert_eq!(way.heard.news().len(), 1);
+    }
+}
+
+#[test]
+fn the_gate_hears_of_another_name() {
+    let a = Authority::new();
+    let server = Server::tls(a.server("localhost", 2090), hello);
+    let asked = Arc::new(Mutex::new(vec![]));
+    let hears = asked.clone();
+    let way = Way::new(&[&a], |o| {
+        o.gate = Some(Arc::new(Says(move |w: &Wanted| {
+            hears.lock().unwrap().push(w.clone());
+            if w.names.is_empty() { Ok(To::Named) } else { Err("not that".into()) }
+        })));
+    });
+    let port = server.port();
+    // The name in the address leads to another host, as in fronting.
+    let done = way.curl(&["--connect-to", &format!("::localhost:{port}"), "https://hidden.example/"]);
+    assert_eq!(text(&done.stdout), "Not allowed: not that\n", "{}", text(&done.stderr));
+    let last = asked.lock().unwrap().last().unwrap().clone();
+    assert_eq!((last.host.as_str(), last.sni.as_deref(), &last.names[..]), ("localhost", Some("hidden.example"), &["hidden.example".to_string()][..]));
+    assert_eq!(server.connections(), 0);
+}
+
+/// Lets everything out, and says whether that may be unread.
+struct Unread(bool);
+
+impl Gate for Unread {
+    fn may<'a>(&'a self, _: &'a Wanted) -> BoxFuture<'a, Result<To, String>> {
+        Box::pin(async { Ok(To::Named) })
+    }
+    fn may_pass_unread(&self, _: &Wanted) -> bool {
+        self.0
+    }
+}
+
+fn ended(way: &Way) -> usize {
+    until(|| !way.heard.news().is_empty());
+    way.heard.news().iter().filter(|n| matches!(n, News::Ended(..))).count()
+}
+
+#[test]
+fn behind_a_gate_no_host_passes_unread_because_a_program_refused_our_certificate() {
+    let a = Authority::new();
+    let mut real = tempfile::NamedTempFile::new().unwrap();
+    real.write_all(misan_plugin_traffic::proxy::pem(&a.root).as_bytes()).unwrap();
+    for may in [false, true] {
+        let server = Server::tls(a.server("localhost", 2090), hello);
+        let way = Way::new(&[&a], |o| o.gate = Some(Arc::new(Unread(may))));
+        let ask = || curl(&way.proxy.address(), real.path().to_str().unwrap(), &[&format!("https://localhost:{}/", server.port())]);
+        assert!(!ask().status.success());
+        until(|| !way.heard.news().is_empty());
+        for _ in 0..3 {
+            assert_eq!(text(&ask().stdout), if may { "hello" } else { "" });
+        }
+        until(|| way.heard.passed.lock().unwrap().len() == 4);
+        assert_eq!((server.connections(), ended(&way)), if may { (3, 0) } else { (0, 4) });
+        // Without a yes, one that does take it still gets there, read.
+        assert!(may || text(&way.curl(&[&format!("https://localhost:{}/", server.port())]).stdout) == "hello");
+    }
+}
+
+#[test]
+fn behind_a_gate_no_web_socket_passes() {
+    let up = |_: &[u8]| b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n".to_vec();
+    for may in [false, true] {
+        let server = Server::plain(up);
+        let way = Way::new(&[], |o| o.gate = Some(Arc::new(Unread(may))));
+        let q = format!("GET http://localhost:{}/ws HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n", server.port());
+        assert!(head(&mut by_hand(&way.proxy, &q)).starts_with(if may { "HTTP/1.1 101" } else { "HTTP/1.1 403" }));
+        assert_eq!(server.connections(), usize::from(may));
+        assert!(may || ended(&way) == 1);
+    }
+}
+
+#[test]
+fn behind_a_gate_nothing_passes_that_is_neither_http_nor_tls() {
+    for may in [false, true] {
+        let server = Server::plain(hello);
+        let way = Way::new(&[], |o| o.gate = Some(Arc::new(Unread(may))));
+        let mut s = by_hand(&way.proxy, &format!("CONNECT localhost:{} HTTP/1.1\r\n\r\n", server.port()));
+        assert!(head(&mut s).starts_with("HTTP/1.1 200"));
+        // A request in plain text is of this kind too, since the gate was only told of a connection.
+        s.write_all(b"DELETE / HTTP/1.1\r\n\r\n").unwrap();
+        assert_eq!(head(&mut s).starts_with("HTTP/1.1 200"), may);
+        assert_eq!(server.connections(), usize::from(may));
+        assert!(may || ended(&way) == 1);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_connection_can_come_over_any_stream_and_needs_the_password_too() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let (server, way) = (Server::plain(hello), Way::new(&[], |_| {}));
+    let address = way.proxy.address_by("elsewhere:1");
+    let key = address.trim_start_matches("http://").trim_end_matches("@elsewhere:1");
+    let key = base64::Engine::encode(&base64::prelude::BASE64_STANDARD, key);
+    for (more, code) in [(String::new(), "407"), (format!("Proxy-Authorization: Basic {key}\r\n"), "200")] {
+        let (mut ours, theirs) = tokio::io::duplex(4096);
+        way.proxy.serve(theirs);
+        let q = format!("GET http://localhost:{}/ HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n{more}\r\n", server.port());
+        ours.write_all(q.as_bytes()).await.unwrap();
+        let mut all = String::new();
+        ours.read_to_string(&mut all).await.unwrap();
+        assert!(all.starts_with(&format!("HTTP/1.1 {code}")), "{all}");
+    }
+    assert_eq!(server.connections(), 1);
 }
 
 #[test]
@@ -221,12 +375,16 @@ fn what_is_too_long_passes_and_is_not_kept() {
 }
 
 #[test]
-fn nothing_answers_once_the_proxy_is_gone() {
-    let way = Way::new(&[], |_| {});
-    let at = way.proxy.at();
+fn nothing_passes_once_the_proxy_is_gone() {
+    let (server, way) = (Server::plain(hello), Way::new(&[], |_| {}));
+    let (at, address) = (way.proxy.at(), way.proxy.address());
+    let url = format!("http://localhost:{}/", server.port());
+    assert_eq!(text(&way.curl(&[&url]).stdout), "hello");
     let mut open = TcpStream::connect(at).unwrap();
     let Way { proxy, .. } = way;
     drop::<Proxy>(proxy);
-    assert!(TcpStream::connect(at).is_err());
     assert!(matches!(open.read(&mut [0; 1]), Ok(0) | Err(_)));
+    // Something else can have got the port by now, so only this counts.
+    curl(&address, "/dev/null", &[&url]);
+    assert_eq!(server.connections(), 1);
 }

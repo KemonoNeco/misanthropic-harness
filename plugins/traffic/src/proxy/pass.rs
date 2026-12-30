@@ -32,6 +32,8 @@ const CONNECTS: Duration = Duration::from_secs(10);
 const ENCRYPTS: Duration = Duration::from_secs(30);
 /// After this, a program waits for the server to speak first, which neither HTTP nor TLS does.
 const SPEAKS: Duration = Duration::from_secs(3);
+/// Why a host passes unread, for the user.
+const DECLINED: &str = "for a program that does not take the certificate of the proxy";
 /// How a TLS connection begins.
 const HELLO: u8 = 0x16;
 /// Only between two neighbours, so not passed on.
@@ -39,7 +41,18 @@ const HOPS: [&str; 7] = ["connection", "keep-alive", "proxy-connection", "proxy-
 
 type Body = BoxBody<Bytes, hyper::Error>;
 /// An error ends the connection, as a server would that broke it off.
-type Answer = Result<Response<Body>, hyper::Error>;
+type Answer = Result<Response<Body>, Broke>;
+
+#[derive(Debug)]
+struct Broke(String);
+
+impl std::fmt::Display for Broke {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Broke {}
 
 pub struct Pass {
     ear: Arc<dyn Ear>,
@@ -60,6 +73,8 @@ pub(super) struct Target {
     pub(super) port: u16,
     /// The name that the certificate has to be for, if the connection is encrypted.
     name: Option<String>,
+    /// The same if the program said it.
+    sni: Option<String>,
 }
 
 impl Target {
@@ -68,7 +83,7 @@ impl Target {
         let url = Url::parse(&format!("http://{host}:{port}/")).ok()?;
         let whole = url.path() == "/" && url.username().is_empty() && url.password().is_none();
         let host = url.host_str().filter(|_| whole)?.trim_end_matches('.').to_string();
-        (!host.is_empty() && port > 0).then_some(Target { host, port, name: None })
+        (!host.is_empty() && port > 0).then_some(Target { host, port, name: None, sni: None })
     }
 
     pub(super) fn plain(&self) -> &str {
@@ -96,7 +111,8 @@ struct Line {
 /// The connection that a program's own one led to last.
 type Last = Arc<tokio::sync::Mutex<Option<Line>>>;
 
-trait Stream: AsyncRead + AsyncWrite + Send + Unpin + 'static {}
+/// Anything that bytes go over in both directions.
+pub trait Stream: AsyncRead + AsyncWrite + Send + Unpin + 'static {}
 impl<T: AsyncRead + AsyncWrite + Send + Unpin + 'static> Stream for T {}
 
 pub(super) fn says(status: StatusCode, text: &str) -> Response<Body> {
@@ -150,7 +166,7 @@ impl Pass {
     }
 
     /// Serves one connection of a program.
-    pub async fn serve(self: Arc<Self>, stream: TokioIo<TcpStream>) {
+    pub async fn serve(self: Arc<Self>, stream: TokioIo<impl Stream>) {
         let last = Last::default();
         let answer = service_fn(move |q| self.clone().front(q, last.clone()));
         let server = hyper::server::conn::http1::Builder::new().preserve_header_case(true).serve_connection(stream, answer);
@@ -188,6 +204,7 @@ impl Pass {
     async fn dial(target: &Target, to: To) -> Result<(TcpStream, SocketAddr), String> {
         let all = match to {
             To::At(all) => all,
+            To::Answer(_) => vec![],
             To::Named => match timeout(ENCRYPTS, tokio::net::lookup_host((target.plain(), target.port))).await {
                 Ok(Ok(all)) => all.collect(),
                 _ => return Err(format!("The name {} could not be looked up.", target.host)),
@@ -207,41 +224,87 @@ impl Pass {
         Err(why)
     }
 
+    /// Whether something may pass that nobody can look into. If not, the user is told. `what` says it for them.
+    fn may_pass_unread(&self, wanted: &Wanted, what: &'static str, open: &Open) -> Result<(), String> {
+        if self.gate.as_ref().is_none_or(|g| g.may_pass_unread(wanted)) {
+            return Ok(());
+        }
+        let why = format!("nothing may pass unread here, and this was {what}");
+        self.ear.news(News::Ended(format!("{}:{}", wanted.host, wanted.port), what));
+        open.became(Outcome::Refused(why.clone()));
+        Err(why)
+    }
+
+    /// Asks the gate about a connection of which only the start is known. Gives why there is none, as the program gets it.
+    async fn may_connect(&self, target: &Target, unread: Option<&'static str>, open: &Open) -> Result<To, Box<Response<Body>>> {
+        let (sni, names, is_readable) = (None, vec![], unread.is_none());
+        let (host, port) = (target.host.clone(), target.port);
+        let wanted = Wanted { host, port, method: "CONNECT".into(), scheme: None, sni, address: target.at(), names, is_readable };
+        if let Some(what) = unread {
+            if let Err(why) = self.may_pass_unread(&wanted, what, open) {
+                return Err(Box::new(says(StatusCode::FORBIDDEN, &format!("Not allowed: {why}"))));
+            }
+        }
+        match self.may(wanted).await {
+            Ok(To::Answer(r)) => {
+                open.became(Outcome::Answered);
+                let mut r = r.map(|b| Full::new(b).map_err(|never: Infallible| match never {}).boxed());
+                // Anything else would count as the connection.
+                if !(r.status().is_client_error() || r.status().is_server_error()) {
+                    *r.status_mut() = StatusCode::FORBIDDEN;
+                }
+                Err(Box::new(r))
+            }
+            Ok(to) => Ok(to),
+            Err(why) => {
+                open.became(Outcome::Refused(why.clone()));
+                Err(Box::new(says(StatusCode::FORBIDDEN, &format!("Not allowed: {why}"))))
+            }
+        }
+    }
+
+    fn passes_unread(&self, target: &Target) -> bool {
+        self.unread.lock().unwrap_or_else(PoisonError::into_inner).contains(&(target.host.clone(), target.port))
+    }
+
     /// The program wants a connection of its own to a server, nearly always an encrypted one.
     async fn connect(self: Arc<Self>, q: Request<Incoming>, target: Target) -> Response<Body> {
-        let wanted = Wanted { host: target.host.clone(), port: target.port, method: "CONNECT".into(), address: target.at(), names: vec![] };
         let open = self.open("CONNECT", target.at());
         // If this ends before it is over, such as when the program goes away.
         open.became(Outcome::Failed("It broke off.".into()));
-        let to = match self.may(wanted).await {
+        let is_unread = self.passes_unread(&target);
+        let to = match self.may_connect(&target, is_unread.then_some(DECLINED), &open).await {
             Ok(to) => to,
-            Err(why) => {
-                open.became(Outcome::Refused(why.clone()));
-                return says(StatusCode::FORBIDDEN, &format!("Not allowed: {why}"));
-            }
+            Err(no) => return *no,
         };
-        let (stream, at) = match Self::dial(&target, to).await {
-            Ok(s) => s,
-            Err(why) => {
-                open.became(Outcome::Failed(why.clone()));
-                return says(StatusCode::BAD_GATEWAY, &why);
+        // With a gate, only a request that it lets through leads to a server. Without one, the program hears at once if there is none.
+        let mut server = None;
+        if self.gate.is_none() || is_unread {
+            match Self::dial(&target, to).await {
+                Ok((stream, at)) => server = Some((stream, at)),
+                Err(why) => {
+                    open.became(Outcome::Failed(why.clone()));
+                    return says(StatusCode::BAD_GATEWAY, &why);
+                }
             }
-        };
+        }
         tokio::spawn(async move {
             let Ok(program) = hyper::upgrade::on(q).await else { return };
-            self.inside(TokioIo::new(program), target, stream, at, open).await;
+            let program = TokioIo::new(program);
+            match server {
+                Some((server, _)) if is_unread => {
+                    open.became(Outcome::Unreadable("A program did not take the certificate of the recording for this host.".into()));
+                    pump(program, server, &open).await;
+                }
+                server => self.inside(program, target, server, open).await,
+            }
         });
         Response::new(empty())
     }
 
-    /// Looks at how the program begins, and reads what follows if that can be read.
-    async fn inside(self: Arc<Self>, mut program: impl Stream, target: Target, server: TcpStream, at: SocketAddr, open: Arc<Open>) {
-        let place = (target.host.clone(), target.port);
-        let is_unread = self.unread.lock().unwrap_or_else(PoisonError::into_inner).contains(&place);
-        if is_unread {
-            open.became(Outcome::Unreadable("A program did not take the certificate of the recording for this host.".into()));
-            return pump(program, server, &open).await;
-        }
+    /// Looks at how the program begins, and reads what follows if that can be read. Without a `server`, one is connected to for the first
+    /// request.
+    async fn inside(self: Arc<Self>, mut program: impl Stream, target: Target, server: Option<(TcpStream, SocketAddr)>, open: Arc<Open>) {
         let mut first = [0; 1];
         let begun = match timeout(SPEAKS, program.read(&mut first)).await {
             Ok(Ok(0) | Err(_)) => return,
@@ -251,34 +314,54 @@ impl Pass {
         let (read, write) = tokio::io::split(program);
         let program = tokio::io::join(Cursor::new(begun.to_vec()).chain(read), write);
         if begun != [HELLO] {
+            let server = match server {
+                Some((server, _)) => server,
+                None => {
+                    // It is another question now that nobody can look into it.
+                    let Ok(to) = self.may_connect(&target, Some("neither HTTP nor TLS"), &open).await else { return };
+                    match Self::dial(&target, to).await {
+                        Ok((server, _)) => server,
+                        Err(why) => return open.became(Outcome::Failed(why)),
+                    }
+                }
+            };
             open.became(Outcome::Unreadable("It is not encrypted in the usual way, so it can be anything.".into()));
             return pump(program, server, &open).await;
         }
         let Ok(Ok(hello)) = timeout(ENCRYPTS, LazyConfigAcceptor::new(Acceptor::default(), program)).await else { return };
         // The program checks our certificate by this name, so the one of the server has to be for the same.
-        let name = hello.client_hello().server_name().map_or_else(|| target.plain().to_string(), str::to_lowercase);
-        let checked = match timeout(ENCRYPTS, self.certificates.connect(&name, server)).await {
-            Ok(done) => done,
-            Err(_) => Err(Fault::Other("it did not start to encrypt".into())),
-        };
-        let server = match checked {
-            Ok(server) => server,
-            Err(fault) => {
-                let (why, alert) = match fault {
-                    Fault::Certificate(why) => {
-                        self.ear.news(News::BadCertificate(target.at(), why.clone()));
-                        (format!("The certificate of the server was refused: {why}."), 42)
+        let sni = hello.client_hello().server_name().map(str::to_lowercase);
+        let name = sni.clone().unwrap_or_else(|| target.plain().to_string());
+        let last = Last::default();
+        let encrypted = Target { name: Some(name.clone()), sni, ..target.clone() };
+        if let Some((server, at)) = server {
+            let checked = match timeout(ENCRYPTS, self.certificates.connect(&name, server)).await {
+                Ok(done) => done,
+                Err(_) => Err(Fault::Other("it did not start to encrypt".into())),
+            };
+            match checked {
+                Ok(server) => {
+                    if let Ok(to) = shake(server).await {
+                        *last.lock().await = Some(Line { target: encrypted.clone(), at, to });
                     }
-                    Fault::Other(why) => (format!("There is no encrypted connection to the server: {why}."), 80),
-                };
-                open.became(Outcome::Failed(why));
-                // The program hears that it is about the certificate, or an error inside. Nothing it wanted to send went out.
-                let mut io = hello.io;
-                let _ = io.write_all(&[0x15, 3, 3, 0, 2, 2, alert]).await;
-                let _ = io.shutdown().await;
-                return;
+                }
+                Err(fault) => {
+                    let (why, alert) = match fault {
+                        Fault::Certificate(why) => {
+                            self.ear.news(News::BadCertificate(target.at(), why.clone()));
+                            (format!("The certificate of the server was refused: {why}."), 42)
+                        }
+                        Fault::Other(why) => (format!("There is no encrypted connection to the server: {why}."), 80),
+                    };
+                    open.became(Outcome::Failed(why));
+                    // The program hears that it is about the certificate, or an error inside. Nothing it wanted to send went out.
+                    let mut io = hello.io;
+                    let _ = io.write_all(&[0x15, 3, 3, 0, 2, 2, alert]).await;
+                    let _ = io.shutdown().await;
+                    return;
+                }
             }
-        };
+        }
         let config = match self.certificates.of(&name) {
             Ok(config) => config,
             Err(why) => return open.became(Outcome::Failed(why)),
@@ -287,7 +370,13 @@ impl Pass {
             Ok(Ok(program)) => program,
             // Some say why, others just go. So it can also be one that was stopped at this moment, which costs only the record.
             Ok(Err(_)) => {
-                self.unread.lock().unwrap_or_else(PoisonError::into_inner).insert(place);
+                let (host, port, names) = (target.host.clone(), target.port, vec![]);
+                let sni = encrypted.sni.clone();
+                let wanted = Wanted { host, port, method: "CONNECT".into(), scheme: None, sni, address: target.at(), names, is_readable: false };
+                if self.may_pass_unread(&wanted, DECLINED, &open).is_err() {
+                    return;
+                }
+                self.unread.lock().unwrap_or_else(PoisonError::into_inner).insert((target.host.clone(), target.port));
                 self.ear.news(News::PassesUnread(target.at()));
                 return open.became(Outcome::Unreadable("A program did not take the certificate of the recording. The next try passes unread.".into()));
             }
@@ -295,13 +384,8 @@ impl Pass {
         };
         // From here on, each request is told by itself.
         open.forget();
-        let target = Target { name: Some(name), ..target };
-        let last = Last::default();
-        if let Ok(to) = shake(server).await {
-            *last.lock().await = Some(Line { target: target.clone(), at, to });
-        }
         let answer = service_fn(move |q| {
-            let (this, target, last) = (self.clone(), target.clone(), last.clone());
+            let (this, target, last) = (self.clone(), encrypted.clone(), last.clone());
             async move {
                 if q.method() == Method::CONNECT {
                     return Ok(says(StatusCode::BAD_REQUEST, "A CONNECT inside of another one is not passed on."));
@@ -314,8 +398,8 @@ impl Pass {
     }
 
     /// A new connection to a server for one request.
-    async fn line(&self, target: &Target, to: To) -> Result<Line, String> {
-        let (stream, at) = Self::dial(target, to).await?;
+    async fn line(&self, target: &Target, to: To) -> Result<Line, Fault> {
+        let (stream, at) = Self::dial(target, to).await.map_err(Fault::Other)?;
         let failed = |why| format!("There is no encrypted connection to the server: {why}.");
         let to = match &target.name {
             None => shake(stream).await,
@@ -323,13 +407,13 @@ impl Pass {
                 Ok(Ok(stream)) => shake(stream).await,
                 Ok(Err(Fault::Certificate(why))) => {
                     self.ear.news(News::BadCertificate(target.at(), why.clone()));
-                    return Err(format!("The certificate of the server was refused: {why}."));
+                    return Err(Fault::Certificate(format!("The certificate of the server was refused: {why}.")));
                 }
-                Ok(Err(Fault::Other(why))) => return Err(failed(why)),
-                Err(_) => return Err(failed("it did not start to encrypt".into())),
+                Ok(Err(Fault::Other(why))) => return Err(Fault::Other(failed(why))),
+                Err(_) => return Err(Fault::Other(failed("it did not start to encrypt".into()))),
             },
         };
-        let to = to.map_err(|_| format!("The connection to {} broke off.", target.at()))?;
+        let to = to.map_err(|_| Fault::Other(format!("The connection to {} broke off.", target.at())))?;
         Ok(Line { target: target.clone(), at, to })
     }
 
@@ -345,8 +429,22 @@ impl Pass {
         names.retain(|n| n != &target.host && n != target.plain());
         names.dedup();
         open.reads(Way::Sent, q.headers().clone());
-        let wanted = Wanted { host: target.host.clone(), port: target.port, method: q.method().to_string(), address, names };
+        let scheme = Some(if target.name.is_some() { "https" } else { "http" });
+        let (host, port, method, sni) = (target.host.clone(), target.port, q.method().to_string(), target.sni.clone());
+        let wanted = Wanted { host, port, method, scheme, sni, address, names, is_readable: !is_wanted };
+        if is_wanted {
+            if let Err(why) = self.may_pass_unread(&wanted, "a WebSocket", &open) {
+                return Ok(says(StatusCode::FORBIDDEN, &format!("Not allowed: {why}")));
+            }
+        }
         let to = match self.may(wanted).await {
+            Ok(To::Answer(r)) => {
+                open.became(Outcome::Answered);
+                open.with(|p| p.status = Some(r.status().as_u16()));
+                open.reads(Way::Got, r.headers().clone());
+                let r = r.map(|b| Tee::new(Full::new(b), &open, Way::Got));
+                return Ok(r.map(|b| b.map_err(|never: Infallible| match never {}).boxed()));
+            }
             Ok(to) => to,
             Err(why) => {
                 open.became(Outcome::Refused(why.clone()));
@@ -365,7 +463,7 @@ impl Pass {
         *q.version_mut() = hyper::Version::HTTP_11;
         // One request after the other, so nobody else waits for this.
         let mut line = last.lock().await;
-        let may_go = |l: &Line| l.target == target && match &to { To::Named => true, To::At(all) => all.contains(&l.at) };
+        let may_go = |l: &Line| l.target == target && match &to { To::At(all) => all.contains(&l.at), _ => true };
         let mut used = line.take().filter(may_go);
         let (mut l, r) = loop {
             if let Some(l) = &mut used {
@@ -377,9 +475,14 @@ impl Pass {
                 Some(l) => l,
                 None => match self.line(&target, to.clone()).await {
                     Ok(l) => l,
-                    Err(why) => {
+                    Err(Fault::Other(why)) => {
                         open.became(Outcome::Failed(why.clone()));
                         return Ok(says(StatusCode::BAD_GATEWAY, &why));
+                    }
+                    // Not as an answer, which many programs would take for that of the server.
+                    Err(Fault::Certificate(why)) => {
+                        open.became(Outcome::Failed(why.clone()));
+                        return Err(Broke(why));
                     }
                 },
             };
@@ -389,7 +492,7 @@ impl Pass {
                 Err(mut e) if e.message().is_some() => q = e.take_message().expect("it was just there"),
                 Err(e) => {
                     open.became(Outcome::Failed("The server broke off the connection without an answer.".into()));
-                    return Err(e.into_error());
+                    return Err(Broke(e.into_error().to_string()));
                 }
             }
         };
