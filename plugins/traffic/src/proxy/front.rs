@@ -18,6 +18,7 @@ use std::io;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::net::TcpStream;
 use tokio::time::timeout;
 use tokio_rustls::rustls::server::Acceptor;
 use tokio_rustls::LazyConfigAcceptor;
@@ -28,7 +29,7 @@ const WAITS: Duration = Duration::from_secs(30);
 const HOPS: [&str; 6] = ["connection", "keep-alive", "proxy-connection", "proxy-authenticate", "te", "trailer"];
 
 /// A connection that becomes one to this server.
-type Tunnel = (hyper::upgrade::OnUpgrade, Target);
+type Tunnel = (hyper::upgrade::OnUpgrade, Target, Option<TcpStream>);
 
 /// One request of a program.
 #[derive(Clone, Debug)]
@@ -63,6 +64,11 @@ pub trait Answers: Send + Sync {
     /// program gets a certificate. The error says why not.
     fn begins(&self, address: &str) -> Result<(), String>;
     fn answer(&self, asked: Asked) -> BoxFuture<'_, Reply>;
+    /// A connection of the one who answers for a CONNECT to this host, as the program wrote it, and port. What passes on it is read by
+    /// nobody. The error is the status and the reason. By default there is none, and only what can be read passes.
+    fn opens<'a>(&'a self, _host: &'a str, _port: u16) -> Option<BoxFuture<'a, Result<TcpStream, (u16, String)>>> {
+        None
+    }
 }
 
 /// Reads the requests of programs. Connections can come from anywhere, such as from a container.
@@ -94,9 +100,12 @@ impl Front {
         // How it ends is no matter.
         let _ = http1().serve_connection(TokioIo::new(stream), answer).with_upgrades().await;
         let next = tunnel.lock().unwrap_or_else(PoisonError::into_inner).take();
-        if let Some((program, target)) = next {
-            if let Ok(Ok(program)) = timeout(WAITS, program).await {
-                self.inside(TokioIo::new(program), target, to).await;
+        if let Some((program, target, server)) = next {
+            let Ok(Ok(program)) = timeout(WAITS, program).await else { return };
+            let mut program = TokioIo::new(program);
+            match server {
+                Some(mut server) => _ = tokio::io::copy_bidirectional(&mut program, &mut server).await,
+                None => self.inside(program, target, to).await,
             }
         }
     }
@@ -106,11 +115,20 @@ impl Front {
         let (host, port) = (q.uri().host().unwrap_or_default().to_string(), q.uri().port_u16());
         if q.method() == Method::CONNECT {
             let Some(target) = port.and_then(|p| Target::new(&host, p)) else { return wrong("CONNECT needs a host and a port.") };
+            if let Some(opens) = to.opens(&host, target.port) {
+                return Ok(match opens.await {
+                    Ok(server) => {
+                        *last.lock().unwrap_or_else(PoisonError::into_inner) = Some((hyper::upgrade::on(q), target, Some(server)));
+                        Response::new(Full::default())
+                    }
+                    Err((status, why)) => plain(StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY), &why),
+                });
+            }
             // As it was written, so that no other spelling of a host counts as the one that it stands for.
             if let Err(why) = to.begins(&format!("https://{host}:{}/", target.port)) {
                 return Ok(plain(StatusCode::FORBIDDEN, &format!("Not allowed: {why}")));
             }
-            *last.lock().unwrap_or_else(PoisonError::into_inner) = Some((hyper::upgrade::on(q), target));
+            *last.lock().unwrap_or_else(PoisonError::into_inner) = Some((hyper::upgrade::on(q), target, None));
             return Ok(Response::new(Full::default()));
         }
         if q.uri().scheme_str() != Some("http") {

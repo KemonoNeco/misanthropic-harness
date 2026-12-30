@@ -9,7 +9,7 @@ use crate::report;
 use crate::resolve::Kind;
 use crate::run::Way;
 use crate::store::{Finding, Records};
-use crate::targets::{address, Pinned, Target};
+use crate::targets::{address, Frozen, Ports, Target};
 use futures::future::BoxFuture;
 use misan_harness::guard::Job;
 use misan_harness::settings::Settings;
@@ -47,7 +47,7 @@ pub(crate) struct Shared {
     pub gate: Arc<Gate>,
     pub records: Records,
     pub test: String,
-    pub list: Vec<Pinned>,
+    pub list: Frozen,
     /// The way for commands. None if no container is to be had, or why.
     pub way: Result<Way, String>,
     /// The requests of all findings that can be tried again, so that the user sees what a retest sends.
@@ -171,6 +171,8 @@ struct RunArgs {
     command: String,
     #[serde(default)]
     changes: bool,
+    #[serde(default)]
+    raw: bool,
     seconds: Option<u64>,
 }
 
@@ -230,7 +232,7 @@ const CHANGES: &str = "This can change something on the target. The agent says s
 
 impl TestTool {
     fn new(which: Which, shared: &Arc<Shared>) -> TestTool {
-        let targets: Vec<_> = shared.list.iter().map(|p| p.target.to_string()).collect();
+        let targets: Vec<_> = shared.list.targets.iter().map(|p| p.target.to_string()).collect();
         let text = |about: &str| json!({"type": "string", "description": about});
         let changes = json!({"type": "boolean", "description": "Set this if it can change something on the target. The user is then always asked"});
         let request = json!({
@@ -268,9 +270,11 @@ impl TestTool {
             Which::Run => Spec::new(
                 RUN,
                 "Runs a command with the shell in a container that has the project folder as /work and reaches only the targets, by HTTP and HTTPS \
-                 through a proxy that is set in the environment. Raw connections, scans, UDP and DNS don't work there. Without changes, only GET, HEAD and \
-                 OPTIONS without a body get through. Nothing runs if there is no container.",
-                schema(json!({"command": {"type": "string"}, "changes": changes, "seconds": {"type": "integer",
+                 through a proxy that is set in the environment. Without changes, only GET, HEAD and OPTIONS without a body get through. With raw, \
+                 CONNECT of that proxy leads to the listed tcp:// ports in any way. Programs that know no proxy need proxychains for it, such as \
+                 proxychains4 -q nmap -sT -Pn -n --unprivileged. SYN scans, ping, UDP and DNS never work. Nothing runs if there is no container.",
+                schema(json!({"command": {"type": "string"}, "changes": changes, "raw": {"type": "boolean",
+                    "description": "Set this to connect to tcp:// ports, for scans and programs that don't speak HTTP. The user is then always asked"}, "seconds": {"type": "integer",
                     "description": format!("How long it may take, {} at most. {} if not given", Way::SECONDS.1, Way::SECONDS.0)}}), &["command"]),
             ),
             Which::Add => Spec::new(
@@ -403,7 +407,14 @@ impl Tool for TestTool {
                 if a.changes {
                     says = format!("{says} {CHANGES}");
                 }
-                Ok(Plan { sends: Some(a.command), always_ask: a.changes, timeout_ms: Some(seconds * 1000), says: Some(says), ..Access::Outside.into() })
+                if a.raw {
+                    let all: Vec<_> = gate.ports().map(Ports::to_string).collect();
+                    if all.is_empty() {
+                        return Err("Nothing was run: raw needs hosts with tcp:// on the user's list, and there are none. Only the user can add them, for a new test.".into());
+                    }
+                    says = format!("{says} It can send anything to {}, and nobody sees what.", all.join(", "));
+                }
+                Ok(Plan { sends: Some(a.command), always_ask: a.changes || a.raw, timeout_ms: Some(seconds * 1000), says: Some(says), ..Access::Outside.into() })
             }
             Which::Add => Ok(self.finding(input)?.3),
             Which::List => {
@@ -715,7 +726,7 @@ async fn run(shared: &Arc<Shared>, job: &Job) -> Output {
         Err(e) => return Output::error(e),
     };
     match &shared.way {
-        Ok(way) => way.command(&shared.gate, &job.shared_settings(), &a.command, a.seconds.unwrap_or(Way::SECONDS.0), a.changes).await,
+        Ok(way) => way.command(&shared.gate, &job.shared_settings(), &a.command, a.seconds.unwrap_or(Way::SECONDS.0), a.changes, a.raw).await,
         Err(why) => Output::error(format!("Nothing was run: {why}")),
     }
 }

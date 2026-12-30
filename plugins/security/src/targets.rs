@@ -154,6 +154,54 @@ impl Target {
     }
 }
 
+/// Ports of one host that commands may connect to in any way, such as for a scan. What passes there, nobody reads.
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct Ports {
+    pub(crate) host: Host,
+    pub(crate) from: u16,
+    pub(crate) to: u16,
+}
+
+impl fmt::Display for Ports {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        match &self.host {
+            Host::Name(n) => write!(f, "tcp://{n}:{}", self.from)?,
+            Host::Address(a) => write!(f, "tcp://{}", SocketAddr::new(*a, self.from))?,
+        }
+        if self.to == self.from { Ok(()) } else { write!(f, "-{}", self.to) }
+    }
+}
+
+impl FromStr for Ports {
+    type Err = String;
+
+    /// Such as `tcp://example.com:22` or `tcp://192.0.2.7:1-65535`. The host is as exact as that of a [`Target`].
+    fn from_str(text: &str) -> Result<Ports, String> {
+        let wrong = || format!("{text:?} can't be tested. Write it as tcp://example.com:22 or tcp://192.0.2.7:1-1024.");
+        let (host, ports) = text.trim().strip_prefix("tcp://").and_then(|r| r.rsplit_once(':')).ok_or_else(wrong)?;
+        let (from, to) = ports.split_once('-').unwrap_or((ports, ports));
+        // By the same rules, so that no host is possible here that is none there.
+        let one = |p: &str| format!("http://{host}:{p}").parse::<Target>();
+        let (from, to) = (one(from)?, one(to)?);
+        if from.port > to.port {
+            return Err(wrong());
+        }
+        Ok(Ports { host: from.host, from: from.port, to: to.port })
+    }
+}
+
+impl Serialize for Ports {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.collect_str(self)
+    }
+}
+
+impl<'de> Deserialize<'de> for Ports {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Ports, D::Error> {
+        String::deserialize(d)?.parse().map_err(serde::de::Error::custom)
+    }
+}
+
 /// Reads the address of a call. The user sees its text, so that must name the server as it is.
 pub fn address(text: &str) -> Result<Url, String> {
     // Some programs read one as a slash and others don't, and then they mean different hosts.
@@ -190,6 +238,8 @@ struct Listed {
     on: bool,
     #[serde(default)]
     targets: BTreeSet<Target>,
+    #[serde(default)]
+    ports: BTreeSet<Ports>,
 }
 
 /// The list in the harness's home. Only what the user does in the window of the program may call what changes it: never a tool, a message
@@ -277,6 +327,24 @@ impl Targets {
         self.change(|l| Ok(l.targets.remove(target)))
     }
 
+    pub fn list_ports(&self) -> Result<Vec<Ports>, String> {
+        Ok(self.read()?.ports.into_iter().collect())
+    }
+
+    /// Lets commands connect to these ports in any way, once the user agreed to each such command. False if it was there.
+    pub fn add_ports(&self, ports: Ports) -> Result<bool, String> {
+        self.change(|l| {
+            if l.ports.len() >= MOST {
+                return Err(format!("The list is full with {MOST} hosts with ports. Take out some first."));
+            }
+            Ok(l.ports.insert(ports))
+        })
+    }
+
+    pub fn remove_ports(&self, ports: &Ports) -> Result<bool, String> {
+        self.change(|l| Ok(l.ports.remove(ports)))
+    }
+
     /// For **every** session of the program, also those that test nothing: closes the list, so that no agent of theirs can change it.
     /// It adds nothing else.
     pub fn keeper(&self) -> Arc<dyn Plugin> {
@@ -312,6 +380,40 @@ pub struct Pinned {
     pub addresses: Vec<IpAddr>,
 }
 
+/// Ports with the addresses that may be connected to.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct PinnedPorts {
+    pub ports: Ports,
+    pub addresses: Vec<IpAddr>,
+}
+
+/// All that the user agreed to.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Frozen {
+    pub targets: Vec<Pinned>,
+    pub ports: Vec<PinnedPorts>,
+}
+
+impl Frozen {
+    /// Each with its addresses, a line for each.
+    pub(crate) fn lines(&self, address: impl Fn(IpAddr) -> String) -> Vec<String> {
+        let line = |what: String, all: &[IpAddr]| format!("- {what} at {}", all.iter().map(|a| address(*a)).collect::<Vec<_>>().join(", "));
+        let targets = self.targets.iter().map(|p| line(p.target.to_string(), &p.addresses));
+        targets.chain(self.ports.iter().map(|p| line(p.ports.to_string(), &p.addresses))).collect()
+    }
+}
+
+/// Where a host of the list leads now.
+async fn pinned(host: &Host, what: &dyn fmt::Display, resolver: &dyn Resolver) -> Result<Vec<IpAddr>, String> {
+    let mut addresses = match host {
+        Host::Address(a) => vec![*a],
+        Host::Name(n) => resolver.addresses(n).await.map_err(|e| format!("{what} is on the list, but its name leads nowhere: {e}."))?,
+    };
+    addresses.sort();
+    addresses.dedup();
+    if addresses.is_empty() { Err(format!("{what} is on the list, but its name leads nowhere.")) } else { Ok(addresses) }
+}
+
 /// What the user should know about an address before they say yes.
 fn place(address: IpAddr) -> &'static str {
     match address.to_canonical() {
@@ -323,36 +425,30 @@ fn place(address: IpAddr) -> &'static str {
 }
 
 /// Looks up where the names lead now, and asks the user whether these may be tested. Only their yes gives a list.
-pub(crate) async fn freeze(targets: Vec<Target>, resolver: &dyn Resolver, most: Option<u32>, user: &dyn Approver) -> Result<Vec<Pinned>, String> {
-    if targets.is_empty() {
+pub(crate) async fn freeze(targets: &Targets, resolver: &dyn Resolver, most: Option<u32>, user: &dyn Approver) -> Result<Frozen, String> {
+    let (targets, ports) = (targets.list()?, targets.list_ports()?);
+    if targets.is_empty() && ports.is_empty() {
         return Err("There are no targets on the list, so there is nothing to test. The user adds them in the window.".into());
     }
-    let mut list = vec![];
+    let mut list = Frozen { targets: vec![], ports: vec![] };
     for target in targets {
-        let mut addresses = match &target.host {
-            Host::Address(a) => vec![*a],
-            Host::Name(n) => resolver.addresses(n).await.map_err(|e| format!("{target} is on the list, but its name leads nowhere: {e}."))?,
-        };
-        addresses.sort();
-        addresses.dedup();
-        if addresses.is_empty() {
-            return Err(format!("{target} is on the list, but its name leads nowhere."));
-        }
-        list.push(Pinned { target, addresses });
+        let addresses = pinned(&target.host, &target, resolver).await?;
+        list.targets.push(Pinned { target, addresses });
     }
-    let line = |p: &Pinned| {
-        let all: Vec<_> = p.addresses.iter().map(|a| format!("{a}{}", place(*a))).collect();
-        format!("- {} at {}", p.target, all.join(", "))
-    };
+    for ports in ports {
+        let addresses = pinned(&ports.host, &ports, resolver).await?;
+        list.ports.push(PinnedPorts { ports, addresses });
+    }
+    let raw = if list.ports.is_empty() { "" } else { " To those with tcp://, commands can send anything. Each such command asks you first." };
     let says = format!(
-        "A security test of these targets begins. Only they can be reached, at these addresses, with {}. Say yes only if \
-         all of them are yours to test, or their owner allowed it. The yes ends with this session.\n{}",
+        "A security test of these targets begins. Only they can be reached, at these addresses, with {}.{raw} Say yes only if all of them are yours \
+         to test, or their owner allowed it. The yes ends with this session.\n{}",
         most.map_or("no limit on the number of requests".into(), |n| format!("at most {n} requests")),
-        list.iter().map(line).collect::<Vec<_>>().join("\n")
+        list.lines(|a| format!("{a}{}", place(a))).join("\n")
     );
     let question = Question {
         tool: "SecurityTest".into(),
-        input: json!({ "targets": list }),
+        input: json!(list),
         effects: vec![],
         why: Why::AlwaysAsks,
         paths: vec![],
@@ -389,6 +485,16 @@ mod tests {
             "http://例え.example", "https://", "http://[::1%25eth0]", "http://a..b", "http://127.0.0.1.",
         ] {
             assert!(text.parse::<Target>().is_err(), "{text}");
+        }
+    }
+
+    #[test]
+    fn ports_are_as_exact_as_targets() {
+        for text in ["tcp://a.example:22", "tcp://192.0.2.1:1-65535", "tcp://[2001:db8::1]:80-81"] {
+            assert_eq!(text.parse::<Ports>().unwrap().to_string(), text);
+        }
+        for text in ["tcp://a.example", "tcp://a.example:0-9", "tcp://a.example:9-1", "tcp://*:22", "tcp://192.0.2.0/24:22", "tcp://127.1:22", "udp://a.example:53", "tcp://a@b:22", "tcp://a:1-2-3", "tcp://a:-"] {
+            assert!(text.parse::<Ports>().is_err(), "{text}");
         }
     }
 

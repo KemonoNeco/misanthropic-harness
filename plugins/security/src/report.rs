@@ -2,7 +2,7 @@
 
 use crate::findings::hash;
 use crate::store::{Finding, Records, Try};
-use crate::targets::Pinned;
+use crate::targets::Frozen;
 use misan_database::Error;
 use serde_json::Value;
 use std::fmt::Write as _;
@@ -83,11 +83,9 @@ fn about_it(text: &str) -> String {
 }
 
 /// Blocks, since it reads from the database.
-pub fn write(records: &Records, test: &str, list: &[Pinned], coverage: &[(String, u32)]) -> Result<String, Error> {
+pub fn write(records: &Records, test: &str, list: &Frozen, coverage: &[(String, u32)]) -> Result<String, Error> {
     let mut out = format!("# Security test {test}\n\nOnly these targets were tested. The user agreed to them, at these addresses:\n\n");
-    for p in list {
-        let _ = writeln!(out, "- {} at {}", p.target, p.addresses.iter().map(|a| a.to_string()).collect::<Vec<_>>().join(", "));
-    }
+    list.lines(|a| a.to_string()).iter().for_each(|l| out += &format!("{l}\n"));
     out += "\n## What was looked at\n\n";
     for (target, n) in coverage {
         let _ = writeln!(out, "- {target}: {}", if *n == 0 { "**not looked at**".into() } else { format!("answered {n} requests") });

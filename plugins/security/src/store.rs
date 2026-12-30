@@ -2,7 +2,7 @@
 
 use crate::assets::Asset;
 use crate::findings::{hash, Check, Saved, Tried, Verdict};
-use crate::targets::Pinned;
+use crate::targets::Frozen;
 use misan_database::{random, Database, Error};
 
 /// The steps never change once they were in use.
@@ -109,7 +109,7 @@ impl Records {
     }
 
     /// Notes a test with its frozen list, and gives its number.
-    pub fn begin(&self, list: &[Pinned]) -> Result<String, Error> {
+    pub fn begin(&self, list: &Frozen) -> Result<String, Error> {
         let (id, list) = (format!("T{}", random()), serde_json::to_string(list).unwrap_or_default());
         self.db.work(|w| w.run("INSERT INTO security_tests (id, targets) VALUES ($1, $2) ON CONFLICT DO NOTHING", &[&id, &list]))?;
         Ok(id)

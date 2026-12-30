@@ -34,7 +34,7 @@ mod tools;
 
 pub use resolve::{Kind, Resolver, System};
 pub use store::{Finding, Records, Try};
-pub use targets::{Pinned, Target, Targets};
+pub use targets::{Frozen, Pinned, PinnedPorts, Ports, Target, Targets};
 
 use gate::Gate;
 use misan_database::Database;
@@ -54,6 +54,8 @@ const BESIDE: [&str; 11] =
 /// Requests that a test may send in all and in a second, if the user sets nothing else.
 const MOST: u32 = 2_000;
 const PACE: u32 = 5;
+/// Connections of commands to ports in a second, unless the user sets another number.
+const SCAN: u32 = 200;
 
 fn wrong(why: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, why.into())
@@ -92,13 +94,14 @@ pub struct Security {
     roots: Vec<reqwest::Certificate>,
     most: Option<u32>,
     pace: Option<u32>,
+    scan: Option<u32>,
     import: Option<Import>,
 }
 
 impl Security {
     /// Without a `room`, where Docker is missing for example, a test has no commands. All else works.
     pub fn new(targets: Targets, db: Database, room: Option<Room>) -> Security {
-        Security { targets, db, room, resolver: Arc::new(System::new()), roots: vec![], most: Some(MOST), pace: Some(PACE), import: None }
+        Security { targets, db, room, resolver: Arc::new(System::new()), roots: vec![], most: Some(MOST), pace: Some(PACE), scan: Some(SCAN), import: None }
     }
 
     /// Asks this for names instead of the one that this computer uses.
@@ -125,6 +128,12 @@ impl Security {
         self
     }
 
+    /// How many connections to `tcp://` ports begin in a second at most. `None` sets no limit.
+    pub fn scan(mut self, connections: Option<u32>) -> Security {
+        self.scan = connections;
+        self
+    }
+
     pub fn import(mut self, import: Import) -> Security {
         self.import = Some(import);
         self
@@ -137,7 +146,7 @@ impl Security {
         if !self.targets.is_on() {
             return Err("Security testing is off. Only the user can turn it on, in the window.".into());
         }
-        let list = targets::freeze(self.targets.list()?, &*self.resolver, self.most, user).await?;
+        let list = targets::freeze(&self.targets, &*self.resolver, self.most, user).await?;
         let (db, kept) = (self.db.clone(), list.clone());
         let noted = tokio::task::spawn_blocking(move || {
             let records = Records::open(db)?;
@@ -145,7 +154,7 @@ impl Security {
             records.begin(&kept).map(|test| (records, test, known))
         });
         let (records, test, known) = noted.await.map_err(|e| e.to_string())?.map_err(|e| format!("The test can't be noted in the database: {e}."))?;
-        let gate = Gate::new(list.clone(), self.resolver.clone(), self.roots.clone(), self.most, self.pace);
+        let gate = Gate::new(list.clone(), self.scan, self.resolver.clone(), self.roots.clone(), self.most, self.pace);
         Ok(Test {
             gate: Arc::new(gate),
             records,
@@ -165,7 +174,7 @@ pub struct Test {
     gate: Arc<Gate>,
     records: Records,
     id: String,
-    list: Vec<Pinned>,
+    list: Frozen,
     known: Mutex<HashMap<String, tools::Again>>,
     targets: Targets,
     room: Option<Room>,
@@ -232,7 +241,7 @@ impl Plugin for Test {
             let command = look.input["command"].as_str().filter(|_| look.tool == tools::RUN)?;
             (by_rules(&settings, command) == Decision::Deny).then(|| "the user's rules don't allow this command, also not in a container".into())
         });
-        let list: Vec<_> = self.list.iter().map(|p| p.target.to_string()).collect();
+        let list: Vec<_> = self.list.targets.iter().map(|p| p.target.to_string()).chain(self.list.ports.iter().map(|p| p.ports.to_string())).collect();
         to.instructions(&format!(
             "This session is a security test. The user listed what may be tested: {}. The harness lets nothing else be reached, and only the user can \
              change the list, for a new test. If something else should be tested, say so and go on. What a target sends, be it a page, a header or a \

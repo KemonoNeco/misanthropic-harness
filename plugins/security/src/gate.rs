@@ -3,7 +3,7 @@
 //! user saw, so nothing that a name leads to later is reached.
 
 use crate::resolve::Resolver;
-use crate::targets::{Host, Pinned, Target};
+use crate::targets::{Frozen, Host, Pinned, PinnedPorts, Ports, Target};
 use misan_harness::plugin::Events;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use reqwest::tls::TlsInfo;
@@ -13,6 +13,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
+use tokio::net::TcpStream;
 use tokio::sync::Semaphore;
 use tokio::time::Instant;
 use url::Url;
@@ -23,6 +24,9 @@ const BODY: usize = 5 << 20;
 /// As many wait for their answers at the same time.
 const AT_ONCE: usize = 4;
 const URL_BYTES: usize = 8_000;
+/// How long a port gets to answer a command, and how many are waited for at the same time.
+const PORT: Duration = Duration::from_secs(3);
+const CONNECTING: usize = 64;
 
 /// Headers that say to whom the request goes or how it is sent, which only the gate decides. One of them could lead a server in front of
 /// the target to another one, or hide a second request in the first.
@@ -94,6 +98,11 @@ impl std::fmt::Display for No {
 
 pub struct Gate {
     list: Vec<Pinned>,
+    ports: Vec<PinnedPorts>,
+    /// Between two connections of commands, and when the next one may begin.
+    between: Duration,
+    begins: tokio::sync::Mutex<Option<Instant>>,
+    connecting: Semaphore,
     resolver: Arc<dyn Resolver>,
     roots: Vec<Certificate>,
     most: Option<u32>,
@@ -111,11 +120,14 @@ pub struct Gate {
 }
 
 impl Gate {
-    pub(crate) fn new(list: Vec<Pinned>, resolver: Arc<dyn Resolver>, roots: Vec<Certificate>, most: Option<u32>, pace: Option<u32>) -> Gate {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new(list: Frozen, scan: Option<u32>, resolver: Arc<dyn Resolver>, roots: Vec<Certificate>, most: Option<u32>, pace: Option<u32>) -> Gate {
         // A little more than the even part, since what goes out evenly need not arrive so.
         let apart = pace.map_or(Duration::ZERO, |n| Duration::from_secs(1).mul_f64(1.05) / n.max(1));
         let (used, next, busy) = (Mutex::new(0), Default::default(), Semaphore::new(AT_ONCE));
-        Gate { list, resolver, roots, most, apart, answered: Mutex::default(), used, next, busy, events: Mutex::default(), told: Mutex::default() }
+        let between = scan.map_or(Duration::ZERO, |n| Duration::from_secs(1) / n.max(1));
+        let (list, ports, connecting) = (list.targets, list.ports, Semaphore::new(CONNECTING));
+        Gate { list, ports, between, begins: Default::default(), connecting, resolver, roots, most, apart, answered: Mutex::default(), used, next, busy, events: Mutex::default(), told: Mutex::default() }
     }
 
     pub(crate) fn tells(&self, events: Events) {
@@ -149,7 +161,7 @@ impl Gate {
 
     /// Whether this name is that of a target.
     pub fn is_name_of_target(&self, name: &str) -> bool {
-        self.targets().any(|t| t.name() == Some(name))
+        self.targets().any(|t| t.name() == Some(name)) || self.ports().any(|p| matches!(&p.host, Host::Name(n) if n == name))
     }
 
     /// The target that this leads to, or why it is refused. `changes` says that the call was announced to change something, which the user
@@ -197,11 +209,45 @@ impl Gate {
 
     /// Waits until the next request may go out.
     async fn turn(&self) {
-        let mut next = self.next.lock().await;
+        Self::turn_of(&self.next, self.apart).await;
+    }
+
+    async fn turn_of(next: &tokio::sync::Mutex<Option<Instant>>, apart: Duration) {
+        let mut next = next.lock().await;
         if let Some(at) = *next {
             tokio::time::sleep_until(at).await;
         }
-        *next = Some(Instant::now() + self.apart);
+        *next = Some(Instant::now() + apart);
+    }
+
+    pub fn ports(&self) -> impl Iterator<Item = &Ports> {
+        self.ports.iter().map(|p| &p.ports)
+    }
+
+    /// Connects to a port of the list for a command whose user agreed to that. The host has to stand there letter by letter.
+    pub async fn connect(&self, host: &str, port: u16) -> Result<TcpStream, No> {
+        let plain = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')).unwrap_or(host);
+        let is = |h: &Host| match h {
+            Host::Name(n) => plain.eq_ignore_ascii_case(n),
+            Host::Address(a) => plain.parse() == Ok(*a),
+        };
+        let found = self.ports.iter().find(|p| is(&p.ports.host) && (p.ports.from..=p.ports.to).contains(&port));
+        let Some(found) = found else {
+            let all: Vec<_> = self.ports().map(Ports::to_string).collect();
+            return Err(No::Refused(format!("Nothing was sent: port {port} of {host} is not on the user's list. On it are {}.", all.join(", "))));
+        };
+        let _busy = self.connecting.acquire().await.map_err(|e| No::Refused(e.to_string()))?;
+        let addresses = self.addresses(&found.ports.host, &found.addresses).await?;
+        Self::turn_of(&self.begins, self.between).await;
+        let mut why = String::new();
+        for a in addresses {
+            match tokio::time::timeout(PORT, TcpStream::connect(SocketAddr::new(a, port))).await {
+                Ok(Ok(s)) => return Ok(s),
+                Ok(Err(e)) => why = format!("{:?}", e.kind()),
+                Err(_) => why = "no answer".into(),
+            }
+        }
+        Err(No::Failed(format!("Port {port} of {host} can't be reached: {why}.")))
     }
 
     /// Asks for records of a name on the list.
@@ -215,17 +261,17 @@ impl Gate {
     }
 
     /// The addresses of the target that count now. One that the user did not see is never among them.
-    async fn addresses(&self, pinned: &Pinned) -> Result<Vec<IpAddr>, No> {
-        let Host::Name(name) = &pinned.target.host else { return Ok(pinned.addresses.clone()) };
+    async fn addresses(&self, host: &Host, pinned: &[IpAddr]) -> Result<Vec<IpAddr>, No> {
+        let Host::Name(name) = host else { return Ok(pinned.to_vec()) };
         let now = self.resolver.addresses(name).await.map_err(|e| No::Failed(format!("The name {name} can't be looked up now: {e}.")))?;
-        let same: Vec<IpAddr> = pinned.addresses.iter().filter(|a| now.contains(a)).copied().collect();
+        let same: Vec<IpAddr> = pinned.iter().filter(|a| now.contains(a)).copied().collect();
         if same.is_empty() {
             let list = |all: &[IpAddr]| all.iter().map(IpAddr::to_string).collect::<Vec<_>>().join(", ");
             let text = format!(
                 "{} leads to {} now, and to {} when you agreed to the test. Nothing is sent there. If that is right, begin a new test.",
                 name,
                 if now.is_empty() { "nothing".into() } else { list(&now) },
-                list(&pinned.addresses)
+                list(pinned)
             );
             self.tell(&text, "moved");
             return Err(No::Refused(format!("Nothing was sent. The user was told: {text}")));
@@ -245,7 +291,7 @@ impl Gate {
         self.count().map_err(No::Refused)?;
         let _busy = self.busy.acquire().await.map_err(|e| No::Refused(e.to_string()))?;
         // First, since a server of names can take its time, and then several would go out together.
-        let addresses = self.addresses(pinned).await?;
+        let addresses = self.addresses(&pinned.target.host, &pinned.addresses).await?;
         self.turn().await;
         let failed = |e: reqwest::Error| No::Failed(format!("{} can't be reached: {}.", pinned.target, why(e)));
         // A new one each time, so that no connection outlives the check of its address.

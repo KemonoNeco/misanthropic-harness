@@ -14,6 +14,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::net::TcpStream;
 
 /// The largest body that a command can send.
 const SENDS: usize = 1 << 20;
@@ -55,8 +56,8 @@ impl Way {
     }
 
     /// Runs a command. Nothing that it sends gets out but by this gate, with what the call said about changes.
-    pub async fn command(&self, gate: &Arc<Gate>, settings: &Arc<Settings>, command: &str, seconds: u64, changes: bool) -> Output {
-        let answers: Arc<dyn Answers> = Arc::new(Commands { gate: gate.clone(), changes });
+    pub async fn command(&self, gate: &Arc<Gate>, settings: &Arc<Settings>, command: &str, seconds: u64, changes: bool, raw: bool) -> Output {
+        let answers: Arc<dyn Answers> = Arc::new(Commands { gate: gate.clone(), changes, raw });
         let front = self.front.clone();
         let serve: Arc<relay::Serve> = Arc::new(move |line| Box::pin(front.clone().serve(line, answers.clone())));
         // Another program can have taken it for one that was left, if this session is old.
@@ -83,11 +84,23 @@ impl Drop for Way {
 struct Commands {
     gate: Arc<Gate>,
     changes: bool,
+    /// The user agreed that this command connects to the listed ports in any way.
+    raw: bool,
 }
 
 impl Answers for Commands {
     fn begins(&self, to: &str) -> Result<(), String> {
         self.gate.check(&Sending::get(address(to)?), self.changes).map(|_| ())
+    }
+
+    fn opens<'a>(&'a self, host: &'a str, port: u16) -> Option<BoxFuture<'a, Result<TcpStream, (u16, String)>>> {
+        let opens = async move {
+            self.gate.connect(host, port).await.map_err(|no| match no {
+                No::Refused(why) => (403_u16, why),
+                No::Failed(why) => (502, why),
+            })
+        };
+        self.raw.then(|| Box::pin(opens) as BoxFuture<'a, _>)
     }
 
     fn answer(&self, asked: Asked) -> BoxFuture<'_, Reply> {
