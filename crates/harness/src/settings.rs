@@ -413,7 +413,7 @@ fn is_simple(command: &str) -> bool {
     // With any of these, a quote may not end where it seems to. `rg` can start a program for each file.
     let unsure = ['\\', '`', '$', '"', '#', '^', '\n', '\r', '\0'];
     let odd = |c: char| unsure.contains(&c) || matches!(c, '\u{2018}'..='\u{201f}');
-    if looks && !command.contains(odd) && !command.contains("--pre") && command.matches('\'').count() % 2 == 0 {
+    if looks && !command.contains(odd) && !command.contains("--pre") && command.matches('\'').count().is_multiple_of(2) {
         return command.split('\'').step_by(2).all(is_plain);
     }
     is_plain(command)

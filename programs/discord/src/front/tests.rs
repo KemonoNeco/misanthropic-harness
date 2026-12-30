@@ -1295,6 +1295,7 @@ async fn a_long_call_through_a_link_shows_where_it_leads() {
         t.desk.click(OWNER, &id, false);
     };
     tokio::join!(t.hear(OWNER, "Write it"), answer);
+}
 
 #[tokio::test(start_paused = true)]
 async fn what_was_refused_during_the_work_is_tried_again_at_its_end() {
@@ -1311,7 +1312,6 @@ async fn what_was_refused_during_the_work_is_tried_again_at_its_end() {
     };
     progress.during(THREAD, &channel, looks).await;
     assert_eq!((lock(&fake.posted).clone(), progress.lost()), (vec!["two".to_string(), "one".into()], 0));
-}
 }
 
 #[derive(Default)]
