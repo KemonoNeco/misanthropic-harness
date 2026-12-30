@@ -7,7 +7,7 @@ use misan_harness::guard::Approver;
 use misan_harness::local::{LocalOnly, Reach};
 use misan_harness::model::Model;
 use misan_harness::session::Config;
-use misan_plugin_goals::{Crew, Desk, Goals, Hand, House, Make, Order, Wanted};
+use misan_plugin_goals::{Crew, Desk, Goals, Hand, House, Make, Order, TaskId, Wanted};
 use misan_tui::{Apart, AtTerminal, Beside, Command, Program};
 use std::path::Path;
 use std::process::ExitCode;
@@ -37,7 +37,7 @@ struct Rooms {
 }
 
 impl House for Rooms {
-    fn crew(&self, project: &Path) -> Result<Crew, String> {
+    fn crew(&self, project: &Path, _: Option<TaskId>) -> Result<Crew, String> {
         let name = self.args.model.as_deref().ok_or("Say with --model which model works on goals.")?;
         let model = self.args.model(name, self.args.effort.as_deref()).map_err(|e| e.to_string())?;
         let (args, user, project, reach) = (self.args.clone(), self.user.clone(), project.to_path_buf(), self.local.clone().map(Reach::LocalOnly));
@@ -221,7 +221,7 @@ mod tests {
         let crew = |url: &str, more: &[&str]| {
             let args = read(&[&["--model", "m", "--url", url][..], more].concat()).unwrap();
             let local = args.local_only().unwrap();
-            Rooms { args: Arc::new(args), local, user: Arc::new(Nobody), tell: Box::new(|_| ()) }.crew(dir.path()).unwrap()
+            Rooms { args: Arc::new(args), local, user: Arc::new(Nobody), tell: Box::new(|_| ()) }.crew(dir.path(), None).unwrap()
         };
         let c = crew("http://127.0.0.1:1/v1", &[]);
         assert!(!c.planner.paid && c.planner.service.is_none() && c.planner.local);

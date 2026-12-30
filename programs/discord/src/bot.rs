@@ -366,6 +366,7 @@ impl Bot {
             "learned" | "undo-learned" => self.rooms.learns(),
             "tasks" => self.rooms.has_tasks(),
             "tools" | "mcp" => self.rooms.brought().is_some(),
+            "goal" => self.rooms.assistant().is_some(),
             _ => true,
         }
     }
@@ -414,6 +415,7 @@ impl Bot {
                 Some(keep) => brought(self.posts.as_ref(), at, keep, c.name, rest).await,
                 None => String::new(),
             },
+            "goal" => self.rooms.goal(rest).await,
             "channels" => self.change_channels(at, in_private, rest),
             "on" if was && self.pause.is_on() => "I'm on, but the graphics card is busy. I go on by myself when it's free.".into(),
             "on" if was => "I'm on already.".into(),
