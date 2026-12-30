@@ -333,10 +333,14 @@ async fn a_folder_whose_name_goes_on_after_a_space_is_not_the_cleared_one() {
     let file = display(&beside.join("a.txt"));
     #[allow(unused_mut)]
     let mut commands = vec![format!("cat '{file}'"), format!("cat \"{file}\"")];
+    let name = project.file_name().unwrap().to_str().unwrap();
+    commands.extend([format!("cat ../{name}' (old), 2'/a.txt"), format!("diff ../{name}{{,' (old), 2'}}/a.txt"), format!("tar -xzf../{name} (old), 2/a.txt")]);
     #[cfg(unix)]
     {
         std::os::unix::fs::symlink(private.parent().unwrap(), project.join("link")).unwrap();
-        commands.push("cat link/a.txt".into());
+        std::fs::create_dir_all(project.join("sub")).unwrap();
+        std::os::unix::fs::symlink(private.parent().unwrap(), project.join("sub/link")).unwrap();
+        commands.extend(["cat link/a.txt", "cd sub && cat link/a.txt", "cat sub/li*/a.txt", "cat sub/l'ink'/a.txt"].map(String::from));
     }
     for command in commands {
         let cloud = model("cloud", vec![calls(&[("Bash", json!({"command": command}))])]);
@@ -346,6 +350,26 @@ async fn a_folder_whose_name_goes_on_after_a_space_is_not_the_cleared_one() {
         let asked = w.asked();
         assert!(asked.len() == 1 && asked[0].contains("May cloud see") && !cloud.sent().contains(SECRET), "{command}: {asked:?}");
     }
+}
+
+/// Daily work in a project that is cleared, as each has it, with a Python of its own.
+#[tokio::test]
+async fn daily_commands_ask_nothing() {
+    let w = World::new();
+    let project = w.config(&model("cloud", vec![])).settings.project().to_path_buf();
+    std::fs::create_dir_all(project.join(".venv/bin")).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("/usr/bin/env", project.join(".venv/bin/python")).unwrap();
+    let all = ["git diff HEAD^..", "git log main..x -- src", ".venv/bin/python -m pytest", "rg 'Some(..)' src", "cargo test 2>&1 | tail -5", "npm run build",
+               "git commit -F - <<'E'\nA fix\n\n* and/or (1/2), see (..)\nE", "sed -i 's/a/b/' a.txt", "find . -name '*.rs' -not -path './target/*'"];
+    let cloud = model("cloud", all.iter().map(|c| calls(&[("Bash", json!({"command": c}))])).collect());
+    let mut c = w.config(&cloud);
+    c.settings = c.settings.allow("Bash").unwrap();
+    let mut agent = w.start(c, false).await;
+    let _ = say(&mut agent, "go").await;
+    let asked = w.asked();
+    assert!(!asked.iter().any(|a| a.contains("May cloud see")), "{asked:?}");
+    assert!(cloud.sent().contains("not -path"), "not all of them were made");
 }
 
 #[cfg(windows)]

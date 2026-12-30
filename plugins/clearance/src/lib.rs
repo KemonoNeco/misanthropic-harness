@@ -285,7 +285,8 @@ fn named(command: &str, project: &Path) -> Vec<PathBuf> {
         } else if plain.contains('/') && (plain.starts_with('$') || plain.starts_with('%')) {
             // Most variables with paths lead there.
             home.clone()
-        } else if plain.contains("..") || plain.starts_with('/') {
+        } else if plain.contains('/') && plain.split('/').any(|p| p == "..") || plain.starts_with('/') {
+            // Two dots alone can also be a range. The look below tells that apart.
             project.join(&plain)
         } else {
             continue;
@@ -299,7 +300,7 @@ fn named(command: &str, project: &Path) -> Vec<PathBuf> {
             found.push(folder);
         }
     }
-    // The words above are cut at each space, but a name can go on after it.
+    // The words above are cut at each space and quote, but a name can go on after it. This looks at what is really there.
     found.extend(misan_harness::named::folders(command, project));
     found
 }
