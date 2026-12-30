@@ -117,7 +117,15 @@ async fn a_goal_needs_its_own_proof() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_check_is_asked_about_each_time_and_a_no_is_no_pass() {
+async fn a_check_that_the_user_agreed_to_does_not_ask_and_any_other_asks_each_time() {
+    // The user said yes to it, so nobody is asked, however often it runs.
+    let p = Proving::new(&[check(TEST)], &[], wrong);
+    p.goals.agree(p.id, &[check(TEST)]).unwrap();
+    let run = p.run([says("done"), bash("echo right > src.txt"), says("done")], [Answer::Yes]).await;
+    let asked: Vec<_> = run.asked.iter().map(|q| q.input["command"].as_str().unwrap()).collect();
+    assert_eq!((asked, p.states(), p.tries().len()), (vec!["echo right > src.txt"], vec![State::Proven], 2));
+
+    // Without that, it is a call like any other.
     let p = Proving::new(&[check(TEST)], &[], right);
     let run = p.run([says("done")], [Answer::No]).await;
     assert_eq!((run.asked.len(), p.states(), run.notes.len()), (1, vec![State::Open], 0), "{:?}", run.notes);

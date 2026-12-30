@@ -275,7 +275,7 @@ async fn a_goal_that_the_user_looks_at_waits_for_them() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn an_agent_can_say_what_it_needs_and_a_model_that_is_away_blocks() {
-    let s = S::new("true", Budget::default());
+    let s = S::new("false", Budget::default());
     let model = Does::new(|_, _| Ok(says("NEEDS THE USER: the password-free address of the test server")));
     let r = s.work(model, User::new(Answer::Yes)).await;
     assert_eq!((r.task.state, r.task.why.as_str()), (TaskState::NeedsUser, "the password-free address of the test server"), "{r}");
@@ -410,7 +410,8 @@ async fn a_goal_approves_nothing_and_leaves_the_prompt_as_it_is() {
     let model = Does::new(|_, n| Ok(if n == 0 { bash("touch made.txt") } else { says("NEEDS THE USER: a yes") }));
     let user = User::new(Answer::No);
     s.work(model.clone(), user.clone()).await;
-    assert_eq!(user.commands(), ["touch made.txt"]);
+    // Its word that it needs the user doesn't end the work before the proof was looked at.
+    assert_eq!(user.commands(), ["touch made.txt", "touch checked.txt"]);
     let plain = Does::new(|_, _| Ok(says("hi")));
     let mut agent = session::start(s.config(plain.clone(), user.clone())).await.unwrap();
     agent.say("hi", &mut |_| {}).await.unwrap();
@@ -612,7 +613,7 @@ async fn helpers_in_the_background_are_waited_for_and_end_with_the_goal() {
     let r = mode.work(&mut agent, &mut |_| {}).await.unwrap();
     assert_eq!((r.task.state, proof.1.load(SeqCst)), (TaskState::Done, 1), "{r}");
 
-    let s = S::new("true", Budget::default());
+    let s = S::new("false", Budget::default());
     let model = Does::new(move |r, _| {
         let text = |m: &Message| matches!(m, Message::User(t) | Message::Note(t) if t.contains("helper: ") && !t.contains("Goal 1"));
         if r.messages.iter().any(text) {

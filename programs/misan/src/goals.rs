@@ -1,0 +1,223 @@
+//! Goals of the user in this program: `/goal` in the window, and `misan goal` without one.
+
+use crate::{shown, Args, Failed, Nobody};
+use futures::future::BoxFuture;
+use misan_database::Database;
+use misan_harness::guard::Approver;
+use misan_harness::local::{LocalOnly, Reach};
+use misan_harness::model::Model;
+use misan_harness::session::Config;
+use misan_plugin_goals::{Crew, Desk, Goals, Hand, House, Make, Order, Wanted};
+use misan_tui::{Apart, AtTerminal, Beside, Command, Program};
+use std::path::Path;
+use std::process::ExitCode;
+use std::sync::Arc;
+use std::time::Duration;
+
+const COMMANDS: &[Command] = &[Command::new("goal", "[what]", "goals that agents work on until they are reached. /goal help shows all")];
+/// How long the end of the program waits until a goal is paused in order.
+const ENDS: Duration = Duration::from_secs(10);
+
+/// The part of a goal that this option is.
+pub fn part(name: &str) -> Option<&'static str> {
+    Wanted::PARTS.iter().find(|(n, _, _)| *n == name).map(|(n, _, _)| *n)
+}
+
+/// All agents of a goal use the model of this program, one at a time.
+struct Rooms {
+    args: Arc<Args>,
+    /// The switch for local models only, also one that the first session was saved with.
+    local: Option<LocalOnly>,
+    user: Arc<dyn Approver>,
+    tell: Box<dyn Fn(&str) + Send + Sync>,
+}
+
+impl House for Rooms {
+    fn crew(&self, project: &Path) -> Result<Crew, String> {
+        let name = self.args.model.as_deref().ok_or("Say with --model which model works on goals.")?;
+        let model = self.args.model(name, self.args.effort.as_deref()).map_err(|e| e.to_string())?;
+        let (args, user, project, reach) = (self.args.clone(), self.user.clone(), project.to_path_buf(), self.local.clone().map(Reach::LocalOnly));
+        let make: Make = Arc::new(move |model| {
+            let mut c = args.config_in(&project, model).map_err(|e| e.to_string())?;
+            (c.approver, c.reach) = (user.clone(), reach.clone());
+            Ok(c)
+        });
+        let is_local = model.is_local();
+        // Nobody knows what a service asks for a request. One that the user counts as their own computer costs nothing.
+        let paid = !is_local && self.local.is_none();
+        let service = (!is_local).then(|| model.address().unwrap_or_else(|| "its service".into()));
+        let hand = Hand { local: is_local, service, paid, ..Hand::local(name, model) };
+        Ok(Crew::new(make, Hand { name: format!("{name} as the planner"), ..hand.clone() }, vec![Hand { name: format!("{name} as the worker"), ..hand }]))
+    }
+
+    fn tell(&self, text: &str) {
+        (self.tell)(text);
+    }
+}
+
+impl Args {
+    /// The goals that lie with the saved sessions.
+    async fn desk(self: &Arc<Self>, before: &'static str, user: Arc<dyn Approver>, tell: Box<dyn Fn(&str) + Send + Sync>) -> Result<Desk, Failed> {
+        let args = self.clone();
+        let made = tokio::task::spawn_blocking(move || {
+            let folder = args.sessions.as_deref().ok_or("Goals need --sessions.")?;
+            args.store(folder, args.project())?;
+            let place = args.opened.get().ok_or("The sessions are not open.")?.place.clone();
+            let goals = Goals::open(&Database::open(place)?)?;
+            let local = args.local_only()?;
+            let project = args.project().to_path_buf();
+            Ok::<_, Failed>(Desk::new(goals, &project, before, Some(Arc::new(Rooms { args, local, user, tell }))))
+        });
+        made.await?
+    }
+}
+
+/// The program with the commands of its window that are about goals.
+pub struct Window {
+    args: Arc<Args>,
+    apart: Arc<Apart>,
+    desk: Option<Desk>,
+}
+
+impl Window {
+    pub async fn open(args: Args) -> Result<Arc<Window>, Failed> {
+        let (args, apart) = (Arc::new(args), Arc::<Apart>::default());
+        let to = apart.clone();
+        let desk = match args.sessions.is_some() {
+            true => Some(args.desk("/goal ", apart.clone(), Box::new(move |t| to.say(t))).await?),
+            false => None,
+        };
+        if let Some(desk) = desk.clone() {
+            if let Some(waits) = tokio::task::spawn_blocking(move || desk.waits()).await?? {
+                apart.say(&waits);
+            }
+        }
+        Ok(Arc::new(Window { args, apart, desk }))
+    }
+
+    /// The window is closed.
+    pub async fn ends(&self) {
+        if let Some(desk) = &self.desk {
+            if desk.closes(ENDS).await {
+                println!("The goal that was worked on is paused. /goal go in the window goes on with it.");
+            }
+        }
+    }
+}
+
+impl Program for Window {
+    fn config(&self, resume: Option<&str>) -> Result<Config, String> {
+        Program::config(self.args.as_ref(), resume)
+    }
+    fn model(&self, name: &str, effort: Option<&str>) -> Result<Arc<dyn Model>, String> {
+        Program::model(self.args.as_ref(), name, effort)
+    }
+    fn models(&self) -> BoxFuture<'_, Result<Vec<String>, String>> {
+        Program::models(self.args.as_ref())
+    }
+    fn efforts(&self) -> &[&str] {
+        self.args.efforts()
+    }
+    fn effort(&self) -> Option<String> {
+        self.args.effort()
+    }
+    fn commands(&self) -> &'static [Command] {
+        if self.desk.is_some() { COMMANDS } else { &[] }
+    }
+    fn command(&self, _: &str, rest: &str) -> BoxFuture<'_, Result<String, String>> {
+        let rest = rest.to_string();
+        Box::pin(async move { self.desk.as_ref().ok_or("Goals need --sessions.")?.command(&rest).await })
+    }
+    fn news(&self) -> BoxFuture<'_, String> {
+        Box::pin(self.apart.next())
+    }
+    fn beside(&self) -> Arc<dyn Beside> {
+        Arc::new(Asks(self.apart.clone()))
+    }
+}
+
+/// Lets a goal ask in the session that the window shows.
+struct Asks(Arc<Apart>);
+
+impl Beside for Asks {
+    fn user(&self, user: Arc<dyn Approver>) -> Arc<dyn Approver> {
+        self.0.shows(user.clone());
+        user
+    }
+}
+
+fn says(text: &str) {
+    println!("{}", shown(text.into(), std::io::stdout()));
+}
+
+/// `misan goal`: does this one thing, and stays until what it began is over.
+pub async fn alone(mut args: Args) -> Result<ExitCode, Failed> {
+    let (text, parts) = args.goal.take().unwrap_or_default();
+    if text == "help" {
+        says(&help());
+        return Ok(ExitCode::SUCCESS);
+    }
+    let order = Order::of(&text, &parts)?;
+    let terminal = AtTerminal::new().map(Arc::new);
+    let user: Arc<dyn Approver> = terminal.clone().map_or_else(|| Arc::new(Nobody) as _, |t| t as _);
+    let desk = Arc::new(args).desk("misan goal ", user, Box::new(says)).await?;
+    let asks = async |text: &str| match &terminal {
+        Some(t) => t.line(text).await,
+        None => None,
+    };
+    tokio::select! {
+        done = desk.alone(order, asks, says) => Ok(if done? { ExitCode::SUCCESS } else { ExitCode::FAILURE }),
+        _ = tokio::signal::ctrl_c() => {
+            desk.closes(ENDS).await;
+            Err("Stopped. A goal that was worked on is paused, and misan goal go goes on with it.".into())
+        }
+    }
+}
+
+fn help() -> String {
+    let parts: Vec<_> = Wanted::PARTS.iter().map(|(name, takes, about)| format!("  --{:<20} {about}", format!("{name} {takes}"))).collect();
+    format!("{}\n\nWith set and suggest:\n{}", Order::help("misan goal "), parts.join("\n"))
+}
+
+/// For the tests of the options.
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn read(all: &[&str]) -> Result<Args, String> {
+        Args::read(all.iter().map(|a| a.to_string()))
+    }
+
+    #[test]
+    fn a_goal_is_read_with_its_parts_in_their_order() {
+        let a = read(&["goal", "set", "Make it", "--model", "m", "--criterion", "It is fast", "--check", "./bench", "--sessions", "s", "--look", "--rounds", "5"]).unwrap();
+        let (text, parts) = a.goal.unwrap();
+        assert_eq!(text, "set Make it");
+        assert_eq!(parts.iter().map(|(a, b)| format!("{a}={b}")).collect::<Vec<_>>(), ["criterion=It is fast", "check=./bench", "look=", "rounds=5"]);
+        assert!(!a.check && a.model.as_deref() == Some("m"));
+        // Elsewhere they mean what they did, or nothing.
+        assert!(read(&["--api", "ollama", "--check", "--model", "m"]).unwrap().check);
+        for bad in [&["--rounds", "5"][..], &["goal", "set", "x"], &["goal", "--sessions", "s", "-p", "x"], &["goal", "--sessions", "s", "--check"]] {
+            assert!(read(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    /// A model that nobody can say costs nothing works on no goal.
+    #[test]
+    fn only_a_model_that_costs_nothing_works_on_goals() {
+        let dir = tempfile::tempdir().unwrap();
+        let crew = |url: &str, more: &[&str]| {
+            let args = read(&[&["--model", "m", "--url", url][..], more].concat()).unwrap();
+            let local = args.local_only().unwrap();
+            Rooms { args: Arc::new(args), local, user: Arc::new(Nobody), tell: Box::new(|_| ()) }.crew(dir.path()).unwrap()
+        };
+        let c = crew("http://127.0.0.1:1/v1", &[]);
+        assert!(!c.planner.paid && c.planner.service.is_none() && c.planner.local);
+        let c = crew("https://api.example.com/v1", &[]);
+        assert!(c.planner.paid && c.workers[0].paid && c.planner.service.as_deref().is_some_and(|s| s.contains("api.example.com")), "{:?}", c.planner.service);
+        let c = crew("http://box:80/v1", &["--local-only", "box:80"]);
+        assert!(!c.planner.paid && !c.planner.local && c.planner.service.is_some());
+        let made = (c.make)(c.planner.model.clone()).unwrap();
+        assert!(matches!(made.reach, Some(Reach::LocalOnly(l)) if l.also() == ["box:80"]) && made.settings.project() == dir.path());
+    }
+}

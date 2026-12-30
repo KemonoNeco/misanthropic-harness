@@ -42,12 +42,23 @@ impl Task {
     pub fn free_run_out(&self) -> Result<(), Error> {
         self.db().work(|w| if lock(w, self.id())?.has_ended() { Ok(()) } else { free_run_out(w, self) })
     }
+
+    /// The same at once for all items, by a program that just took over the task. Whoever had them is gone with the program before it, so
+    /// nobody has to wait for their time. Each counts as one who tried.
+    pub(crate) fn free_left_behind(&self) -> Result<(), Error> {
+        self.once(|w| if lock(w, self.id())?.has_ended() { Ok(()) } else { free(w, self, true) })
+    }
 }
 
+/// Opens the items again whose workers let their time run out.
 fn free_run_out(w: &mut Work, task: &Task) -> Result<(), Error> {
+    free(w, task, false)
+}
+
+fn free(w: &mut Work, task: &Task, all: bool) -> Result<(), Error> {
     let sql = "UPDATE goal_claims SET holder = NULL, until = NULL, tries = tries + 1
-               WHERE task = $1 AND holder IS NOT NULL AND until < clock_timestamp() RETURNING item, tries";
-    for r in w.rows(sql, &[&task.id().0])? {
+               WHERE task = $1 AND holder IS NOT NULL AND ($2 OR until < clock_timestamp()) RETURNING item, tries";
+    for r in w.rows(sql, &[&task.id().0, &all])? {
         let (item, tries) = (NodeId(r.get(0)), r.get::<_, i64>(1));
         note(w, task.id(), task.who(), "ran out", Some(item), "")?;
         let (state, why) = match tries {

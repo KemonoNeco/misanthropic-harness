@@ -5,6 +5,7 @@
 
 use crate::calls::{beside, changed, tell};
 use crate::graph::Task;
+use crate::meter::settle;
 use crate::types::*;
 use crate::{lock, wrong, Error, Goals, View};
 use misan_database::Held;
@@ -73,6 +74,11 @@ impl Goals {
     /// place in the queue. A program that was just started asks the user before it does this. Ask again when a task was added, has
     /// ended, was paused or goes on, and from time to time, since nobody says so when the time of a worker that crashed is over.
     pub fn start_next(&self, room: usize) -> Result<Option<Running>, Error> {
+        self.start_next_of(room, |_| true)
+    }
+
+    /// The same among those that `may` begin. All others are left for later, and hold up nobody.
+    pub fn start_next_of(&self, room: usize, may: impl Fn(TaskId) -> bool) -> Result<Option<Running>, Error> {
         let alone = self.alone()?;
         self.pause_unlocked(&alone)?;
         let sql = "SELECT id, state = 'waiting', state = 'running' OR EXISTS(
@@ -82,11 +88,14 @@ impl Goals {
         let has_room = |r: &misan_database::Row| r.get::<_, bool>(2);
         let mut left = room.saturating_sub(all.iter().filter(|r| has_room(r)).count());
         for r in all.iter().filter(|r| r.get(1)) {
-            // Nobody overtakes the first.
+            // Nobody overtakes the first that may begin.
             if left == 0 && !has_room(r) {
                 return Ok(None);
             }
             let id = TaskId(r.get(0));
+            if !may(id) {
+                continue;
+            }
             let Some(held) = self.db.hold(&name(id))? else {
                 // Whoever ran it before the user said to go on still has it. It keeps its turn, but not the room of others.
                 left -= usize::from(!has_room(r));
@@ -132,6 +141,7 @@ impl Goals {
                 match lock(w, id)? {
                     TaskState::Running => {
                         changed(w, &task, WHY)?;
+                        settle(w, id, true)?;
                         task.become_(w, TaskState::Paused, "The program that ran it is gone.")
                     }
                     _ => Ok(()),

@@ -15,6 +15,8 @@ const SAID: usize = 6_000;
 /// Bytes of what a look said, and of its end by which it is known again in another text.
 const LOOK: usize = 1_500;
 const SAME: usize = 200;
+/// Items that are blocked, of which the last ones are named.
+const STUCK: usize = 5;
 /// Files that are named under each heading.
 const FILES: usize = 100;
 
@@ -24,11 +26,15 @@ pub struct Report {
     pub task: TaskInfo,
     /// The goals of the task.
     pub goals: Vec<Node>,
-    /// What the last look at a goal brought, such as the end of what its check said: for each that is open, and for each that is proven by a
-    /// number.
+    /// What has to be so for a goal, each with that goal. All that the user dropped is left out.
+    pub criteria: Vec<(NodeId, Node)>,
+    /// What the last looks at a goal or a criterion brought, such as the end of what its check said, or what another agent found missing: for
+    /// each that is open, for each that is proven by a number, and for each that only another agent judged.
     pub looks: Vec<(NodeId, String)>,
     /// How many work items are done, and how many there are without those that were dropped.
     pub items: (usize, usize),
+    /// Why items are blocked, in the words of whoever was at them. That can be what a worker needs from the user.
+    pub stuck: Vec<(NodeId, String)>,
     /// What the agent said last. It is its own word: only a goal that is proven is reached.
     pub said: String,
     /// The saved session that works on it, or did last. A program goes on with that one.
@@ -48,9 +54,32 @@ pub struct Report {
 impl View {
     /// What the last look at each goal said.
     fn last_looks(&self) -> Result<HashMap<i64, String>, Error> {
-        let sql = "SELECT DISTINCT ON (p.node) p.node, r.said FROM goal_results r JOIN goal_proofs p ON p.task = r.task AND p.id = r.proof
-                   WHERE r.task = $1 AND r.said <> '' ORDER BY p.node, r.id DESC";
-        Ok(self.db().look(|w| w.rows(sql, &[&self.id().0]))?.iter().map(|r| (r.get(0), r.get(1))).collect())
+        // The newest by the harness, and one by another agent or the user that came after it.
+        let sql = "SELECT node, said, who, passed FROM (
+                       SELECT DISTINCT ON (p.node, r.who = 'harness') p.node, r.said, r.who, r.passed, r.id
+                       FROM goal_results r JOIN goal_proofs p ON p.task = r.task AND p.id = r.proof
+                       WHERE r.task = $1 AND r.said <> '' ORDER BY p.node, r.who = 'harness', r.id DESC) of ORDER BY node, id";
+        let (rows, mut all) = (self.db().look(|w| w.rows(sql, &[&self.id().0]))?, HashMap::<i64, Vec<(bool, String)>>::new());
+        for r in rows {
+            let (said, is_test): (&str, bool) = (r.get(1), r.get::<_, &str>(2) == Looks::Harness.name());
+            let of = all.entry(r.get(0)).or_default();
+            if is_test {
+                of.clear();
+            }
+            of.push((r.get(3), match r.get(2) {
+                "judge" if r.get(3) => format!("Another agent judged that it is reached: {said}"),
+                "judge" => format!("Another agent found it not complete: {said}"),
+                _ => said.to_string(),
+            }));
+        }
+        // That a check passed says nothing once more came after it.
+        let of_one = |(node, mut all): (i64, Vec<(bool, String)>)| {
+            if all.len() > 1 && all[0] == (true, "The check passed.".to_string()) {
+                all.remove(0);
+            }
+            (node, all.into_iter().map(|(_, said)| said).collect::<Vec<_>>().join("\n"))
+        };
+        Ok(all.into_iter().map(of_one).collect())
     }
 
     /// How the task stands. A program shows it when the user sets a goal, since it names the budget and how each goal is
@@ -60,17 +89,19 @@ impl View {
         let mut last = self.last_words()?;
         let of = |kind| graph.nodes.iter().filter(move |n: &&Node| n.kind == kind);
         let all = of(Kind::Item).filter(|n| n.state != State::Dropped).count();
-        let is_told = |n: &&Node| n.state == State::Open || (n.state == State::Proven && matches!(n.proof, Some(Proof::Measure { .. })));
+        let is_told = |n: &&Node| n.state == State::Open || (n.state == State::Proven && matches!(n.proof, Some(Proof::Measure { .. } | Proof::Judged)));
         // How the task stands is of use without it too.
         let mut looks = self.last_looks().map_err(|e| format!("What it brought can't be read: {e}"));
         let mut look = |n: &Node| match &mut looks {
             Ok(all) => all.remove(&n.id.0),
             Err(why) => Some(why.clone()),
         };
-        let looks = of(Kind::Goal).filter(is_told).filter_map(|n| Some((n.id, look(n)?))).collect();
+        let looks = graph.nodes.iter().filter(|n| n.kind.is_aim() && n.state != State::Dropped).filter(is_told).filter_map(|n| Some((n.id, look(n)?))).collect();
         Ok(Report {
+            criteria: of(Kind::Goal).flat_map(|g| graph.criteria(g.id).into_iter().map(|c| (g.id, c.clone()))).collect(),
             goals: of(Kind::Goal).cloned().collect(),
             looks,
+            stuck: of(Kind::Item).filter(|n| n.state == State::Blocked && !n.why.trim().is_empty()).map(|n| (n.id, n.why.trim().into())).collect(),
             items: (of(Kind::Item).filter(|n| n.state == State::Done).count(), all),
             said: last.remove("said").unwrap_or_default(),
             session: last.remove("session"),
@@ -88,6 +119,7 @@ fn proof(p: &Proof) -> String {
         Proof::Check { tool, command, time } => format!("{tool} runs without an error within {}: {command}", in_words(*time)),
         Proof::Measure { pattern, percent } => format!("{percent}% of the files that fit {pattern} are checked"),
         Proof::Look => "you look at it".into(),
+        Proof::Judged => "another agent judges it, or you look at it".into(),
     }
 }
 
@@ -99,6 +131,32 @@ fn listed(f: &mut fmt::Formatter, heading: &str, all: &[String]) -> fmt::Result 
     writeln!(f, "{heading}")?;
     all.iter().take(FILES).try_for_each(|l| writeln!(f, "- {l}"))?;
     if all.len() > FILES { writeln!(f, "- and {} more", all.len() - FILES) } else { Ok(()) }
+}
+
+impl Report {
+    /// A goal or a criterion, with how it is proven and how that stands.
+    fn aim(&self, f: &mut fmt::Formatter, g: &Node, before: &str) -> fmt::Result {
+        let mark = match g.state {
+            State::Proven => "reached",
+            State::Dropped => "dropped",
+            _ => "open",
+        };
+        writeln!(f, "{before}- [{mark}] {}", short(g.text.trim(), GOAL))?;
+        if let Some(p) = &g.proof {
+            writeln!(f, "{before}  Proven when {}", proof(p))?;
+        }
+        if g.state == State::Proven && !g.why.trim().is_empty() {
+            writeln!(f, "{before}  {}", g.why.trim())?;
+        }
+        if let Some((_, said)) = self.looks.iter().find(|(id, _)| *id == g.id) {
+            let end = &said[said.ceil_char_boundary(said.len().saturating_sub(SAME))..];
+            // Why the task ended can say it already.
+            if !self.task.why.contains(end.trim()) {
+                writeln!(f, "{before}  The last look at it: {}", without_middle(said.trim(), LOOK))?;
+            }
+        }
+        Ok(())
+    }
 }
 
 impl fmt::Display for Report {
@@ -119,25 +177,14 @@ impl fmt::Display for Report {
             writeln!(f, "{}", t.why.trim())?;
         }
         for g in &self.goals {
-            let mark = match g.state {
-                State::Proven => "reached",
-                State::Dropped => "dropped",
-                _ => "open",
-            };
-            writeln!(f, "- [{mark}] {}", short(g.text.trim(), GOAL))?;
-            if let Some(p) = &g.proof {
-                writeln!(f, "  Proven when {}", proof(p))?;
-            }
-            if let Some((_, said)) = self.looks.iter().find(|(id, _)| *id == g.id) {
-                let end = &said[said.ceil_char_boundary(said.len().saturating_sub(SAME))..];
-                // Why the task ended can say it already.
-                if !t.why.contains(end.trim()) {
-                    writeln!(f, "  The last look at it: {}", without_middle(said.trim(), LOOK))?;
-                }
-            }
+            self.aim(f, g, "")?;
+            self.criteria.iter().filter(|(of, _)| *of == g.id).try_for_each(|(_, c)| self.aim(f, c, "  "))?;
         }
         if self.items.1 > 0 {
             writeln!(f, "Work items: {} of {} done.", self.items.0, self.items.1)?;
+        }
+        for (id, why) in self.stuck.iter().rev().take(STUCK).rev().filter(|_| t.state != TaskState::Done) {
+            writeln!(f, "Item {id} is blocked. The worker said: {}", short(&in_one_line(why), GOAL))?;
         }
         writeln!(f, "Budget: {}.", t.budget)?;
         if t.began.is_some() {
@@ -160,8 +207,12 @@ impl fmt::Display for Report {
             let (u, b) = (&t.used, &t.budget);
             let over = [(u.rounds >= b.rounds, "rounds"), (u.time >= b.time, "time")];
             let over: Vec<_> = over.iter().filter(|(is, _)| *is).map(|(_, what)| *what).collect();
-            let what = if over.is_empty() { "tokens".into() } else { over.join(" and ") };
-            writeln!(f, "What ran out: {what}. Only you can allow more.")?;
+            match over.as_slice() {
+                // Room for a short reply, at least.
+                [] if u.tokens.saturating_add(b.tokens / 2) < b.tokens => writeln!(f, "The budget ran out, and you allowed more since. It goes on when you say so.")?,
+                [] => writeln!(f, "What ran out: tokens. Only you can allow more.")?,
+                all => writeln!(f, "What ran out: {}. Only you can allow more.", all.join(" and "))?,
+            }
         }
         if !self.said.trim().is_empty() {
             let is_shown = if t.state == TaskState::Done { "" } else { ", which nobody checked" };

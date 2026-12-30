@@ -177,6 +177,11 @@ impl Address {
         self.shared.refusals()
     }
 
+    /// Whether the session heard text from the web or another place outside so far, also in what it was told by others.
+    pub fn heard_others(&self) -> bool {
+        self.shared.heard_others()
+    }
+
     pub(crate) fn local(&self) -> Option<&LocalOnly> {
         self.shared.local()
     }

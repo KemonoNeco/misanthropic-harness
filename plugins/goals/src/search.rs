@@ -68,10 +68,11 @@ pub(crate) struct Search {
     spec: Spec,
     task: Task,
     seen: Seen,
+    marks: Marks,
 }
 
 impl Search {
-    pub fn new(task: Task, seen: Seen) -> Search {
+    pub fn new(task: Task, seen: Seen, marks: Marks) -> Search {
         let about = "Searches what all agents of the task did: their tool calls with the results, and the facts, items and hints. Look here before \
                      you do again what another agent may have done. Calls that did not run are not in it.";
         let schema = json!({
@@ -83,7 +84,7 @@ impl Search {
             },
             "additionalProperties": false
         });
-        Search { spec: Spec::new(NAME, about, schema), task, seen }
+        Search { spec: Spec::new(NAME, about, schema), task, seen, marks }
     }
 }
 
@@ -103,7 +104,7 @@ impl Tool for Search {
     }
 
     fn run(&self, job: Job) -> BoxFuture<'static, Output> {
-        let (task, seen) = (self.task.clone(), self.seen.clone());
+        let (task, seen, marks) = (self.task.clone(), self.seen.clone(), self.marks.clone());
         blocking(move || {
             let done = wanted(job.input()).and_then(|(what, of)| {
                 let view = match of.filter(|t| *t != task.id()) {
@@ -115,6 +116,7 @@ impl Tool for Search {
                     Wanted::Text(words) => find(&view, &words, most, &seen).map_err(say)?,
                     Wanted::Call(n) => open(&view, n, &seen).map_err(say)??,
                 };
+                marks.save().map_err(say)?;
                 let mut text = words.text;
                 if text.len() > most.max(TEXT) {
                     let rest = job.keeper().keep(&text, true);
@@ -306,16 +308,47 @@ fn open(view: &View, id: i64, seen: &Seen) -> Result<Result<Words, String>, Erro
 
 /// Keeps which folders a session had to do with, also through the tools for the task. Else a call that repeats what it got from there would
 /// look as if it came from the project alone, and others could find it who may not see the folder.
+#[derive(Clone)]
 pub(crate) struct Marks {
     task: Task,
     seen: Seen,
     session: String,
+    /// All of the task may see it, so it is no news.
+    project: PathBuf,
     saved: Arc<Mutex<BTreeSet<PathBuf>>>,
 }
 
 impl Marks {
-    pub fn new(task: Task, seen: Seen, session: &str) -> Marks {
-        Marks { task, seen, session: crate::clean(session), saved: Arc::default() }
+    pub fn new(task: Task, seen: Seen, session: &str, project: &Path) -> Marks {
+        Marks { task, seen, session: crate::clean(session), project: project.into(), saved: Arc::default() }
+    }
+}
+
+impl Marks {
+    /// Saves what is new. The tools do that before they hand out a text, so that it holds also if the program is killed right after it.
+    pub fn save(&self) -> Result<(), Error> {
+        let new: Vec<PathBuf> = {
+            let saved = self.saved.lock().unwrap_or_else(PoisonError::into_inner);
+            self.seen.all().into_iter().filter(|f| *f != self.project && !saved.contains(f)).collect()
+        };
+        if new.is_empty() {
+            return Ok(());
+        }
+        let (task, names, mut is_open) = (&self.task, folders(&new)?, true);
+        task.once(|w| {
+            // Nothing is saved of it then. If it goes on, this is tried again.
+            is_open = !lock(w, task.id())?.has_ended();
+            if !is_open {
+                return Ok(());
+            }
+            let sql = "INSERT INTO goal_heard(task, session, folder) SELECT $1, $2, f FROM unnest($3::text[]) f
+                       WHERE NOT EXISTS(SELECT 1 FROM goal_heard WHERE task = $1 AND session = $2 AND folder = f)";
+            w.run(sql, &[&task.id().0, &self.session, &names]).map(|_| ())
+        })?;
+        if is_open {
+            self.saved.lock().unwrap_or_else(PoisonError::into_inner).extend(new);
+        }
+        Ok(())
     }
 }
 
@@ -325,34 +358,9 @@ impl Hooks for Marks {
         if matches!(call.access, Access::Own) {
             return Box::pin(async { Ok(()) });
         }
-        let new: Vec<PathBuf> = {
-            let saved = self.saved.lock().unwrap_or_else(PoisonError::into_inner);
-            self.seen.all().into_iter().filter(|f| f != call.project && !saved.contains(f)).collect()
-        };
-        if new.is_empty() {
-            return Box::pin(async { Ok(()) });
-        }
-        let (task, session, saved) = (self.task.clone(), self.session.clone(), self.saved.clone());
+        let marks = self.clone();
         Box::pin(async move {
-            let save = move || {
-                let names = folders(&new)?;
-                let mut is_open = true;
-                task.once(|w| {
-                    // Nothing is saved of it then. If it goes on, this is tried again.
-                    is_open = !lock(w, task.id())?.has_ended();
-                    if !is_open {
-                        return Ok(());
-                    }
-                    let sql = "INSERT INTO goal_heard(task, session, folder) SELECT $1, $2, f FROM unnest($3::text[]) f
-                               WHERE NOT EXISTS(SELECT 1 FROM goal_heard WHERE task = $1 AND session = $2 AND folder = f)";
-                    w.run(sql, &[&task.id().0, &session, &names]).map(|_| ())
-                })?;
-                if is_open {
-                    saved.lock().unwrap_or_else(PoisonError::into_inner).extend(new);
-                }
-                Ok::<_, Error>(())
-            };
-            let done = tokio::task::spawn_blocking(save).await.unwrap_or_else(|_| wrong("it stopped unexpectedly"));
+            let done = tokio::task::spawn_blocking(move || marks.save()).await.unwrap_or_else(|_| wrong("it stopped unexpectedly"));
             done.map_err(|e| format!("It can't be saved from which folders this session knows something: {e}"))
         })
     }

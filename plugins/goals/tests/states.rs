@@ -5,8 +5,9 @@ use common::*;
 use misan_plugin_goals::*;
 
 /// Written out here once more, so that a change of the tables is noticed.
-const MAY: [(&str, &[&str]); 5] = [
+const MAY: [(&str, &[&str]); 6] = [
     ("goal", &["open", "proven", "dropped"]),
+    ("criterion", &["open", "proven", "dropped"]),
     ("item", &["open", "claimed", "reported", "done", "blocked", "out_of_steps", "stopped", "dropped"]),
     ("fact", &["reported", "counts", "turned_down", "withdrawn"]),
     ("hint", &["open", "used", "withdrawn"]),

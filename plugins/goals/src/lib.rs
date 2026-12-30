@@ -8,14 +8,19 @@
 //! - **Every change** is noted and wakes those who listen to [`CHANNEL`]. Whoever was away reads what they missed
 //!   ([`Task::news`]).
 //! - **Goal mode** lets one agent work on a task until it ends, with its tools, limits, checks and budget ([`Goals::mode`]).
+//! - **A planner and workers** do the same for work that is too long for one session ([`Goals::engine`]).
+//! - **What the user types** about their goals goes through one place in all programs ([`Desk`]).
 //!
 //! The graph is data. Nothing in it is a yes to anything, and to a model it comes as the text of others. Programs call this for the
 //! user. What a tool of a model may do with it is up to that tool.
 //!
 //! All of it waits for the database, so async code calls it on a thread of its own.
 
+mod assess;
 mod calls;
+mod care;
 mod claims;
+mod desk;
 mod digest;
 mod engine;
 mod forbids;
@@ -30,15 +35,19 @@ mod proof;
 mod queue;
 mod report;
 mod search;
+mod suggest;
 mod tables;
 mod tools;
 mod types;
 mod worker;
 
+pub use care::Tells;
 pub use claims::{Claim, Worker};
+pub use desk::{Desk, House, More, Order, Wanted};
 pub use digest::{shorten, Part, Writer, QUIET};
 pub use measure::Counted;
 pub use proof::{Came, Proofs, Prover, Tried};
+pub use engine::Engine;
 pub use graph::{Earlier, Task, View, CHANNEL};
 pub use misan_database::Error;
 pub use meter::{wrap_up_most, wrap_up_tokens};
@@ -46,10 +55,13 @@ pub use mode::{Looked, Mode, Proves};
 pub use queue::Running;
 pub use report::Report;
 pub use search::{Find, Found, Step};
+pub use suggest::{suggest_criteria, Suggested};
 pub use tools::Tools;
 pub use types::*;
 
 use misan_database::{Database, Work};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 /// How long a deletion waits until the text is gone from the files too. The rest happens after it.
@@ -59,6 +71,15 @@ const CLEAN: Duration = Duration::from_secs(5);
 #[derive(Clone)]
 pub struct Goals {
     db: Database,
+    /// The checks that the user agreed to in this program. Kept nowhere else, so that nobody can write a yes for them.
+    agreed: Arc<Mutex<HashMap<TaskId, Agreed>>>,
+}
+
+/// What the user agreed to for a task: each a tool with a command. It holds as long as the task has not ended since.
+struct Agreed {
+    checks: Vec<(String, String)>,
+    /// The last end of the task until then, by the number of the change.
+    end: i64,
 }
 
 impl Goals {
@@ -66,14 +87,42 @@ impl Goals {
     /// says so.
     pub fn open(db: &Database) -> Result<Goals, Error> {
         db.migrate("goals", tables::STEPS)?;
-        let goals = Goals { db: db.clone() };
+        let goals = Goals { db: db.clone(), agreed: Arc::default() };
         goals.pause_left_behind()?;
         Ok(goals)
     }
 
-    /// Adds a task to the end of the queue. Only the user sets goals, so no tool of a model may lead here.
+    /// Adds a task to the end of the queue. Only the user sets goals, so no tool of a model may lead here. With it, they say yes to its checks
+    /// ([`Goals::agree`]).
     pub fn add(&self, new: &NewTask) -> Result<TaskId, Error> {
-        graph::add_task(&self.db, new)
+        let id = graph::add_task(&self.db, new)?;
+        let proofs = new.goals.iter().map(|(_, p)| p).chain(new.criteria.iter().map(|(_, c)| &c.proof));
+        self.agree(id, &proofs.cloned().collect::<Vec<_>>())?;
+        Ok(id)
+    }
+
+    /// The user says yes, in person, to these checks of a task, in these exact words. Until the task ends or the program does, the harness
+    /// runs them in the folder of the task without asking each time. It is no rule for the agent: the same command is asked about when that
+    /// calls it, and so is any other text. What a rule of the user refuses or asks about, and what always asks, still does.
+    ///
+    /// A program calls it once the user says to go on with a task, with the checks that it showed them. No tool of a model may lead here.
+    pub fn agree(&self, task: TaskId, checks: &[Proof]) -> Result<(), Error> {
+        let one = |p: &Proof| if let Proof::Check { tool, command, .. } = p { Some((tool.clone(), command.clone())) } else { None };
+        let agreed = Agreed { checks: checks.iter().filter_map(one).collect(), end: self.view(task).last_end()? };
+        self.agreed.lock().unwrap_or_else(PoisonError::into_inner).insert(task, agreed);
+        Ok(())
+    }
+
+    /// Whether the user agreed to this check, and the task didn't end since. If that can't be looked up, they are asked.
+    fn has_agreed(&self, task: &View, tool: &str, command: &str) -> bool {
+        let end = task.last_end();
+        let all = self.agreed.lock().unwrap_or_else(PoisonError::into_inner);
+        let is_it = |a: &Agreed| end.is_ok_and(|end| end == a.end) && a.checks.iter().any(|(t, c)| t == tool && c == command);
+        all.get(&task.id()).is_some_and(is_it)
+    }
+
+    fn view(&self, id: TaskId) -> View {
+        View::new(&self.db, id)
     }
 
     /// All tasks, the oldest first.

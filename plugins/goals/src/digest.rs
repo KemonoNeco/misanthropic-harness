@@ -1,7 +1,7 @@
 //! Shortens old parts of a graph for the overview. What is finished and was quiet for [`QUIET`] rounds gets a node of the kind
 //! [`Digest`](Kind::Digest) that stands for it. Nothing goes: each original stays as it is, and GoalLook opens it by its number.
 //!
-//! - **Never shortened** are goals, whatever is still to be done or decided, open hints, what something unfinished is a part of, and each
+//! - **Never shortened** are goals and their criteria, whatever is still to be done or decided, open hints, what something unfinished is a part of, and each
 //!   fact that leads to an open goal or to unfinished work. [`short_for`] looks at that anew each time, so what is opened or withdrawn
 //!   later is shown by itself again at once.
 //! - **What was dropped, turned down or withdrawn** is counted and named by the program, whoever wrote the text.
@@ -84,7 +84,7 @@ pub struct Writer {
 fn is_unfinished(n: &Node) -> bool {
     use State::*;
     match n.kind {
-        Kind::Goal => n.state == Open,
+        Kind::Goal | Kind::Criterion => n.state == Open,
         Kind::Item => matches!(n.state, Open | Claimed | Reported | Blocked | OutOfSteps | Stopped),
         Kind::Fact | Kind::Hint | Kind::Digest => false,
     }
@@ -129,7 +129,7 @@ fn finished(g: &Graph) -> HashSet<NodeId> {
     let needed = reach(live(), &from, |id| by_id.get(&id).is_some_and(|n| !is_void(n) || replaced.contains(&id)));
     let around = reach(live(), &to, |_| true);
     let can = |n: &&Node| match n.kind {
-        Kind::Goal => false,
+        Kind::Goal | Kind::Criterion => false,
         Kind::Item => !is_unfinished(n) && !around.contains(&n.id),
         Kind::Hint => n.state != State::Open,
         Kind::Fact => is_void(n) || !needed.contains(&n.id),
@@ -254,7 +254,7 @@ impl Task {
     pub fn to_shorten(&self) -> Result<Vec<Part>, Error> {
         // Mostly there is nothing to do, and then this is all that it costs.
         let sql = "SELECT n.id, n.stamp FROM goal_nodes n JOIN goal_tasks t ON t.id = n.task
-                   WHERE n.task = $1 AND n.kind <> 'goal' AND n.round + $2 <= t.rounds AND t.state IN ('waiting', 'running', 'paused')
+                   WHERE n.task = $1 AND n.kind NOT IN ('goal', 'criterion') AND n.round + $2 <= t.rounds AND t.state IN ('waiting', 'running', 'paused')
                    AND n.state IN ('done', 'dropped', 'reported', 'counts', 'turned_down', 'withdrawn', 'used', 'kept')
                    AND (n.kind, n.state) <> ('item', 'reported')";
         let mut old: HashMap<NodeId, i64> = self.db().look(|w| {
@@ -323,7 +323,7 @@ impl Task {
     }
 }
 
-/// Shortens all that got old. For the engine to call after each round. Without a writer, or if that fails or may not see a text, the
+/// Shortens all that got old. The engine lets the program write ([`by_program`]). Without a writer, or if that fails or may not see a text, the
 /// program writes. Gives the new digests.
 pub async fn shorten(task: &Task, writer: Option<&Writer>) -> Result<Vec<NodeId>, Error> {
     let of = task.clone();
@@ -340,6 +340,11 @@ pub async fn shorten(task: &Task, writer: Option<&Writer>) -> Result<Vec<NodeId>
         made.extend(aside(move || of.shorten(&part, text.as_deref())).await?);
     }
     Ok(made)
+}
+
+/// The same without a model, for a thread that may wait. The planner's rounds begin with it, so that what it gets of the task stays short.
+pub(crate) fn by_program(task: &Task) -> Result<(), Error> {
+    task.to_shorten()?.iter().try_for_each(|part| task.shorten(part, None).map(|_| ()))
 }
 
 /// The database makes whoever asks it wait, so async work does it on a thread for that.

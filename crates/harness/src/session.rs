@@ -9,7 +9,7 @@ use crate::layers::{self, Around, Piece, Prompt, Role};
 use crate::local::{self, LocalOnly, Reach};
 use crate::loops::{self, Limits, LoopGuard};
 use crate::memory::{self, Memory};
-use crate::plugin::{Base, Incoming, Plugin, Registry, States, RESERVED, STATE};
+use crate::plugin::{Base, Incoming, Onlooker, Plugin, Registry, States, Unasked, JUDGE, LOOKS, RESERVED, STATE};
 use crate::record::{About, Asked, Counts, Recorder};
 use crate::requests::Requests;
 use crate::retry::{self, Retries, Tries, Try};
@@ -108,6 +108,9 @@ pub struct Config {
     /// counts as refused here too, also on top of what a session that goes on was saved with. So the user is asked about a call that
     /// they declined there, whatever their rules allow, and it can't be handed to another agent. It only ever restricts.
     pub refused: Refusals,
+    /// Files that agents of other sessions wrote, such as those that worked on the same task. A command that runs one is looked at with what is
+    /// in it, as if this session had written it.
+    pub written: Vec<PathBuf>,
     /// Features beyond the base, in the order in which they register.
     pub plugins: Vec<Arc<dyn Plugin>>,
 }
@@ -164,6 +167,7 @@ impl Config {
             over: None,
             reach: None,
             refused: Refusals::default(),
+            written: vec![],
             plugins: vec![],
         }
     }
@@ -521,6 +525,7 @@ pub async fn start(mut c: Config) -> io::Result<Agent> {
     let shared = shared.keeping(c.requests, Counts::of(&record, "reviewer")).only_local(local.clone());
     let shared = Arc::new(if over.is_some() { shared.asking_as(new_id()) } else { shared });
     shared.adopt(&c.refused);
+    shared.knows_written(&c.written);
     let mut settings = Arc::new(c.settings);
     record.hides(&settings.env.hidden);
     let (notices, from) = jobs::Notices::new();
@@ -557,7 +562,7 @@ pub async fn start(mut c: Config) -> io::Result<Agent> {
             kept.insert(name.to_string(), serde_json::from_str(text).map_err(damaged)?);
         }
     }
-    let states = States::of(kept, saver.as_ref());
+    let (states, onlooker, judge) = (States::of(kept, saver.as_ref()), Onlooker::default(), c.judge.clone());
     let memory = match c.memory.filter(|_| !off.contains(&Feature::Memory)) {
         Some(folder) => Some(Arc::new(Memory::open(&folder, settings.project(), c.model.window(), shared.session())?)),
         None => None,
@@ -575,6 +580,7 @@ pub async fn start(mut c: Config) -> io::Result<Agent> {
         utc_offset: c.utc_offset.unwrap_or(0),
         memory: memory.clone(),
         used: record.used(),
+        onlooker: onlooker.clone(),
     });
     let tasks = todo::Tasks::default();
     if !off.contains(&Feature::Tasks) {
@@ -753,6 +759,22 @@ pub async fn start(mut c: Config) -> io::Result<Agent> {
             of_all(last.map(|(_, names)| names).unwrap_or_default())
         })
     };
+    // Without the plugins themselves, since they hold this, and the session holds them.
+    let starts_onlooker = {
+        let (model, shared, record, say, settings) = (model.clone(), shared.clone(), record.clone(), Arc::downgrade(&say), settings.clone());
+        let looks = common.iter().filter(|t| LOOKS.contains(&t.spec().name.as_str())).cloned().collect();
+        let looks = without(only(looks, &role), &off);
+        let looks = only(looks, &Role { tools: c.tools.clone(), ..Role::default() });
+        let (options, summaries) = (Options { events: None, ..plain_options.clone() }, c.summaries.clone());
+        Box::new(move |system: &str, own: Vec<Arc<dyn Tool>>, max_steps: u32| {
+            let guard = Guard::with(settings.clone(), Arc::new(Unasked), None, shared.clone()).plugins(say.upgrade()?);
+            let options = Options { system: system.into(), max_steps, max_time: None, ..options.clone() };
+            let tools = looks.iter().cloned().chain(own).collect();
+            let agent = Agent::new(judge.clone().unwrap_or_else(|| current(&model)), tools, guard, record.clone(), options);
+            Some(agent.sub_agent(JUDGE).helps().summaries(summaries.clone()))
+        })
+    };
+    onlooker.makes(starts_onlooker);
     let make = {
         let (model, user, shared, record) = (model.clone(), user.clone(), shared.clone(), record.clone());
         let saver = for_others.clone();
