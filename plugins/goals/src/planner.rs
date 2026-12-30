@@ -5,6 +5,7 @@ use crate::digest::by_program;
 use crate::engine::{Fault, Hall, Place};
 use crate::frozen::in_one_line;
 use crate::overview::room;
+use crate::pool::Slot;
 use crate::proof::without_middle;
 use crate::types::*;
 use crate::{Error, Tools};
@@ -104,7 +105,10 @@ fn news(all: &[Change], graph: &Graph, tools: &Tools) -> Words {
 pub(crate) async fn plans(hall: &Arc<Hall>, round: Round, missing: Option<Words>) -> Result<Planned, Fault> {
     let hand = &hall.crew.planner;
     // First, since what it is told should be from then.
-    let _room = if hand.local { hall.local.clone().acquire_owned().await.ok() } else { None };
+    let slot = Slot::new(&hall.pool, None);
+    if hand.local {
+        slot.has_place().await;
+    }
     let ready = hall.ready(hand).await?;
     let window = hand.model.window();
     let (h, model, shows) = (hall.clone(), hand.model.clone(), ready.shows.clone());
@@ -139,6 +143,8 @@ pub(crate) async fn plans(hall: &Arc<Hall>, round: Round, missing: Option<Words>
             };
         }),
         ready,
+        is_here: hand.local,
+        slot,
     };
     let mut seat = hall.seat(place).await?;
     // From here on it knows all of these.

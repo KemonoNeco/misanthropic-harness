@@ -272,10 +272,10 @@ impl Clock {
 }
 
 /// While a question waits. The second says whether it is about a call that ran.
-struct Waits<'a>(&'a Clock, bool);
+pub(crate) struct Waits<'a>(&'a Clock, bool);
 
 impl<'a> Waits<'a> {
-    fn new(clock: &'a Clock, in_call: bool) -> Waits<'a> {
+    pub fn new(clock: &'a Clock, in_call: bool) -> Waits<'a> {
         clock.change(|t| (t.waits, t.waits_in_call) = (t.waits + 1, t.waits_in_call + usize::from(in_call)));
         Waits(clock, in_call)
     }
