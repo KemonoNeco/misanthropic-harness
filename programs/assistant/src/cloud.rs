@@ -215,7 +215,7 @@ pub fn has_old_count(home: &Path) -> bool {
 pub fn costs(home: &Path, base: Option<&Base>, choices: &Choices, utc_offset: i32) -> Result<String, String> {
     let file = File::read(home)?;
     let can_cost = file.is_some() || choices.price.is_some() || choices.dollars_a_month.is_some();
-    let nothing = || format!("There is no model that costs money. {FILE} in {} sets one, and --price says what the chosen one costs for goals.", home.display());
+    let nothing = || format!("There is no model whose price is known, so nothing was counted. {FILE} in {} sets one, and --price says what the chosen one costs for goals.", home.display());
     let limit = limit(choices.dollars_a_month, file.and_then(|f| f.dollars_a_month));
     let Some(base) = base else {
         let mut month = layers::day(SystemTime::now(), utc_offset);

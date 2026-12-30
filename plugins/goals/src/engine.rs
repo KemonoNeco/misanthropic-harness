@@ -1350,8 +1350,7 @@ async fn sits(hall: &Arc<Hall>, ready: Ready, who: String, said: &str, looks: &A
             // It runs what the workers wrote.
             c.plugins.extend(hall.crew.inside.as_ref().map(|i| i.checks.clone()));
         }),
-        // It only repeats what was said. The place is for the model that judges.
-        ready: Ready { here: Here::AsItSays, ..ready },
+        ready,
     };
     let mut seat = hall.seat(place).await?;
     seat.notices.send("Say what was said.");

@@ -308,7 +308,8 @@ struct Line {
     /// The sub-agent this is about. Nothing for the main agent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     agent: Option<Arc<str>>,
-    /// What a reply counts as, if `agent` doesn't say so. Empty if no model gave it.
+    /// What a reply counts as, if `agent` doesn't say so. Empty if no model gave it. A summary
+    /// has it too, but counts as that.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     role: Option<Arc<str>>,
     #[serde(flatten)]
@@ -389,7 +390,12 @@ impl Recorder {
 
     /// What the main agent is that writes here.
     pub(crate) fn of(mut self, main: CountsAs) -> Recorder {
-        self.main = main;
+        // In a line, an empty name says that nobody was asked.
+        self.main = match main {
+            CountsAs::Named(name) if name.is_empty() => CountsAs::Talk,
+            CountsAs::Judge(name) if name.is_empty() => CountsAs::Judge(JUDGE.into()),
+            main => main,
+        };
         self
     }
 

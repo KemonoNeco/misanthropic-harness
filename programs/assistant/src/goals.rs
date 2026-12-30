@@ -84,6 +84,11 @@ impl House for Rooms {
         self.budget().ok()?.0.purpose(&purpose(goal)).ok()?.map(|p| p.to_string())
     }
 
+    fn out_of_month(&self, goal: TaskId) -> Option<String> {
+        let month = self.budget().ok()?.0.purpose(&purpose(goal)).ok()??.by_month?;
+        Some(format!("The limit of the month is used up: {month}. It is for all goals together. --dollars-a-month sets another one at the next start, unless cloud.json has a smaller one."))
+    }
+
     fn crew(&self, project: &Path, goal: Option<TaskId>) -> Result<Crew, String> {
         let p = &self.parts;
         let service = p.choices.service();
