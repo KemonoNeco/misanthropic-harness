@@ -78,6 +78,7 @@ async fn an_own_server_can_be_named() {
     let last = model.asked().pop().unwrap().to_string();
     assert!(last.contains("my boat is called Momo") && last.contains("and now?"), "{last}");
     assert!(cfg!(windows) || last.contains("PATH="), "else this shows nothing: {last}");
+    assert!(!last.contains("WALNUT="), "{last}");
     drop(r);
     assert!(!dir.join("data/assistant-1/sessions-database").exists(), "no server of its own is set up");
 

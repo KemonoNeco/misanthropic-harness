@@ -46,6 +46,8 @@ fn an_own_server_can_be_named() {
     assert!(did && told.contains("done") && told.contains("2 sessions were taken over."), "{told}");
     let sent = json!(model.asked()).to_string();
     assert!(cfg!(windows) || (sent.contains("OTHER=is passed on") && sent.contains("--database-password-env WALNUT")), "else this shows nothing: {sent}");
+    // Its value would be hidden in what a command prints, so only the name shows that a command has it.
+    assert!(!sent.contains("WALNUT="), "{sent}");
     // Neither the address nor the variable is said again.
     let (did, told) = run(&["--continue", "-p", "and then"], true);
     assert!(did && told == "done\n", "{told}");
@@ -116,7 +118,7 @@ fn the_variable_of_a_server_from_before_is_kept_from_commands_too() {
         let (did, told) = misan(home, &model, &[&["--sessions", "../sessions", "--allow", "Bash"], more, &["-p", "x"]].concat(), true);
         assert!(did, "{told}");
         let last = model.asked().pop().unwrap().to_string();
-        assert!(last.contains("OTHER=is passed on") && !last.contains(PASSWORD), "{more:?}: {last}");
+        assert!(last.contains("OTHER=is passed on") && !last.contains(PASSWORD) && !last.contains("WALNUT="), "{more:?}: {last}");
     };
     run(&["--database", &address, "--database-password-env", "WALNUT"]);
     run(&["--database", "../other"]);
@@ -158,6 +160,7 @@ fn it_searches_with_the_service_that_the_user_set_and_only_there() {
     let (last, told) = run(&[], true);
     assert!(last.to_string().contains("https://sloops.example/masts"), "{last}");
     assert!(cfg!(windows) || last.to_string().contains("OTHER=is passed on"), "else this shows nothing: {last}");
+    assert!(!last.to_string().contains("HAZEL="), "a command has it, though its value is hidden: {last}");
     assert!(std::fs::read_to_string(&file).unwrap().contains("HAZEL"), "the agent can't change it, whatever is allowed");
     let got = std::mem::take(&mut *heard.lock().unwrap());
     assert!(got.len() == 1 && got[0].contains(KEY), "else the rest shows nothing");
