@@ -441,7 +441,9 @@ async fn daily_commands_ask_nothing() {
     #[cfg(unix)]
     std::os::unix::fs::symlink("/usr/bin/env", project.join(".venv/bin/python")).unwrap();
     let all = ["git diff HEAD^..", "git log main..x -- src", ".venv/bin/python -m pytest", "rg 'Some(..)' src", "cargo test 2>&1 | tail -5", "npm run build",
-               "git commit -F - <<'E'\nA fix\n\n* and/or (1/2), see (..)\nE", "sed -i 's/a/b/' a.txt", "ls 2>/dev/null", "echo \"10 / 2 // 3\"", "python3 -c \"print('a'.split('/'))\"", "find . -name '*.rs' -not -path './target/*'"];
+               "git commit -F - <<'E'\nA fix\n\n* and/or (1/2), see (..)\nE", "sed -i 's/a/b/' a.txt", "ls 2>/dev/null", "echo \"10 / 2 // 3\"", "python3 -c \"print('a'.split('/'))\"", "find . -name '*.rs' -not -path './target/*'",
+               "ls \"$PWD\"/*", "for f in \"$PWD\"/*; do echo \"$f\"; done", "rm -rf \"$PWD\"/target/*", "ls \"${PWD}\"/src/*.rs", "cat \"$PWD\"/src/a.rs \"$PWD/b\"*",
+               "cd \"$(git rev-parse --show-toplevel)\" && ls", "cp -r \"src\"/* target/"];
     let cloud = model("cloud", all.iter().map(|c| calls(&[("Bash", json!({"command": c}))])).collect());
     let mut c = w.config(&cloud);
     c.settings = c.settings.allow("Bash").unwrap();
@@ -449,7 +451,7 @@ async fn daily_commands_ask_nothing() {
     let _ = say(&mut agent, "go").await;
     let asked = w.asked();
     assert!(!asked.iter().any(|a| a.contains("May cloud see")), "{asked:?}");
-    assert!(cloud.sent().contains("not -path"), "not all of them were made");
+    assert!(cloud.sent().contains("not -path") && cloud.sent().contains("cp: cannot stat"), "not all of them were made");
 }
 
 #[cfg(windows)]
