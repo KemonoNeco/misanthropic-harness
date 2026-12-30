@@ -2,6 +2,7 @@
 
 mod fonts;
 mod places;
+mod weight;
 
 use flate2::bufread::{DeflateDecoder, ZlibDecoder};
 use pdf_extract::content::Content;
@@ -359,7 +360,7 @@ fn weigh(doc: &Document, object: &Object, deeper: usize) -> usize {
         Object::Stream(s) => unpacked(s).len(),
         // A colour space has no more than five parts.
         Object::Array(a) if deeper > 0 => a.iter().take(8).map(|o| weigh(doc, o, deeper - 1)).sum(),
-        Object::Dictionary(d) => d.len() * 200,
+        Object::Dictionary(_) => weight::heft(object),
         _ => 0,
     }
 }
@@ -370,6 +371,9 @@ fn part_ends(doc: &Document, content: &[u8], resources: &Dictionary, deeper: usi
     }
     room.parts -= 1;
     room.bytes -= content.len();
+    if weight::drawing(content) > weight::ROOM {
+        return false;
+    }
     // The library fails on what is wrong here, but does not go on for ever.
     let Ok(content) = Content::decode(content) else { return true };
     let within = |key: &[u8]| at(doc, resources, key).and_then(|x| x.as_dict().ok());

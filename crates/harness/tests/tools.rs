@@ -1094,19 +1094,22 @@ async fn read_pdf(file: Vec<u8>) -> (bool, String) {
     (out.error, out.text)
 }
 
+/// A PDF of these objects, whose table has these rows too, for objects that are there already.
+fn table(objects: &[(usize, String)], more: &str) -> Vec<u8> {
+    let mut all = String::from("%PDF-1.4\n");
+    let mut rows = String::from("0000000000 65535 f \n");
+    for (n, text) in objects {
+        rows += &format!("{:010} 00000 n \n", all.len());
+        all += &format!("{n} 0 obj\n{text}\nendobj\n");
+    }
+    let (start, size) = (all.len(), objects.len() + 1);
+    format!("{all}xref\n0 {size}\n{rows}{more}trailer<</Size {size}/Root 1 0 R>>\nstartxref\n{start}\n%%EOF\n").into_bytes()
+}
+
 /// Each length stands in the next stream, which is so many calls deep in the library that the program would end.
 #[tokio::test]
 async fn a_pdf_whose_lengths_lead_from_stream_to_stream_does_not_end_the_program() {
-    let table = |objects: &[(usize, String)]| {
-        let mut all = String::from("%PDF-1.4\n");
-        let mut rows = String::from("0000000000 65535 f \n");
-        for (n, text) in objects {
-            rows += &format!("{:010} 00000 n \n", all.len());
-            all += &format!("{n} 0 obj\n{text}\nendobj\n");
-        }
-        let (start, size) = (all.len(), objects.len() + 1);
-        format!("{all}xref\n0 {size}\n{rows}trailer<</Size {size}/Root 1 0 R>>\nstartxref\n{start}\n%%EOF\n").into_bytes()
-    };
+    let table = |objects: &[(usize, String)]| table(objects, "");
     let stream = |length: usize| format!("<</Length {length} 0 R>>stream\n{WORDS}\nendstream");
     let mut objects = page();
     objects.push((5, stream(6)));
@@ -1119,6 +1122,48 @@ async fn a_pdf_whose_lengths_lead_from_stream_to_stream_does_not_end_the_program
     objects.push((20_000, "5".into()));
     let (error, text) = read_pdf(table(&objects)).await;
     assert!(error && text.contains("from one stream to another"), "{text}");
+    // The library leaves out places with such a number behind them, so these hide nothing.
+    let harmless = format!("5 19996\n{}", "0000000009 70000 n \n".repeat(19_996));
+    let (error, text) = read_pdf(self::table(&objects, &harmless)).await;
+    assert!(error && text.contains("from one stream to another"), "{text}");
+}
+
+/// Names that only the look at the file searches for.
+#[tokio::test]
+async fn a_pdf_full_of_one_name_is_read_soon() {
+    let mut objects = page();
+    objects.push((5, format!("<</Length {}>>stream\n{WORDS}\nendstream", WORDS.len())));
+    let names = "/ObjStm".repeat(150_000);
+    objects.push((6, format!("<</Length {}>>stream\n{names}\nendstream", names.len())));
+    let since = std::time::Instant::now();
+    let (error, text) = read_pdf(table(&objects, "")).await;
+    assert!(!error && text.contains("Its words.") && since.elapsed().as_secs() < 20, "{:?} {text}", since.elapsed());
+}
+
+/// Each empty list has room for four objects at once, and numbers need nothing between them.
+#[tokio::test]
+async fn a_small_pdf_that_takes_much_memory_is_not_read() {
+    let content = format!("<</Length {}>>stream\n{WORDS}\nendstream", WORDS.len());
+    let index: String = (10..610).map(|n| format!("{n} 0 ")).collect();
+    for part in ["[]", "+1"] {
+        let mut objects = page();
+        let inside = format!("{index}[{}]", part.repeat(40_000));
+        objects.push((5, content.clone()));
+        objects.push((6, format!("<</Type/ObjStm/N 600/First {}/Length {}>>stream\n{inside}\nendstream", index.len(), inside.len())));
+        let (error, text) = read_pdf(pdf_by_stream(&objects, |at| [vec![(0, 0)], (1..7).map(|n| (1, at(n))).collect()].concat())).await;
+        assert!(error && text.contains("too much"), "{part}: {text}");
+    }
+    // By itself, and as the drawing of a page.
+    let mut objects = page();
+    objects.push((5, content));
+    objects.push((6, format!("[{}]", "[]".repeat(4_000_000))));
+    let (error, text) = read_pdf(table(&objects, "")).await;
+    assert!(error && text.contains("too much"), "{text}");
+    let steps = format!("{}{WORDS}", "1 w ".repeat(4_000_000));
+    objects.truncate(4);
+    objects.push((5, format!("<</Length {}>>stream\n{steps}\nendstream", steps.len())));
+    let (_, text) = read_pdf(table(&objects, "")).await;
+    assert!(text.contains("could not be read"), "{text}");
 }
 
 #[tokio::test]
@@ -1199,11 +1244,37 @@ async fn the_look_at_a_pdf_sees_what_the_library_would_read() {
     let index: String = (10..2_010).map(|n| format!("{n} 0 ")).collect();
     objects[5] = (6, pack(format!("{index}<{}>", "4 1 ".repeat(500_000)), index.len(), 2_000));
     refused(pdf_by_stream(&objects, all(7)), "too much").await;
+    // A length that is only another reference, and the pieces that an encrypted file is cut into first.
+    let mut round = page();
+    round.extend([(5, stream(6)), (6, "6 0 R".into())]);
+    refused(pdf_by_stream(&round, all(7)), "from one stream to another").await;
+    objects[5] = (6, format!("7 x{}", " ".repeat(1_000_000)));
+    refused(pdf_by_rows(&objects, "/Encrypt 9 0 R", |at| [all(6)(at), vec![(1, at(6)); 4_000]].concat()), "too much").await;
     // Each entry that names a place has it read again, also if nothing comes of it.
     objects[5] = (6, format!("[{}}}", "0 ".repeat(1_000_000)));
     let since = std::time::Instant::now();
     refused(pdf_by_stream(&objects, |at| [all(6)(at), vec![(1, at(6)); 2_000_000]].concat()), "take too long").await;
     assert!(since.elapsed().as_secs() < 60, "{:?}", since.elapsed());
+}
+
+/// A table can name a second one beside it, which only programs that know such streams read.
+#[tokio::test]
+async fn the_look_at_a_pdf_sees_the_second_table_beside_the_first() {
+    let n = 20_000;
+    let mut objects = page();
+    objects.extend((5..n).map(|n| (n, format!("<</Length {} 0 R>>stream\n{WORDS}\nendstream", n + 1))));
+    objects.push((n, "5".into()));
+    // All that this one names is only there.
+    let mut file = pdf_by_stream(&objects, |at| (0..=n).map(|i| (1, at(i.max(1)))).collect());
+    let text = String::from_utf8_lossy(&file[file.len() - 40..]).into_owned();
+    let beside = text.split("startxref\n").nth(1).unwrap().lines().next().unwrap().to_string();
+    let old = file.len();
+    file.extend(b"xref\n0 1\n0000000000 65535 f \ntrailer<</Size 1>>\n");
+    let start = file.len();
+    let trailer = format!("trailer<</Size {}/Root 1 0 R/Prev {old}/XRefStm {beside}>>", n + 1);
+    file.extend(format!("xref\n0 1\n0000000000 65535 f \n{trailer}\nstartxref\n{start}\n%%EOF\n").bytes());
+    let (error, text) = read_pdf(file).await;
+    assert!(error && text.contains("from one stream to another"), "{text}");
 }
 
 fn cut(text: &str) -> String {
@@ -1213,13 +1284,15 @@ fn cut(text: &str) -> String {
 #[tokio::test]
 async fn a_page_that_names_a_colour_again_and_again_is_done_soon() {
     let mut r = Rig::new();
-    let page = |uses: usize| format!("{}BT /F1 12 Tf 20 200 Td (Hi) Tj ET", "/C cs ".repeat(uses)).into_bytes();
     let bytes = packed(&vec![b' '; 20_000_000]);
     let mut read = async |space: &str, uses: usize, says: &str| {
+        let is_mask = space.starts_with("<<");
+        let page = |uses: usize| format!("{}BT /F1 12 Tf 20 200 Td (Hi) Tj ET", if is_mask { "/C gs " } else { "/C cs " }.repeat(uses)).into_bytes();
+        let named = if is_mask { format!("/ExtGState<</C<</SMask {space}>>>>") } else { format!("/ColorSpace<</C[{space}]>>") };
         let file = pdf_of("5 0 R", &[("", page(uses)), (says, bytes.clone())]);
         let part = b"/Resources<<";
         let at = file.windows(part.len()).position(|w| w == part).unwrap() + part.len();
-        let file = [&file[..at], format!("/ColorSpace<</C[{space}]>>").as_bytes(), &file[at..]].concat();
+        let file = [&file[..at], named.as_bytes(), &file[at..]].concat();
         // The places moved, and so did the table.
         let moved = file.len() - pdf_of("5 0 R", &[("", page(uses)), (says, bytes.clone())]).len();
         let table = file.windows(7).rposition(|w| w == b"xref\n0 ").unwrap();
@@ -1241,6 +1314,12 @@ async fn a_page_that_names_a_colour_again_and_again_is_done_soon() {
     let out = read("/Separation/Spot/DeviceGray 6 0 R", 20_000, function).await;
     assert!(out.contains("could not be read"), "{out}");
     let out = read("/Separation/Spot/DeviceGray 6 0 R", 2, function).await;
+    assert!(out.contains("Hi") && !out.contains("could not be read"), "{out}");
+    // A mask is copied with each state, and all that is in it.
+    let mask = format!("<</S/Alpha/K[{}]>>", "0 ".repeat(20_000));
+    let out = read(&mask, 20_000, "/Filter/FlateDecode").await;
+    assert!(out.contains("could not be read"), "{out}");
+    let out = read(&mask, 2, "/Filter/FlateDecode").await;
     assert!(out.contains("Hi") && !out.contains("could not be read"), "{out}");
     assert!(since.elapsed().as_secs() < 60, "{:?}", since.elapsed());
 }
