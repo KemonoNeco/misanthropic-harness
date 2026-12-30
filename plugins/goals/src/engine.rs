@@ -26,14 +26,14 @@ use misan_harness::agent::{Agent, Ended};
 use misan_harness::features::Feature;
 use misan_harness::guard::{Answer, Approver, Choice, Question, Refusals};
 use misan_harness::model::{ErrorKind, Heard, Model, ModelError, Reply, Request};
-use misan_harness::plugin::{Called, Ending, Events, Hooks, Look, Plugin, Registry, Then};
+use misan_harness::plugin::{Called, Ending, Hooks, Look, Plugin, Registry, Then};
 use misan_harness::review::Review;
 use misan_harness::session::{self, Config};
 use misan_harness::steer::{Address, Steer};
 use misan_harness::tools::jobs::Notices;
 use misan_harness::tools::Access;
 use serde_json::json;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
@@ -99,6 +99,8 @@ pub(crate) struct Hall {
     pub care: Arc<Care>,
     /// What the user set, from before any agent of this program could change it.
     wanted: Arc<Mutex<Wanted>>,
+    /// What the looks at the proofs told the user.
+    told: Mutex<HashSet<String>>,
     refused: Mutex<Refusals>,
     /// One question at a time, whoever asks.
     turn: Arc<tokio::sync::Mutex<()>>,
@@ -157,8 +159,13 @@ impl Hall {
 
     /// What the program makes of a session for this model, before anything of the task is in it. It may wait for the database.
     pub fn made(&self, hand: &Hand, folders: &[PathBuf]) -> Result<Prepared, String> {
-        let model = if let (true, Some(money)) = (hand.paid, &self.crew.money) { money.around(hand.model.clone()) } else { hand.model.clone() };
-        (hand.prepare)((self.crew.make)(model)?, folders)
+        let (model, plugin) = match &self.crew.money {
+            Some(money) if hand.paid => money.around(hand.model.clone()),
+            _ => (hand.model.clone(), None),
+        };
+        let mut ready = (hand.prepare)((self.crew.make)(model)?, folders)?;
+        ready.config.plugins.extend(plugin);
+        Ok(ready)
     }
 
     /// The same from async code.
@@ -201,14 +208,16 @@ impl Hall {
         match seat.agent.go_on(&mut |_| {}).await {
             Ok(Ended::Stopped) => Err(Fault::Stopped),
             Ok(ended) => Ok(ended),
-            Err(e) if is_no_room(&e) || (e.kind == ErrorKind::NotAllowed && self.has_no_money()) => Err(Fault::NoRoom),
+            Err(e) if is_no_room(&e) => Err(Fault::NoRoom),
+            // A limit in money says no in this way. Whether it is used up is looked up with a save.
+            Err(e) if matches!(e.kind, ErrorKind::NotAllowed | ErrorKind::Rejected) && self.crew.money.is_some() => {
+                self.meter.hears(&e);
+                let _ = self.meter.save().await;
+                Err(if self.meter.has_no_money() { Fault::NoRoom } else { Fault::Broken(e.to_string()) })
+            }
             Err(e) if e.may_pass() => Err(Fault::Away(e.to_string())),
             Err(e) => Err(Fault::Broken(e.to_string())),
         }
-    }
-
-    fn has_no_money(&self) -> bool {
-        self.crew.money.as_ref().is_some_and(|m| m.is_used_up())
     }
 
     fn is_over(&self) -> bool {
@@ -262,7 +271,7 @@ impl Approver for Named {
     fn choose<'a>(&'a self, all: &'a [Choice]) -> BoxFuture<'a, Option<Vec<String>>> {
         Box::pin(async move {
             let _turn = self.turn.lock().await;
-            let named: Vec<_> = all.iter().map(|c| Choice { question: format!("{} asks: {}", self.who, c.question), ..c.clone() }).collect();
+            let named: Vec<_> = all.iter().map(|c| Choice { question: format!("{} asks: {}", self.who, c.question), by: Some(self.who.clone()), ..c.clone() }).collect();
             self.user.choose(&named).await
         })
     }
@@ -286,7 +295,13 @@ impl Plugin for Sits {
     fn register(&self, to: &mut Registry) -> io::Result<()> {
         self.hall.meter.counts(to.used());
         let mut proofs: Proofs = self.hall.goals.proofs(self.hall.task().id()).map_err(io::Error::other)?;
-        proofs = proofs.wants(self.hall.wanted.clone());
+        let hall = self.hall.clone();
+        // Each look is a session of its own, and what one of them told is not told again by the next.
+        proofs = proofs.wants(self.hall.wanted.clone()).tells(Arc::new(move |text, data| {
+            if locked(&hall.told).insert(text.to_string()) {
+                hall.care.tell(text, data);
+            }
+        }));
         if let Some(looks) = &self.looks {
             proofs = looks.shows.clone().into_iter().fold(proofs, Proofs::shows);
         }
@@ -295,7 +310,7 @@ impl Plugin for Sits {
             tools.register(to)?;
         }
         *locked(&self.given) = Some((to.notices(), to.settings().clone()));
-        to.hooks(Watch { hall: self.hall.clone(), address: to.address(), events: to.events(), looks: self.looks.clone().map(|l| (l, prover)) });
+        to.hooks(Watch { hall: self.hall.clone(), address: to.address(), looks: self.looks.clone().map(|l| (l, prover)) });
         let hall = self.hall.clone();
         to.rule(move |call| {
             hall.meter.clock.is_busy(call.agent.id, false);
@@ -316,7 +331,6 @@ pub(crate) struct AtLook {
 struct Watch {
     hall: Arc<Hall>,
     address: Address,
-    events: Events,
     looks: Option<(Arc<AtLook>, crate::Prover)>,
 }
 
@@ -341,7 +355,7 @@ impl Hooks for Watch {
                 }
                 let hall = self.hall.clone();
                 if let Err(e) = aside(move || hall.task().add_refused(&refusals)).await {
-                    self.events.tell(&format!("What was refused could not be kept for later sessions of this goal: {e}"), json!({}));
+                    self.hall.care.tell(&format!("What was refused could not be kept for later sessions of this goal: {e}"), json!({}));
                 }
             }
             if is_new {
@@ -404,9 +418,11 @@ impl Goals {
         for n in run.task().view().graph()?.nodes.into_iter().filter(|n| n.state == State::Reported && n.kind == Kind::Item) {
             run.task().set(n.id, State::Done, Words { text: n.why, from_others: n.from_others, folders: n.folders })?;
         }
+        crew.money.iter().for_each(|m| meter.draws_from(m.clone()));
         let wanted = Arc::new(Mutex::new(Wanted::of(run.task().view())?));
         Ok(Engine(Arc::new(Hall {
             wanted,
+            told: Mutex::default(),
             care: Care::new(run.task().clone(), project, tells),
             refused: Mutex::new(run.task().refused()?),
             local: Arc::new(Semaphore::new(crew.local_at_once)),
@@ -582,8 +598,7 @@ impl Engine {
             if let Some(end) = self.at().await?.and_then(|at| at.end) {
                 break Some(end);
             }
-            let has_money = hall.crew.money.as_ref().is_none_or(|m| !m.is_used_up());
-            if end != Some(End::OutOfBudget) || !has_money || !hall.meter.goes_on().await? {
+            if end != Some(End::OutOfBudget) || !hall.meter.goes_on().await? {
                 break end;
             }
         };
@@ -619,9 +634,9 @@ impl Engine {
                 return Ok(Some(end));
             }
             // Whoever works in the last round comes to an end, and what they did is looked at.
-            let is_last = hall.meter.lacks_only_rounds() && !hall.has_no_money();
+            let is_last = hall.meter.lacks_only_rounds();
             let looks_yet = now.is_unlooked && at.as_ref().is_none_or(|at| at.open.is_empty());
-            if (hall.meter.is_used_up() || hall.has_no_money()) && !(is_last && (!work.is_empty() || looks_yet)) {
+            if hall.meter.is_used_up() && !(is_last && (!work.is_empty() || looks_yet)) {
                 return Ok(Some(End::OutOfBudget));
             }
             if let Some(at) = &at {
@@ -902,9 +917,8 @@ impl Engine {
             hall.care.looks_over().await;
         }
         let (said, wish) = (short(&now.said.text, SAID), *locked(&hall.wish));
-        let more = match (&end, &hall.crew.money) {
-            (Some(End::OutOfBudget), Some(m)) if m.is_used_up() => format!("The money for this goal is used up: {}.", m.say()),
-            (Some(End::OutOfBudget | End::Blocked(_)), _) if now.is_unlooked => mode::UNLOOKED.into(),
+        let more = match &end {
+            Some(End::OutOfBudget | End::Blocked(_)) if now.is_unlooked => mode::UNLOOKED.into(),
             _ => String::new(),
         };
         aside(move || {
@@ -912,6 +926,7 @@ impl Engine {
                 return hall.task().view().report();
             }
             let stopped = |wish| (wish == Some(Wish::Stop)).then_some(End::Stopped);
+            let more = hall.meter.with_money(&end, more);
             let r = finish(&hall.run, &said, end.or(stopped(wish)).as_ref(), &more, wish == Some(Wish::Pause))?;
             // The end can have come while it was being paused.
             match stopped(*locked(&hall.wish)).filter(|_| !r.task.state.has_ended()) {

@@ -12,6 +12,7 @@ use misan_harness::settings::display;
 use serde::{Deserialize, Serialize};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 /// For how many days, unless the user says so.
@@ -109,6 +110,11 @@ impl Recording {
         self.store.as_ref()
     }
 
+    /// What goals can rest on. It is there also while nothing is recorded, so that older evidence can still be looked at.
+    pub fn evidence(&self) -> Vec<Arc<dyn Evidence>> {
+        self.store.iter().map(|s| Arc::new(s.clone()) as Arc<dyn Evidence>).collect()
+    }
+
     /// For each session of the program, also those of workers. Records it if the user wants that, and in any case keeps the agent from the
     /// setting and from what is there.
     pub fn offer(&self, to: &mut Config) -> Result<(), String> {
@@ -174,11 +180,15 @@ impl Evidence for Store {
     }
 
     fn newest(&self, session: &str, most: usize) -> Result<Vec<(String, String)>, String> {
-        let all = Store::newest(self, Some(session), u32::try_from(most).unwrap_or(u32::MAX));
+        let all = self.newest_shown(session, u32::try_from(most).unwrap_or(u32::MAX));
         Ok(all.map_err(|e| e.to_string())?.iter().map(|k| (k.id.clone(), line(k, 0))).collect())
     }
 
     fn keep(&self, id: &str, goal: &str) -> Result<String, String> {
+        // A guess such as `0` can be the start of just one.
+        if id.len() < 4 {
+            return Err(format!("{id:?} is too short. Give at least 4 characters of the id."));
+        }
         let whole = self.find(id).map_err(|e| e.to_string())?.id;
         Store::keep(self, &whole, goal).map_err(|e| e.to_string())
     }

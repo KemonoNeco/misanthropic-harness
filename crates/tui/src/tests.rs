@@ -321,7 +321,7 @@ async fn esc_closes_a_question_that_nobody_has_to_answer_and_the_turn_goes_on() 
     fn ask(d: &mut Desk, may_skip: bool) -> tokio::sync::oneshot::Receiver<Option<Vec<String>>> {
         let options = vec![Pick { label: "No".into(), description: String::new(), preview: None }];
         let (to, answer) = tokio::sync::oneshot::channel();
-        d.app.hear(News::Choose(vec![Choice { question: "A rule?".into(), options, multi_select: false, header: None, may_skip }], to));
+        d.app.hear(News::Choose(vec![Choice { question: "A rule?".into(), options, by: None, multi_select: false, header: None, may_skip }], to));
         answer
     }
     let mut d = Desk::new(vec![Does::Hangs("I think")]).await;
@@ -965,14 +965,7 @@ impl Program for Works {
         Box::pin(self.1.next())
     }
     fn beside(&self) -> Arc<dyn Beside> {
-        struct Shows(Arc<Apart>);
-        impl Beside for Shows {
-            fn user(&self, user: Arc<dyn Approver>) -> Arc<dyn Approver> {
-                self.0.shows(user.clone());
-                user
-            }
-        }
-        Arc::new(Shows(self.1.clone()))
+        self.1.beside()
     }
 }
 
@@ -1035,3 +1028,6 @@ async fn two_questions_at_once_are_shown_one_after_the_other() {
     assert_eq!(got, (Answer::Yes, Answer::No));
     assert!(answers[0].starts_with("a asks: Bash: one") && answers[1].starts_with("b asks: Bash: two"), "{answers:?}");
 }
+
+#[path = "goal_runs.rs"]
+mod goal_runs;

@@ -397,6 +397,8 @@ impl Bot {
                 let (rooms, rest) = (self.rooms.clone(), rest.to_string());
                 tokio::task::spawn_blocking(move || rooms.traffic(&rest)).await.unwrap_or_else(|_| "That did not work.".into())
             }
+            // How a goal stands says what its owner does.
+            "goal" if !in_private && !["pause", "stop"].iter().any(|w| rest.starts_with(w)) => "I show your goals only in our direct messages, since others can read this.".into(),
             "goal" => self.rooms.goal(rest).await,
             "channels" => self.change_channels(at, in_private, rest),
             "on" if was && self.pause.is_on() => "I'm on, but the graphics card is busy. I go on by myself when it's free.".into(),

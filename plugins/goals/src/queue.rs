@@ -7,7 +7,7 @@ use crate::calls::{beside, changed, tell};
 use crate::graph::Task;
 use crate::meter::settle;
 use crate::types::*;
-use crate::{lock, wrong, Error, Goals, View};
+use crate::{lock, wrong, Error, Goals};
 use misan_database::Held;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -101,7 +101,7 @@ impl Goals {
                 left -= usize::from(!has_room(r));
                 continue;
             };
-            let task = Task::new(View::new(&self.db, id), "program");
+            let task = Task::new(self.view(id), "program");
             let started = self.db.work(|w| {
                 alone.check(w)?;
                 held.check(w)?;
@@ -128,7 +128,7 @@ impl Goals {
         for r in self.db.look(|w| w.rows("SELECT id FROM goal_tasks WHERE state = 'running' ORDER BY id", &[]))? {
             let id = TaskId(r.get(0));
             let Some(held) = self.db.hold(&name(id))? else { continue };
-            let task = Task::new(View::new(&self.db, id), "program");
+            let task = Task::new(self.view(id), "program");
             // A check that ran then can have changed files, and only the program would have said so.
             const WHY: &str = "The program that worked on it is gone, and what it ran last can have changed files.";
             let project = PathBuf::from(task.view().info()?.project);
@@ -147,6 +147,8 @@ impl Goals {
                     _ => Ok(()),
                 }
             })?;
+            // Its workers are gone with it, so nobody waits for their time.
+            task.free_left_behind()?;
         }
         Ok(())
     }

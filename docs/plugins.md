@@ -190,7 +190,8 @@ time and the sizes.
 
 What one plugin keeps can be what a goal rests on: the trait `Evidence` in [evidence.rs](../crates/harness/src/evidence.rs). The recorded requests
 have it. Something that is evidence stays after its time until it is let go, and its SHA-256 shows whether it is still the same. The program
-brings both plugins together, and neither knows the other.
+brings both plugins together, and neither knows the other: `Goals::open(&db)?.brings(recording.evidence())`. An agent then names a request beside the
+calls that show a fact, and once the goal is deleted, the request goes when its time is over.
 
 ## Messages to other sessions
 

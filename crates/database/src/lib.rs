@@ -20,7 +20,7 @@ mod started;
 pub mod testing;
 
 pub use server::{real, Server};
-pub use shared::Shared;
+pub use shared::{Shared, Two};
 pub use tokio_postgres::types::ToSql;
 pub use tokio_postgres::Row;
 

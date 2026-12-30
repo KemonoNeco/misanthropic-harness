@@ -40,6 +40,11 @@ misan goal WHAT --model NAME [options]    a goal that agents work on until it is
                     low, medium, high, xhigh or max. Not every model knows them (default: the service chooses)
   --window TOKENS   how much the model can hold (default: what the service says, which llama.cpp does)
   --claude          Claude through its own API, if built with the feature `claude`
+  --price IN,CACHED,OUT
+                    what a million tokens of the model cost in dollars, such as 0.28,0.03,0.42, with those from its cache in the
+                    middle, or left out. A goal needs it if the model costs money
+  --dollars-a-month N
+                    what all goals together can cost in a month (default: 50)
   --project DIR     the folder to work in (default: this one)
   --allow RULE      calls to allow without asking, such as \"Bash(cargo test *)\". Can be repeated
   --sessions DIR    save sessions in this folder, which must lie outside the project. Their database is a PostgreSQL server
@@ -68,7 +73,7 @@ misan goal WHAT --model NAME [options]    a goal that agents work on until it is
   -h, --help        this text
 
 Goals need --sessions, which also holds them. With another computer in --url, name it in --local-only too if asking it costs
-nothing: a model that can cost money works on no goal without a limit in money, and there is none to set yet.
+nothing. Else it counts as one that costs money: then give --price, and each goal a limit, such as --money 5.
 For goal set and goal suggest, each of these can be an option, or a line below the goal, such as check: cargo test
 ";
 
@@ -83,6 +88,9 @@ struct Args {
     key: Option<String>,
     effort: Option<String>,
     window: Option<u64>,
+    price: Option<misan_plugin_budget::Price>,
+    /// The most in dollars for a month.
+    month: Option<u64>,
     claude: bool,
     check: bool,
     project: Option<PathBuf>,
@@ -133,6 +141,8 @@ impl Args {
                 "--key-env" => a.key_env = Some(value()?),
                 "--effort" => a.effort = Some(value()?),
                 "--window" => a.window = Some(value()?.parse().map_err(|_| "--window needs a number of tokens.")?),
+                "--price" => a.price = Some(misan_plugin_budget::Price::dollars(&value()?)?),
+                "--dollars-a-month" => a.month = Some(value()?.parse().map_err(|_| "--dollars-a-month needs a whole number.")?),
                 "--claude" => a.claude = true,
                 "--check" => a.check = true,
                 "--project" => a.project = Some(value()?.into()),
@@ -157,10 +167,12 @@ impl Args {
         if a.sessions.is_none() && a.database.is_some() {
             return Err("--database is for saved sessions, so say with --sessions where they are.".into());
         }
-        if a.sessions.is_none() && a.traffic.is_some() {
+        let helps = a.help || a.goal.as_ref().is_some_and(|(text, _)| text == "help");
+        a.help = helps;
+        if a.sessions.is_none() && a.traffic.is_some() && !helps {
             return Err("Web requests are recorded in the database of the sessions, so say with --sessions where they are.".into());
         }
-        if a.goal.is_some() && a.sessions.is_none() {
+        if a.goal.is_some() && !helps && a.sessions.is_none() {
             return Err("Goals are kept with the sessions, so say with --sessions where they are.".into());
         }
         if a.goal.is_some() && (a.print.is_some() || a.newest || a.resume.is_some()) {
@@ -541,7 +553,7 @@ async fn work(args: Args) -> Result<ExitCode, Failed> {
 fn start() -> Result<ExitCode, Failed> {
     let mut args = Args::read(std::env::args().skip(1))?;
     if args.help {
-        println!("{HELP}");
+        println!("{}", if args.goal.is_some() { goals::help() } else { HELP.into() });
         return Ok(ExitCode::SUCCESS);
     }
     if let Some(folder) = &args.stats {

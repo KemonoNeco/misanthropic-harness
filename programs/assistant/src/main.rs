@@ -65,6 +65,10 @@ It remembers these, so you give them once:
   --claude          Claude again, after another service
   --key-env NAME    the environment variable that holds the key for the service. Another --url forgets it
   --window TOKENS   how much the model can hold (default: what the service says, which llama.cpp does)
+  --price IN,CACHED,OUT
+                    what a million tokens of the model cost in dollars, such as 0.28,0.03,0.42, with those from its cache in the
+                    middle, or left out. A goal needs it if the model costs money, and a limit such as goal set ... --money 5.
+                    Another model or --url forgets it
   --clear DIR       the service of a model that is not on this computer may see what is in this folder, and go over the
                     conversations there later. For others, you are asked. Can be repeated
   --unclear DIR     takes that back
@@ -151,12 +155,13 @@ struct Changes {
     clearing: Vec<(PathBuf, Option<PathBuf>)>,
     trusts: bool,
     names_key: bool,
+    names_price: bool,
 }
 
 /// Reads the options. Needs neither the choices nor the database, so that this works whatever is wrong with those.
 fn read(all: &[String]) -> Result<(Args, PathBuf, Changes), Failure> {
     let (mut args, mut changes) = (Args::default(), Changes::default());
-    let Changes { remembered, clearing, trusts, names_key } = &mut changes;
+    let Changes { remembered, clearing, trusts, names_key, names_price } = &mut changes;
     let mut from = all.iter().cloned().peekable();
     match from.peek().map(String::as_str) {
         Some("upkeep") => {
@@ -249,6 +254,11 @@ fn read(all: &[String]) -> Result<(Args, PathBuf, Changes), Failure> {
                 let v = value()?.parse().map_err(|_| "--window needs a number of tokens.")?;
                 remembered.push(Box::new(move |c| c.window = Some(v)));
             }
+            "--price" => {
+                let v = misan_plugin_budget::Price::dollars(&value()?)?;
+                *names_price = true;
+                remembered.push(Box::new(move |c| c.price = Some(v)));
+            }
             "--clear" => {
                 // The whole path, since the next start can be in another folder.
                 let v = value()?;
@@ -328,6 +338,9 @@ fn changed(before: &Choices, changes: &Changes) -> Choices {
     if (&chosen.model, &chosen.url) != (&before.model, &before.url) && !changes.trusts {
         chosen.passed = false;
     }
+    if (&chosen.model, &chosen.url) != (&before.model, &before.url) && !changes.names_price {
+        chosen.price = None;
+    }
     // The key of one service is not for another.
     if chosen.url != before.url && !changes.names_key {
         chosen.key_env = None;
@@ -405,12 +418,15 @@ struct Window(Assistant, Choices, Option<String>, Option<OwnGoals>);
 struct OwnGoals(Desk, Arc<Apart>);
 
 /// Lets a goal ask in the conversation that the window shows, beside what that has anyway.
-struct Asks(Arc<Apart>, Arc<dyn Beside>);
+struct Asks(Arc<dyn Beside>, Arc<dyn Beside>);
 
 impl Beside for Asks {
     fn user(&self, user: Arc<dyn Approver>) -> Arc<dyn Approver> {
-        self.0.shows(user.clone());
-        self.1.user(user)
+        self.1.user(self.0.user(user))
+    }
+    fn shown(&self) {
+        self.0.shown();
+        self.1.shown();
     }
     fn model(&self, model: Arc<dyn Model>) -> Arc<dyn Model> {
         self.1.model(model)
@@ -444,7 +460,7 @@ impl Program for Window {
     }
     fn beside(&self) -> Arc<dyn Beside> {
         match &self.3 {
-            Some(OwnGoals(_, apart)) => Arc::new(Asks(apart.clone(), self.0.beside())),
+            Some(OwnGoals(_, apart)) => Arc::new(Asks(apart.beside(), self.0.beside())),
             None => self.0.beside(),
         }
     }
@@ -470,10 +486,13 @@ impl Program for Window {
     }
     fn command(&self, name: &str, rest: &str) -> BoxFuture<'_, Result<String, String>> {
         let (assistant, name, rest) = (self.0.clone(), name.to_string(), rest.to_string());
-        let goals = self.3.as_ref().filter(|_| name == "goal").map(|g| g.0.clone());
+        let goals = self.3.as_ref().filter(|_| name == "goal").map(|g| (g.0.clone(), g.1.clone()));
         Box::pin(async move {
-            if let Some(goals) = goals {
-                return goals.command(&rest).await;
+            if let Some((goals, apart)) = goals {
+                let text = goals.command(&rest).await?;
+                // To whatever conversation the window shows by then: the user has to see what they say yes to next.
+                apart.say(&text);
+                return Ok(String::new());
             }
             // A review may hold the lock on the files.
             let work = move || match name.as_str() {
@@ -537,10 +556,14 @@ fn cleared(assistant: Assistant, resume: Option<&str>) -> Result<Assistant, Fail
 
 /// Does this one thing with the goals, and stays until what it began is over.
 async fn goal(assistant: Assistant, order: Order) -> Result<(), Failure> {
-    let says = |t: &str| println!("{}", misan_tui::clean(t));
+    // Whoever reads it can be gone, such as after `| head`. The work goes on.
+    let says = |t: &str| _ = std::io::Write::write_all(&mut std::io::stdout(), format!("{}\n", misan_tui::clean(t)).as_bytes());
     let terminal = AtTerminal::new().map(Arc::new);
     let user: Arc<dyn Approver> = terminal.clone().map_or_else(|| Arc::new(Nobody) as _, |t| t as _);
-    let desk = assistant.goals("misan-assistant goal ", user, says).await?;
+    let at = terminal.clone();
+    // Not between a question and its answer: a text of an agent there could look like another question.
+    let beside = move |t: &str| at.as_ref().map_or_else(|| says(t), |at| at.when_free(t, says));
+    let desk = assistant.goals("misan-assistant goal ", user, beside).await?;
     let asks = async |text: &str| match &terminal {
         Some(t) => t.line(text).await,
         None => None,

@@ -283,6 +283,15 @@ fn a_request_is_evidence_by_the_trait_of_the_base() {
     let store = h.open();
     let (id, _) = (page(&store, &h.clock, "one", "short"), page(&store, &h.clock, "two", "short"));
     let e: Arc<dyn misan_harness::evidence::Evidence> = Arc::new(store.clone());
+    // An agent asks a model with each step, and of that there are only figures.
+    let t = Traffic::new(&store).unwrap();
+    let nothing = Half::default;
+    t.wire().went(Exchange {
+        part: Part::Model, session: Some("s".into()), at: h.clock.now(), took: Duration::ZERO, method: "POST".into(), address: "https://model.example/".into(),
+        status: Some(200), sent: nothing(), got: nothing(),
+    });
+    drop(t);
+    assert_eq!(store.newest(Some("s"), 9).unwrap().len(), 3);
     let newest = e.newest("s", 9).unwrap();
     assert!(newest.len() == 2 && newest.iter().any(|(i, line)| *i == id && line.contains("https://a.example/one -> 200")), "{newest:?}");
     assert!(e.newest("other", 9).unwrap().is_empty());
@@ -292,7 +301,7 @@ fn a_request_is_evidence_by_the_trait_of_the_base() {
     let shown = e.check(&id[..12], "task 1").unwrap();
     // A page is what others wrote, and nobody knows what its session had read when it asked for it.
     assert!(shown.id == id && shown.sha256 == sum && shown.from_others && shown.folders.is_empty() && shown.line.contains("a.example/one"), "{shown:?}");
-    assert!(e.check(&id, "task 2").is_err() && e.keep("zz", "task 1").is_err() && e.keep("", "task 1").is_err());
+    assert!(e.check(&id, "task 2").is_err() && e.keep("zzzz", "task 1").is_err() && e.keep(&id[..3], "task 1").is_err() && e.keep("", "task 1").is_err());
     h.clock.goes_on(KEEP + HOUR);
     store.tidy().unwrap();
     assert_eq!(e.newest("s", 9).unwrap().iter().map(|(i, _)| i).collect::<Vec<_>>(), [&id]);

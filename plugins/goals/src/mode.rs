@@ -191,6 +191,7 @@ struct Inner {
     with: With,
     /// The main model of the session, for the tools, and who decides what it may get to see.
     model: Mutex<Option<Arc<dyn Model>>>,
+    money: Mutex<Option<Arc<dyn Money>>>,
     shows: Mutex<Option<Shows>>,
     meter: Arc<Meter>,
     missed: Arc<Missed>,
@@ -362,6 +363,7 @@ impl Mode {
             with,
             model: Mutex::default(),
             shows: Mutex::default(),
+            money: Mutex::default(),
             meter,
             missed: Arc::default(),
             task,
@@ -391,6 +393,15 @@ impl Mode {
         self
     }
 
+    /// The model of the session costs money, and draws from this limit, as do its helpers and the agent that judges, which have the same model. Set it
+    /// before [`Mode::prepares`]. Another model in the configuration that costs money needs the limit from the program. Without this, a program
+    /// must not give a model that costs money.
+    pub fn pays(self, money: Arc<dyn Money>) -> Mode {
+        self.0.meter.draws_from(money.clone());
+        *locked(&self.0.money) = Some(money);
+        self
+    }
+
     /// The tools of the session, once it has started. A program tells them which folders the agent knows ([`Tools::knows`]).
     pub fn tools(&self) -> Option<Tools> {
         locked(&self.0.place).as_ref()?.tools.clone()
@@ -404,6 +415,11 @@ impl Mode {
     /// may do changes. Do this last, since a model or a way to the user that is set after it is not seen.
     pub fn prepares(&self, mut c: Config) -> Config {
         c.refused = both(&c.refused, &self.0.refused);
+        if let Some(money) = &*locked(&self.0.money) {
+            let (model, plugin) = money.around(c.model);
+            c.model = model;
+            c.plugins.extend(plugin);
+        }
         c.model = self.counts(c.model);
         *locked(&self.0.model) = Some(c.model.clone());
         c.models = c.models.into_iter().map(|(name, m)| (name, self.counts(m))).collect();
@@ -782,7 +798,7 @@ impl Inner {
                 self.answered("", "Your last reply reached the longest length for one reply, so work in smaller steps.\n", false)
             }
             Ok(Ended::StepLimit) => self.answered("", "", false),
-            Err(e) => match self.meter.save().await {
+            Err(e) => match { self.meter.hears(&e); self.meter.save().await } {
                 Ok(TaskState::Running) | Err(Error::Away(_) | Error::Busy(_)) if e.may_pass() => {
                     let tries = {
                         let mut s = locked(&self.seen);
@@ -1120,6 +1136,7 @@ impl Inner {
                 return me.task().view().report();
             }
             let stopped = |wish| (wish == Some(Wish::Stop)).then_some(End::Stopped);
+            let more = me.meter.with_money(&end, more);
             let r = finish(&me.run, &said, end.or(stopped(wish)).as_ref(), &more, wish == Some(Wish::Pause))?;
             // The end can have come while it was being paused.
             match stopped(*locked(&me.wish)).filter(|_| !r.task.state.has_ended()) {

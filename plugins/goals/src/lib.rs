@@ -17,10 +17,12 @@
 //! All of it waits for the database, so async code calls it on a thread of its own.
 
 mod assess;
+mod brought;
 mod calls;
 mod care;
 mod claims;
 mod desk;
+mod digest;
 mod engine;
 mod forbids;
 mod frozen;
@@ -33,15 +35,18 @@ mod planner;
 mod proof;
 mod queue;
 mod report;
+mod search;
 mod suggest;
 mod tables;
 mod tools;
 mod types;
 mod worker;
 
+pub use brought::Brought;
 pub use care::Tells;
 pub use claims::{Claim, Worker};
-pub use desk::{Desk, House, More, Order, Wanted};
+pub use desk::{Desk, House, Limited, More, Order, Wanted};
+pub use digest::{shorten, Part, Writer, QUIET};
 pub use measure::Counted;
 pub use proof::{Came, Proofs, Prover, Tried};
 pub use engine::Engine;
@@ -51,6 +56,7 @@ pub use meter::{wrap_up_most, wrap_up_tokens};
 pub use mode::{Looked, Mode, Proves};
 pub use queue::Running;
 pub use report::Report;
+pub use search::{Find, Found, Step};
 pub use suggest::{suggest_criteria, Suggested};
 pub use tools::Tools;
 pub use types::*;
@@ -69,6 +75,7 @@ pub struct Goals {
     db: Database,
     /// The checks that the user agreed to in this program. Kept nowhere else, so that nobody can write a yes for them.
     agreed: Arc<Mutex<HashMap<TaskId, Agreed>>>,
+    brings: brought::Brings,
 }
 
 /// What the user agreed to for a task: each a tool with a command. It holds as long as the task has not ended since.
@@ -83,7 +90,7 @@ impl Goals {
     /// says so.
     pub fn open(db: &Database) -> Result<Goals, Error> {
         db.migrate("goals", tables::STEPS)?;
-        let goals = Goals { db: db.clone(), agreed: Arc::default() };
+        let goals = Goals { db: db.clone(), agreed: Arc::default(), brings: Arc::new([]) };
         goals.pause_left_behind()?;
         Ok(goals)
     }
@@ -118,7 +125,7 @@ impl Goals {
     }
 
     fn view(&self, id: TaskId) -> View {
-        View::new(&self.db, id)
+        View::with(&self.db, id, self.brings.clone())
     }
 
     /// All tasks, the oldest first.
@@ -134,7 +141,7 @@ impl Goals {
     /// One to read only.
     pub fn earlier(&self, id: TaskId) -> Result<Option<Earlier>, Error> {
         let is_there = !self.db.look(|w| graph::infos(w, Some(id)))?.is_empty();
-        Ok(is_there.then(|| View::new(&self.db, id)))
+        Ok(is_there.then(|| self.view(id)))
     }
 
     /// Deletes a task with all that belongs to it, also from the files of the database. One that isn't there is no error.
@@ -151,7 +158,8 @@ impl Goals {
             w.deleted_from(&tables::TEXTS)
         })?;
         self.db.clean_up(CLEAN);
-        Ok(())
+        // Also if it was gone already, since this can have failed the last time.
+        self.release(id)
     }
 }
 

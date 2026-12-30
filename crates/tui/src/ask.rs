@@ -61,6 +61,8 @@ pub struct Asking {
     pub reason: Option<TextArea<'static>>,
     to: Option<Sender<Answered>>,
     ready: Instant,
+    /// It comes from work beside the session that the window shows.
+    of_others: bool,
 }
 
 /// Something that only the user can decide.
@@ -103,6 +105,7 @@ impl Open {
             reason: None,
             to: Some(to),
             ready: now + QUIET,
+            of_others: q.by.is_some(),
         })
     }
 
@@ -149,9 +152,10 @@ impl Asking {
         self.give(Answered { answer, stops: None });
     }
 
-    /// Says no and ends the turn.
+    /// Says no and ends the turn, if it is that of the session that asked.
     pub fn stop(mut self, steer: Steer) {
-        self.give(Answered { answer: Answer::No, stops: Some(Stops(steer)) });
+        let stops = (!self.of_others).then(|| Stops(steer));
+        self.give(Answered { answer: Answer::No, stops });
     }
 
     fn give(&mut self, a: Answered) {
@@ -199,6 +203,11 @@ impl Asking {
 }
 
 impl Picking {
+    /// It comes from work beside the session that the window shows.
+    pub fn is_of_others(&self) -> bool {
+        self.choices.iter().any(|c| c.by.is_some())
+    }
+
     pub fn choice(&self) -> &Choice {
         &self.choices[self.at]
     }

@@ -2,7 +2,7 @@
 //! in another program, and before the work begins.
 
 use crate::frozen::in_one_line;
-use crate::meter::short;
+use crate::meter::{short, NO_MONEY};
 use crate::proof::without_middle;
 use crate::types::*;
 use crate::{Error, View};
@@ -33,6 +33,9 @@ pub struct Report {
     pub looks: Vec<(NodeId, String)>,
     /// How many work items are done, and how many there are without those that were dropped.
     pub items: (usize, usize),
+    /// How far the map was gone through, and how many finds wait outside of what the user allowed.
+    pub covered: Vec<Covered>,
+    pub outside: usize,
     /// Why items are blocked, in the words of whoever was at them. That can be what a worker needs from the user.
     pub stuck: Vec<(NodeId, String)>,
     /// What the agent said last. It is its own word: only a goal that is proven is reached.
@@ -42,6 +45,8 @@ pub struct Report {
     /// Commands that the agent started and that still run in its session, as of the end of [`Mode::work`](crate::Mode::work).
     /// Nobody else knows of them, so a report that is read from the database names none.
     pub runs: Vec<String>,
+    /// What facts rest on beside calls, a line for each with how it stands now.
+    pub brought: Vec<String>,
     /// What nobody may change while the task is worked on, and what an agent only suggests for that. The user can drop each, or let one
     /// hold that is only suggested ([`Task::drop_limit`](crate::Task::drop_limit), [`Task::hold_limit`](crate::Task::hold_limit)).
     pub limits: Vec<Limit>,
@@ -82,6 +87,12 @@ impl View {
         Ok(all.into_iter().map(of_one).collect())
     }
 
+    /// What was withdrawn rests on nothing.
+    fn brought(&self, graph: &Graph) -> Vec<String> {
+        let counts = |id: &NodeId| graph.nodes.iter().any(|n| n.id == *id && matches!(n.state, State::Reported | State::Counts));
+        graph.brought.iter().filter(|(id, _)| counts(id)).map(|(id, b)| in_one_line(&format!("fact {id}: {}", self.stands(b)))).collect()
+    }
+
     /// How the task stands. A program shows it when the user sets a goal, since it names the budget and how each goal is
     /// proven, and when the work has ended.
     pub fn report(&self) -> Result<Report, Error> {
@@ -103,9 +114,12 @@ impl View {
             looks,
             stuck: of(Kind::Item).filter(|n| n.state == State::Blocked && !n.why.trim().is_empty()).map(|n| (n.id, n.why.trim().into())).collect(),
             items: (of(Kind::Item).filter(|n| n.state == State::Done).count(), all),
+            covered: graph.coverage(),
+            outside: graph.things.iter().filter(|t| t.outside).count(),
             said: last.remove("said").unwrap_or_default(),
             session: last.remove("session"),
             runs: vec![],
+            brought: self.brought(&graph),
             limits: self.limits()?.into_iter().filter(|l| l.state != LimitState::Dropped).collect(),
             broken: self.broken_limits()?.iter().map(|l| in_one_line(l)).collect(),
             tests: last.remove("tests").unwrap_or_default().lines().map(String::from).collect(),
@@ -183,6 +197,12 @@ impl fmt::Display for Report {
         if self.items.1 > 0 {
             writeln!(f, "Work items: {} of {} done.", self.items.0, self.items.1)?;
         }
+        if !self.covered.is_empty() {
+            writeln!(f, "What was found: {}.", self.covered.iter().map(Covered::to_string).collect::<Vec<_>>().join("; "))?;
+        }
+        if self.outside > 0 {
+            writeln!(f, "Found outside of what you allowed, and left alone: {}.", self.outside)?;
+        }
         for (id, why) in self.stuck.iter().rev().take(STUCK).rev().filter(|_| t.state != TaskState::Done) {
             writeln!(f, "Item {id} is blocked. The worker said: {}", short(&in_one_line(why), GOAL))?;
         }
@@ -200,9 +220,11 @@ impl fmt::Display for Report {
                 _ => writeln!(f, "Suggested: nobody may change {path}, \"{words}\". You can let this limit ({}) hold, or drop it.", l.id)?,
             }
         }
+        listed(f, "Kept with what was found:", &self.brought)?;
         listed(f, "Changed though nobody may change it. Nobody can tell who did it, so it may have been you:", &self.broken)?;
         listed(f, "Look at these. They look like tests, were not frozen, and are different since the goal was set:", &self.tests)?;
-        if t.state == TaskState::OutOfBudget {
+        // The reason says it if that was the money.
+        if t.state == TaskState::OutOfBudget && !t.why.contains(NO_MONEY) {
             // One that is not at its limit had no room for the next request.
             let (u, b) = (&t.used, &t.budget);
             let over = [(u.rounds >= b.rounds, "rounds"), (u.time >= b.time, "time")];

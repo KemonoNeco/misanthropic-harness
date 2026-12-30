@@ -4,7 +4,8 @@
 use futures::future::BoxFuture;
 use misan_assistant::{Assistant, Base, Choices};
 use misan_harness::guard::{Answer, Approver, Question};
-use misan_harness::model::{Heard, Message, Model, ModelError, Reply, Request};
+use misan_harness::model::{Heard, Message, Model, ModelError, Reply, Request, Usage};
+use misan_plugin_budget::Price;
 use misan_plugin_growth::Reviews;
 use misan_testkit::{calls, says};
 use serde_json::json;
@@ -42,6 +43,7 @@ impl Model for Friend {
             () if all.contains("You plan the work") && !all.contains("Make the file") => calls(&[("GoalPlan", json!({"action": "item", "text": "Make the file"}))]),
             () => says("fine"),
         };
+        let reply = Reply { usage: Usage { input: 1_000, cached: Some(0), output: 100 }, ..reply };
         Box::pin(async { Ok(reply) })
     }
 }
@@ -58,10 +60,14 @@ impl Approver for Yes {
 }
 
 fn open(home: &Path, url: &str, model: &Arc<Friend>) -> Assistant {
+    open_with(home, url, model, None)
+}
+
+fn open_with(home: &Path, url: &str, model: &Arc<Friend>, price: Option<Price>) -> Assistant {
     let base = Base::at(home, misan_database::testing::place(&home.join("sessions"))).unwrap();
     std::fs::create_dir_all(home.join("workspace")).unwrap();
     let cleared = vec![home.join("workspace").canonicalize().unwrap()];
-    let choices = Choices { url: Some(url.into()), model: Some("friend".into()), cleared, ..Choices::default() };
+    let choices = Choices { url: Some(url.into()), model: Some("friend".into()), cleared, price, ..Choices::default() };
     Assistant::open(&base, choices, None, model.clone(), None, Reviews { rest: Duration::ZERO, ..Reviews::default() }).unwrap()
 }
 
@@ -96,4 +102,40 @@ async fn a_model_elsewhere_works_on_no_goal_without_a_limit() {
     let desk = open(home.path(), "https://models.example/v1", &model).goals("/goal ", Arc::new(Yes::default()), |_| ()).await.unwrap();
     let why = desk.command("set Have a file").await.unwrap_err();
     assert!(why.contains("costs money") && model.0.lock().unwrap().is_empty(), "{why}");
+}
+
+/// With its price and a limit, it works, once the user saw which service gets what the goal needs. What it cost stands in the report.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_model_elsewhere_works_on_a_goal_within_its_limit_in_money() {
+    let (home, model) = (tempfile::tempdir().unwrap(), Arc::new(Friend::default()));
+    let a = open_with(home.path(), "https://models.example/v1", &model, Some(Price::dollars("1,2").unwrap()));
+    let desk = a.goals("/goal ", Arc::new(Yes::default()), |_| ()).await.unwrap();
+    assert!(desk.command("set Have a file").await.unwrap_err().contains("money: 5"));
+    let shown = desk.command("set Have a file\ncheck: test -f made\nmoney: 2").await.unwrap();
+    assert!(shown.contains("at models.example") && shown.contains("at most $2.00") && model.0.lock().unwrap().is_empty(), "{shown}");
+    desk.command("start").await.unwrap();
+    tokio::time::timeout(Duration::from_secs(60), desk.rests()).await.unwrap();
+    let report = desk.command("show 1").await.unwrap();
+    let requests = model.0.lock().unwrap().len() as f64;
+    // At $1 and $2 for a million tokens, each request took 1,000 and 100. Shown in cents, rounded up.
+    let cost = format!("Money: goal 1: ${:.2} of $2.00", (requests * 0.0012 * 100.0).ceil() / 100.0);
+    assert!(report.contains("is done.") && report.contains(&cost), "{cost}\n{report}");
+}
+
+/// With too little, it ends and says so. The user raises the limit, and it goes on.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_goal_goes_on_once_its_money_was_raised() {
+    let (home, model) = (tempfile::tempdir().unwrap(), Arc::new(Friend::default()));
+    let a = open_with(home.path(), "https://models.example/v1", &model, Some(Price::dollars("1,2").unwrap()));
+    let desk = a.goals("/goal ", Arc::new(Yes::default()), |_| ()).await.unwrap();
+    desk.command("set Have a file\ncheck: test -f made\nmoney: 0.001").await.unwrap();
+    desk.command("start").await.unwrap();
+    tokio::time::timeout(Duration::from_secs(60), desk.rests()).await.unwrap();
+    let report = desk.command("show 1").await.unwrap();
+    assert!(report.contains("has used up its budget") && report.contains("/goal go 1 money: 10"), "{report}");
+    assert!(model.0.lock().unwrap().is_empty() && desk.command("go 1").await.unwrap_err().contains("has used up its money"));
+    desk.command("budget 1 money: 2").await.unwrap();
+    assert_eq!(desk.command("go 1").await.unwrap(), "Goal 1 goes on.");
+    tokio::time::timeout(Duration::from_secs(60), desk.rests()).await.unwrap();
+    assert!(desk.command("show 1").await.unwrap().contains("is done."));
 }

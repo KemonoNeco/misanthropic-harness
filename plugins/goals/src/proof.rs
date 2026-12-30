@@ -16,6 +16,7 @@
 //!   get at that too.
 //! - **A check can change files too**, such as a formatter. Then the goals that were proven before it are looked at again.
 
+use crate::Tells;
 use crate::calls::{changed_by_check, shorter, Saved, Seen, Sees};
 use crate::frozen::{self, in_one_line};
 use crate::measure::{known, Before};
@@ -57,6 +58,7 @@ pub struct Proofs {
     task: Task,
     shows: Option<Shows>,
     wanted: Option<Arc<Mutex<Wanted>>>,
+    tells: Option<Tells>,
 }
 
 /// Looks for the proofs of the goals when a turn ends. Copies are the same.
@@ -67,6 +69,7 @@ pub struct Prover {
     jobs: Arc<Jobs>,
     /// For what is up to the user and not to the agent.
     events: Events,
+    tells: Option<Tells>,
     /// What they were told already.
     told: Arc<Mutex<HashSet<String>>>,
     wanted: Arc<Mutex<Wanted>>,
@@ -186,11 +189,13 @@ pub(crate) struct Found<'a> {
     pub when: Option<When>,
     pub passed: bool,
     pub said: &'a str,
+    /// Whether others had a part in what is said, and the folders that it can come from.
+    pub from: (bool, Vec<String>),
 }
 
 impl<'a> Found<'a> {
     pub fn new(mark: &'a str, passed: bool, said: &'a str) -> Found<'a> {
-        Found { mark, by: Looks::Harness, call: None, when: None, passed, said }
+        Found { mark, by: Looks::Harness, call: None, when: None, passed, said, from: (false, vec![]) }
     }
 }
 
@@ -339,7 +344,7 @@ impl Goals {
     /// Looks after the proofs of this task in one session.
     pub fn proofs(&self, task: TaskId) -> Result<Proofs, Error> {
         let Some(task) = self.task(task, "harness")? else { return wrong(format!("There is no task {task}.")) };
-        Ok(Proofs { goals: self.clone(), task, shows: None, wanted: None })
+        Ok(Proofs { goals: self.clone(), task, shows: None, wanted: None, tells: None })
     }
 }
 
@@ -347,6 +352,11 @@ impl Proofs {
     /// Who decides which folders the agent that judges may hear of, see [`Tools::shows`](crate::Tools::shows).
     pub fn shows(self, shows: Shows) -> Proofs {
         Proofs { shows: Some(shows), ..self }
+    }
+
+    /// The way to the user, if nobody listens to the events of this session.
+    pub(crate) fn tells(self, tells: Tells) -> Proofs {
+        Proofs { tells: Some(tells), ..self }
     }
 
     /// What the user set, from before other sessions of the task began. Without that, it is what stands there when this one begins.
@@ -371,7 +381,7 @@ impl Proofs {
         let known = Arc::new(known(&project, to.settings()));
         let judge = Judge::new(&self.goals, self.task.id(), self.shows.clone(), to).map_err(io::Error::other)?;
         let (jobs, events) = (to.jobs(), to.events());
-        Ok(Prover { seen, project, jobs, events, told: Arc::default(), wanted, known, goals: self.goals.clone(), judge })
+        Ok(Prover { seen, project, jobs, events, tells: self.tells.clone(), told: Arc::default(), wanted, known, goals: self.goals.clone(), judge })
     }
 }
 
@@ -586,7 +596,7 @@ impl Prover {
 
     /// Saves what the other agent said, closes what is reached by it, and gives what came of each goal.
     fn judged(&self, ready: &[assess::Ask], judged: &Judged, when: When) -> Result<Vec<(NodeId, Came)>, Error> {
-        let (task, mut all) = (&self.seen.task, vec![]);
+        let (task, mut all, from) = (&self.seen.task, vec![], self.heard());
         for ask in ready {
             let (mut whys, mut lacks) = (vec![], None);
             for id in ask.criteria.iter().chain([&ask.goal]) {
@@ -597,7 +607,7 @@ impl Prover {
                     lock_graph(w, task.id())?;
                     // Saved already, and only the answer got lost.
                     if w.rows("SELECT 1 FROM goal_results WHERE task = $1 AND by = $2", &[&task.id().0, &mark])?.is_empty() {
-                        let found = Found { by: Looks::Judge, when: Some(when), ..Found::new(&mark, *is_met, &said) };
+                        let found = Found { by: Looks::Judge, when: Some(when), from: from.clone(), ..Found::new(&mark, *is_met, &said) };
                         result(w, task, *id, &found)?;
                     }
                     left = if *is_met { close(w, task, *id)? } else { None };
@@ -654,7 +664,10 @@ impl Prover {
     /// Tells the user this, but not again and again.
     fn tells_once(&self, text: String, data: Value) {
         if self.told.lock().unwrap_or_else(PoisonError::into_inner).insert(text.clone()) {
-            self.events.tell(&text, data);
+            match &self.tells {
+                Some(tells) => tells(&text, data),
+                None => self.events.tell(&text, data),
+            }
         }
     }
 
@@ -716,7 +729,8 @@ impl Prover {
         };
         let more = if all.len() > NAMED { format!("\nand {} more", all.len() - NAMED) } else { String::new() };
         let list = format!("{}{more}", all.iter().take(NAMED).map(one).collect::<Vec<_>>().join("\n"));
-        let ids: Vec<_> = all.iter().map(|p| &p.id).collect();
+        // Only those that the user can read of. The others are named once these may run.
+        let ids: Vec<_> = all.iter().take(NAMED).map(|p| &p.id).collect();
         let text = "No goal can be proven while a process that a command left behind still runs, since it could change files unseen. The agent \
                     was told to stop it. If it may run beside the checks, such as a program that keeps keys, you can say so. This still runs, \
                     by its number:";
@@ -949,7 +963,7 @@ impl Prover {
     /// Saves what came of a test, and proves the goal or criterion if it lacks nothing more, all in one step.
     fn save(&self, goal: NodeId, tool: String, came: Outcome) -> Result<Stands, Error> {
         let (seen, mark) = (&self.seen, mark()?);
-        let (from_others, folders) = seen.heard()?;
+        let (from_others, folders) = seen.heard_of_all()?;
         let call = came.call.as_ref().map(|(input, output, error, ran)| (input.to_string(), shorter(output), *error, *ran));
         let changed = came.changed.as_deref().map(clean);
         let said = clean(&came.said);
@@ -969,7 +983,7 @@ impl Prover {
                 call.insert(w, &seen.task, &seen.session)
             });
             let call = call.transpose()?;
-            let found = Found { call, when: Some(came.when), ..Found::new(&mark, came.passed, &said) };
+            let found = Found { call, when: Some(came.when), from: (from_others, folders.clone()), ..Found::new(&mark, came.passed, &said) };
             let id = result(w, &seen.task, goal, &found)?;
             stands = Stands::Failed;
             let refused = match (came.passed, call) {
@@ -1056,6 +1070,15 @@ impl Proves for Prover {
 }
 
 impl Prover {
+    /// Whether this session or who judges heard others, and the folders that they had to do with. Without an answer of the database, nobody knows.
+    fn heard(&self) -> (bool, Vec<String>) {
+        let (by_session, folders) = self.seen.heard().unwrap_or((true, vec![crate::graph::ANYWHERE.into()]));
+        // Its reasons can repeat what it saw.
+        let (by_judge, seen) = self.judge.heard();
+        let seen = crate::graph::folders(&seen).unwrap_or_default();
+        (by_session || by_judge, folders.into_iter().chain(seen).collect::<BTreeSet<_>>().into_iter().collect())
+    }
+
     fn sum_up(&self, tried: &[Tried]) -> Looked {
         let is_failed = |t: &&Tried| matches!(t.came, Came::Failed { .. });
         let each = (ALL / tried.iter().filter(is_failed).count().max(1)).max(EACH);
@@ -1076,13 +1099,8 @@ impl Prover {
         if !work.is_empty() {
             // The agent goes on, so nobody else would tell them now.
             unknown.into_iter().chain(user).for_each(|t| self.tells_once(t, json!({})));
-            let (from_others, folders) = {
-                let (from_others, folders) = self.seen.heard().unwrap_or((true, vec![]));
-                // Its reasons can repeat what it saw.
-                let (by_judge, seen) = self.judge.heard();
-                (from_others || by_judge, folders.into_iter().map(PathBuf::from).chain(seen).collect::<BTreeSet<_>>().into_iter().collect())
-            };
-            let words = Words { text: work.join("\n\n"), from_others, folders };
+            let (from_others, folders) = self.heard();
+            let words = Words { text: work.join("\n\n"), from_others, folders: folders.into_iter().map(PathBuf::from).collect() };
             return if is_again { Looked::NotAgain(words) } else { Looked::Not(words) };
         }
         if !unknown.is_empty() {
@@ -1095,10 +1113,10 @@ impl Prover {
 
 /// Puts down what came of a look at a goal, and gives its number.
 pub(crate) fn result(w: &mut Work, task: &Task, goal: NodeId, f: &Found) -> Result<i64, Error> {
-    let sql = "INSERT INTO goal_results(task, by, proof, call, passed, said, changes, done, who)
-               SELECT $1, $2, id, $4, $5, $6, $7, $8, $9 FROM goal_proofs WHERE task = $1 AND node = $3 RETURNING id";
+    let sql = "INSERT INTO goal_results(task, by, proof, call, passed, said, changes, done, who, from_others, folders)
+               SELECT $1, $2, id, $4, $5, $6, $7, $8, $9, $10, $11 FROM goal_proofs WHERE task = $1 AND node = $3 RETURNING id";
     let (changes, done) = f.when.map(|t| (t.changes, t.done)).unzip();
-    let added = w.rows(sql, &[&task.id().0, &f.mark, &goal.0, &f.call, &f.passed, &f.said, &changes, &done, &f.by.name()])?;
+    let added = w.rows(sql, &[&task.id().0, &f.mark, &goal.0, &f.call, &f.passed, &f.said, &changes, &done, &f.by.name(), &f.from.0, &f.from.1])?;
     added.first().map_or_else(|| wrong(format!("There is no goal with the number {goal} in task {}.", task.id())), |r| Ok(r.get(0)))
 }
 
@@ -1212,9 +1230,9 @@ impl Task {
 impl View {
     /// All looks at whether this goal is reached, the oldest first.
     pub fn tries(&self, goal: NodeId) -> Result<Vec<Try>, Error> {
-        let sql = "SELECT r.passed, r.said, r.call, r.at, r.who FROM goal_results r JOIN goal_proofs p ON p.task = r.task AND p.id = r.proof
+        let sql = "SELECT r.passed, r.said, r.call, r.at, r.who, r.from_others, r.folders FROM goal_results r JOIN goal_proofs p ON p.task = r.task AND p.id = r.proof
                    WHERE r.task = $1 AND p.node = $2 ORDER BY r.id";
-        let one = |r: &Row| Ok(Try { passed: r.get(0), by: Looks::of(r.get(4))?, said: r.get(1), call: r.get(2), at: r.get(3) });
+        let one = |r: &Row| Ok(Try { passed: r.get(0), by: Looks::of(r.get(4))?, said: r.get(1), call: r.get(2), at: r.get(3), from_others: r.get(5), folders: crate::graph::paths(r, 6) });
         self.db().look(|w| w.rows(sql, &[&self.id().0, &goal.0]))?.iter().map(one).collect()
     }
 }

@@ -260,7 +260,16 @@ impl Store {
 
     /// The newest requests, of one session or of all.
     pub fn newest(&self, session: Option<&str>, most: u32) -> Result<Vec<Kept>, Error> {
-        let sql = format!("SELECT {COLUMNS} FROM traffic WHERE $1::text IS NULL OR session = $1 ORDER BY at DESC, id LIMIT $2");
+        self.newest_of("$1::text IS NULL OR session = $1", session, most)
+    }
+
+    /// Those of a session that can show something. Of a request to a model there are only figures, and an agent makes one with each step.
+    pub(crate) fn newest_shown(&self, session: &str, most: u32) -> Result<Vec<Kept>, Error> {
+        self.newest_of("session = $1 AND by <> 'model'", Some(session), most)
+    }
+
+    fn newest_of(&self, which: &str, session: Option<&str>, most: u32) -> Result<Vec<Kept>, Error> {
+        let sql = format!("SELECT {COLUMNS} FROM traffic WHERE {which} ORDER BY at DESC, id LIMIT $2");
         let rows = self.0.shelf.db.look(|w| w.rows(&sql, &[&session, &i64::from(most)]))?;
         rows.iter().map(|r| self.0.shelf.read(r, false)).collect()
     }

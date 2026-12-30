@@ -8,10 +8,10 @@
 //! Nothing is kept of the values of columns with text (`SET STATISTICS 0`), since it would stay when they are deleted.
 
 /// All tables that hold text of a task, and so are written anew after one was deleted.
-pub(crate) const TEXTS: [&str; 16] = [
+pub(crate) const TEXTS: [&str; 19] = [
     "goal_tasks", "goal_nodes", "goal_links", "goal_proofs", "goal_calls", "goal_evidence", "goal_results", "goal_things",
     "goal_about", "goal_frozen", "goal_limits", "goal_claims", "goal_events", "goal_seen", "goal_workers",
-    "goal_limit_files",
+    "goal_limit_files", "goal_heard", "goal_ties", "goal_brought",
 ];
 
 pub(crate) const STEPS: &[&str] = &["
@@ -102,6 +102,7 @@ pub(crate) const STEPS: &[&str] = &["
         by TEXT NOT NULL CHECK (octet_length(by) BETWEEN 1 AND 200), proof BIGINT NOT NULL, call BIGINT,
         who TEXT NOT NULL DEFAULT 'harness' CHECK (who IN ('harness', 'judge', 'user', 'fact')),
         passed BOOLEAN NOT NULL, said TEXT NOT NULL DEFAULT '', changes BIGINT, done BIGINT,
+        from_others BOOLEAN NOT NULL DEFAULT FALSE, folders TEXT[] NOT NULL DEFAULT '{}',
         at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(), UNIQUE(task, by),
         FOREIGN KEY(task, proof) REFERENCES goal_proofs(task, id) ON DELETE CASCADE,
         FOREIGN KEY(task, call) REFERENCES goal_calls(task, id) ON DELETE CASCADE
@@ -236,4 +237,50 @@ pub(crate) const STEPS: &[&str] = &["
             EXECUTE format('ALTER TABLE %I ALTER %I SET STATISTICS 0', t, c);
         END LOOP;
     END $$;
+", "
+    -- In which round of the task a node was last changed. What is quiet for some rounds can be shortened in the overview.
+    -- `stamp` grows with each change, also if somebody sets the clock back.
+    CREATE SEQUENCE goal_stamps;
+    ALTER TABLE goal_nodes ADD COLUMN round BIGINT NOT NULL DEFAULT 0, ADD COLUMN stamp BIGINT NOT NULL DEFAULT 0;
+    CREATE INDEX goal_links_digests ON goal_links(task, to_id) WHERE what = 'digests';
+    CREATE FUNCTION goal_node_round() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN
+        NEW.round := coalesce((SELECT rounds FROM goal_tasks WHERE id = NEW.task), 0);
+        NEW.stamp := nextval('goal_stamps');
+        RETURN NEW;
+    END $$;
+    CREATE TRIGGER goal_round BEFORE INSERT OR UPDATE ON goal_nodes FOR EACH ROW EXECUTE FUNCTION goal_node_round();
+    -- The folders that a session had to do with, also by what its tools for the task gave it. Its later calls can hold text from there.
+    CREATE TABLE goal_heard(
+        task BIGINT NOT NULL REFERENCES goal_tasks ON DELETE CASCADE, session TEXT NOT NULL, folder TEXT NOT NULL
+    );
+    CREATE INDEX goal_heard_by_task ON goal_heard(task);
+    ALTER TABLE goal_heard ALTER session SET STATISTICS 0;
+    ALTER TABLE goal_heard ALTER folder SET STATISTICS 0;
+", "
+    -- What of the map nobody may go to yet, since it lies outside of what the user allowed. It waits there for them.
+    ALTER TABLE goal_things ADD COLUMN outside BOOLEAN NOT NULL DEFAULT FALSE;
+    -- From a thing to the one that it belongs to, or that led to it.
+    CREATE TABLE goal_ties(
+        task BIGINT NOT NULL REFERENCES goal_tasks ON DELETE CASCADE, thing BIGINT NOT NULL,
+        what TEXT NOT NULL CHECK (what IN ('part_of', 'found_by')), other BIGINT NOT NULL,
+        PRIMARY KEY(task, thing, what, other), CHECK (thing <> other),
+        FOREIGN KEY(task, thing) REFERENCES goal_things(task, id) ON DELETE CASCADE,
+        FOREIGN KEY(task, other) REFERENCES goal_things(task, id) ON DELETE CASCADE
+    );
+    CREATE INDEX goal_ties_other ON goal_ties(task, other);
+    ALTER TABLE goal_ties ALTER what SET STATISTICS 0;
+    CREATE TRIGGER goal_stays BEFORE INSERT OR UPDATE OR DELETE ON goal_ties FOR EACH ROW EXECUTE FUNCTION goal_graph_stays();
+    CREATE TRIGGER goal_stays_whole BEFORE TRUNCATE ON goal_ties FOR EACH STATEMENT EXECUTE FUNCTION goal_graph_stays();
+", "
+    -- What a fact rests on beside its calls, such as a recorded request that another plugin keeps. Here is only what it was then.
+    CREATE TABLE goal_brought(
+        task BIGINT NOT NULL REFERENCES goal_tasks ON DELETE CASCADE, node BIGINT NOT NULL,
+        what TEXT NOT NULL, id TEXT NOT NULL, sha256 TEXT NOT NULL, line TEXT NOT NULL,
+        PRIMARY KEY(task, node, what, id), FOREIGN KEY(task, node) REFERENCES goal_nodes(task, id) ON DELETE CASCADE
+    );
+    ALTER TABLE goal_brought ALTER what SET STATISTICS 0, ALTER id SET STATISTICS 0, ALTER sha256 SET STATISTICS 0,
+        ALTER line SET STATISTICS 0;
+    CREATE TRIGGER goal_stays BEFORE INSERT OR UPDATE OR DELETE ON goal_brought FOR EACH ROW EXECUTE FUNCTION goal_graph_stays();
+    CREATE TRIGGER goal_stays_whole BEFORE TRUNCATE ON goal_brought FOR EACH STATEMENT EXECUTE FUNCTION goal_graph_stays();
 "];

@@ -1,7 +1,9 @@
 //! What tasks and their graphs consist of.
 
+use crate::Brought;
 use misan_database::Error;
 use misan_harness::model::Model;
+use misan_harness::plugin::Plugin;
 use misan_harness::session::Config;
 use std::fmt::Display;
 use std::path::PathBuf;
@@ -88,6 +90,14 @@ What {
     About = "about",
     Replaces = "replaces",
     Digests = "digests",
+});
+
+words!(/// What ties one thing of the map to another.
+Tie {
+    /// Such as a service to its server.
+    PartOf = "part_of",
+    /// What led there, such as the page that named it.
+    FoundBy = "found_by",
 });
 
 words!(TaskState {
@@ -305,9 +315,10 @@ impl Hand {
 /// The limit in money of one goal. It is the fourth part of the budget, and nothing passes it at all: a request goes out only if the most that
 /// it can cost is still left. Who keeps the prices and the sum is up to the program.
 pub trait Money: Send + Sync {
-    /// Puts the limit around a model that costs money.
-    fn around(&self, model: Arc<dyn Model>) -> Arc<dyn Model>;
-    /// Whether there is no room for a request any more.
+    /// Puts the limit around a model that costs money, for one session. The plugin, if there is one, goes into that session, such as to tell the
+    /// user what they should know of the costs.
+    fn around(&self, model: Arc<dyn Model>) -> (Arc<dyn Model>, Option<Arc<dyn Plugin>>);
+    /// Whether there is no room for a request any more. This and the next can wait for the database.
     fn is_used_up(&self) -> bool;
     /// How it stands, for the user, such as `1.20 of 5.00 EUR`.
     fn say(&self) -> String;
@@ -345,14 +356,18 @@ impl Crew {
         Crew { make, planner, workers, judge: None, at_once: 1, local_at_once: 1, quiet: Duration::from_secs(600), waits, money: None }
     }
 
+    /// The name of one that costs money, if there is one.
+    pub fn pays(&self) -> Option<&str> {
+        [&self.planner].into_iter().chain(&self.workers).chain(&self.judge).find(|h| h.paid).map(|h| h.name.as_str())
+    }
+
     /// Whether it can work at all. Without a limit in money, none that costs any may.
     pub(crate) fn is_allowed(&self) -> Result<(), crate::Error> {
         if self.workers.is_empty() || self.at_once == 0 || self.local_at_once == 0 {
             return crate::wrong("A task needs at least one worker, and room for it.");
         }
-        let paid = [&self.planner].into_iter().chain(&self.workers).chain(&self.judge).find(|h| h.paid);
-        if let (Some(h), None) = (paid, &self.money) {
-            return crate::wrong(format!("{} costs money, and this goal has no limit for that. Set one, or use other models.", h.name));
+        if let (Some(name), None) = (self.pays(), &self.money) {
+            return crate::wrong(format!("{name} costs money, and this goal has no limit for that. Set one, or use other models."));
         }
         Ok(())
     }
@@ -396,12 +411,14 @@ pub struct NewNode {
     /// The saved tool calls that it rests on, by their numbers. Each has to be one of this task that ran without an error. The files
     /// that they looked at, with the checksums that the harness took, become things of this node.
     pub calls: Vec<i64>,
+    /// What else a fact rests on, beside its calls.
+    pub brought: Vec<Brought>,
 }
 
 impl NewNode {
     pub fn new(by: &str, kind: Kind, text: &str) -> NewNode {
         let (from_others, folders, session, links, things, calls) = (false, vec![], None, vec![], vec![], vec![]);
-        NewNode { by: by.into(), kind, text: text.into(), from_others, folders, session, links, things, calls }
+        NewNode { by: by.into(), kind, text: text.into(), from_others, folders, session, links, things, calls, brought: vec![] }
     }
 }
 
@@ -416,13 +433,24 @@ pub struct Pointer {
     pub sum: Option<String>,
 }
 
+/// Something new for the map, which work can follow.
+#[derive(Clone, Debug, PartialEq)]
+pub struct NewThing {
+    pub thing: Pointer,
+    /// To others that are in the map already or come before this one, by what they are and their names.
+    pub ties: Vec<(Tie, String, String)>,
+    /// Nobody may go there yet, since it lies outside of what the user allowed.
+    pub outside: bool,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct TaskInfo {
     pub id: TaskId,
     pub project: String,
     pub title: String,
     pub state: TaskState,
-    /// Why it is in this state, if there is something to say. For the user only, see [`End`].
+    /// Why it is in this state, if there is something to say. For the user only, see [`End`]. Where it can come from says
+    /// [`View::origin`](crate::View::origin).
     pub why: String,
     pub frozen: Vec<PathBuf>,
     pub budget: Budget,
@@ -471,6 +499,26 @@ pub struct Thing {
     pub name: String,
     /// Each with the checksum of the version that was looked at, if it was.
     pub by: Vec<(NodeId, Option<String>)>,
+    /// What it belongs to and what led to it, each by what that is and its name.
+    pub ties: Vec<(Tie, String, String)>,
+    /// See [`NewThing::outside`].
+    pub outside: bool,
+}
+
+/// See [`Graph::coverage`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct Covered {
+    pub what: String,
+    pub looked: usize,
+    pub planned: usize,
+    pub all: usize,
+}
+
+impl Display for Covered {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(f, "{}: {} of {} looked at", self.what, self.looked, self.all)?;
+        if self.planned > 0 { write!(f, ", {} planned or set aside", self.planned) } else { Ok(()) }
+    }
 }
 
 /// All of a task at one moment, the oldest first.
@@ -479,6 +527,8 @@ pub struct Graph {
     pub nodes: Vec<Node>,
     pub links: Vec<Link>,
     pub things: Vec<Thing>,
+    /// What facts rest on beside their calls, each with the fact.
+    pub brought: Vec<(NodeId, Brought)>,
 }
 
 impl Graph {
@@ -491,9 +541,36 @@ impl Graph {
     /// Whether anyone looked at this thing as it is now, by its checksum. What was withdrawn, turned down or dropped since
     /// doesn't count, nor what was looked at in another version.
     pub fn is_checked(&self, thing: &Thing, now: &str) -> bool {
-        let is_void = |s| matches!(s, State::Withdrawn | State::TurnedDown | State::Dropped);
-        let still_counts = |id: NodeId| self.nodes.iter().any(|n| n.id == id && !is_void(n.state));
-        thing.by.iter().any(|(node, sum)| sum.as_deref() == Some(now) && still_counts(*node))
+        thing.by.iter().any(|(node, sum)| sum.as_deref() == Some(now) && self.counting(*node).is_some())
+    }
+
+    fn counting(&self, id: NodeId) -> Option<&Node> {
+        self.nodes.iter().find(|n| n.id == id && !matches!(n.state, State::Withdrawn | State::TurnedDown | State::Dropped))
+    }
+
+    /// How far the map was gone through: for each kind of thing but files, how many were looked at, how many are only planned, were done without
+    /// a look or were set aside, and how many there are where the task may go.
+    pub fn coverage(&self) -> Vec<Covered> {
+        let mut all: Vec<Covered> = vec![];
+        let leads = self.leads();
+        for t in self.things.iter().filter(|t| t.what != "file" && !t.outside) {
+            let at = all.iter().position(|c| c.what == t.what).unwrap_or_else(|| {
+                all.push(Covered { what: t.what.clone(), looked: 0, planned: 0, all: 0 });
+                all.len() - 1
+            });
+            let is_looked = t.by.iter().any(|(id, sum)| sum.is_some() && self.counting(*id).is_some());
+            all[at].all += 1;
+            all[at].looked += usize::from(is_looked);
+            all[at].planned += usize::from(!is_looked && !leads.iter().any(|l| std::ptr::eq(*l, t)));
+        }
+        all
+    }
+
+    /// What was found and may be followed, but nobody looked at yet, and neither an item nor a hint is about. A hint sets it aside. Files are none: they are only there once
+    /// somebody dealt with them.
+    pub fn leads(&self) -> Vec<&Thing> {
+        let is_followed = |t: &Thing| t.by.iter().any(|(id, sum)| self.counting(*id).is_some_and(|n| sum.is_some() || matches!(n.kind, Kind::Item | Kind::Hint)));
+        self.things.iter().filter(|t| t.what != "file" && !t.outside && !is_followed(t)).collect()
     }
 }
 
@@ -512,6 +589,13 @@ pub struct Change {
     /// Where they come from is kept with the node. Without one, they are for the user only, see [`End`].
     pub words: String,
     pub at: SystemTime,
+}
+
+impl Change {
+    /// Whether it only adds a digest ([`shorten`](crate::shorten)). It says nothing new, so nobody has to be woken by it.
+    pub fn is_digest(&self) -> bool {
+        self.what == "added" && self.words == Kind::Digest.name()
+    }
 }
 
 /// A file or folder that nobody may change while the task is worked on, since the user said so in their own words.
@@ -566,8 +650,11 @@ pub struct Call {
 pub struct Try {
     pub passed: bool,
     pub by: Looks,
-    /// What came of it. A part of it can be the output of a command.
+    /// What came of it. A part of it can be the output of a command, or the words of the agent that judged.
     pub said: String,
+    /// This and the next as in [`Words`].
+    pub from_others: bool,
+    pub folders: Vec<PathBuf>,
     /// The call of the harness, for a check.
     pub call: Option<i64>,
     pub at: SystemTime,

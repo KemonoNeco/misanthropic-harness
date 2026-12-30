@@ -4,11 +4,12 @@
 //! - A text from a folder that this session may not see is left out, and that is said too.
 //! - No budget nor proof is hidden, since the user set them. What is only for the user, such as why a task ended, is not in it.
 
+use crate::digest::{says, short_for};
 use crate::types::*;
 use crate::{Error, View};
 use misan_harness::settings::display;
 use misan_harness::tools::cut;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
 /// As the base counts it.
@@ -21,6 +22,10 @@ const MOST: usize = 60_000;
 const LEAST: usize = 1_200;
 /// Of a text that is not whole.
 const PART: usize = 200;
+/// How many leads are named at once. The others come once these have items.
+const LEADS: usize = 60;
+/// Of what a node is about, when it is shown whole.
+const ABOUT: usize = 300;
 /// Kept free for what is said at the end.
 const END: usize = 600;
 
@@ -166,6 +171,12 @@ pub(crate) fn overview(view: &View, most: usize, own: Option<NodeId>, sight: &mu
     let is_others = |n: &&Node| n.kind == Kind::Item && own.is_some_and(|own| own != n.id);
     let others = graph.nodes.iter().filter(is_others).count();
     let (seen, hidden): (Vec<&Node>, Vec<&Node>) = graph.nodes.iter().filter(|n| !is_others(n)).partition(|n| sight.sees_node(n));
+    // Only a digest that the session gets can stand for others.
+    let digests: HashSet<NodeId> = seen.iter().filter(|n| n.kind == Kind::Digest).map(|n| n.id).collect();
+    let short = short_for(&graph, &view.digested()?, &digests);
+    let shortened: HashSet<NodeId> = short.values().flatten().copied().collect();
+    let all_seen = seen.iter().map(|n| n.id).collect::<HashSet<_>>();
+    let seen: Vec<&Node> = seen.into_iter().filter(|n| !shortened.contains(&n.id)).collect();
     let of = |kind: Kind, states: &[State]| -> Vec<&Node> {
         seen.iter().copied().filter(|n| n.kind == kind && states.contains(&n.state)).collect()
     };
@@ -213,6 +224,31 @@ pub(crate) fn overview(view: &View, most: usize, own: Option<NodeId>, sight: &mu
     }
     p.section("Items to do or under way", &of(Kind::Item, &[State::Open, State::Claimed, State::Reported]), true, plain);
     p.section("Items that stopped and need a decision", &of(Kind::Item, &[State::Blocked, State::OutOfSteps, State::Stopped]), true, plain);
+    // Right behind the items, since this is work that is still open. What is shortened counts here too: a lead stays one, however old it is.
+    // Names come from where they were found, so they are the words of others.
+    let is_seen = |t: &&Thing| t.by.iter().any(|(id, _)| all_seen.contains(id));
+    let place = |t: &Thing| {
+        let from = t.ties.iter().map(|(tie, _, name)| format!("{} {name}", if *tie == Tie::PartOf { "of" } else { "found by" }));
+        let from = from.take(3).collect::<Vec<_>>().join(", ");
+        within(&format!("{} {}{}", t.what, t.name, if from.is_empty() { from } else { format!(" ({from})") }))
+    };
+    let covered: Vec<_> = graph.coverage().iter().map(|c| within(&c.to_string())).collect();
+    if own.is_none() && !covered.is_empty() {
+        p.line(&format!("\nHow far the map was gone through: {}.", covered.join("; ")));
+    }
+    let outside = graph.things.iter().filter(|t| t.outside).collect();
+    for (title, all) in [("Leads that nobody looked at and no item is about", graph.leads()), ("Found outside of what the user allowed. It waits for them", outside)] {
+        let all: Vec<&Thing> = all.into_iter().filter(is_seen).collect();
+        if own.is_some() || all.is_empty() {
+            continue;
+        }
+        p.out.from_others = true;
+        let has_room = p.line(&format!("\n{title}:"));
+        let shown = all.iter().take(LEADS).take_while(|t| has_room && p.line(&format!("- {}", place(t)))).count();
+        if shown < all.len() {
+            p.left_out.push((format!("{} more of what was found and {}", all.len() - shown, if all[0].outside { "waits for the user" } else { "nobody looked at" }), String::new()));
+        }
+    }
     if !info.todo.text.trim().is_empty() {
         if !sight.sees_texts(&info.todo.folders, &[&info.todo.text]) {
             p.left_out.push(("the to-do list, from a folder that you may not see".into(), String::new()));
@@ -230,9 +266,18 @@ pub(crate) fn overview(view: &View, most: usize, own: Option<NodeId>, sight: &mu
         }
     }
     p.section("Hints", &of(Kind::Hint, &[State::Open]), false, plain);
+    let digest = |n: &Node| match short.contains_key(&n.id) {
+        true => says(&graph, &short, n),
+        false => {
+            let with: Vec<_> = graph.brought.iter().filter(|(id, _)| *id == n.id).map(|(_, b)| format!("{} {}", b.what, b.id)).collect();
+            if with.is_empty() { plain(n) } else { format!("{} [with {}]", plain(n), within(&with.join(", "))) }
+        }
+    };
+    // One whose nodes all stand for themselves again says nothing more.
+    let is_empty = |n: &Node| graph.links.iter().any(|l| l.from == n.id && l.what == What::Digests) && !short.contains_key(&n.id);
     let mut later = |title: &str, all: Vec<&Node>| {
         let all = newest(all);
-        p.section(title, &all.iter().collect::<Vec<_>>(), false, plain);
+        p.section(title, &all.iter().filter(|n| !is_empty(n)).collect::<Vec<_>>(), false, digest);
     };
     later("Facts, the newest first", of(Kind::Fact, &[State::Reported, State::Counts]));
     later("Digests, the newest first", of(Kind::Digest, &[State::Kept]));
@@ -243,7 +288,7 @@ pub(crate) fn overview(view: &View, most: usize, own: Option<NodeId>, sight: &mu
     if others > 0 {
         p.line(&format!("\nThere are {others} other items, which are for others."));
     }
-    let things = graph.things.iter().filter(|t| t.by.iter().any(|(id, _)| seen.iter().any(|n| n.id == *id))).count();
+    let things = graph.things.iter().filter(|t| t.by.iter().any(|(id, _)| all_seen.contains(id))).count();
     if things > 0 {
         p.line(&format!("\nThe map has {things} files and other things that these are about. GoalLook of a node names them."));
     }
@@ -323,14 +368,29 @@ pub(crate) fn one(view: &View, id: NodeId, sight: &mut Sight) -> Result<Result<W
     for l in graph.links.iter().filter(|l| l.from == id || l.to == id) {
         text += &format!("\n#{} {} #{}", l.from, l.what, l.to);
     }
+    if n.kind == Kind::Digest {
+        let same = view.digested()?;
+        let to = graph.links.iter().filter(|l| l.from == id && l.what == What::Digests).map(|l| l.to);
+        let changed: Vec<NodeId> = to.filter(|to| !same.contains(&(id, *to))).collect();
+        if !changed.is_empty() {
+            text += &format!("\nChanged since, so what stands here about them is old: {}", list(&changed));
+        }
+    }
     let calls = view.evidence(id)?;
     if !calls.is_empty() {
         text += &format!("\nRests on the calls {}", calls.iter().map(i64::to_string).collect::<Vec<_>>().join(", "));
     }
-    for t in graph.things.iter().filter(|_| whole) {
-        if let Some((_, sum)) = t.by.iter().find(|(node, _)| *node == id) {
-            text += &format!("\nAbout the {} {}{}", t.what, t.name, if sum.is_some() { ", looked at" } else { "" });
-        }
+    // What is told of it can be in the words of others.
+    for (_, b) in graph.brought.iter().filter(|(node, _)| whole && *node == id) {
+        text += &format!("\nRests on the {}", within(&view.stands(b)));
+    }
+    let about = graph.things.iter().filter(|_| whole).filter_map(|t| Some((t, &t.by.iter().find(|(node, _)| *node == id)?.1)));
+    let (first, rest): (Vec<_>, Vec<_>) = about.enumerate().partition(|(i, _)| *i < ABOUT);
+    for (_, (t, sum)) in first {
+        text += &format!("\nAbout the {} {}{}", t.what, t.name, if sum.is_some() { ", looked at" } else { "" });
+    }
+    if !rest.is_empty() {
+        text += &format!("\nAnd about {} more", rest.len());
     }
     if whole && !n.folders.is_empty() {
         text += &format!("\nWritten after reading in: {}", n.folders.iter().map(|f| display(f)).collect::<Vec<_>>().join(", "));
