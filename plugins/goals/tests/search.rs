@@ -51,6 +51,7 @@ impl Workers {
             let (goals, id) = of.lock().unwrap().clone().unwrap();
             c.plugins.push(Arc::new(Watches(goals, id)));
             c.plugins.extend(more.clone());
+            c.judge = Some(Judges::agrees());
             c
         });
         let project = kit.project().canonicalize().unwrap().to_str().unwrap().into();
@@ -449,4 +450,84 @@ fn a_program_finds_steps_by_words_kind_and_state_and_decides_what_is_seen() {
     assert_eq!(find(&["crane", "0"], None, None, true, 1), (vec![n0], false, vec![true]));
     let all: Vec<_> = view.calls_of(&[call, call + 1, 999]).unwrap().iter().map(|c| c.ran).collect();
     assert!(all == [true, false] && view.call(call + 1).unwrap().is_some() && view.call(999).unwrap().is_none());
+}
+
+// ---- attack3 ----
+/// C1: "in small or capital letters".
+#[test]
+fn a_word_is_found_in_small_and_capital_letters_of_any_language() {
+    let (_dir, place) = place();
+    let goals = open(&place);
+    let id = goals.add(&new("a")).unwrap();
+    let task = goals.task(id, "x").unwrap().unwrap();
+    task.add(&node("n", Kind::Fact, "Die Übergröße der Änderung")).unwrap();
+    let found = |word: &str| {
+        let what = Find { words: vec![word.into()], ..Find::default() };
+        task.view().find(&what, &mut |_, _| true, 9).unwrap().steps.len()
+    };
+    let all: Vec<_> = ["Übergröße", "übergröße", "ÜBERGRÖSSE", "änderung", "ÄNDERUNG", "DIE"].map(|w| (w, found(w))).into();
+    assert!(all.iter().all(|(_, n)| *n == 1), "{all:?}");
+}
+
+/// C2: how long it takes, and whether that tells if a held back word is there.
+#[test]
+fn many_hidden_steps_take_no_long_time_and_tell_nothing() {
+    let (_dir, place) = place();
+    let goals = open(&place);
+    let id = goals.add(&new("a")).unwrap();
+    let task = goals.task(id, "x").unwrap().unwrap();
+    beside(&place, &format!("INSERT INTO goal_calls(task, by, session, tool, input, output, ran, folders)
+        SELECT {id}, 'c' || n, 's', 'Bash', '{{}}', 'heron ' || repeat(md5(n::text), 100), TRUE, '{{/closed}}' FROM generate_series(1, 10000) n"));
+    let time = |word: &str| {
+        let (what, at, mut asked) = (Find { words: vec![word.into()], calls: true, ..Find::default() }, std::time::Instant::now(), 0);
+        let found = task.view().find_from(&what, &mut |_, _| { asked += 1; false }, &mut |_, _| unreachable!("it is refused already"), 9).unwrap();
+        assert!(found.steps.is_empty() && !found.more);
+        (at.elapsed().as_millis(), asked)
+    };
+    let all = [time("walrus"), time("heron"), time("walrus"), time("heron")];
+    println!("{all:?}");
+    assert!(all[1].0 < 3 * all[0].0 + 50, "ms and how often it was asked, for a word that is not there and one that is: {all:?}");
+}
+
+/// C3: a node that changed since the first look is given though it has none of the words.
+#[test]
+fn what_is_found_still_has_the_words() {
+    let (_dir, place) = place();
+    let goals = open(&place);
+    let id = goals.add(&new("a")).unwrap();
+    let task = goals.task(id, "x").unwrap().unwrap();
+    let all: Vec<_> = (0..2).map(|i| {
+        let id = task.add(&node(&format!("n{i}"), Kind::Hint, "text")).unwrap();
+        task.set(id, State::Withdrawn, "a crane").unwrap();
+        id
+    }).collect();
+    let what = Find { words: vec!["crane".into()], ..Find::default() };
+    let mut sees = |_: &Step, _: bool| { task.set(all[0], State::Withdrawn, "something else").unwrap(); true };
+    let found = task.view().find(&what, &mut sees, 9).unwrap();
+    assert!(found.steps.iter().all(|s| matches!(s, Step::Node(n) if n.why.contains("crane"))), "{found:?}");
+}
+
+/// C4: the marks can't be saved for a moment. Nothing is handed out, and it is noted with the next one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_text_whose_folders_can_not_be_saved_is_not_given() {
+    let w = Workers::new();
+    let fact = w.task().add(&NewNode { folders: vec![w.private()], ..node("f", Kind::Fact, SECRET) }).unwrap();
+    beside(&w.place, "ALTER TABLE goal_heard ADD CONSTRAINT atk CHECK (folder NOT LIKE '%private')");
+    let (first, _claim) = w.worker("first", local());
+    let run = w.run(&first, vec![one("GoalLook", json!({"id": fact.0})), one("GoalSearch", json!({"text": SECRET})), bash("echo one")]).await;
+    println!("{:?}", run.results);
+    assert!(run.results.iter().all(|r| r.error && !r.text.contains(SECRET)), "{:?}", run.results);
+}
+
+/// D1: the agent got a private text through GoalLook and made no other call. What is said about its work can repeat that, and has to be marked.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_judgement_is_marked_with_what_the_session_got_by_its_tools() {
+    let w = Workers::with(|_| Proof::Judged, None);
+    let fact = w.task().add(&NewNode { folders: vec![w.private()], ..node("f", Kind::Fact, SECRET) }).unwrap();
+    let tools = w.goals.tools(w.id, Role::Planner, local()).unwrap();
+    let run = w.run(&tools, vec![one("GoalLook", json!({"id": fact.0}))]).await;
+    assert!(run.results[0].text.contains(SECRET), "{:?}", run.results);
+    let goal = w.task().view().graph().unwrap().nodes[0].id;
+    let tries = w.task().view().tries(goal).unwrap();
+    assert!(!tries.is_empty() && tries.iter().all(|t| t.folders.contains(&w.private())), "{tries:?}");
 }

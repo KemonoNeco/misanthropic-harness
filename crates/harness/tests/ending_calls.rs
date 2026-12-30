@@ -646,6 +646,51 @@ async fn a_call_that_the_user_agreed_to_beforehand_is_no_way_around_the_guard() 
     }
 }
 
+/// The same for the agent itself, in a session whose plugin looks up what the user agreed to. Without that it asks, see above.
+#[tokio::test]
+async fn an_agent_runs_just_what_the_user_agreed_to_and_the_rules_count_more() {
+    struct Knows(Agreed);
+    impl Plugin for Knows {
+        fn name(&self) -> &str {
+            "knows"
+        }
+        fn register(&self, to: &mut Registry) -> std::io::Result<()> {
+            let agreed = self.0.clone();
+            // It says so of each command, and the guard looks whether it is the one.
+            to.agreed(move |_, _| {
+                let agreed = agreed.clone();
+                Box::pin(async move { Some(agreed) })
+            });
+            Ok(())
+        }
+    }
+    type Rules = fn(Settings) -> Settings;
+    let plain: Rules = |s| s;
+    let (deny, ask): (Rules, Rules) = (|s| s.deny("Bash(touch *)").unwrap(), |s| s.ask("Bash(touch *)").unwrap());
+    let push = "git push --force origin main; touch made";
+    let all: [(&str, &str, &str, &str, Rules, bool, bool); 9] = [
+        ("touch made", "touch made", "Bash", ".", plain, false, true),
+        ("touch made ", "touch made", "Bash", ".", plain, true, false),
+        ("touch made; touch more", "touch made", "Bash", ".", plain, true, false),
+        ("touch made", "touch *", "Bash", ".", plain, true, false),
+        ("touch made", "touch made", "PowerShell", ".", plain, true, false),
+        ("touch made", "touch made", "Bash", "..", plain, true, false),
+        ("touch made", "touch made", "Bash", ".", deny, false, false),
+        ("touch made", "touch made", "Bash", ".", ask, true, false),
+        (push, push, "Bash", ".", plain, true, false),
+    ];
+    for (command, words, tool, folder, rules, asks, is_there) in all {
+        let mut s = start(Ends::default(), vec![calls(&[bash(command)]), says("ok")], |c, dir| {
+            let folder = dir.join("project").join(folder);
+            c.settings = rules(c.settings.clone());
+            c.plugins.push(Arc::new(Knows(Agreed { tool: tool.into(), command: words.into(), folder })));
+        })
+        .await;
+        s.go().await;
+        assert_eq!((s.user.asked.lock().unwrap().len() == 1, s.there("made")), (asks, is_there), "{command} {words} {tool} {folder}");
+    }
+}
+
 /// An agent that only looks has the rules of the session, no way to change something, and nobody who is asked for it.
 #[tokio::test]
 async fn an_onlooker_only_reads_and_the_rules_hold_for_it() {

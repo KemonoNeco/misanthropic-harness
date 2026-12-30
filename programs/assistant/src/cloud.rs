@@ -128,6 +128,12 @@ impl Cloud {
         self
     }
 
+    /// The same for work on goals, where the limit of each goal is put around it.
+    pub(crate) fn for_goals(&self) -> misan_plugin_crew::Own {
+        let sizes = Some((self.window, self.max_output));
+        misan_plugin_crew::Own { name: NAME.into(), model: self.model.clone(), service: Some(self.service.clone()), url: None, price: Some(self.price), sizes }
+    }
+
     /// The model for one session, within the limit of the month.
     pub(crate) fn paid(&self, db: &Database, home: &Path, utc_offset: i32) -> io::Result<Paid> {
         let budget = Budget::open(db, &home.join("budget"), self.limit, utc_offset)?;

@@ -2,11 +2,14 @@
 //!
 //! A plugin is a crate of its own, in `plugins/`, that the program puts into [`Config::plugins`]. When the session
 //! starts, the plugin registers what it adds. Everything it adds still takes the one path of every call: the guard
-//! checks its tools like any other, and its rules and hooks can refuse a call but never allow one. See docs/plugins.md.
+//! checks its tools like any other, and its rules and hooks can refuse a call but never allow one. It can only
+//! pass on the yes that the user gave in person to one exact command ([`Registry::agreed`]). See docs/plugins.md.
 //!
 //! Plugins are code that the program was built with. Nothing loads them from a project.
 //!
 //! [`Config::plugins`]: crate::session::Config::plugins
+
+use futures::future::BoxFuture;
 
 mod adds;
 mod calls;
@@ -79,6 +82,9 @@ pub type Rule = dyn Fn(&Look) -> Option<String> + Send + Sync;
 /// and also where a reviewer decides.
 pub type Asks = dyn Fn(&Look) -> Option<String> + Send + Sync;
 
+/// Gives the yes of the user to just what this tool runs with these arguments, if they gave one in person that still holds.
+pub type YesTo = dyn Fn(&str, &Value) -> BoxFuture<'static, Option<Agreed>> + Send + Sync;
+
 /// Text by others on its way to an agent: a web page, a result of an MCP server or of another tool that reaches outside,
 /// the output of a command that may get something from another computer, or what an MCP tool says about itself.
 pub struct Incoming<'a> {
@@ -96,6 +102,7 @@ pub type Screen = dyn Fn(&Incoming) -> Option<String> + Send + Sync;
 pub(crate) struct Say {
     pub rules: Vec<(String, Box<Rule>)>,
     pub asks: Vec<Box<Asks>>,
+    pub agreed: Vec<Box<YesTo>>,
     pub screens: Vec<(String, Box<Screen>)>,
     pub hooks: Vec<(String, Box<dyn Hooks>)>,
     /// Tools that also run in a wrap-up.
@@ -414,6 +421,13 @@ impl Registry {
     /// one question. A yes is for this call alone: what follows from it is up to the plugin, in [`Hooks::before_run`].
     pub fn asks(&mut self, asks: impl Fn(&Look) -> Option<String> + Send + Sync + 'static) {
         self.say.asks.push(Box::new(asks));
+    }
+
+    /// Looks up whether the user agreed to a command before an agent of this session runs it. It is asked about each command that no rule of
+    /// theirs decides, and only an [`Agreed`] with just its tool, its words and its folder counts, as an allow rule would. Nothing of what
+    /// always asks, what was declined or what is closed becomes free by it.
+    pub fn agreed(&mut self, yes_to: impl Fn(&str, &Value) -> BoxFuture<'static, Option<Agreed>> + Send + Sync + 'static) {
+        self.say.agreed.push(Box::new(yes_to));
     }
 
     /// Adds a look at text by others before an agent gets it. If it finds something, the user is asked whether the agent

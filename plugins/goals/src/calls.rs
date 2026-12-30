@@ -10,7 +10,7 @@
 use crate::forbids::sum;
 use crate::graph::{change, folders, paths, Said};
 use crate::tools::{folder_of, named};
-use crate::{clean, lock, mark, Call, Error, NodeId, State, Task, TaskId, View};
+use crate::{clean, lock, mark, Call, Error, NodeId, State, Task, TaskId, View, Words};
 use futures::future::BoxFuture;
 use misan_database::{Row, Work};
 use misan_harness::plugin::{Called, Hooks, Look, Onlooker, Then};
@@ -281,6 +281,13 @@ impl Seen {
         Ok((now.others, folders(&now.folders.iter().cloned().collect::<Vec<_>>())?))
     }
 
+    /// It knows this, wherever it has it from.
+    pub fn hears(&self, words: &Words) {
+        let mut now = self.now();
+        now.others |= words.from_others;
+        now.folders.extend(words.folders.iter().cloned());
+    }
+
     /// The same with what the session got by the tools for the task, such as a step of another worker. It can be repeated anywhere, also in
     /// what a check says. It looks into the database.
     pub fn heard_of_all(&self) -> Result<(bool, Vec<String>), Error> {
@@ -394,6 +401,9 @@ fn opened(tool: &str) -> String {
     format!("Files may have changed since it was proven, by a {tool} call.")
 }
 
+/// The tools that show a file with its lines: the one of the harness, and that in a container, which shows them in the same form.
+pub(crate) const READS: [&str; 2] = ["Read", "ContainerRead"];
+
 /// How a call went.
 struct How {
     error: bool,
@@ -409,7 +419,7 @@ impl Hooks for Sees {
         let is_this = |c: &&mut Check| !c.has_begun && c.agent == call.agent.id && c.tool == call.tool && c.input == *call.input;
         let does = match call.access {
             Access::Own => Does::Own,
-            Access::Read(_) if call.tool == "Read" => Does::Reads,
+            Access::Read(_) if READS.contains(&call.tool) => Does::Reads,
             Access::Read(_) | Access::Web(_) => Does::Looks,
             _ => Does::MayChange,
         };

@@ -291,7 +291,7 @@ fn note_written(all: &mut Vec<(PathBuf, Option<u64>)>, path: PathBuf) {
 fn is_script(path: &Path, text: &str) -> bool {
     let has = |e: &str| path.extension().is_some_and(|x| x.eq_ignore_ascii_case(e));
     ["sh", "bash", "zsh", "ps1", "bat", "cmd", "mk"].iter().any(|e| has(e))
-        || path.file_name().is_some_and(|n| n.eq_ignore_ascii_case("makefile"))
+        || path.file_name().is_some_and(|n| ["makefile", "gnumakefile", "justfile"].iter().any(|m| n.eq_ignore_ascii_case(m)))
         || text.lines().next().is_some_and(|l| l.starts_with("#!") && l.contains("sh"))
 }
 
@@ -1377,10 +1377,67 @@ impl Guard {
         };
         // What the user declined may stand in a script that an agent wrote and that this would run. They did not agree to that.
         // Nor to a deed in there that is asked about whatever they allow, such as one that can't be undone.
-        let is_other = |f: &Written| {
-            self.shared.refused_deed(&self.hide(f.text.clone())).is_some() || (is_script(&f.path, &f.text) && !effects::of_command(&f.text).is_empty())
+        let is_other = |(f, is_run): &(Written, bool)| {
+            let is_shell = *is_run || is_script(&f.path, &f.text);
+            self.shared.refused_deed(&self.hide(f.text.clone())).is_some() || (is_shell && !effects::of_command(&f.text).is_empty())
         };
-        agreed.filter(is_it).is_some_and(|a| !self.shared.would_run(&a.command).iter().any(is_other))
+        agreed.filter(is_it).is_some_and(|a| !self.behind(&a.command).iter().any(is_other))
+    }
+
+    /// The files that agents wrote and that a command seems to run, also by way of files of the user, which [`Guard::would_run`] doesn't follow. Each
+    /// with whether a shell seems to read it, whatever its name is.
+    fn behind(&self, command: &str) -> Vec<(Written, bool)> {
+        const SHELLS: &[&str] = &["sh", "bash", "zsh", "dash", "ksh", "source", ".", "pwsh", "powershell"];
+        // Of files, and bytes of each.
+        const MOST: (usize, u64) = (200, 1 << 18);
+        let project = self.settings.project().to_path_buf();
+        let real = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.into());
+        let wrote: Vec<PathBuf> = self.shared.book().written.iter().map(|(p, _)| real(p)).collect();
+        let (mut texts, mut at) = (vec![(command.to_string(), project.clone())], 0);
+        let (mut known, mut found) = (HashSet::<PathBuf>::new(), Vec::<Written>::new());
+        // By their names, since a word can hold a variable, or be from another folder.
+        let (mut named, mut shelled) = (HashSet::new(), HashSet::new());
+        while let Some((text, folder)) = texts.get(at).cloned() {
+            at += 1;
+            for f in self.shared.would_run(&text) {
+                if known.insert(real(&f.path)) {
+                    texts.push((f.text.clone(), f.path.parent().unwrap_or(&project).into()));
+                    found.push(f);
+                }
+            }
+            let words: Vec<&str> = text.split(|c: char| c.is_whitespace() || ";|&(){}<>\"'`=,".contains(c)).filter(|w| !w.is_empty()).collect();
+            let folders: Vec<PathBuf> = words.iter().map(|w| project.join(w)).filter(|p| p.is_dir()).take(MOST.0).chain([folder, project.clone()]).collect();
+            for (i, word) in words.iter().enumerate() {
+                let name = word.rsplit(['/', '\\']).next().unwrap_or(word).to_lowercase();
+                let before = words[..i].iter().rev().find(|w| !w.starts_with('-')).map(|w| w.rsplit('/').next().unwrap_or(w).to_lowercase());
+                if before.is_some_and(|b| SHELLS.contains(&b.trim_end_matches(".exe"))) || word.starts_with("./") {
+                    shelled.insert(name.clone());
+                }
+                named.insert(name.clone());
+                let there = folders.iter().map(|f| f.join(word)).find(|p| p.metadata().is_ok_and(|m| m.is_file() && m.len() <= MOST.1));
+                let Some(path) = there.map(|p| real(&p)).filter(|p| known.len() < MOST.0 && !known.contains(p)) else { continue };
+                // A program is no text.
+                let Some(text) = content(&path).and_then(|b| String::from_utf8(b).ok()) else { continue };
+                known.insert(path.clone());
+                // Behind a link it has another name.
+                let link = path.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
+                if shelled.contains(&name) {
+                    shelled.insert(link.clone());
+                }
+                named.insert(link);
+                texts.push((text.clone(), path.parent().unwrap_or(&project).into()));
+                if wrote.contains(&path) {
+                    found.push(Written { path, text, whole: false });
+                }
+            }
+        }
+        let is_run = |f: &Written| {
+            let name = f.path.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
+            // One for another program says so in its first line.
+            let is_for_other = f.text.lines().next().is_some_and(|l| l.starts_with("#!") && !l.contains("sh"));
+            !is_for_other && (shelled.contains(&name) || (f.path.extension().is_none() && named.contains(&name)))
+        };
+        found.into_iter().map(|f| (is_run(&f), f)).map(|(is, f)| (f, is)).collect()
     }
 
     /// The same with what the user agreed to beforehand. It only stands in for a rule of theirs that allows the call.
@@ -1462,8 +1519,16 @@ impl Guard {
                 }
             }
         }
-        if decision == Decision::Unset && self.agreed_before(name, &plan, agreed) {
-            decision = Decision::Allow;
+        if decision == Decision::Unset {
+            let mut own = agreed.cloned();
+            if own.is_none() && plan.typed.is_none() && matches!(plan.access, Access::Shell(_)) {
+                for yes_to in &self.plugins.agreed {
+                    own = own.or(yes_to(name, &call.input).await);
+                }
+            }
+            if self.agreed_before(name, &plan, own.as_ref()) {
+                decision = Decision::Allow;
+            }
         }
         let mut look = Look::default();
         for c in plan.commands() {

@@ -34,6 +34,11 @@ fn service_that(says: impl Fn(&str) -> String + Send + 'static) -> (String, Rece
                     break text;
                 }
             };
+            // The program asks first whether this is Ollama, which can hand on some of its models.
+            if text.starts_with("POST /api/show ") {
+                let _ = write!(s, "HTTP/1.1 404 Not Found\r\nconnection: close\r\ncontent-length: 0\r\n\r\n");
+                continue;
+            }
             let body = if text.starts_with("POST") {
                 let body = says(text.split_once("\r\n\r\n").map_or("", |(_, b)| b));
                 let _ = to.send(text);
@@ -225,9 +230,10 @@ fn a_goal_is_set_on_the_command_line_and_worked_on_until_it_is_reached() {
     let (out, said, told) = run(&["goal"]);
     assert!(out.status.success() && said.contains("1  is done: Have a file"), "{said} {told}");
 
-    // What was agreed to is gone with the program, and nobody is there to say yes again.
+    // To go on is a yes to its checks again, so it needs nobody at a terminal. What runs stands in the answer.
     let (out, said, told) = run(&["goal", "no", "1", "it is the wrong one"]);
-    assert!(!out.status.success() && told.contains("test -f made") && told.contains("Nobody is there to say yes"), "{said} {told}");
+    assert!(out.status.success() && said.contains("goes on with what you said.\nThese run in ") && said.contains(": test -f made"), "{said} {told}");
+    assert!(sent.try_iter().count() > 0, "{said} {told}");
     let (out, _, told) = misan(home.path(), &["goal", "set", "More", "--model", "m", "--window", "9000", "--url", "https://api.example.com/v1", "--sessions", sessions.to_str().unwrap()]);
     assert!(!out.status.success() && told.contains("costs money"), "{told}");
     assert_eq!(sent.try_iter().count(), 0, "after {asked} requests nothing more was asked");

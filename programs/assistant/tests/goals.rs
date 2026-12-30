@@ -149,7 +149,7 @@ async fn a_goal_goes_on_once_its_money_was_raised() {
     assert!(report.contains("has used up its budget") && report.contains("/goal go 1 money: 10"), "{report}");
     assert!(model.0.lock().unwrap().is_empty() && desk.command("go 1").await.unwrap_err().contains("has used up its money"));
     desk.command("budget 1 money: 2").await.unwrap();
-    assert_eq!(desk.command("go 1").await.unwrap(), "Goal 1 goes on.");
+    assert!(desk.command("go 1").await.unwrap().starts_with("Goal 1 goes on."));
     tokio::time::timeout(Duration::from_secs(60), desk.rests()).await.unwrap();
     assert!(desk.command("show 1").await.unwrap().contains("is done."));
 }
@@ -303,4 +303,91 @@ async fn a_goal_that_was_stopped_from_the_chat_brings_no_old_yes_along() {
     let (asked, results) = (user.0.lock().unwrap().clone(), model.results.lock().unwrap().join("\n---\n"));
     assert!(results.contains("walnut"), "{results}");
     assert!(asked.iter().any(|q| q.contains("return 'walnut'")), "the tool ran without a question. /tools said once the goal had ended: {list}\nasked: {asked:?}");
+}
+
+/// Who works on goals, as `crew.json` in the home says it.
+fn crew(home: &Path, text: serde_json::Value) -> misan_plugin_crew::Setup {
+    let file = home.join(misan_plugin_crew::FILE);
+    std::fs::write(&file, text.to_string()).unwrap();
+    misan_plugin_crew::Setup::read(&file, &mut |_| Ok("sesame-open".into())).unwrap()
+}
+
+/// The user sees each worker with its number, and the manager looks at each result.
+#[tokio::test(flavor = "multi_thread")]
+async fn several_workers_and_a_manager_work_on_a_goal_as_the_file_says() {
+    let (home, model) = (tempfile::tempdir().unwrap(), Arc::new(Friend::default()));
+    let setup = crew(home.path(), json!({"workers": ["own", "own"], "manager": "own", "local_at_once": 2}));
+    let desk = open(home.path(), "http://127.0.0.1:1/v1", &model).with_crew(setup).goals("/goal ", Arc::new(Yes::default()), |_| ()).await.unwrap();
+    desk.command("set Have a file\ncheck: test -f made").await.unwrap();
+    let shown = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let shown = desk.command("show 1").await.unwrap();
+            if shown.contains("Workers:") {
+                return shown;
+            }
+        }
+    });
+    let shown = shown.await.unwrap();
+    assert!(shown.contains("  1. friend as the worker: ") && shown.contains("  2. friend as the worker: "), "{shown}");
+    tokio::time::timeout(Duration::from_secs(60), desk.rests()).await.unwrap();
+    assert!(desk.command("show 1").await.unwrap().contains("is done."));
+    let sent = model.0.lock().unwrap().clone();
+    assert!(sent.iter().any(|s| !s.contains("You are a worker on a task") && s.contains("I made it") && s.contains("with this code:")), "nobody looked at the result");
+}
+
+/// A service in the file gets nothing of a folder that is not cleared for it, and no agent learns its key or changes the file.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_service_in_the_file_has_to_be_cleared_and_its_key_stays_hidden() {
+    let (home, model) = (tempfile::tempdir().unwrap(), Arc::new(Friend::default()));
+    let strong = json!({"model": "b", "url": "https://strong.example/v1", "key_env": "STRONG_KEY", "window": 9000, "dollars": {"input": 1, "output": 2}});
+    let setup = crew(home.path(), json!({"models": {"strong": strong}, "workers": ["strong"]}));
+    let a = open(home.path(), "http://127.0.0.1:1/v1", &model).with_crew(setup);
+    let desk = a.goals("/goal ", Arc::new(Yes::default()), |_| ()).await.unwrap();
+    let why = desk.command("set Have a file\nmoney: 2").await.unwrap_err();
+    assert!(why.contains("strong.example may not see") && why.contains("misan-assistant clear strong.example \""), "{why}");
+    let c = a.conversation(None).unwrap();
+    assert!(!c.settings.for_saving("it is sesame-open").contains("sesame"));
+    let stays = |name: &str| c.settings.stays_as_it_is(&home.path().join(name));
+    assert!(stays(misan_plugin_crew::FILE) && !stays("workspace/other"));
+}
+
+/// With containers, a self-made tool of the worker runs its commands in there. This needs Docker with the image `alpine:3`, and says so where there is none.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_self_made_tool_of_a_worker_in_a_container_runs_its_commands_in_there() {
+    let image = std::process::Command::new("docker").args(["image", "inspect", "alpine:3"]).output();
+    if !image.is_ok_and(|o| o.status.success()) {
+        let _ = std::io::Write::write_all(&mut std::io::stderr(), b"SKIPPED: it needs Docker with the image alpine:3\n");
+        return;
+    }
+    let (home, user) = (tempfile::tempdir().unwrap(), Arc::new(Yes::default()));
+    let script = "return await call('Bash', {command: 'cat /etc/alpine-release && touch made', description: 'd'})";
+    let own = json!({"name": "it", "about": "Makes it.", "calls": ["Bash"], "script": script});
+    let model = Arc::new(Script {
+        talk: Mutex::new(vec![load("ToolDraft,ToolOffer"), one("ToolDraft", own), one("ToolOffer", json!({"draft": 1}))].into_iter()),
+        work: Mutex::new(vec![load("own_it"), one("own_it", json!({})), one("GoalDone", json!({"text": "I made it"}))].into_iter()),
+        sub: Mutex::new(vec![].into_iter()),
+        of_sub: Mutex::default(),
+        results: Mutex::default(),
+    });
+    let base = Base::at(home.path(), misan_database::testing::place(&home.path().join("sessions"))).unwrap();
+    std::fs::create_dir_all(home.path().join("workspace")).unwrap();
+    let choices = Choices { url: Some("http://127.0.0.1:1/v1".into()), model: Some("friend".into()), off: vec![misan_assistant::Part::Reviews], ..Choices::default() };
+    let setup = crew(home.path(), json!({"containers": {"image": "alpine:3"}}));
+    let a = Assistant::open(&base, choices, None, model.clone(), None, Reviews::default()).unwrap().with_crew(setup);
+    let mut c = a.conversation(None).unwrap();
+    c.approver = user.clone();
+    let mut talk = misan_harness::session::start(c).await.unwrap();
+    talk.say("go on, friend", &mut |_| {}).await.unwrap();
+    user.0.lock().unwrap().clear();
+    let told = Arc::new(Mutex::new(vec![]));
+    let to = told.clone();
+    let desk = a.goals("/goal ", user.clone(), move |t| to.lock().unwrap().push(t.to_string())).await.unwrap();
+    desk.command("set Have a file\ncheck: test -f made").await.unwrap();
+    tokio::time::timeout(Duration::from_secs(90), desk.rests()).await.unwrap();
+    let (asked, results) = (user.0.lock().unwrap().clone(), model.results.lock().unwrap().join("\n---\n"));
+    let shown = desk.command("show 1").await.unwrap();
+    assert!(shown.contains("is done") && results.contains("3."), "{shown}\n{results}\n{asked:?}\n{:?}", told.lock().unwrap());
+    // The release of Alpine stands in no file of this computer, so it ran in there. Nothing asked: a command inside needs no yes.
+    assert!(!Path::new("/etc/alpine-release").exists() && home.path().join("workspace/made").exists(), "{results}");
+    assert!(asked.is_empty(), "{asked:?}");
 }

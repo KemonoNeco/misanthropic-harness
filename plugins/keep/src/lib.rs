@@ -88,11 +88,14 @@ impl Keep {
     }
 
     /// The same for a worker in a container: its tools make their calls there, as `turns` says, and it has no servers, which would run outside of it. From
-    /// here on the question about a server says so.
-    pub fn joins_inside(&self, c: &mut Config, worker_of: i64, turns: Turns) {
+    /// here on the question about a server says so. Gives the names of the tools, for a session that only has those of a list.
+    pub fn joins_inside(&self, c: &mut Config, worker_of: i64, turns: Turns) -> Vec<String> {
         self.goals.in_containers();
         let round = Round { goals: self.goals.clone(), whose: self.goals.whose(Some(worker_of)) };
-        c.plugins.push(Arc::new(self.tools().along_with(Arc::new(round)).turning(turns)));
+        let tools = self.tools().along_with(Arc::new(round)).turning(turns);
+        let names = tools.names();
+        c.plugins.push(Arc::new(tools));
+        names
     }
 
     /// Workers of goals work in containers in this program, or some of them. For a program that knows it before the first one does.

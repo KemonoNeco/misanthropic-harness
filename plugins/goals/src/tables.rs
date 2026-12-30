@@ -8,10 +8,10 @@
 //! Nothing is kept of the values of columns with text (`SET STATISTICS 0`), since it would stay when they are deleted.
 
 /// All tables that hold text of a task, and so are written anew after one was deleted.
-pub(crate) const TEXTS: [&str; 17] = [
+pub(crate) const TEXTS: [&str; 19] = [
     "goal_tasks", "goal_nodes", "goal_links", "goal_proofs", "goal_calls", "goal_evidence", "goal_results", "goal_things",
     "goal_about", "goal_frozen", "goal_limits", "goal_claims", "goal_events", "goal_seen", "goal_workers",
-    "goal_limit_files", "goal_heard",
+    "goal_limit_files", "goal_heard", "goal_ties", "goal_brought",
 ];
 
 pub(crate) const STEPS: &[&str] = &["
@@ -257,4 +257,35 @@ pub(crate) const STEPS: &[&str] = &["
     CREATE INDEX goal_heard_by_task ON goal_heard(task);
     ALTER TABLE goal_heard ALTER session SET STATISTICS 0;
     ALTER TABLE goal_heard ALTER folder SET STATISTICS 0;
+", "
+    -- What of the map nobody may go to yet, since it lies outside of what the user allowed. It waits there for them.
+    ALTER TABLE goal_things ADD COLUMN outside BOOLEAN NOT NULL DEFAULT FALSE;
+    -- From a thing to the one that it belongs to, or that led to it.
+    CREATE TABLE goal_ties(
+        task BIGINT NOT NULL REFERENCES goal_tasks ON DELETE CASCADE, thing BIGINT NOT NULL,
+        what TEXT NOT NULL CHECK (what IN ('part_of', 'found_by')), other BIGINT NOT NULL,
+        PRIMARY KEY(task, thing, what, other), CHECK (thing <> other),
+        FOREIGN KEY(task, thing) REFERENCES goal_things(task, id) ON DELETE CASCADE,
+        FOREIGN KEY(task, other) REFERENCES goal_things(task, id) ON DELETE CASCADE
+    );
+    CREATE INDEX goal_ties_other ON goal_ties(task, other);
+    ALTER TABLE goal_ties ALTER what SET STATISTICS 0;
+    CREATE TRIGGER goal_stays BEFORE INSERT OR UPDATE OR DELETE ON goal_ties FOR EACH ROW EXECUTE FUNCTION goal_graph_stays();
+    CREATE TRIGGER goal_stays_whole BEFORE TRUNCATE ON goal_ties FOR EACH STATEMENT EXECUTE FUNCTION goal_graph_stays();
+", "
+    -- What a fact rests on beside its calls, such as a recorded request that another plugin keeps. Here is only what it was then.
+    CREATE TABLE goal_brought(
+        task BIGINT NOT NULL REFERENCES goal_tasks ON DELETE CASCADE, node BIGINT NOT NULL,
+        what TEXT NOT NULL, id TEXT NOT NULL, sha256 TEXT NOT NULL, line TEXT NOT NULL,
+        PRIMARY KEY(task, node, what, id), FOREIGN KEY(task, node) REFERENCES goal_nodes(task, id) ON DELETE CASCADE
+    );
+    ALTER TABLE goal_brought ALTER what SET STATISTICS 0, ALTER id SET STATISTICS 0, ALTER sha256 SET STATISTICS 0,
+        ALTER line SET STATISTICS 0;
+    CREATE TRIGGER goal_stays BEFORE INSERT OR UPDATE OR DELETE ON goal_brought FOR EACH ROW EXECUTE FUNCTION goal_graph_stays();
+    CREATE TRIGGER goal_stays_whole BEFORE TRUNCATE ON goal_brought FOR EACH STATEMENT EXECUTE FUNCTION goal_graph_stays();
+    -- The user wants one agent that plans and works, and no crew.
+    ALTER TABLE goal_tasks ADD COLUMN alone BOOLEAN NOT NULL DEFAULT FALSE;
+", "
+    -- Where the workers of a goal work, if they could have containers: on the computer itself, or in some with a network.
+    ALTER TABLE goal_tasks ADD COLUMN outside BOOLEAN NOT NULL DEFAULT FALSE, ADD COLUMN network BOOLEAN NOT NULL DEFAULT FALSE;
 "];

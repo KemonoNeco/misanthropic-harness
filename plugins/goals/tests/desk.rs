@@ -137,9 +137,9 @@ async fn what_a_model_suggests_begins_only_once_the_user_agreed_to_it() {
     assert!(d.desk.command("start").await.is_err());
 }
 
-/// 3.8, as the user meets it: nothing is asked of a model before they say so, and they see what will run without a question.
+/// 3.8, as the user meets it: nothing is asked of a model before they say so. To go on is a yes to its checks again, and they stand in the answer.
 #[tokio::test(flavor = "multi_thread")]
-async fn after_a_restart_a_goal_waits_until_the_user_saw_its_checks_and_said_so() {
+async fn after_a_restart_a_goal_waits_until_the_user_says_so_once_and_hears_what_runs() {
     let d = d("sleep 30", |_| ());
     d.says("set Make it\ncheck: test -f made").await;
     while d.house.asked.asked.lock().unwrap().is_empty() {
@@ -154,11 +154,10 @@ async fn after_a_restart_a_goal_waits_until_the_user_saw_its_checks_and_said_so(
     let (planner, worker) = crew_of("touch made");
     let house = Arc::new(Rooms { dir: d.dir.path().into(), planner: planner.clone(), worker: worker.clone(), judge: Judges::agrees(), asked: User::new(Answer::Yes), told: Mutex::default(), heard: Mutex::default(), change: |_| () });
     let desk = Desk::new(open(&d.place), &d.dir.path().join("p"), "/goal ", Some(house.clone()));
-    let first = desk.command("go 1").await.unwrap();
-    assert!(first.contains("test -f made") && first.contains("once more"), "{first}");
     tokio::time::sleep(Duration::from_secs(4)).await;
     assert_eq!((planner.count(), worker.count(), house.heard.lock().unwrap().len()), (0, 0, 0));
-    assert_eq!(desk.command("go 1").await.unwrap(), "Goal 1 goes on.");
+    let goes = desk.command("go 1").await.unwrap();
+    assert!(goes.starts_with("Goal 1 goes on.\nThese run in ") && goes.ends_with("Bash, at most 10 min: test -f made"), "{goes}");
     tokio::time::timeout(Duration::from_secs(60), desk.rests()).await.unwrap();
     let asked = house.asked.commands();
     assert_eq!(*house.heard.lock().unwrap(), [(1, true), (1, false)]);
@@ -169,7 +168,7 @@ async fn after_a_restart_a_goal_waits_until_the_user_saw_its_checks_and_said_so(
     let desk = Desk::new(open(&d.place), &d.dir.path().join("p"), "/goal ", Some(house));
     let waits = desk.waits().unwrap().unwrap();
     assert!(waits.contains("/goal go 2 ") && waits.contains("test -f made") && !waits.contains("/goal go 1 "), "{waits}");
-    assert_eq!(desk.command("go 2").await.unwrap(), "Goal 2 goes on.");
+    assert!(desk.command("go 2").await.unwrap().starts_with("Goal 2 goes on."));
 }
 
 /// Such as in a chat that others could write in.
@@ -191,8 +190,8 @@ async fn a_program_that_brings_nobody_only_shows_pauses_and_stops() {
     assert!(!chat.command("pause").await.unwrap().contains("go 1") && !chat.command("show").await.unwrap().contains("!goal"));
     d.over().await;
     assert_eq!(d.state(1), TaskState::Paused, "{}", d.told());
-    // The program with the window goes on with it. It knows the check, since the user typed it there.
-    assert_eq!(d.says("go").await, "Goal 1 goes on.");
+    // The program with the window goes on with it.
+    assert!(d.says("go").await.starts_with("Goal 1 goes on."));
     while d.state(1) != TaskState::Running {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
@@ -292,4 +291,115 @@ fn what_is_typed_is_read_as_it_is_meant() {
     for bad in ["set x\ncheck:", "set x\nfiles: 0% a", "set x\nfiles: 200% a", "set x\nreads: that", "set x\nrounds: many"] {
         assert!(Order::read(bad).is_err(), "{bad}");
     }
+}
+
+/// 3.14. The user opens what a goal rests on: what its check printed, what the facts name, and one call whole.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_user_opens_what_a_goal_rests_on() {
+    let d = d("echo LONG-OUTPUT; touch made", |_| ());
+    d.says("set Make the file\ncheck: test -f made && printf 'CHECK-\\033[2J-PRINTED'").await;
+    d.over().await;
+    assert_eq!(d.state(1), TaskState::Done, "{}", d.told());
+    let view = open(&d.place).earlier(TaskId(1)).unwrap().unwrap();
+    let call = view.calls(0).unwrap().into_iter().find(|c| c.output.contains("LONG-OUTPUT")).unwrap().id;
+    let task = open(&d.place).task(TaskId(1), "test").unwrap().unwrap();
+    task.go_on().unwrap();
+    task.add(&NewNode { calls: vec![call], ..node("f", Kind::Fact, "The file was made") }).unwrap();
+    let shown = d.says("evidence").await;
+    for words in ["] Make the file", "The harness tested it, and it was reached.", "PRINTED", "Another agent judged it, and it was reached.", "The file was made"] {
+        assert!(shown.contains(words), "{words}: {shown}");
+    }
+    assert!(shown.contains(&format!("call {call}, Bash:")) && shown.contains("/goal evidence 1 call NUMBER"), "{shown}");
+    // Nothing in it does something in a terminal.
+    assert!(!shown.contains('\u{1b}'), "{shown}");
+    let one = d.says(&format!("evidence 1 call {call}")).await;
+    assert!(one.contains("by an agent. It ran without an error.") && one.contains("It brought:\n  LONG-OUTPUT"), "{one}");
+    assert!(d.desk.command("evidence 1 call 99999").await.unwrap_err().contains("has no call 99999"));
+    assert!(d.desk.command("evidence 1 all").await.is_err());
+    // A chat shows how a goal stands, but not the output of commands.
+    let chat = Desk::new(open(&d.place), Path::new("/"), "!goal ", None);
+    assert!(chat.command("evidence 1").await.is_err());
+}
+
+/// All that was done and found can be opened by its number, also what was withdrawn.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_user_opens_each_part_of_a_goal_by_its_number() {
+    let d = d("echo LONG-OUTPUT; touch made", |_| ());
+    d.says("set Make the file\ncheck: test -f made").await;
+    d.over().await;
+    let task = open(&d.place).task(TaskId(1), "test").unwrap().unwrap();
+    let call = task.view().calls(0).unwrap().into_iter().find(|c| c.output.contains("LONG-OUTPUT")).unwrap().id;
+    task.go_on().unwrap();
+    let words = |t: &str| Words { text: t.into(), from_others: true, folders: vec!["/private".into()] };
+    let fact = task.add(&NewNode { calls: vec![call], ..node("f", Kind::Fact, "The page says \u{1b}[2J so") }).unwrap();
+    let lead = |name: &str, outside| Lead { thing: Pointer { what: "page".into(), name: name.into(), sum: None }, ties: vec![], outside };
+    task.finds(fact, &[lead("a-lead", false), lead("far-away", true)]).unwrap();
+    task.set(fact, State::Withdrawn, words("It was wrong")).unwrap();
+    let all = d.says("show 1 all").await;
+    for part in ["Make the file", "Make the thing", "The page says", "Why: It was wrong", "page a-lead", "page far-away", "/goal show 1 #NUMBER"] {
+        assert!(all.contains(part), "{part}: {all}");
+    }
+    for order in [format!("show 1 #{}", fact.0), format!("show #{}", fact.0)] {
+        let one = d.says(&order).await;
+        assert!(one.contains("The page says") && one.contains("It was wrong") && one.contains("It brought:\n  LONG-OUTPUT"), "{one}");
+        assert!(!one.contains('\u{1b}') && !all.contains('\u{1b}'));
+    }
+    let goal = d.says("show 1 #1").await;
+    assert!(goal.contains("The harness tested it, and it was reached.") && goal.contains("Another agent judged it"), "{goal}");
+    assert!(d.says("show 1 #999").await.contains("There is nothing with the number 999"));
+    assert!(d.desk.command("show 1 #x").await.is_err());
+    let chat = Desk::new(open(&d.place), Path::new("/"), "!goal ", None);
+    assert!(chat.command("show 1 all").await.is_err() && chat.command("show 1 #1").await.is_err());
+}
+
+/// 1.4. Only the user sets a proof, so they hear of one that an agent has in mind, and what they can do with it.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_user_hears_of_a_proof_that_an_agent_suggests() {
+    let mut d = d("touch made", |_| ());
+    let planner = Does::new(|r, _| Ok(match crew::replies(r) {
+        0 if !crew::all(r).contains("Make the thing") => crew::one("GoalSuggest", json!({"kind": "proof", "text": "Run ./bench.sh"})),
+        1 if !crew::all(r).contains("#2") => crew::item("Make the thing"),
+        _ => says("All is planned."),
+    }));
+    let (_, worker) = crew_of("touch made");
+    let house = Arc::new(Rooms { dir: d.dir.path().into(), planner, worker, judge: Judges::agrees(), asked: User::new(Answer::Yes), told: Mutex::default(), heard: Mutex::default(), change: |_| () });
+    (d.house, d.desk) = (house.clone(), Desk::new(open(&d.place), &d.dir.path().join("p"), "/goal ", Some(house)));
+    d.says("set Make the file\ncheck: test -f made").await;
+    d.over().await;
+    let told = d.told();
+    assert_eq!(told.matches("An agent suggests another proof. For the goal #1: Run ./bench.sh").count(), 1, "{told}");
+    assert!(told.contains("The proof of a goal never changes. A new goal can have this one.\n/goal set TEXT with the line check: COMMAND"), "{told}");
+    let show = d.says("show 1").await;
+    assert!(show.contains("Agents suggested these proofs.") && show.contains("- For the goal #1: Run ./bench.sh"), "{show}");
+}
+
+/// 3a. One agent plans and works, and all else is the same: its proof, its questions, a pause, and that it goes on in its session.
+#[tokio::test(flavor = "multi_thread")]
+async fn one_agent_alone_works_on_a_goal_and_goes_on_after_a_pause() {
+    let mut d = d("touch made", |_| ());
+    let worker = Does::new(|r, _| Ok(match crew::all(r) {
+        t if !t.contains("sleep 30") => bash("sleep 30"),
+        t if !t.contains("touch made") => bash("touch made"),
+        _ => says("It is made."),
+    }));
+    let planner = Does::new(|_, _| unreachable!("nobody plans for it"));
+    let house = Arc::new(Rooms { dir: d.dir.path().into(), planner, worker: worker.clone(), judge: Judges::agrees(), asked: User::new(Answer::Yes), told: Mutex::default(), heard: Mutex::default(), change: |_| () });
+    (d.house, d.desk) = (house.clone(), Desk::new(open(&d.place), &d.dir.path().join("p"), "/goal ", Some(house)));
+    d.says("set Make the file\ncheck: test -f made\nalone").await;
+    let mut n = 0;
+    while !d.house.asked.commands().iter().any(|c| c == "sleep 30") {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        n += 1;
+        assert!(n < 400, "{}", d.told());
+    }
+    assert_eq!(d.house.asked.asked.lock().unwrap()[0].by.as_deref(), Some("Goal 1"));
+    d.says("pause 1").await;
+    d.over().await;
+    assert_eq!((d.state(1), worker.count()), (TaskState::Paused, 1), "{}", d.told());
+    assert!(d.says("go 1").await.starts_with("Goal 1 goes on."));
+    d.over().await;
+    assert_eq!(d.state(1), TaskState::Done, "{}", d.told());
+    // In the same session: it still knew what it had begun, and did not begin it anew.
+    assert_eq!(d.house.asked.commands(), ["sleep 30", "touch made"]);
+    assert!(d.told().contains("Goal 1, Make the file, is done."), "{}", d.told());
 }

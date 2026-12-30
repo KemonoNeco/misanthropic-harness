@@ -209,6 +209,8 @@ struct Inner {
     /// What was refused in earlier sessions of the task.
     refused: Refusals,
     address: Mutex<Option<Address>>,
+    /// The last word of the user to the work that the agent heard, by its node.
+    heard: Mutex<i64>,
 }
 
 /// Goal mode for one task that this program runs. Copies are the same. The task stays with this program until the last copy and
@@ -376,6 +378,7 @@ impl Mode {
             waits: Mutex::new([60, 300, 900].map(Duration::from_secs).into()),
             refused: run.task().refused()?,
             address: Mutex::default(),
+            heard: Mutex::default(),
             run,
         })))
     }
@@ -441,7 +444,7 @@ impl Mode {
 
     /// A model that counts for the budget, for [`Agent::set_model`]. Once the work is over, it answers nothing any more.
     pub fn counts(&self, model: Arc<dyn Model>) -> Arc<dyn Model> {
-        Arc::new(Metered(model, self.0.meter.clone()))
+        Arc::new(Metered(model, self.0.meter.clone(), None))
     }
 
     /// The user ends the work that goes on. In another program, [`Task::stop`] does it, which is noticed within seconds.
@@ -580,6 +583,22 @@ impl Inner {
         }
     }
 
+    /// What the user said about the work since, such as an answer or why it is not done yet. With a planner that one gets it with the record.
+    async fn passes_on_words(self: &Arc<Self>) {
+        let (me, after) = (self.clone(), *locked(&self.heard));
+        match aside(move || me.task().view().words_of_user(after)).await {
+            Ok(all) => {
+                for (id, text) in all {
+                    *locked(&self.heard) = id;
+                    self.tell(&text);
+                }
+            }
+            // The next round looks again.
+            Err(Error::Away(_) | Error::Busy(_)) => {}
+            Err(e) => self.tells_user(&format!("What you said about the goal could not be passed on: {e}"), json!({})),
+        }
+    }
+
     /// Tells the user, and not the agent.
     fn tells_user(&self, text: &str, data: Value) {
         if let Some(p) = &*locked(&self.place) {
@@ -647,6 +666,12 @@ impl Inner {
             self.left(),
         ));
         Ok(())
+    }
+
+    /// The state of the task after a request failed. A limit in money can have been why.
+    async fn saved_after(&self, e: &ModelError) -> Result<TaskState, Error> {
+        self.meter.hears(e);
+        self.meter.save().await
     }
 
     /// What is left of the budget, for the agent.
@@ -741,6 +766,7 @@ impl Inner {
         if !self.helpers_work() {
             self.meter.clock.all_rest();
         }
+        self.passes_on_words().await;
         let steer = agent.steer();
         let (ended, broken) = {
             let mut turn = Box::pin(agent.go_on(heard));
@@ -798,7 +824,7 @@ impl Inner {
                 self.answered("", "Your last reply reached the longest length for one reply, so work in smaller steps.\n", false)
             }
             Ok(Ended::StepLimit) => self.answered("", "", false),
-            Err(e) => match { self.meter.hears(&e); self.meter.save().await } {
+            Err(e) => match self.saved_after(&e).await {
                 Ok(TaskState::Running) | Err(Error::Away(_) | Error::Busy(_)) if e.may_pass() => {
                     let tries = {
                         let mut s = locked(&self.seen);

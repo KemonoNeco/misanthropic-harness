@@ -177,6 +177,12 @@ impl Address {
         self.shared.refusals()
     }
 
+    /// Agents of another session write these files, so this one can run what they wrote. As [`Config::written`](crate::session::Config::written),
+    /// for a session that runs already. It only ever restricts.
+    pub fn knows_written(&self, files: &[std::path::PathBuf]) {
+        self.shared.knows_written(files);
+    }
+
     /// Whether the session heard text from the web or another place outside so far, also in what it was told by others.
     pub fn heard_others(&self) -> bool {
         self.shared.heard_others()

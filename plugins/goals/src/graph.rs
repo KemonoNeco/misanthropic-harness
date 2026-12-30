@@ -1,5 +1,6 @@
 //! Reads and changes the graph of one task.
 
+use crate::brought::{Brings, Brought};
 use crate::calls::changed;
 use crate::frozen::Sums;
 use crate::proof::LONGEST;
@@ -10,6 +11,7 @@ use crate::{claims, clean, measure, lock, lock_graph, mark, note, wrong};
 use misan_database::{Database, Error, Row, Work};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 /// Listen to this for changes ([`Database::listen`]). The word that comes is the number of the task.
@@ -163,14 +165,15 @@ pub(crate) fn add_task(db: &Database, new: &NewTask) -> Result<TaskId, Error> {
     };
     let about = aims.iter().map(|(_, proof, _)| about(proof)).collect::<Result<Vec<_>, _>>()?;
     db.work(|w| {
-        let sql = "INSERT INTO goal_tasks(by, project, title, budget_rounds, budget_tokens, budget_seconds, reads, frozen)
-                   VALUES($1, $2, $3, $4, $5, $6, $7, $8) ON CONFLICT (by) DO NOTHING RETURNING id";
-        let added = w.rows(sql, &[&new.by, &project, &title, &rounds, &tokens, &time, &reads, &frozen])?;
+        let sql = "INSERT INTO goal_tasks(by, project, title, budget_rounds, budget_tokens, budget_seconds, reads, frozen, alone, outside, network)
+                   VALUES($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) ON CONFLICT (by) DO NOTHING RETURNING id";
+        let added = w.rows(sql, &[&new.by, &project, &title, &rounds, &tokens, &time, &reads, &frozen, &new.alone, &new.outside, &new.network])?;
         let Some(id) = added.first().map(|r| TaskId(r.get(0))) else {
             // Somebody may have meant another task, which must not be lost.
             let sql = "SELECT id FROM goal_tasks WHERE by = $1 AND project = $2 AND title = $3 AND budget_rounds = $4
-                       AND budget_tokens = $5 AND budget_seconds = $6 AND reads = $7 AND frozen = $8";
-            let same = w.rows(sql, &[&new.by, &project, &title, &rounds, &tokens, &time, &reads, &frozen])?;
+                       AND budget_tokens = $5 AND budget_seconds = $6 AND reads = $7 AND frozen = $8 AND alone = $9
+                       AND outside = $10 AND network = $11";
+            let same = w.rows(sql, &[&new.by, &project, &title, &rounds, &tokens, &time, &reads, &frozen, &new.alone, &new.outside, &new.network])?;
             if let Some(id) = same.first().map(|r| TaskId(r.get(0))) {
                 let all = nodes(w, id, None)?.into_iter().filter(|n| n.kind.is_aim()).collect::<Vec<_>>();
                 let sql = "SELECT from_id, to_id FROM goal_links l JOIN goal_nodes n ON n.task = l.task AND n.id = l.from_id
@@ -235,7 +238,7 @@ pub(crate) fn paths(r: &Row, at: usize) -> Vec<PathBuf> {
 /// All tasks, or this one if it is there.
 pub(crate) fn infos(w: &mut Work, one: Option<TaskId>) -> Result<Vec<TaskInfo>, Error> {
     let sql = "SELECT id, project, title, state, why, budget_rounds, budget_tokens, budget_seconds, reads, made, began, ended,
-                   rounds, tokens, seconds, wrapped, frozen, todo, todo_from_others, todo_folders
+                   rounds, tokens, seconds, wrapped, frozen, todo, todo_from_others, todo_folders, alone, outside, network
                FROM goal_tasks WHERE $1::bigint IS NULL OR id = $1 ORDER BY id";
     let info = |r: &Row| {
         let budget = |at: usize| Budget {
@@ -253,6 +256,9 @@ pub(crate) fn infos(w: &mut Work, one: Option<TaskId>) -> Result<Vec<TaskInfo>, 
             frozen: paths(r, 16),
             budget: budget(5),
             used: budget(12),
+            alone: r.get(20),
+            outside: r.get(21),
+            network: r.get(22),
             wrapped: r.get(15),
             todo: Words { text: r.get(17), from_others: r.get(18), folders: paths(r, 19) },
             reads,
@@ -266,10 +272,15 @@ pub(crate) fn infos(w: &mut Work, one: Option<TaskId>) -> Result<Vec<TaskInfo>, 
 
 /// The nodes of a task, or this one if it is there.
 pub(crate) fn nodes(w: &mut Work, task: TaskId, one: Option<NodeId>) -> Result<Vec<Node>, Error> {
+    nodes_of(w, task, one.map(|n| vec![n.0]))
+}
+
+/// The same, or those of these that are there.
+pub(crate) fn nodes_of(w: &mut Work, task: TaskId, some: Option<Vec<i64>>) -> Result<Vec<Node>, Error> {
     let sql = "SELECT n.id, n.kind, n.state, n.text, n.why, n.from_others, n.folders, n.session, n.made, n.changed,
                    p.kind, p.tool, p.command, p.seconds, p.pattern, p.percent
                FROM goal_nodes n LEFT JOIN goal_proofs p ON p.task = n.task AND p.node = n.id
-               WHERE n.task = $1 AND ($2::bigint IS NULL OR n.id = $2) ORDER BY n.id";
+               WHERE n.task = $1 AND ($2::bigint[] IS NULL OR n.id = ANY($2)) ORDER BY n.id";
     let node = |r: &Row| {
         let proof = match r.get::<_, Option<&str>>(10) {
             None => None,
@@ -297,7 +308,7 @@ pub(crate) fn nodes(w: &mut Work, task: TaskId, one: Option<NodeId>) -> Result<V
             proof,
         })
     };
-    w.rows(sql, &[&task.0, &one.map(|n| n.0)])?.iter().map(node).collect()
+    w.rows(sql, &[&task.0, &some])?.iter().map(node).collect()
 }
 
 fn changes(rows: Vec<Row>) -> Vec<Change> {
@@ -313,11 +324,16 @@ fn changes(rows: Vec<Row>) -> Vec<Change> {
 pub struct View {
     db: Database,
     id: TaskId,
+    pub(crate) brings: Brings,
 }
 
 impl View {
     pub(crate) fn new(db: &Database, id: TaskId) -> View {
-        View { db: db.clone(), id }
+        View::with(db, id, Arc::new([]))
+    }
+
+    pub(crate) fn with(db: &Database, id: TaskId, brings: Brings) -> View {
+        View { db: db.clone(), id, brings }
     }
 
     pub fn info(&self) -> Result<TaskInfo, Error> {
@@ -331,19 +347,29 @@ impl View {
             let sql = "SELECT from_id, what, to_id FROM goal_links WHERE task = $1 ORDER BY from_id, to_id, what";
             let link = |r: &Row| Ok(Link { from: NodeId(r.get(0)), what: What::of(r.get(1))?, to: NodeId(r.get(2)) });
             let links = w.rows(sql, &[&self.id.0])?.iter().map(link).collect::<Result<_, Error>>()?;
-            let sql = "SELECT t.id, t.what, t.name, a.node, a.hash
+            let sql = "SELECT t.thing, t.what, o.what, o.name FROM goal_ties t JOIN goal_things o ON o.task = t.task AND o.id = t.other
+                       WHERE t.task = $1 ORDER BY t.thing, t.what, o.id";
+            let mut ties: HashMap<i64, Vec<(Tie, String, String)>> = HashMap::new();
+            for r in w.rows(sql, &[&self.id.0])? {
+                ties.entry(r.get(0)).or_default().push((Tie::of(r.get(1))?, r.get(2), r.get(3)));
+            }
+            let sql = "SELECT t.id, t.what, t.name, a.node, a.hash, t.outside
                        FROM goal_things t JOIN goal_about a ON a.task = t.task AND a.thing = t.id
                        WHERE t.task = $1 ORDER BY t.id, a.node";
             let (mut things, mut last): (Vec<Thing>, _) = (vec![], None);
             for r in w.rows(sql, &[&self.id.0])? {
                 if last.replace(r.get::<_, i64>(0)) != Some(r.get(0)) {
-                    things.push(Thing { what: r.get(1), name: r.get(2), by: vec![] });
+                    let ties = ties.remove(&r.get(0)).unwrap_or_default();
+                    things.push(Thing { what: r.get(1), name: r.get(2), by: vec![], ties, outside: r.get(5) });
                 }
                 if let Some(t) = things.last_mut() {
                     t.by.push((NodeId(r.get(3)), r.get(4)));
                 }
             }
-            Ok(Graph { nodes, links, things })
+            let sql = "SELECT node, what, id, sha256, line FROM goal_brought WHERE task = $1 ORDER BY node, what, id";
+            let one = |r: &Row| (NodeId(r.get(0)), Brought { what: r.get(1), id: r.get(2), sha256: r.get(3), line: r.get(4) });
+            let brought = w.rows(sql, &[&self.id.0])?.iter().map(one).collect();
+            Ok(Graph { nodes, links, things, brought })
         })
     }
 
@@ -382,6 +408,13 @@ impl View {
     pub(crate) fn open_items(&self) -> Result<Vec<NodeId>, Error> {
         let sql = "SELECT id FROM goal_nodes WHERE task = $1 AND kind = 'item' AND state IN ('open', 'claimed', 'reported') ORDER BY id";
         Ok(self.db.look(|w| w.rows(sql, &[&self.id.0]))?.iter().map(|r| NodeId(r.get(0))).collect())
+    }
+
+    /// The hints that the user gave and that still hold, with those after this one, the oldest first.
+    pub(crate) fn words_of_user(&self, after: i64) -> Result<Vec<(i64, String)>, Error> {
+        let sql = "SELECT n.id, n.text FROM goal_nodes n JOIN goal_events e ON e.task = n.task AND e.node = n.id AND e.what = 'added'
+                   WHERE n.task = $1 AND n.kind = 'hint' AND n.state = 'open' AND e.who = 'user' AND n.id > $2 ORDER BY n.id";
+        Ok(self.db.look(|w| w.rows(sql, &[&self.id.0, &after]))?.iter().map(|r| (r.get(0), r.get(1))).collect())
     }
 
     /// What was changed below the limits of the user, as [`Task::look_over`] found it, a line for each.
@@ -472,7 +505,7 @@ impl Task {
     pub fn earlier(&self, id: TaskId) -> Result<Option<Earlier>, Error> {
         let is_named = self.view.info()?.reads.contains(&id);
         let is_there = is_named && !self.db().look(|w| infos(w, Some(id)))?.is_empty();
-        Ok(is_there.then(|| View::new(self.db(), id)))
+        Ok(is_there.then(|| View::with(self.db(), id, self.view.brings.clone())))
     }
 
     /// Adds an item, a fact or a hint.
@@ -540,38 +573,43 @@ impl Task {
         }
         self.once(|w| {
             lock_graph(w, self.id())?;
-            let sql = "SELECT kind, state = $3 AND why = $4 AND (from_others OR NOT $5) AND folders @> $6, state
-                       FROM goal_nodes WHERE task = $1 AND id = $2";
-            let found = w.rows(sql, &[&self.id().0, &id.0, &state.name(), &why.text, &why.from_others, &why.folders])?;
-            let Some(old) = found.first() else { return no_node(self.id(), id) };
-            if Kind::of(old.get(0))?.is_aim() {
-                return wrong("A goal or a criterion only closes through its proof, and only the user drops it.");
-            }
-            claims::take_away(w, id, state)?;
-            if old.get(1) {
-                return Ok(());
-            }
-            change(w, self, id, state, &why)?;
-            // A goal that was proven after the fact was gone doesn't rest on it.
-            let is_gone = |s| matches!(s, State::Withdrawn | State::TurnedDown);
-            if !is_gone(state) || is_gone(State::of(old.get(2))?) {
-                return Ok(());
-            }
-            // Over all that it led to, such as an item that is a part of the goal.
-            let sql = "WITH RECURSIVE led(id) AS (
-                           SELECT $2::bigint UNION SELECT l.to_id FROM goal_links l JOIN led ON l.from_id = led.id
-                           WHERE l.task = $1 AND l.what IN ('supports', 'part_of'))
-                       SELECT n.id FROM goal_nodes n JOIN led ON n.id = led.id WHERE n.state = 'proven' ORDER BY n.id";
-            for r in w.rows(sql, &[&self.id().0, &id.0])? {
-                let text = format!("What it rested on is gone ({id}): {}", why.text);
-                let gone = Said { text, from_others: why.from_others, folders: why.folders.clone() };
-                let node = NodeId(r.get(0));
-                // What was found before must not close it again.
-                proof::result(w, self, node, &Found { by: Looks::Fact, ..Found::new(&format!("{mark} {node}"), false, "") })?;
-                change(w, self, node, State::Open, &gone)?;
-            }
-            Ok(())
+            self.sets(w, id, state, &why, &mark)
         })
+    }
+
+    /// The same in a step of the caller, who has locked the graph. `mark` is a new one for each.
+    pub(crate) fn sets(&self, w: &mut Work, id: NodeId, state: State, why: &Said, mark: &str) -> Result<(), Error> {
+        let sql = "SELECT kind, state = $3 AND why = $4 AND (from_others OR NOT $5) AND folders @> $6, state
+                   FROM goal_nodes WHERE task = $1 AND id = $2";
+        let found = w.rows(sql, &[&self.id().0, &id.0, &state.name(), &why.text, &why.from_others, &why.folders])?;
+        let Some(old) = found.first() else { return no_node(self.id(), id) };
+        if Kind::of(old.get(0))?.is_aim() {
+            return wrong("A goal or a criterion only closes through its proof, and only the user drops it.");
+        }
+        claims::take_away(w, id, state)?;
+        if old.get(1) {
+            return Ok(());
+        }
+        change(w, self, id, state, why)?;
+        // A goal that was proven after the fact was gone doesn't rest on it.
+        let is_gone = |s| matches!(s, State::Withdrawn | State::TurnedDown);
+        if !is_gone(state) || is_gone(State::of(old.get(2))?) {
+            return Ok(());
+        }
+        // Over all that it led to, such as an item that is a part of the goal.
+        let sql = "WITH RECURSIVE led(id) AS (
+                       SELECT $2::bigint UNION SELECT l.to_id FROM goal_links l JOIN led ON l.from_id = led.id
+                       WHERE l.task = $1 AND l.what IN ('supports', 'part_of'))
+                   SELECT n.id FROM goal_nodes n JOIN led ON n.id = led.id WHERE n.state = 'proven' ORDER BY n.id";
+        for r in w.rows(sql, &[&self.id().0, &id.0])? {
+            let text = format!("What it rested on is gone ({id}): {}", why.text);
+            let gone = Said { text, from_others: why.from_others, folders: why.folders.clone() };
+            let node = NodeId(r.get(0));
+            // What was found before must not close it again.
+            proof::result(w, self, node, &Found { by: Looks::Fact, ..Found::new(&format!("{mark} {node}"), false, "") })?;
+            change(w, self, node, State::Open, &gone)?;
+        }
+        Ok(())
     }
 
     /// The user doesn't want this goal or criterion any more. Programs call it for them, and no tool of a model may lead here.
@@ -625,6 +663,45 @@ impl Task {
             lock_graph(w, self.id())?;
             has_node(w, self.id(), node)?;
             if map(w, self.id(), node, things, true)? { note(w, self.id(), &self.who, "map", Some(node), "") } else { Ok(()) }
+        })
+    }
+
+    /// Puts what was found into the map, with what it belongs to and what led there. `node` says where it is from, as in [`Task::about`]. It is
+    /// no item and no hint: what these are about counts as followed, so nobody would see the lead ([`Graph::leads`]). Gives the places in `finds` of those that were not known before. Said again, it adds what is missing, and whether something lies outside is
+    /// as it was said last.
+    pub fn finds(&self, node: NodeId, finds: &[Lead]) -> Result<Vec<usize>, Error> {
+        let things: Vec<Pointer> = finds.iter().map(|f| f.thing.clone()).collect();
+        check_things(&things)?;
+        self.db().work(|w| {
+            lock_graph(w, self.id())?;
+            has_node(w, self.id(), node)?;
+            let sql = "SELECT 1 FROM goal_nodes WHERE task = $1 AND id = $2 AND kind IN ('item', 'hint')";
+            if !w.rows(sql, &[&self.id().0, &node.0])?.is_empty() {
+                return wrong(format!("{node} is an item or a hint, so what it finds would count as followed. Name the fact that says where it is from."));
+            }
+            let id = |w: &mut Work, what: &str, name: &str| -> Result<Option<i64>, Error> {
+                let sql = "SELECT id FROM goal_things WHERE task = $1 AND what = $2 AND name = $3";
+                Ok(w.rows(sql, &[&self.id().0, &what, &name])?.first().map(|r| r.get(0)))
+            };
+            let (mut new, mut is_new) = (vec![], false);
+            for (n, f) in finds.iter().enumerate() {
+                if id(w, &f.thing.what, &f.thing.name)?.is_none() {
+                    new.push(n);
+                }
+                is_new |= map(w, self.id(), node, std::slice::from_ref(&f.thing), true)?;
+                let Some(thing) = id(w, &f.thing.what, &f.thing.name)? else { return wrong("What was put into the map is not there.") };
+                let sql = "UPDATE goal_things SET outside = $2 WHERE id = $1 AND outside <> $2";
+                is_new |= w.run(sql, &[&thing, &f.outside])? > 0;
+                for (tie, what, name) in &f.ties {
+                    let Some(other) = id(w, what, name)? else { return wrong(format!("The map has no {what} {name}.")) };
+                    let sql = "INSERT INTO goal_ties(task, thing, what, other) VALUES($1, $2, $3, $4) ON CONFLICT DO NOTHING";
+                    is_new |= w.run(sql, &[&self.id().0, &thing, &tie.name(), &other])? > 0;
+                }
+            }
+            if is_new {
+                note(w, self.id(), &self.who, "map", Some(node), "")?;
+            }
+            Ok(new)
         })
     }
 
@@ -859,7 +936,22 @@ fn rests_on(w: &mut Work, task: TaskId, node: NodeId, calls: &[i64]) -> Result<b
          JOIN goal_things t ON t.task = $1 AND t.what = 'file' AND t.name = c.path ORDER BY t.id, c.id DESC ON CONFLICT DO NOTHING"
     );
     w.run(&sql, &[&task.0, &calls, &node.0])?;
+    // Pages and services have no path, so they are told by the call. Whoever brought a fact from one has looked at it.
+    let sql = r"SELECT tool, input, output FROM goal_calls WHERE task = $1 AND id = ANY($2) AND (tool = 'WebFetch' OR tool LIKE 'mcp\_\_%') ORDER BY id";
+    let opened: Vec<Pointer> = w.rows(sql, &[&task.0, &calls])?.iter().flat_map(|r| opened(r.get(0), r.get(1), r.get(2))).collect();
+    map(w, task, node, &opened, false)?;
     Ok(is_new)
+}
+
+/// The page or the service that a call opened, with the checksum of what it gave. Nothing that the map can't hold as a name.
+fn opened(tool: &str, input: &str, output: &str) -> Vec<Pointer> {
+    // A long one was cut in the middle when it was saved, and then nobody can tell.
+    let input: serde_json::Value = serde_json::from_str(input).unwrap_or_default();
+    let service = tool.strip_prefix("mcp__").and_then(|t| t.split_once("__")).map(|(server, _)| ("service", server.to_string()));
+    // Another place in the same page is no other page.
+    let page = input["url"].as_str().map(|u| ("page", u.split('#').next().unwrap_or(u).trim().to_string()));
+    let all = service.into_iter().chain(page).map(|(what, name)| Pointer { what: what.into(), name, sum: Some(crate::forbids::sum_of(output)) });
+    all.filter(|p| check_things(std::slice::from_ref(p)).is_ok()).collect()
 }
 
 /// A new node that was looked over, so that it can be saved within a step.
@@ -921,6 +1013,10 @@ impl Ready<'_> {
             is_new |= connect(w, task, node, *what, *to)?;
         }
         is_new |= rests_on(w, task, node, &self.new.calls)?;
+        for b in &self.new.brought {
+            let sql = "INSERT INTO goal_brought(task, node, what, id, sha256, line) VALUES($1, $2, $3, $4, $5, $6) ON CONFLICT DO NOTHING";
+            is_new |= w.run(sql, &[&task.0, &node.0, &clean(&b.what), &clean(&b.id), &b.sha256, &clean(&b.line)])? > 0;
+        }
         Ok(is_new)
     }
 }

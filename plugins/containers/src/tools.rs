@@ -3,7 +3,7 @@
 
 use crate::engine::{inside, Ran};
 use crate::folder::{is_aside, INSIDE};
-use crate::room::{Inner, Need};
+use crate::room::{Done, Inner, Need};
 use crate::{EDIT, GLOB, GREP, READ, RUN, WRITE};
 use futures::future::BoxFuture;
 use globset::GlobBuilder;
@@ -29,9 +29,9 @@ const MATCHES: usize = 250;
 /// Bytes shown of a line that Grep found.
 const FOUND_BYTES: usize = 500;
 /// The time that a command gets unless the call names another one, and the most, in seconds.
-const SECONDS: (u64, u64) = (120, 600);
+pub const SECONDS: (u64, u64) = (120, 600);
 /// Kept from the start and from the end of what a command says.
-const SAID: (usize, usize) = (15_000, 15_000);
+pub const SAID: (usize, usize) = (15_000, 15_000);
 /// Folders with what programs made, which a search only looks into when it is told to.
 const MADE: &[&str] = &["node_modules", "target", ".venv", "__pycache__"];
 
@@ -58,13 +58,15 @@ const LARGE: [&str; 2] = ["-size", "+65535k"];
 
 /// Registers the tools. Those that change something are for the worker alone: an agent that it starts to look around must not have
 /// them, and nothing here tells which kind an agent is.
-pub fn add(to: &mut Registry, room: Arc<Inner>) {
+pub fn add(to: &mut Registry, room: Arc<Inner>, only_commands: bool) {
     let tool = |which| ToolIn::new(which, &room);
-    to.tool(Like(tool(Which::Read), XTool::Read));
-    to.tool(tool(Which::Glob));
-    to.tool(tool(Which::Grep));
-    to.main_tool(Like(tool(Which::Write), XTool::Write));
-    to.main_tool(Like(tool(Which::Edit), XTool::Edit));
+    if !only_commands {
+        to.tool(Like(tool(Which::Read), XTool::Read));
+        to.tool(tool(Which::Glob));
+        to.tool(tool(Which::Grep));
+        to.main_tool(Like(tool(Which::Write), XTool::Write));
+        to.main_tool(Like(tool(Which::Edit), XTool::Edit));
+    }
     // Without a network it is held in the folder. Else it is a command like others, so that a no to it is remembered as for those.
     if room.way.network {
         to.main_tool(Like(tool(Which::Run), XTool::Bash));
@@ -581,16 +583,21 @@ async fn grep(room: &Inner, job: &Job) -> Result<Output, String> {
 async fn run(room: &Inner, job: &Job) -> Result<Output, String> {
     let a: RunArgs = args(RUN, job.input())?;
     let seconds = a.seconds.unwrap_or(SECONDS.0);
-    let done = room.command(&job.shared_settings(), &a.command, Duration::from_secs(seconds), SAID).await?;
+    let done = room.command(&job.shared_settings(), &a.command, Duration::from_secs(seconds), SAID, None).await?;
+    Ok(shown(done, seconds))
+}
+
+/// What a command did, for the model.
+pub fn shown(done: Done, seconds: u64) -> Output {
     let (code, mut text, errors) = (done.ran.code, done.ran.out.text(), done.ran.err.text());
     if !text.is_empty() && !text.ends_with('\n') && !errors.is_empty() {
         text.push('\n');
     }
     text += &errors;
     let said = if text.trim().is_empty() { "[No output]" } else { text.trim_end() };
-    Ok(match code {
+    match code {
         Some(0) => Output::ok(format!("{said}{}", done.more)),
         Some(code) => Output::error(format!("Exit code {code}\n{said}{}", done.more)),
         None => Output::error(format!("Stopped after {seconds} seconds, with its container, so what was in /tmp is gone.\n{said}{}", done.more)),
-    })
+    }
 }

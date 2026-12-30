@@ -23,7 +23,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-const NAME: &str = "ToolScript";
+/// What the tool is called.
+pub const NAME: &str = "ToolScript";
 const SCRIPT_BYTES: usize = 200_000;
 /// What a script can make of the agent's time.
 const CALLS: u32 = 50;

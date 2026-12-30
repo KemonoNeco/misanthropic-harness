@@ -91,6 +91,11 @@ impl OwnTools {
         self
     }
 
+    /// The names of the tools that there are, as a new session has them.
+    pub fn names(&self) -> Vec<String> {
+        self.files.names().into_iter().take(TOOLS).map(|n| format!("{PREFIX}{n}")).collect()
+    }
+
     /// Asks before each change to the tools. A session with this plugin does so by itself, and all others that could reach the folder
     /// need it too.
     pub fn keeps_from(&self, settings: &mut Settings) {

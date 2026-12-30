@@ -1,5 +1,6 @@
 //! What tasks and their graphs consist of.
 
+use crate::Brought;
 use misan_database::Error;
 use misan_harness::model::Model;
 use misan_harness::plugin::Plugin;
@@ -89,6 +90,14 @@ What {
     About = "about",
     Replaces = "replaces",
     Digests = "digests",
+});
+
+words!(/// What ties one thing of the map to another.
+Tie {
+    /// Such as a service to its server.
+    PartOf = "part_of",
+    /// What led there, such as the page that named it.
+    FoundBy = "found_by",
 });
 
 words!(TaskState {
@@ -276,6 +285,18 @@ pub struct Prepared {
     pub config: Config,
     /// Who decides which folders it may hear of. Without that, a model that is not on this computer only gets texts from the project.
     pub shows: Option<Shows>,
+    /// For the models that can take over, see [`Hand::then`].
+    pub others: Option<Others>,
+}
+
+/// What the program has to say about models that take over in a session.
+#[derive(Clone)]
+pub struct Others {
+    /// Puts around such a model what the program put around the first one, with its service.
+    #[allow(clippy::type_complexity)]
+    pub around: Arc<dyn Fn(Arc<dyn Model>, Option<&str>) -> Arc<dyn Model> + Send + Sync>,
+    /// Whether this service may see all that the session has read by now.
+    pub may_see: Arc<dyn Fn(&str) -> bool + Send + Sync>,
 }
 
 /// Adds the guards of the program to a session that is to get text from these folders. An error keeps the work from this model.
@@ -293,13 +314,20 @@ pub struct Hand {
     pub paid: bool,
     pub model: Arc<dyn Model>,
     pub prepare: Prepare,
+    /// The limit in money for this model, if it has another price than the others. Without it, that of the [crew](Crew::money) goes around it. Both
+    /// have to count for the same goal.
+    pub money: Option<Arc<dyn Money>>,
+    /// Who takes over when this model can't be asked, one after another, in the order of the user. Only their names, models, services and limits in
+    /// money count. One whose service may not see what the session read is skipped: without a word of the program ([`Prepared::others`]), that is
+    /// each one elsewhere once the session read outside of the project.
+    pub then: Vec<Hand>,
 }
 
 impl Hand {
     /// One on this computer, with nothing that the program adds.
     pub fn local(name: &str, model: Arc<dyn Model>) -> Hand {
-        let prepare: Prepare = Arc::new(|config, _| Ok(Prepared { config, shows: None }));
-        Hand { name: name.into(), local: true, service: None, paid: false, model, prepare }
+        let prepare: Prepare = Arc::new(|config, _| Ok(Prepared { config, shows: None, others: None }));
+        Hand { name: name.into(), local: true, service: None, paid: false, model, prepare, money: None, then: vec![] }
     }
 }
 
@@ -321,6 +349,37 @@ pub trait Money: Send + Sync {
 /// Makes a session as the program makes each: with the settings of the project, the way to the user, and where it is saved.
 pub type Make = Arc<dyn Fn(Arc<dyn Model>) -> Result<Config, String> + Send + Sync>;
 
+/// Where the calls of workers run if not on the computer itself, such as in containers. The harness's own checks of their work run there too, since they
+/// run what the workers wrote.
+#[derive(Clone)]
+pub struct Inside {
+    /// For the session of a worker: gives it its tools, and keeps it from all others.
+    pub worker: Arc<dyn Plugin>,
+    /// For the session that runs the checks: only the tool for commands.
+    pub checks: Arc<dyn Plugin>,
+    /// The names of the tools of a worker.
+    pub tools: Vec<String>,
+    /// The same two with a network, for a goal of which the user wants that. Without them, such a goal has none either.
+    pub with_network: Option<(Arc<dyn Plugin>, Arc<dyn Plugin>)>,
+    /// The one for commands, with the text in `command` and the time in `seconds`. It has the shell of a Linux.
+    pub run: String,
+}
+
+impl Inside {
+    /// As the user wants it for this goal. Nothing if its work is done on the computer itself.
+    fn of(self, info: &TaskInfo) -> Option<Inside> {
+        if info.outside {
+            return None;
+        }
+        let (worker, checks) = self.with_network.clone().filter(|_| info.network).unwrap_or((self.worker.clone(), self.checks.clone()));
+        Some(Inside { worker, checks, ..self })
+    }
+}
+
+/// What the session of a worker gets beside the tools for its item, such as what the user agreed to for this goal. It hears whether the worker is
+/// [inside](Inside), and gives the names of the tools that it may have there besides. It can read files, so it runs where nobody waits for it.
+pub type Equips = Arc<dyn Fn(&mut Config, bool) -> Result<Vec<String>, String> + Send + Sync>;
+
 /// Who works on a task: one that plans, and those that do the work.
 #[derive(Clone)]
 pub struct Crew {
@@ -330,6 +389,14 @@ pub struct Crew {
     pub workers: Vec<Hand>,
     /// Judges whether a goal is reached. Without one, the model of the planner does.
     pub judge: Option<Hand>,
+    /// Where the calls of the workers run. Without it, on this computer.
+    pub inside: Option<Inside>,
+    pub equips: Option<Equips>,
+    /// Whether the planner is a manager: it also looks at each result before it counts, and turns down what isn't right. For a strong model
+    /// that leads cheaper ones.
+    pub manager: bool,
+    /// So often the manager turns down an item before it is blocked.
+    pub times_down: u32,
     /// How many work at once, and how many models on this computer among all, the planner too.
     pub at_once: usize,
     pub local_at_once: usize,
@@ -344,12 +411,22 @@ impl Crew {
     /// With one worker at a time.
     pub fn new(make: Make, planner: Hand, workers: Vec<Hand>) -> Crew {
         let waits = [60, 300, 900].map(Duration::from_secs).into();
-        Crew { make, planner, workers, judge: None, at_once: 1, local_at_once: 1, quiet: Duration::from_secs(600), waits, money: None }
+        Crew { make, planner, workers, judge: None, inside: None, equips: None, manager: false, times_down: 3, at_once: 1, local_at_once: 1, quiet: Duration::from_secs(600), waits, money: None }
     }
 
     /// The name of one that costs money, if there is one.
     pub fn pays(&self) -> Option<&str> {
-        [&self.planner].into_iter().chain(&self.workers).chain(&self.judge).find(|h| h.paid).map(|h| h.name.as_str())
+        self.models().find(|h| h.paid).map(|h| h.name.as_str())
+    }
+
+    /// As the user wants it for this goal.
+    pub(crate) fn of(self, info: &TaskInfo) -> Crew {
+        Crew { inside: self.inside.and_then(|i| i.of(info)), ..self }
+    }
+
+    /// All models that can be asked, also those that only take over.
+    pub fn models(&self) -> impl Iterator<Item = &Hand> {
+        [&self.planner].into_iter().chain(&self.workers).chain(&self.judge).flat_map(|h| [h].into_iter().chain(&h.then))
     }
 
     /// Whether it can work at all. Without a limit in money, none that costs any may.
@@ -380,6 +457,12 @@ pub struct NewTask {
     pub budget: Budget,
     /// The earlier tasks that this one can read.
     pub reads: Vec<TaskId>,
+    /// One agent plans and works, without a crew.
+    pub alone: bool,
+    /// Its workers work on the computer itself, also where they could have containers, such as for programs of Windows.
+    pub outside: bool,
+    /// The containers of its workers have a network.
+    pub network: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -402,12 +485,14 @@ pub struct NewNode {
     /// The saved tool calls that it rests on, by their numbers. Each has to be one of this task that ran without an error. The files
     /// that they looked at, with the checksums that the harness took, become things of this node.
     pub calls: Vec<i64>,
+    /// What else a fact rests on, beside its calls.
+    pub brought: Vec<Brought>,
 }
 
 impl NewNode {
     pub fn new(by: &str, kind: Kind, text: &str) -> NewNode {
         let (from_others, folders, session, links, things, calls) = (false, vec![], None, vec![], vec![], vec![]);
-        NewNode { by: by.into(), kind, text: text.into(), from_others, folders, session, links, things, calls }
+        NewNode { by: by.into(), kind, text: text.into(), from_others, folders, session, links, things, calls, brought: vec![] }
     }
 }
 
@@ -420,6 +505,16 @@ pub struct Pointer {
     pub name: String,
     /// The SHA-256 of the version that was looked at, in small hexadecimal letters. Nothing if it wasn't looked at.
     pub sum: Option<String>,
+}
+
+/// Something new for the map, which work can follow.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Lead {
+    pub thing: Pointer,
+    /// To others that are in the map already or come before this one, by what they are and their names.
+    pub ties: Vec<(Tie, String, String)>,
+    /// Nobody may go there yet, since it lies outside of what the user allowed.
+    pub outside: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -435,6 +530,12 @@ pub struct TaskInfo {
     pub budget: Budget,
     /// What was used of the budget so far.
     pub used: Budget,
+    /// As in [`NewTask::alone`].
+    pub alone: bool,
+    /// As in [`NewTask::outside`].
+    pub outside: bool,
+    /// As in [`NewTask::network`].
+    pub network: bool,
     /// Whether the last round, for a summary, was given.
     pub wrapped: bool,
     /// What the planner wants to do next.
@@ -478,6 +579,26 @@ pub struct Thing {
     pub name: String,
     /// Each with the checksum of the version that was looked at, if it was.
     pub by: Vec<(NodeId, Option<String>)>,
+    /// What it belongs to and what led to it, each by what that is and its name.
+    pub ties: Vec<(Tie, String, String)>,
+    /// See [`Lead::outside`].
+    pub outside: bool,
+}
+
+/// See [`Graph::coverage`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct Covered {
+    pub what: String,
+    pub looked: usize,
+    pub planned: usize,
+    pub all: usize,
+}
+
+impl Display for Covered {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(f, "{}: {} of {} looked at", self.what, self.looked, self.all)?;
+        if self.planned > 0 { write!(f, ", {} planned or set aside", self.planned) } else { Ok(()) }
+    }
 }
 
 /// All of a task at one moment, the oldest first.
@@ -486,6 +607,8 @@ pub struct Graph {
     pub nodes: Vec<Node>,
     pub links: Vec<Link>,
     pub things: Vec<Thing>,
+    /// What facts rest on beside their calls, each with the fact.
+    pub brought: Vec<(NodeId, Brought)>,
 }
 
 impl Graph {
@@ -498,9 +621,36 @@ impl Graph {
     /// Whether anyone looked at this thing as it is now, by its checksum. What was withdrawn, turned down or dropped since
     /// doesn't count, nor what was looked at in another version.
     pub fn is_checked(&self, thing: &Thing, now: &str) -> bool {
-        let is_void = |s| matches!(s, State::Withdrawn | State::TurnedDown | State::Dropped);
-        let still_counts = |id: NodeId| self.nodes.iter().any(|n| n.id == id && !is_void(n.state));
-        thing.by.iter().any(|(node, sum)| sum.as_deref() == Some(now) && still_counts(*node))
+        thing.by.iter().any(|(node, sum)| sum.as_deref() == Some(now) && self.counting(*node).is_some())
+    }
+
+    fn counting(&self, id: NodeId) -> Option<&Node> {
+        self.nodes.iter().find(|n| n.id == id && !matches!(n.state, State::Withdrawn | State::TurnedDown | State::Dropped))
+    }
+
+    /// How far the map was gone through: for each kind of thing but files, how many were looked at, how many are only planned, were done without
+    /// a look or were set aside, and how many there are where the task may go.
+    pub fn coverage(&self) -> Vec<Covered> {
+        let mut all: Vec<Covered> = vec![];
+        let leads = self.leads();
+        for t in self.things.iter().filter(|t| t.what != "file" && !t.outside) {
+            let at = all.iter().position(|c| c.what == t.what).unwrap_or_else(|| {
+                all.push(Covered { what: t.what.clone(), looked: 0, planned: 0, all: 0 });
+                all.len() - 1
+            });
+            let is_looked = t.by.iter().any(|(id, sum)| sum.is_some() && self.counting(*id).is_some());
+            all[at].all += 1;
+            all[at].looked += usize::from(is_looked);
+            all[at].planned += usize::from(!is_looked && !leads.iter().any(|l| std::ptr::eq(*l, t)));
+        }
+        all
+    }
+
+    /// What was found and may be followed, but nobody looked at yet, and neither an item nor a hint is about. A hint sets it aside. Files are none: they are only there once
+    /// somebody dealt with them.
+    pub fn leads(&self) -> Vec<&Thing> {
+        let is_followed = |t: &Thing| t.by.iter().any(|(id, sum)| self.counting(*id).is_some_and(|n| sum.is_some() || matches!(n.kind, Kind::Item | Kind::Hint)));
+        self.things.iter().filter(|t| t.what != "file" && !t.outside && !is_followed(t)).collect()
     }
 }
 

@@ -18,7 +18,7 @@ impl Goals {
         })?;
         match version {
             0 => Ok(None),
-            v if v == tables::STEPS.len() as i64 => Ok(Some(Goals { db: db.clone(), agreed: Default::default() })),
+            v if v == tables::STEPS.len() as i64 => Ok(Some(Goals { db: db.clone(), agreed: Default::default(), held: Default::default(), brings: std::sync::Arc::new([]) })),
             v => wrong(format!("The goals were saved by another version of this program ({v}).")),
         }
     }
