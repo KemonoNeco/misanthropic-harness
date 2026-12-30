@@ -8,7 +8,7 @@ use std::process::{Command, Output};
 use std::sync::mpsc::{channel, Receiver};
 
 /// A session with a copy of it, as the last version that used SQLite saved them.
-const OLD: &[u8] = include_bytes!("../../import/tests/old-sessions.db");
+const OLD: &[u8] = include_bytes!("../../../crates/import/tests/old-sessions.db");
 
 /// A service whose model always says "fine", and what was sent to it.
 fn service() -> (String, Receiver<String>) {

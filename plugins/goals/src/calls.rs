@@ -281,6 +281,15 @@ impl Seen {
         Ok((now.others, folders(&now.folders.iter().cloned().collect::<Vec<_>>())?))
     }
 
+    /// The same with what the session got by the tools for the task, such as a step of another worker. It can be repeated anywhere, also in
+    /// what a check says. It looks into the database.
+    pub fn heard_of_all(&self) -> Result<(bool, Vec<String>), Error> {
+        let sql = "SELECT DISTINCT folder FROM goal_heard WHERE task = $1 AND session = $2";
+        let rows = self.task.db().look(|w| w.rows(sql, &[&self.task.id().0, &self.session]))?;
+        self.now().folders.extend(rows.iter().map(|r| PathBuf::from(r.get::<_, &str>(0))));
+        self.heard()
+    }
+
     /// The harness is about to make this call for a proof.
     pub fn expects(&self, agent: u64, tool: &str, input: &Value) {
         self.now().checks.push(Check { agent, tool: tool.into(), input: input.clone(), has_begun: false });
@@ -353,7 +362,7 @@ impl Seen {
         let (mark, name) = (mark()?, path.map(|p| name_of(project, p)));
         let input = shorter(&without_keys(&self.settings, input).to_string());
         let output = shorter(&self.settings.for_saving(output));
-        let (from_others, folders) = self.heard()?;
+        let (from_others, folders) = self.heard_of_all()?;
         let tool = &clean(tool);
         let (path, mark, input, output, folders) = (name.as_deref(), &mark, &input, &output, &folders);
         let call = Saved { mark, tool, input, output, error, ran, inner, check: None, path, read, from_others, folders };
@@ -425,6 +434,8 @@ impl Hooks for Sees {
             let mut now = self.0.now();
             if let Some(c) = now.checks.iter_mut().find(is_this) {
                 c.has_begun = true;
+                // The agent hears what it says.
+                now.folders.extend(folders);
                 return Box::pin(async { Ok(()) });
             }
             // This agent does something else, so what is left was cut off by a stop, and no word of its end will come.
@@ -505,10 +516,31 @@ fn is_readable(path: &Path) -> bool {
 }
 
 impl View {
+    /// The folders that this session had to do with, by its calls and by what its tools for the task gave it.
+    pub(crate) fn read_in(&self, session: &str) -> Result<Vec<PathBuf>, Error> {
+        let sql = "SELECT unnest(folders) FROM goal_calls WHERE task = $1 AND session = $2
+                   UNION SELECT folder FROM goal_heard WHERE task = $1 AND session = $2";
+        Ok(self.db().look(|w| w.rows(sql, &[&self.id().0, &session]))?.iter().map(|r| PathBuf::from(r.get::<_, String>(0))).collect())
+    }
+
     /// The calls of this task that were saved after the one with this number, the oldest first.
     pub fn calls(&self, after: i64) -> Result<Vec<Call>, Error> {
-        let sql = "SELECT id, session, tool, input, output, error, ran, inner_call, by_harness, node, path, from_others, folders, at
-                   FROM goal_calls WHERE task = $1 AND id > $2 ORDER BY id";
+        self.calls_where("id > $2", &after)
+    }
+
+    /// One of them, also if it did not run.
+    pub fn call(&self, id: i64) -> Result<Option<Call>, Error> {
+        Ok(self.calls_where("id = $2", &id)?.pop())
+    }
+
+    /// Those of these numbers that are in this task, the oldest first.
+    pub fn calls_of(&self, ids: &[i64]) -> Result<Vec<Call>, Error> {
+        self.calls_where("id = ANY($2)", &ids)
+    }
+
+    fn calls_where(&self, which: &str, id: &(dyn misan_database::ToSql + Sync)) -> Result<Vec<Call>, Error> {
+        let sql = format!("SELECT id, session, tool, input, output, error, ran, inner_call, by_harness, node, path, from_others, folders, at
+                           FROM goal_calls WHERE task = $1 AND {which} ORDER BY id");
         let call = |r: &Row| Call {
             id: r.get(0),
             session: r.get(1),
@@ -525,7 +557,7 @@ impl View {
             folders: paths(r, 12),
             at: r.get(13),
         };
-        Ok(self.db().look(|w| w.rows(sql, &[&self.id().0, &after]))?.iter().map(call).collect())
+        Ok(self.db().look(|w| w.rows(&sql, &[&self.id().0, id]))?.iter().map(call).collect())
     }
 }
 

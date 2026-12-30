@@ -8,6 +8,8 @@
 //! - **Every change** is noted and wakes those who listen to [`CHANNEL`]. Whoever was away reads what they missed
 //!   ([`Task::news`]).
 //! - **Goal mode** lets one agent work on a task until it ends, with its tools, limits, checks and budget ([`Goals::mode`]).
+//! - **A planner and workers** do the same for work that is too long for one session ([`Goals::engine`]).
+//! - **What the user types** about their goals goes through one place in all programs ([`Desk`]).
 //!
 //! The graph is data. Nothing in it is a yes to anything, and to a model it comes as the text of others. Programs call this for the
 //! user. What a tool of a model may do with it is up to that tool.
@@ -18,6 +20,8 @@ mod assess;
 mod calls;
 mod care;
 mod claims;
+mod desk;
+mod digest;
 mod engine;
 mod forbids;
 mod frozen;
@@ -31,6 +35,7 @@ mod proof;
 mod queue;
 mod reading;
 mod report;
+mod search;
 mod suggest;
 mod tables;
 mod tools;
@@ -39,6 +44,8 @@ mod worker;
 
 pub use care::Tells;
 pub use claims::{Claim, Worker};
+pub use desk::{Desk, House, More, Order, Wanted};
+pub use digest::{shorten, Part, Writer, QUIET};
 pub use measure::Counted;
 pub use proof::{Came, Proofs, Prover, Tried};
 pub use engine::Engine;
@@ -49,6 +56,7 @@ pub use mode::{Looked, Mode, Proves};
 pub use queue::Running;
 pub use reading::folders_in;
 pub use report::Report;
+pub use search::{Find, Found, Step};
 pub use suggest::{suggest_criteria, Suggested};
 pub use tools::Tools;
 pub use types::*;

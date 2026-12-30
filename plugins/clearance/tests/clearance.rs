@@ -614,3 +614,115 @@ async fn the_agent_can_not_clear_a_folder_itself() {
     assert!(!results(&agent).contains(secret.trim()) && !list.exists(), "{}", results(&agent));
     assert_eq!(w.asked().len(), 1);
 }
+
+/// It never read there itself, and nothing else in it says so.
+#[tokio::test]
+async fn a_session_that_was_given_a_text_from_a_folder_sends_nothing_to_a_service_that_it_is_not_cleared_for() {
+    let folder = |w: &World, name: &str| w.at("project").join("..").join(name);
+    // Before it starts, while it is there, as a file, and by a way that begins in the cleared folder.
+    for (before, name) in [(true, "private"), (false, "private"), (true, "private/a.txt"), (false, "private/gone/b.txt")] {
+        let w = World::new();
+        let session = w.clearance.session(false);
+        let (main, helper, page) = (model("cloud", vec![]), model("cloud helper", vec![]), model("cloud page", vec![]));
+        let mut c = w.config(&main);
+        c.models.insert("helper".into(), helper.clone());
+        c.page_reader = Some(page.clone());
+        let given = [folder(&w, name)];
+        if before {
+            session.counts(&given).unwrap();
+        }
+        let c = session.guards(c, service);
+        let (others, reader) = (c.models["helper"].clone(), c.page_reader.clone().unwrap());
+        let mut agent = session::start(c).await.unwrap();
+        if !before {
+            say(&mut agent, "first").await.unwrap();
+            main.sent.lock().unwrap().clear();
+            session.counts(&given).unwrap();
+        }
+        let e = say(&mut agent, SECRET).await.unwrap_err();
+        assert!(e.contains("not cleared") && e.contains("private"), "{e}");
+        let messages = [Message::User(SECRET.into())];
+        for m in [&others, &reader] {
+            assert!(m.reply(Request { system: "", tools: &[], messages: &messages, max_output: None }, &mut |_| {}).await.is_err());
+        }
+        assert!([&main, &helper, &page].iter().all(|m| m.sent().is_empty()), "{name}");
+        // A model here may have it, and so may the service once the user cleared the folder.
+        let local = model("local", vec![]);
+        agent.set_model(session.main_model(local.clone(), None));
+        say(&mut agent, "go").await.unwrap();
+        assert!(local.sent().contains(SECRET));
+        w.clearance.allow("cloud", &w.at("private")).unwrap();
+        agent.set_model(session.main_model(main.clone(), Some("cloud")));
+        say(&mut agent, "go").await.unwrap();
+        assert!(main.sent().contains(SECRET), "{name}");
+        // Others who get what is learned know that it was read.
+        assert!(w.clearance.read().unwrap().iter().any(|f| f.starts_with(w.at("private"))));
+    }
+}
+
+#[tokio::test]
+async fn a_given_folder_still_counts_after_a_restart_and_what_the_harness_keeps_counts_as_all() {
+    let w = World::new();
+    std::fs::create_dir(w.at("other")).unwrap();
+    // Another session read there.
+    w.clearance.session(false).counts(&[w.at("private")]).unwrap();
+    let kept = w.clearance.session(false);
+    kept.counts(&[w.at("store")]).unwrap();
+    let cloud = model("cloud", vec![]);
+    let e = say(&mut session::start(kept.guards(w.config(&cloud), service)).await.unwrap(), "go").await.unwrap_err();
+    assert!(e.contains("private") && !e.contains("store") && cloud.sent().is_empty(), "{e}");
+
+    let store = misan_testkit::store(&w.at("sessions"));
+    let with = |m: &Arc<Scripted>| Config { store: Some(store.clone()), ..w.config(m) };
+    let session = w.clearance.session(false);
+    session.counts(&[w.at("other")]).unwrap();
+    let mut agent = session::start(session.guards(with(&model("local", vec![])), service)).await.unwrap();
+    say(&mut agent, "go").await.unwrap();
+    drop(agent);
+    let id = store.list(&Default::default()).unwrap()[0].id.clone();
+    let mut agent = w.start(Config { resume: Some(id), ..with(&cloud) }, false).await;
+    let e = say(&mut agent, "go").await.unwrap_err();
+    assert!(e.contains("other") && cloud.sent().is_empty(), "{e}");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_link_that_leads_nowhere_does_not_count_as_what_it_lies_in() {
+    let w = World::new();
+    std::os::unix::fs::symlink(w.at("gone"), w.at("project").join("link")).unwrap();
+    for path in ["link", "link/a.txt", "nothing/../../private"] {
+        assert!(w.clearance.session(false).counts(&[w.at("project").join(path)]).is_err(), "{path}");
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn what_the_harness_keeps_is_known_also_if_it_was_made_later_behind_a_link() {
+    let w = World::new();
+    std::fs::create_dir(w.at("project/home")).unwrap();
+    std::os::unix::fs::symlink(w.at("project/home"), w.at("link")).unwrap();
+    let store = w.at("link").join("store");
+    let db = Database::open(testing::place(w.dir.path())).unwrap();
+    let c = Clearance::open(&db, "clearance", Some(&w.at("lists")), std::slice::from_ref(&store)).unwrap();
+    std::fs::create_dir(&store).unwrap();
+    c.session(false).counts(&[w.at("private")]).unwrap();
+    let session = c.session(false);
+    session.counts(&[store]).unwrap();
+    let cloud = model("cloud", vec![]);
+    let e = say(&mut session::start(session.guards(w.config(&cloud), service)).await.unwrap(), SECRET).await.unwrap_err();
+    assert!(e.contains("private") && cloud.sent().is_empty(), "{e}");
+}
+
+/// Somebody hands over the text all the same.
+#[tokio::test]
+async fn a_folder_counts_also_if_that_could_not_be_saved() {
+    let w = World::new();
+    let session = w.clearance.session(false);
+    let cloud = model("cloud", vec![]);
+    let mut agent = session::start(session.guards(w.config(&cloud), service)).await.unwrap();
+    let before = testing::ask(&testing::place(w.dir.path()), "SELECT data FROM misan.shared WHERE name = 'clearance'").remove(0);
+    damage(&w);
+    assert!(session.counts(&[w.at("private")]).is_err());
+    testing::beside(&testing::place(w.dir.path()), &format!("UPDATE misan.shared SET data = '{before}' WHERE name = 'clearance'"));
+    assert!(say(&mut agent, SECRET).await.is_err() && cloud.sent().is_empty());
+}

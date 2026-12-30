@@ -56,6 +56,7 @@ pub struct Proofs {
     goals: Goals,
     task: Task,
     shows: Option<Shows>,
+    wanted: Option<Arc<Mutex<Wanted>>>,
 }
 
 /// Looks for the proofs of the goals when a turn ends. Copies are the same.
@@ -76,7 +77,7 @@ pub struct Prover {
 }
 
 /// What the user set, as this session knows it. A command can change the database.
-struct Wanted {
+pub(crate) struct Wanted {
     /// Each goal and criterion, with its words.
     aims: BTreeMap<i64, (String, Option<Proof>)>,
     /// What is frozen, with its checksums.
@@ -86,7 +87,7 @@ struct Wanted {
 }
 
 impl Wanted {
-    fn of(view: &View) -> Result<Wanted, Error> {
+    pub fn of(view: &View) -> Result<Wanted, Error> {
         let aims = view.db().look(|w| nodes(w, view.id(), None))?.into_iter().filter(|n| n.kind.is_aim());
         let (frozen, froze) = view.frozen_sum()?;
         Ok(Wanted { aims: aims.map(|n| (n.id.0, (n.text, n.proof))).collect(), frozen, froze })
@@ -338,7 +339,7 @@ impl Goals {
     /// Looks after the proofs of this task in one session.
     pub fn proofs(&self, task: TaskId) -> Result<Proofs, Error> {
         let Some(task) = self.task(task, "harness")? else { return wrong(format!("There is no task {task}.")) };
-        Ok(Proofs { goals: self.clone(), task, shows: None })
+        Ok(Proofs { goals: self.clone(), task, shows: None, wanted: None })
     }
 }
 
@@ -346,6 +347,11 @@ impl Proofs {
     /// Who decides which folders the agent that judges may hear of, see [`Tools::shows`](crate::Tools::shows).
     pub fn shows(self, shows: Shows) -> Proofs {
         Proofs { shows: Some(shows), ..self }
+    }
+
+    /// What the user set, from before other sessions of the task began. Without that, it is what stands there when this one begins.
+    pub(crate) fn wants(self, wanted: Arc<Mutex<Wanted>>) -> Proofs {
+        Proofs { wanted: Some(wanted), ..self }
     }
 
     /// Saves the calls of the session from now on, and refuses to edit what is frozen. Give the result to a hook of your own that
@@ -358,7 +364,10 @@ impl Proofs {
         frozen::register(&project, &info.frozen, to);
         let seen = Arc::new(Seen::new(self.task.clone(), to.session(), to.settings().clone(), &project, to.onlooker()).map_err(io::Error::other)?);
         to.hooks(Sees(seen.clone()));
-        let wanted = Arc::new(Mutex::new(Wanted::of(self.task.view()).map_err(io::Error::other)?));
+        let wanted = match &self.wanted {
+            Some(wanted) => wanted.clone(),
+            None => Arc::new(Mutex::new(Wanted::of(self.task.view()).map_err(io::Error::other)?)),
+        };
         let known = Arc::new(known(&project, to.settings()));
         let judge = Judge::new(&self.goals, self.task.id(), self.shows.clone(), to).map_err(io::Error::other)?;
         let (jobs, events) = (to.jobs(), to.events());
@@ -940,7 +949,7 @@ impl Prover {
     /// Saves what came of a test, and proves the goal or criterion if it lacks nothing more, all in one step.
     fn save(&self, goal: NodeId, tool: String, came: Outcome) -> Result<Stands, Error> {
         let (seen, mark) = (&self.seen, mark()?);
-        let (from_others, folders) = seen.heard()?;
+        let (from_others, folders) = seen.heard_of_all()?;
         let call = came.call.as_ref().map(|(input, output, error, ran)| (input.to_string(), shorter(output), *error, *ran));
         let changed = came.changed.as_deref().map(clean);
         let said = clean(&came.said);
@@ -1069,7 +1078,9 @@ impl Prover {
             unknown.into_iter().chain(user).for_each(|t| self.tells_once(t, json!({})));
             let (from_others, folders) = {
                 let (from_others, folders) = self.seen.heard().unwrap_or((true, vec![]));
-                (from_others, folders.into_iter().map(PathBuf::from).collect())
+                // Its reasons can repeat what it saw.
+                let (by_judge, seen) = self.judge.heard();
+                (from_others || by_judge, folders.into_iter().map(PathBuf::from).chain(seen).collect::<BTreeSet<_>>().into_iter().collect())
             };
             let words = Words { text: work.join("\n\n"), from_others, folders };
             return if is_again { Looked::NotAgain(words) } else { Looked::Not(words) };
