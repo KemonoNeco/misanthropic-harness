@@ -404,3 +404,34 @@ async fn a_request_that_is_given_up_after_it_went_out_stays_in_both_counts() {
     let (purpose, month) = (of(&b), b.this_month().unwrap());
     assert_eq!((purpose.spent(), month.spent(), purpose.models), (Money::cents(1), Money::cents(1), month.models));
 }
+
+/// Such as a suggestion for a goal, which is asked for before there is one.
+#[tokio::test]
+async fn what_was_spent_before_a_goal_counts_for_it_once() {
+    let home = tempfile::tempdir().unwrap();
+    let service = Arc::new(Service { takes: Duration::from_millis(300), ..Service::default() });
+    let b = budget(home.path());
+    b.limit_for("before", Money::cents(3)).unwrap();
+    assert_eq!(asks(&paid(&b, &service, "before"), 2).await.0, 2);
+    // Nothing is lost if there is no goal, or nothing to move.
+    assert!(b.moves("before", GOAL).unwrap_err().contains("No limit is set for goal 7"));
+    b.limit_for(GOAL, Money::cents(4)).unwrap();
+    assert!(b.moves("nothing", GOAL).is_err() && b.moves(GOAL, GOAL).is_err());
+    assert_eq!(b.purpose("before").unwrap().unwrap().spent(), Money::cents(2));
+    // One is still under way. It stays at its highest price, whatever comes of it.
+    let late = paid(&b, &service, "before");
+    let under_way = tokio::spawn(async move { ask(&late).await.map(|_| ()) });
+    while service.asked() < 3 {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    for _ in 0..2 {
+        budget(home.path()).moves("before", GOAL).unwrap();
+        assert_eq!(of(&b).spent(), Money::cents(3));
+    }
+    under_way.await.unwrap().unwrap();
+    assert_eq!((of(&b).spent(), b.this_month().unwrap().spent()), (Money::cents(3), Money::cents(3)));
+    // The goal has what is left of its own limit, and the other one nothing.
+    assert_eq!(asks(&paid(&b, &service, "before"), 1).await.0, 0);
+    assert_eq!(asks(&paid(&b, &service, GOAL), 2).await.0, 1);
+    assert_eq!((of(&b).spent(), b.this_month().unwrap().spent()), (Money::cents(4), Money::cents(4)));
+}

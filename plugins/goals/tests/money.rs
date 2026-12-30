@@ -140,3 +140,75 @@ async fn a_goal_whose_money_is_gone_ends_and_goes_on_with_more() {
         assert_eq!(r.task.state, TaskState::Done, "{alone} {r}");
     }
 }
+
+/// A program with one model at a service, which plans and works.
+struct Pays {
+    budget: misan_plugin_budget::Budget,
+    dir: std::path::PathBuf,
+    model: Arc<Does>,
+    held: Mutex<u32>,
+}
+
+fn dollars(most: Limited) -> Option<Dollars> {
+    match most {
+        Limited::To(micros) => Some(Dollars::micros(micros)),
+        Limited::ByTheMonth => None,
+    }
+}
+
+impl House for Pays {
+    fn crew(&self, _: &std::path::Path, goal: Option<TaskId>) -> Result<Crew, String> {
+        let hand = Hand { local: false, service: Some("Cloud".into()), paid: true, ..Hand::local("Cloud", self.model.clone()) };
+        let c = crew::crew(&self.dir, self.model.clone(), self.model.clone(), User::new(Answer::Yes), true);
+        let money = goal.map(|g| Arc::new(Purse(self.budget.clone(), format!("goal {g}"))) as Arc<dyn Money>);
+        Ok(Crew { planner: hand.clone(), workers: vec![hand], judge: None, money, ..c })
+    }
+    fn may_pay(&self) -> Result<(), String> {
+        Ok(())
+    }
+    fn allows_money(&self, goal: TaskId, most: Limited) -> Result<(), String> {
+        self.budget.limit_for(&format!("goal {goal}"), dollars(most))
+    }
+    fn holds_money(&self, _: &std::path::Path, most: Limited) -> Result<(String, Arc<dyn Money>), String> {
+        let mut n = self.held.lock().unwrap();
+        *n += 1;
+        let name = format!("suggestion {n}");
+        self.budget.limit_for(&name, dollars(most))?;
+        Ok((name.clone(), Arc::new(Purse(self.budget.clone(), name))))
+    }
+    fn moves_money(&self, held: &str, goal: TaskId) -> Result<(), String> {
+        self.budget.moves(held, &format!("goal {goal}"))
+    }
+    fn tell(&self, _: &str) {}
+}
+
+/// A model that costs money can suggest what a goal needs, within the limit that the goal is to have. That counts for the goal then.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_suggestion_draws_from_the_money_of_the_goal_that_comes_of_it() {
+    let (dir, place) = common::place();
+    std::fs::create_dir(dir.path().join("p")).unwrap();
+    let (work, _) = everybody(100);
+    let model = Does::new(move |r, n| match r.system.starts_with("A user gives an agent a goal.") {
+        true => Ok(Reply { usage: Usage { input: 9_000, cached: None, output: 1_000 }, ..says(r#"{"criteria": [{"text": "It is made", "command": "test -f made"}]}"#) }),
+        false => (work.react)(r, n),
+    });
+    let budget = misan_plugin_budget::Budget::open(&Database::open(place.clone()).unwrap(), dir.path(), misan_plugin_budget::Budget::DEFAULT, 0).unwrap();
+    let house = Arc::new(Pays { budget: budget.clone(), dir: dir.path().into(), model: model.clone(), held: Mutex::default() });
+    let desk = Desk::new(common::open(&place), &dir.path().join("p"), "/goal ", Some(house));
+    // Without a limit, and before the user saw where it goes, nothing goes out.
+    assert!(desk.command("suggest Make it").await.unwrap_err().contains("money: 5"));
+    assert!(desk.command("suggest Make it\nmoney: 2").await.unwrap().contains("Say it once more"));
+    assert!(model.count() == 0 && budget.this_month().unwrap().spent().is_zero());
+    let shown = desk.command("suggest Make it\nmoney: 2").await.unwrap();
+    assert!(shown.contains("1. It is made") && shown.contains("counts for the goal once it begins. suggestion 1: $0.01 of $2.00"), "{shown}");
+    // What is too dear for the limit is not sent.
+    let _ = desk.command("suggest Make that\nmoney: 0.0001").await;
+    let no = desk.command("suggest Make that\nmoney: 0.0001").await.unwrap_err();
+    assert!(no.contains("Nothing was sent") && model.count() == 1, "{no}");
+    desk.command("start").await.unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(60), desk.rests()).await.unwrap();
+    // All that was spent is for this goal.
+    let goal = budget.purpose("goal 1").unwrap().unwrap();
+    assert!(model.count() > 1 && goal.spent() == budget.this_month().unwrap().spent() && goal.spent() > Dollars::cents(1), "{goal}");
+    assert_eq!(budget.purpose("suggestion 1").unwrap().unwrap().left(), Some(Dollars::default()));
+}
