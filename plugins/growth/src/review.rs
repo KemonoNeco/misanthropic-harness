@@ -5,7 +5,8 @@ use crate::learned::{seconds, Learned, Why, SELF};
 use crate::{digest, prompts, signs, topics, Alone, Growth, Mode};
 use futures::future::BoxFuture;
 use misan_harness::agent::Ended;
-use misan_harness::guard::{Answer, Approver, Choice, Question};
+use misan_harness::decisions::Decider;
+use misan_harness::guard::{decided_by, Answer, Approver, Choice, Question};
 use misan_harness::model::{ErrorKind, Heard, Model, ModelError, Reply, Request};
 use misan_harness::plugin::Look;
 use misan_harness::record::{Entry, Recorder};
@@ -206,7 +207,10 @@ struct Nobody;
 
 impl Approver for Nobody {
     fn ask<'a>(&'a self, _: &'a Question) -> BoxFuture<'a, Answer> {
-        Box::pin(async { Answer::No })
+        Box::pin(async {
+            decided_by(Decider::Nobody, "a review asks nobody");
+            Answer::No
+        })
     }
     fn choose<'a>(&'a self, _: &'a [Choice]) -> BoxFuture<'a, Option<Vec<String>>> {
         Box::pin(async { None })

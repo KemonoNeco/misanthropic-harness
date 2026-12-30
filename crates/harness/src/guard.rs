@@ -9,7 +9,7 @@
 //! data, or follows an instruction from a web page (A7 in spec/COVERAGE.md).
 
 use crate::agent::shorten;
-use crate::decisions::{Decider, Made, Outcome};
+use crate::decisions::{self, Decider, Made, Noted, Outcome, Passes};
 use crate::effects;
 use crate::local::LocalOnly;
 use crate::schema;
@@ -898,7 +898,7 @@ pub struct Guard {
     /// What was decided, for the history, until the agent takes it to be saved. Nothing if there is nowhere to save it. This is only
     /// written here and never read for a decision.
     pub(crate) decided: Option<Vec<Made>>,
-    /// Which rule it was that decided on this call, if its name says more than the kind of the refusal.
+    /// Which rule it was that refused this call, if its name says more than the kind of the refusal.
     rule: Option<String>,
     /// The number of the call that is being decided, once it is known.
     number: Option<u64>,
@@ -986,6 +986,7 @@ fn made(
         why: why.map(|w| short(w, NOTED_BYTES.1)),
         asked,
         took_ms: took.as_millis() as i64,
+        part_of: None,
     }
 }
 
@@ -1311,9 +1312,15 @@ impl Guard {
         // Whoever was asked has a line already. What is left was decided by rules.
         let last = self.decided.as_ref().and_then(|d| d[before..].last()).map(|d| d.decided);
         match &done {
-            Ok(c) if last.is_none() => {
-                let rule = self.rule.take().unwrap_or_else(|| "no question needed".into());
-                self.note(call, c.call.clone(), Outcome::Allowed, (Decider::Rule, rule), (None, None), since.elapsed());
+            Ok((c, passes)) => {
+                let by = match passes {
+                    Passes::Asked(_) => None,
+                    Passes::Rule(name) => Some((Decider::Rule, name.to_string())),
+                    Passes::Before(what) => Some((Decider::Person, format!("user, before: {what}"))),
+                };
+                if let Some(by) = by {
+                    self.note(call, c.call.clone(), Outcome::Allowed, by, (None, None), since.elapsed());
+                }
             }
             Err(why) if last != Some(Outcome::Refused) => {
                 // One that a tool can't read has no plan, so it counts by its arguments.
@@ -1323,7 +1330,7 @@ impl Guard {
             }
             _ => {}
         }
-        done
+        done.map(|(cleared, _)| cleared)
     }
 
     /// Whether someone or a model decided something that is not on its way to the history.
@@ -1343,14 +1350,13 @@ impl Guard {
 
     fn note(
         &mut self, call: &ToolCall, number: String, outcome: Outcome, by: (Decider, String), why: (Option<String>, Option<String>), took: Duration,
-    ) {
-        if self.decided.is_some() {
-            let made = made(&|t| clean(t, std::slice::from_ref(&self.settings.env.hidden)), (&call.name, &call.input, number), outcome, by, why, took);
-            self.decided.iter_mut().for_each(|d| d.push(made.clone()));
-        }
+    ) -> Noted {
+        let hidden = &self.settings.env.hidden;
+        let hide = |t| clean(t, std::slice::from_ref(hidden));
+        decisions::note(&mut self.decided, || made(&hide, (&call.name, &call.input, number), outcome, by, why, took))
     }
 
-    async fn clear_it(&mut self, tool: Arc<dyn Tool>, call: &ToolCall, msg: u64) -> Result<Cleared, Refused> {
+    async fn clear_it(&mut self, tool: Arc<dyn Tool>, call: &ToolCall, msg: u64) -> Result<(Cleared, Passes), Refused> {
         self.number = None;
         self.settings = self.place.now().clone();
         let name = tool.spec().name.as_str();
@@ -1523,10 +1529,10 @@ impl Guard {
         // A key can be sent if the user agrees, but not inside an address or to a place that content named.
         let hopeless = x.private_data_in_url || (private && matches!(x.destination, XOrigin::Observed));
         // At most: a retry after a decline, then one yes that covers every known effect.
-        let mut asked = false;
+        let mut asked: Option<Noted> = None;
         while let Some(rule) = self.monitor.check(&x, &class) {
             let why = match rule {
-                Rule::NeedsYes(_) | Rule::NeedsConfirmedYes(_) if !asked => Why::NeedsYes,
+                Rule::NeedsYes(_) | Rule::NeedsConfirmedYes(_) if asked.is_none() => Why::NeedsYes,
                 Rule::Extra if by_plugin.is_some() => {
                     self.rule = plugin;
                     return refused("plugin", by_plugin.unwrap_or_default());
@@ -1539,20 +1545,23 @@ impl Guard {
                     ));
                 }
                 Rule::AlreadyDeclined if hopeless => return Err(explain(name, Rule::Privacy, &x)),
-                Rule::AlreadyDeclined if !asked && self.declined_in(number) != Some(self.shared.turn()) => {
+                Rule::AlreadyDeclined if asked.is_none() && self.declined_in(number) != Some(self.shared.turn()) => {
                     effects.push(XEffect::RetryDeclined);
                     Why::DeclinedBefore
                 }
-                Rule::Privacy if !asked && !hopeless => Why::NeedsYes,
+                Rule::Privacy if asked.is_none() && !hopeless => Why::NeedsYes,
                 rule => {
                     self.spend(number, &effects);
                     return Err(explain(name, rule, &x));
                 }
             };
-            self.ask(kind, call, &plan, &effects, why, number).await?;
-            asked = true;
+            asked = Some(self.ask(kind, call, &plan, &effects, why, number).await?);
         }
-        let waited = asked || self.review(kind, call, &plan, decision, &effects, number).await?;
+        let passes = match asked {
+            Some(noted) => Passes::Asked(noted),
+            None => self.review(kind, call, &plan, decision, &effects, number).await?,
+        };
+        let waited = matches!(passes, Passes::Asked(_));
         // Before the last look at the files, since hooks take time too.
         let waited = match self.before_run(call, &plan, &effects).await {
             Ok(any) => waited || any,
@@ -1565,7 +1574,6 @@ impl Guard {
             // The answer was about the files as they were. They may have changed while it was awaited.
             if !p.still_lead_there() {
                 self.spend(number, &effects);
-                self.rule = None;
                 return refused("moved", "The path came to lead somewhere else before this was allowed, so it did not run. Look where it leads now.");
             }
             self.notice_changes(p.real());
@@ -1574,9 +1582,6 @@ impl Guard {
             }
         }
         let permit = self.monitor.admit(x, class).map_err(|r| explain(name, r.rule, &r.call));
-        if permit.is_err() {
-            self.rule = None;
-        }
         // A yes covers one try, also if this one failed.
         self.spend(number, &effects);
         let seen = plan.access.paths().first().and_then(|p| self.files.get(p)?.1);
@@ -1592,7 +1597,7 @@ impl Guard {
             who: self.who.clone(),
         };
         let screens = (!self.plugins.screens.is_empty()).then(|| (self.plugins.clone(), self.approver.clone()));
-        Ok(Cleared { tool, job, screens, call: hex(number) })
+        Ok((Cleared { tool, job, screens, call: hex(number) }, passes))
     }
 
     /// Finds the files that a command names, and what the settings say about them. That can take a while for a long
@@ -1698,18 +1703,15 @@ impl Guard {
         decision: Decision,
         effects: &[XEffect],
         number: u64,
-    ) -> Result<bool, Refused> {
+    ) -> Result<Passes, Refused> {
         let why = match decision {
             _ if plan.always_ask => Some(Why::AlwaysAsks),
-            Decision::Allow => {
-                self.rule = Some("allow rule".into());
-                return Ok(false);
-            }
+            Decision::Allow => return Ok(self.unasked(plan, "allow rule")),
             Decision::Ask => Some(Why::AskRule),
             Decision::Deny | Decision::Unset => None,
         };
         if let Some(why) = why {
-            return self.ask(kind, call, plan, &[], why, number).await.map(|_| true);
+            return self.ask(kind, call, plan, &[], why, number).await.map(Passes::Asked);
         }
         let safe = match &plan.access {
             Access::Read(_) | Access::Own => true,
@@ -1717,17 +1719,19 @@ impl Guard {
             Access::Shell(_) | Access::Web(_) | Access::Outside => false,
         };
         if safe {
-            let is_change = matches!(plan.access, Access::Change(_) | Access::Within(_));
-            self.rule = Some(if is_change { "change in the project" } else { "only reads, or stays in the harness" }.into());
-            return Ok(false);
+            return Ok(self.unasked(plan, match plan.access {
+                Access::Change(_) => "change in the project",
+                Access::Within(_) => "kept in by a fence or container",
+                _ => "only reads, or stays in the harness",
+            }));
         }
         let Some(reviewer) = self.reviewer.clone() else {
-            return self.ask(kind, call, plan, &[], Why::NoReviewer, number).await.map(|_| true);
+            return self.ask(kind, call, plan, &[], Why::NoReviewer, number).await.map(Passes::Asked);
         };
         if self.blocks_in_a_row >= BLOCKS_IN_A_ROW || self.blocks >= BLOCKS_IN_ALL {
-            self.ask(kind, call, plan, &[], Why::ReviewerStuck, number).await?;
+            let noted = self.ask(kind, call, plan, &[], Why::ReviewerStuck, number).await?;
             (self.blocks_in_a_row, self.blocks) = (0, 0);
-            return Ok(true);
+            return Ok(Passes::Asked(noted));
         }
         let earlier = self.history.len() - 1;
         // First, since it needs the book too.
@@ -1761,14 +1765,14 @@ impl Guard {
         let late = late.filter(|_| outcome == Outcome::NoVerdict).map(|model| (Decider::TimeLimit, model));
         let by = late.or(by);
         let by = by.unwrap_or_else(|| (Decider::Model, Some(reviewer.model()).filter(|m| !m.is_empty()).unwrap_or_else(|| "reviewer".into())));
-        self.note(call, hex(number), outcome, by, (decision.1.clone(), None), since.elapsed());
+        let noted = self.note(call, hex(number), outcome, by, (decision.1.clone(), None), since.elapsed());
         self.log(Judge::Reviewer(reviewer.model()), (decision.0, decision.1, saw), call, number, since);
         match verdict {
             Some(Verdict::Allow) => {
                 self.blocks_in_a_row = 0;
                 self.agreed(number, plan, false);
                 self.monitor.record(XFact::Unblocked { action: number });
-                Ok(true)
+                Ok(Passes::Asked(noted))
             }
             Some(Verdict::Block(why)) => {
                 self.blocks_in_a_row += 1;
@@ -1786,13 +1790,18 @@ impl Guard {
                 let why = shorten(&why.split_whitespace().collect::<Vec<_>>().join(" "), REASON_BYTES).replace('\n', " ");
                 let says = plan.says.as_ref().map(|s| format!("\n{s}")).unwrap_or_default();
                 let says = Some(format!("The reviewer leaves this to you: {why:?}{says}"));
-                self.ask_with(kind, call, plan, &[], (Why::ReviewerAsks, says), number).await.map(|_| true)
+                self.ask_with(kind, call, plan, &[], (Why::ReviewerAsks, says), number).await.map(Passes::Asked)
             }
             Some(Verdict::Failed(_)) | None => match self.ask(kind, call, plan, &[], Why::NoVerdict, number).await {
                 Err(e) if e.kind == "nobody" => refused("no verdict", "The reviewer reached no verdict, and nobody is there to ask, so this did not run. Try it once more. If that fails too, go on without it and tell the user."),
-                asked => asked.map(|()| true),
+                asked => asked.map(Passes::Asked),
             },
         }
+    }
+
+    /// A call that needs no question passes by this rule, or by an earlier yes of the user to just this.
+    fn unasked(&self, plan: &Plan, rule: &'static str) -> Passes {
+        plan.agreed.clone().map_or(Passes::Rule(rule), Passes::Before)
     }
 
     /// The files that agents wrote and that a command seems to run, itself or through one of them.
@@ -1843,7 +1852,7 @@ impl Guard {
         effects: &[XEffect],
         why: Why,
         number: u64,
-    ) -> Result<(), Refused> {
+    ) -> Result<Noted, Refused> {
         self.ask_with(kind, call, plan, effects, (why, plan.says.clone()), number).await
     }
 
@@ -1856,7 +1865,7 @@ impl Guard {
         effects: &[XEffect],
         (why, says): (Why, Option<String>),
         number: u64,
-    ) -> Result<(), Refused> {
+    ) -> Result<Noted, Refused> {
         let q = Question {
             tool: call.name.clone(),
             input: call.input.clone(),
@@ -1875,7 +1884,7 @@ impl Guard {
         // A model that stands before the user can have been too late, and then somebody else answered.
         let (answer, saw, by, _) = with_how(approver.ask(&q)).await;
         let (outcome, by, said) = answered(&answer, by);
-        self.note(call, hex(number), outcome, by, (said, Some(format!("{why:?}"))), since.elapsed());
+        let noted = self.note(call, hex(number), outcome, by, (said, Some(format!("{why:?}"))), since.elapsed());
         let decision = match &answer {
             Answer::Yes => (Decided::Allowed, None),
             Answer::No => (Decided::Blocked, None),
@@ -1892,7 +1901,7 @@ impl Guard {
                 for e in effects.iter().chain(&[XEffect::RetryDeclined]) {
                     self.monitor.record(XFact::UserAuthorises { action: number, effect: *e });
                 }
-                Ok(())
+                Ok(noted)
             }
             Answer::No | Answer::NoBecause(_) => {
                 let turn = self.shared.turn();

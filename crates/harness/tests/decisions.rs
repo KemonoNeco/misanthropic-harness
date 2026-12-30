@@ -8,13 +8,16 @@ mod history;
 use common::*;
 use history::*;
 use futures::future::BoxFuture;
-use misan_harness::decisions::{Decider, Format, Outcome, Wanted};
-use misan_harness::guard::{decided_by, Answer, Approver, Case, Question, Reviewer, Verdict};
+use misan_harness::decisions::{Decider, Format, Outcome, PartOf, Wanted};
+use misan_harness::guard::{decided_by, Answer, Approver, Case, Job, Question, Reviewer, Verdict};
 use misan_harness::model::*;
 use misan_harness::plugin::{Hooks, Incoming, Look, Plugin, Registry};
 use misan_harness::review::ModelReviewer;
 use misan_harness::session::{self};
+use misan_harness::settings::Paths;
+use misan_harness::tools::{Access, Output, Plan, Spec, Tool};
 use serde_json::{json, Value};
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -374,6 +377,172 @@ async fn the_server_keeps_no_samples_of_what_was_decided() {
     let p = place();
     p.store();
     let sql = "SELECT count(*)::text FROM pg_attribute a JOIN pg_class c ON c.oid = attrelid WHERE relnamespace = 'misan'::regnamespace
-               AND relname ~ '^decisions(_[0-9]+)?$' AND attstattarget IS DISTINCT FROM 0 AND attname IN ('tool', 'input', 'who', 'why', 'agent')";
+               AND relname ~ '^decisions(_[0-9]+)?$' AND attstattarget IS DISTINCT FROM 0 AND attname IN ('tool', 'input', 'who', 'why', 'agent', 'part_of')";
     assert_eq!(stores::ask(&p.folder, sql), "0");
+}
+
+/// A tool that says what it touches, and to what the user agreed before.
+struct Says(Spec, fn() -> Plan);
+
+impl Tool for Says {
+    fn spec(&self) -> &Spec {
+        &self.0
+    }
+    fn plan(&self, _: &Value, project: &Path) -> Result<Plan, String> {
+        let plan = (self.1)();
+        // Its folder is only known here.
+        Ok(if matches!(plan.access, Access::Within(_)) { Plan { agreed: plan.agreed, ..Access::Within(Paths::project(project)).into() } } else { plan })
+    }
+    fn run(&self, _: Job) -> BoxFuture<'static, Output> {
+        Box::pin(async { Output::ok("ran") })
+    }
+}
+
+struct Adds(Vec<(&'static str, fn() -> Plan)>);
+
+impl Plugin for Adds {
+    fn name(&self) -> &str {
+        "adds"
+    }
+    fn register(&self, to: &mut Registry) -> std::io::Result<()> {
+        self.0.iter().for_each(|(name, plan)| {
+            to.tool(Says(Spec::new(*name, "Says what it touches.", json!({"type": "object"})), *plan));
+        });
+        Ok(())
+    }
+}
+
+/// Such as a tool that an agent wrote and whose text the user agreed to. It is their decision, but it lets nothing pass that has to ask.
+#[tokio::test]
+async fn an_earlier_yes_counts_as_the_users_and_allows_nothing() {
+    let p = place();
+    p.user.answers.lock().unwrap().extend([Answer::No, Answer::No]);
+    let agreed = || Some("version 2 of the tool x".to_string());
+    let tools: Vec<(&str, fn() -> Plan)> = vec![
+        ("Kept", || Plan { agreed: Some("version 2 of the tool x".into()), ..Access::Own.into() }), ("Own", || Access::Own.into()),
+        ("Fenced", || Access::Within(Paths::project(Path::new("/"))).into()),
+        ("Out", || Plan { agreed: Some("version 2 of the tool x".into()), ..Access::Outside.into() }),
+        ("Always", || Plan { agreed: Some("version 2 of the tool x".into()), always_ask: true, ..Access::Own.into() }),
+        ("Closed", || Plan { agreed: Some("version 2 of the tool x".into()), ..Access::Own.into() }),
+    ];
+    let list = tools.iter().map(|(name, _)| (*name, json!({}))).collect();
+    drop(p.does(list, |c| {
+        c.plugins.push(Arc::new(Adds(tools)));
+        c.settings = c.settings.clone().deny("Closed").unwrap();
+    }).await);
+    let all: Vec<_> = p.all().into_iter().map(|d| (d.tool, d.decider, d.decided, d.who)).collect();
+    use Decider::{Person, Rule};
+    use Outcome::{Allowed, Refused};
+    let before = format!("user, before: {}", agreed().unwrap());
+    let right = [("Kept", Person, Allowed, &*before), ("Own", Rule, Allowed, "only reads, or stays in the harness"), ("Fenced", Rule, Allowed, "kept in by a fence or container"),
+        ("Out", Person, Refused, "user"), ("Always", Person, Refused, "user"), ("Closed", Rule, Refused, "deny rule")];
+    assert_eq!(all, right.map(|(tool, by, how, who)| (tool.to_string(), by, how, who.to_string())));
+    assert_eq!(p.user.count(), 2);
+}
+
+/// A goal can have several sessions, with workers of their own.
+#[tokio::test]
+async fn all_decisions_of_a_goal_are_found_together() {
+    let p = place();
+    p.user.answers.lock().unwrap().extend(vec![Answer::Yes; 8]);
+    let goal = |what: &str| Wanted { part_of: Some(what.into()), ..Wanted::default() };
+    // One with a sub-agent, one of its own, one of another goal and one of none.
+    let work = PartOf::default();
+    work.set(Some("goal 7"));
+    let replies = vec![calls(&[("Agent", json!({"description": "d", "prompt": "echo", "name": "bob"}))]), calls(&[bash("echo sub")]), says("sub done"), says("done")];
+    let mut c = p.config(replies);
+    c.part_of = work.clone();
+    let mut a = session::start(c).await.unwrap();
+    a.say("do the work", &mut |_| {}).await.unwrap();
+    drop(a);
+    for (what, command) in [(Some("goal 7"), "echo two"), (Some("goal 70"), "echo other"), (None, "echo none")] {
+        drop(p.does(vec![bash(command)], |c| c.part_of.set(what)).await);
+    }
+    let found = p.found(&goal("goal 7"));
+    let commands: Vec<_> = found.iter().map(|d| (d.agent.is_empty(), d.input["command"].as_str().unwrap_or("-"))).collect();
+    assert_eq!(commands, [(true, "-"), (false, "echo sub"), (true, "echo two")]);
+    assert_ne!(found[0].session, found[2].session);
+    assert_eq!((p.found(&goal("goal 70")).len(), p.found(&goal("goal")).len(), p.all().len()), (1, 0, 5));
+    // The words find it too, and both exports have it.
+    assert_eq!(p.found(&Wanted { words: "goal two".into(), ..Wanted::default() }).len(), 1);
+    assert_eq!(p.export(&goal("goal 7"), Format::JsonLines).matches("\"part_of\":\"goal 7\"").count(), 3);
+    let table = cells(&p.export(&goal("goal 7"), Format::Csv));
+    assert_eq!((table[0].last().unwrap().as_str(), table[1].last().unwrap().as_str()), ("part_of", "goal 7"));
+}
+
+/// Each step has the work that went on when it was decided, also if that begins or ends in the middle of a session.
+#[tokio::test]
+async fn work_that_begins_in_a_session_counts_from_then_on() {
+    let p = place();
+    p.user.answers.lock().unwrap().extend(vec![Answer::Yes; 3]);
+    let mut c = p.config(vec![calls(&[bash("echo a")]), says("1"), calls(&[bash("echo b")]), says("2"), calls(&[bash("echo c")]), says("3")]);
+    let work = PartOf::default();
+    c.part_of = work.clone();
+    c.settings.hide_key("ZOO", "Zebra-77-stripes");
+    let mut a = session::start(c).await.unwrap();
+    for what in [None, Some("goal Zebra-77-stripes"), None] {
+        work.set(what);
+        a.say("go on", &mut |_| {}).await.unwrap();
+    }
+    assert_eq!(p.all().into_iter().map(|d| d.part_of).collect::<Vec<_>>(), [None, Some("goal [hidden: ZOO]".into()), None]);
+}
+
+/// How each one that answers in the user's place or before them says who decided. Whoever adds one has to say it here, since the guard takes an
+/// answer for the word of a person if it hears nothing else.
+#[test]
+fn whoever_can_answer_for_the_user_is_known() {
+    /// It only asks someone else, or it is where a person answers.
+    const PASSES: &str = "passes";
+    const PERSON: &str = "person";
+    /// Nobody is there, which its answer says.
+    const NOBODY: &str = "nobody";
+    /// It calls `decided_by`.
+    const SAYS: &str = "says";
+    /// A model, whose name the guard asks for.
+    const MODEL: &str = "model";
+    let known = [
+        ("crates/harness/src/guard.rs", "OneAtATime", PASSES), ("crates/harness/src/review.rs", "ModelReviewer", MODEL),
+        ("crates/harness/src/session.rs", "Ready", PASSES), ("crates/tui/src/link.rs", "User", PERSON), ("crates/tui/src/main.rs", "Nobody", NOBODY),
+        ("plugins/example/src/again.rs", "Listens", PASSES), ("plugins/example/src/second.rs", "Both", PASSES),
+        ("plugins/growth/src/review.rs", "Nobody", SAYS), ("plugins/habits/src/lib.rs", "Counts", PASSES),
+        ("plugins/heartbeat/src/round.rs", "Nobody", NOBODY), ("plugins/outcomes/src/meter.rs", "Waits", PASSES),
+        ("plugins/outcomes/src/proof.rs", "Commands", SAYS), ("plugins/outcomes/src/shadow.rs", "Shadow", PASSES),
+        ("programs/assistant/src/host/auto.rs", "Judged", SAYS), ("programs/assistant/src/host/auto.rs", "Auto", SAYS),
+        ("programs/assistant/src/lib.rs", "Nobody", NOBODY), ("programs/discord/src/ask.rs", "Owner", PERSON),
+        // Of the steps that are not joined yet.
+        ("crates/harness/src/plugin/onlooker.rs", "Unasked", NOBODY), ("plugins/goals/src/engine.rs", "Named", PASSES),
+        ("plugins/goals/src/meter.rs", "Asks", PASSES), ("plugins/goals/src/meter.rs", "Reviews", SAYS), ("programs/misan/src/main.rs", "Nobody", NOBODY),
+    ];
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").canonicalize().unwrap();
+    let mut left: Vec<_> = ["crates", "plugins", "programs"].map(|f| root.join(f)).into_iter().filter(|f| f.is_dir()).collect();
+    let mut found = 0;
+    while let Some(path) = left.pop() {
+        if path.is_dir() {
+            // Neither tests nor the kit for them.
+            let is_for_tests = ["tests", "testkit", "examples", "target"].iter().any(|n| path.ends_with(n));
+            if !is_for_tests {
+                left.extend(std::fs::read_dir(&path).unwrap().map(|e| e.unwrap().path()));
+            }
+            continue;
+        }
+        if path.extension().is_none_or(|e| e != "rs") || path.ends_with("tests.rs") {
+            continue;
+        }
+        let name = path.strip_prefix(&root).unwrap().to_string_lossy().replace('\\', "/");
+        let text = std::fs::read_to_string(&path).unwrap();
+        // Those of tests inside of the file are indented.
+        for line in text.lines().filter(|l| l.starts_with("impl")) {
+            let Some((of, who)) = line.split_once(" for ") else { continue };
+            if !["Approver", "Reviewer"].iter().any(|t| of.ends_with(t)) {
+                continue;
+            }
+            let who = who.split(|c: char| !c.is_alphanumeric()).next().unwrap();
+            let how = known.iter().find(|(file, n, _)| *file == name && *n == who).map(|(.., how)| *how);
+            let how = how.unwrap_or_else(|| panic!("{who} in {name} can answer for the user. Say in this test how it tells who decided."));
+            assert!(how != SAYS || text.contains("decided_by("), "{who} in {name}");
+            found += 1;
+        }
+    }
+    // Those of the base, which are always there.
+    assert!(found >= 5, "{found}");
 }

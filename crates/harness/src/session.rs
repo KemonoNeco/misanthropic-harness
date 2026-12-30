@@ -1,6 +1,7 @@
 //! Puts a session together: the tools, the guard and what they share.
 
 use crate::agent::{Agent, Event, Keep, Options, Renew, Slot, Summaries};
+use crate::decisions::PartOf;
 use crate::features::Feature;
 use crate::guard::{self, Approver, Case, Guard, Job, OneAtATime, Reviewer, Shared, Verdict};
 use crate::model::{Asker, Heard, Model, ModelError, Reply, Request};
@@ -40,6 +41,9 @@ pub struct Config {
     /// Keeps the requests to models as they went out, with the replies, if it is on. The agent can't read them nor change
     /// anything about it, also not what an earlier session left there. Only the program can set this, for its user. Default: none.
     pub requests: Option<Requests>,
+    /// The larger work that this session belongs to, such as a goal. The history of decisions ([`crate::decisions`]) names it, also for the
+    /// calls of sub-agents. A plugin finds it at [`Registry::part_of`]. Default: none.
+    pub part_of: PartOf,
     pub options: Options,
     /// Tools whose schema the model only gets when it asks for it through ToolSearch. This keeps requests small. But
     /// each time a tool is loaded, most services can't use their cache for the next request, and the whole conversation
@@ -134,6 +138,7 @@ impl Config {
             reviewer: None,
             record: Recorder::off(),
             requests: None,
+            part_of: PartOf::default(),
             options: Options::default(),
             hold_back: HELD.iter().map(|s| s.to_string()).collect(),
             skills,
@@ -568,6 +573,7 @@ pub async fn start(mut c: Config) -> io::Result<Agent> {
         session: shared.session().into(),
         utc_offset: c.utc_offset.unwrap_or(0),
         memory: memory.clone(),
+        part_of: c.part_of.clone(),
     });
     let tasks = todo::Tasks::default();
     if !off.contains(&Feature::Tasks) {
@@ -748,6 +754,7 @@ pub async fn start(mut c: Config) -> io::Result<Agent> {
     };
     let make = {
         let (model, user, shared, record) = (model.clone(), user.clone(), shared.clone(), record.clone());
+        let part_of = c.part_of.clone();
         let saver = for_others.clone();
         let (say, project) = (say.clone(), settings.project().to_path_buf());
         move |name: &str, input: &Value, settings: Arc<Settings>| {
@@ -767,7 +774,7 @@ pub async fn start(mut c: Config) -> io::Result<Agent> {
             let tools = if kind.folder.is_none() && agents::only_looks(input) { &kind.look } else { &kind.tools };
             let agent = Agent::new(model, tools.clone(), guard, record.clone(), options).sub_agent(name).summaries(kind.summaries.clone());
             match &saver {
-                Some(s) => agent.kept_by(Keep { saver: Arc::new(s.sub_agent(name)), more: of_sub.clone(), said: false }),
+                Some(s) => agent.kept_by(Keep { saver: Arc::new(s.sub_agent(name)), more: of_sub.clone(), said: false, part_of: part_of.clone() }),
                 None => agent,
             }
         }
@@ -923,5 +930,5 @@ pub async fn start(mut c: Config) -> io::Result<Agent> {
         all.extend(place.map(|p| ("worktree".into(), json(&p))));
         all
     };
-    Ok(agent.kept_by(Keep { saver, more: Arc::new(more), said: has_plugins }))
+    Ok(agent.kept_by(Keep { saver, more: Arc::new(more), said: has_plugins, part_of: c.part_of }))
 }

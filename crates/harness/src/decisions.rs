@@ -4,6 +4,7 @@
 //! It is a record. The guard writes it and never reads it, so what stands in it allows nothing. An agent has no tool for it.
 //! Each step of deciding has its line, so a call that a model passed on to the user has two, with the same [`Decision::call`].
 
+use crate::agent::shorten;
 use crate::layers::utc;
 use crate::store::db::{values, Row, Step, Value as Bound, Wrong};
 use crate::store::{failed, json, millis, time, Store};
@@ -11,6 +12,7 @@ use crate::tools::words;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::io::{self, Write};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::SystemTime;
 
 /// The table, split by session as the others are, so that a deletion only writes the parts anew where that session was.
@@ -20,18 +22,19 @@ pub(crate) const TABLE: &str = "
         call TEXT NOT NULL, tool TEXT NOT NULL, input TEXT NOT NULL,
         decided TEXT NOT NULL CHECK (decided IN ('allowed', 'refused', 'passed on', 'no verdict')),
         decider TEXT NOT NULL CHECK (decider IN ('person', 'rule', 'model', 'time limit', 'nobody')),
-        who TEXT NOT NULL, why TEXT, asked TEXT, took_ms BIGINT NOT NULL, PRIMARY KEY(id, session)
+        who TEXT NOT NULL, why TEXT, asked TEXT, took_ms BIGINT NOT NULL, part_of TEXT, PRIMARY KEY(id, session)
     ) PARTITION BY HASH(session);
     CREATE INDEX decisions_by_session ON decisions(session, id);
+    CREATE INDEX decisions_by_work ON decisions(part_of, id) WHERE part_of IS NOT NULL;
     DO $$ BEGIN
         FOR n IN 0..15 LOOP
             EXECUTE format('CREATE TABLE decisions_%1$s PARTITION OF decisions FOR VALUES WITH (MODULUS 16, REMAINDER %1$s)', n);
         END LOOP;
     END $$;
     ALTER TABLE decisions ALTER agent SET STATISTICS 0, ALTER tool SET STATISTICS 0, ALTER input SET STATISTICS 0,
-        ALTER who SET STATISTICS 0, ALTER why SET STATISTICS 0;
+        ALTER who SET STATISTICS 0, ALTER why SET STATISTICS 0, ALTER part_of SET STATISTICS 0;
 ";
-const COLUMNS: &str = "id, session, agent, at, call, tool, input, decided, decider, who, why, asked, took_ms";
+const COLUMNS: &str = "id, session, agent, at, call, tool, input, decided, decider, who, why, asked, took_ms, part_of";
 /// Rows that are read at once.
 const PAGE: usize = 200;
 
@@ -86,6 +89,45 @@ impl Outcome {
     }
 }
 
+/// Who let a call pass. The guard can't let one pass without this, so a new way to do that doesn't compile before it says who decides there.
+pub(crate) enum Passes {
+    /// Somebody or a model was asked about it just now, and has a line.
+    Asked(Noted),
+    /// A rule of the user or the harness, by its name.
+    Rule(&'static str),
+    /// The user agreed to just this before, and to what. See [`Plan::agreed`](crate::tools::Plan::agreed).
+    Before(String),
+}
+
+/// That a decision has its line. Only [`note`] makes one.
+#[derive(Clone, Copy)]
+pub(crate) struct Noted(());
+
+/// Notes a decision, if there is a place where it is saved.
+pub(crate) fn note(to: &mut Option<Vec<Made>>, made: impl FnOnce() -> Made) -> Noted {
+    if let Some(all) = to {
+        all.push(made());
+    }
+    Noted(())
+}
+
+/// The larger work that a session belongs to, such as a goal, so that all decisions of it can be found together, whichever sessions and
+/// workers made the calls. Copies share it. The program sets it, or the plugin that leads the work, and each decision has what stood here
+/// when it was made. Several sessions with the same text belong together.
+#[derive(Clone, Debug, Default)]
+pub struct PartOf(Arc<Mutex<Option<String>>>);
+
+impl PartOf {
+    pub fn set(&self, what: Option<&str>) {
+        // An index takes no more than a few thousand bytes.
+        let what = what.map(|w| shorten(&w.replace('\0', "\u{fffd}"), 500));
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = what;
+    }
+    pub fn now(&self) -> Option<String> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+}
+
 /// One step of deciding, as the guard notes it.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub(crate) struct Made {
@@ -100,6 +142,8 @@ pub(crate) struct Made {
     pub why: Option<String>,
     pub asked: Option<String>,
     pub took_ms: i64,
+    #[serde(default)]
+    pub part_of: Option<String>,
 }
 
 /// A line of the history. Known keys, and what has the form of one, are left out.
@@ -119,7 +163,7 @@ pub struct Decision {
     pub input: Value,
     pub decided: Outcome,
     pub decider: Decider,
-    /// Which rule or model it was. "user" for a person.
+    /// Which rule or model it was. "user" for a person, and "user, before: ..." if they agreed to just this at an earlier time.
     pub who: String,
     /// The reason that was given, or what the agent was told.
     pub why: Option<String>,
@@ -127,6 +171,8 @@ pub struct Decision {
     pub asked: Option<String>,
     /// How long this step took, such as the wait for an answer.
     pub took_ms: i64,
+    /// The larger work that the session belonged to then, such as a goal. See [`PartOf`].
+    pub part_of: Option<String>,
 }
 
 fn as_utc<S: serde::Serializer>(at: &SystemTime, to: S) -> Result<S::Ok, S::Error> {
@@ -142,6 +188,8 @@ pub struct Wanted {
     pub decider: Option<Decider>,
     pub decided: Option<Outcome>,
     pub session: Option<String>,
+    /// Exactly this [`PartOf`], in all sessions.
+    pub part_of: Option<String>,
     pub from: Option<SystemTime>,
     /// Without what was decided at this time or later.
     pub to: Option<SystemTime>,
@@ -161,12 +209,12 @@ pub(crate) fn insert(t: &mut Step, session: &str, agent: &str, data: &str) -> Re
     // A key can have the same text as one of our own words, and then it can't be read. It must not hold up all else that is saved.
     let made: Made = serde_json::from_str(data).unwrap_or_else(|_| Made {
         at: millis(SystemTime::now()), call: String::new(), tool: String::new(), input: data.into(), decided: Outcome::NoVerdict,
-        decider: Decider::Rule, who: "unreadable".into(), why: None, asked: None, took_ms: 0,
+        decider: Decider::Rule, who: "unreadable".into(), why: None, asked: None, took_ms: 0, part_of: None,
     });
-    let sql = "INSERT INTO decisions(session, agent, at, call, tool, input, decided, decider, who, why, asked, took_ms)
-               VALUES($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)";
+    let sql = "INSERT INTO decisions(session, agent, at, call, tool, input, decided, decider, who, why, asked, took_ms, part_of)
+               VALUES($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)";
     t.run(sql, values![session, agent, made.at, &made.call, &made.tool, &made.input.to_string(), made.decided.name(),
-        made.decider.name(), &made.who, made.why.as_deref(), made.asked.as_deref(), made.took_ms]).map(drop)
+        made.decider.name(), &made.who, made.why.as_deref(), made.asked.as_deref(), made.took_ms, made.part_of.as_deref()]).map(drop)
 }
 
 fn decision(r: &Row) -> Result<Decision, Wrong> {
@@ -188,6 +236,7 @@ fn decision(r: &Row) -> Result<Decision, Wrong> {
         why: r.maybe(10)?,
         asked: r.maybe(11)?,
         took_ms: r.number(12)?,
+        part_of: r.maybe(13)?,
     })
 }
 
@@ -196,7 +245,7 @@ fn holds(d: &Decision, wanted: &[String]) -> bool {
     if wanted.is_empty() {
         return true;
     }
-    let mut all = [&*d.tool, &d.agent, &d.call, &d.who, d.why.as_deref().unwrap_or(""), ""].join("\n");
+    let mut all = [&*d.tool, &d.agent, &d.call, &d.who, d.why.as_deref().unwrap_or(""), d.part_of.as_deref().unwrap_or(""), ""].join("\n");
     words(&d.input, &mut all);
     numbers(&d.input, &mut all);
     let all = small(&all);
@@ -278,6 +327,7 @@ impl Store {
                 Format::Csv => csv(&[
                     &d.id.to_string(), &d.session, &d.agent, &utc(d.at), &d.call, &d.tool, &d.input.to_string(), d.decided.name(),
                     d.decider.name(), &d.who, d.why.as_deref().unwrap_or(""), d.asked.as_deref().unwrap_or(""), &d.took_ms.to_string(),
+                    d.part_of.as_deref().unwrap_or(""),
                 ]),
             };
             n += 1;
@@ -297,7 +347,8 @@ impl Store {
         let mut sql = format!("SELECT {COLUMNS} FROM decisions WHERE id {way} $1");
         // Only what is asked for, so that the database finds the right index.
         let (decider, decided) = (wanted.decider.map(Decider::name), wanted.decided.map(Outcome::name));
-        let texts = [("tool", wanted.tool.as_deref()), ("decider", decider), ("decided", decided), ("session", wanted.session.as_deref())];
+        let texts = [("tool", wanted.tool.as_deref()), ("decider", decider), ("decided", decided), ("session", wanted.session.as_deref()),
+            ("part_of", wanted.part_of.as_deref())];
         let mut more: Vec<Bound> = vec![];
         for (column, text) in texts {
             let Some(text) = text else { continue };

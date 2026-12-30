@@ -1,6 +1,7 @@
 //! The core loop: ask the model, run the tools it calls, give it the results, until it answers.
 
 use crate::compact::{self, bytes, whole_bytes, Block, Gist, Room, BYTES_PER_TOKEN, LARGE};
+use crate::decisions::{Made, PartOf};
 use crate::facts::Facts;
 use crate::guard::{Cleared, Finished, Guard, Refused};
 use crate::local::LocalOnly;
@@ -483,6 +484,8 @@ pub(crate) struct Keep {
     pub more: Arc<More>,
     /// Whether to save what the user said without a message. Only plugins ask for that, so without any it is left out.
     pub said: bool,
+    /// For the history of decisions.
+    pub part_of: PartOf,
 }
 
 /// What an agent needs to go on after its program ended, besides its messages, the user's words and the facts.
@@ -706,7 +709,8 @@ impl Agent {
     /// program hears of it, and the agent goes on.
     fn save(&mut self) {
         let Some(keep) = &self.keep else { return };
-        self.unsaved.extend(self.guard.decided.iter_mut().flat_map(std::mem::take).map(|d| Line::decided(&d)));
+        let part_of = keep.part_of.now();
+        self.unsaved.extend(self.guard.decided.iter_mut().flat_map(std::mem::take).map(|d| Line::decided(&Made { part_of: part_of.clone(), ..d })));
         let (saver, more, untold) = (keep.saver.clone(), keep.more.clone(), !self.first.is_empty());
         self.behind = saver.came_of(&mut self.unsaved).map_or(self.behind, Result::err);
         let mut own = vec![];
