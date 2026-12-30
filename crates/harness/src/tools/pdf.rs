@@ -1,6 +1,7 @@
 //! The text of PDF files. Pictures in them, such as scanned pages, are not shown.
 
 mod fonts;
+mod places;
 
 use flate2::bufread::{DeflateDecoder, ZlibDecoder};
 use pdf_extract::content::Content;
@@ -39,6 +40,7 @@ fn careful<T>(f: impl FnOnce() -> T) -> Option<T> {
 /// program that runs out of memory ends.
 const STREAM: usize = 100_000_000;
 const ALL: usize = 4_000_000_000;
+const TOO_MUCH: &str = "This PDF is not read, since it would unpack to too much.";
 /// Filters that one stream may have on top of each other. Real files have one or two.
 const FILTERS: usize = 4;
 
@@ -157,7 +159,6 @@ impl Packing {
 
     /// Why the library must not get this file, if so.
     fn refuses(&self, bytes: &[u8]) -> Option<&'static str> {
-        const TOO_MUCH: &str = "This PDF is not read, since it would unpack to too much.";
         if self.wrong_table || self.layers > FILTERS {
             return Some(TOO_MUCH);
         }
@@ -280,6 +281,8 @@ struct Room<'a> {
     /// copies it each time.
     saved: usize,
     held: usize,
+    /// Bytes that colour spaces unpack to, each time that one is named.
+    work: usize,
 }
 
 const DEEPEST: usize = 20;
@@ -287,6 +290,7 @@ const DEEPEST: usize = 20;
 const FONTS: usize = 4_000_000;
 const SAVED: usize = 1000;
 const COPIES: usize = 500_000_000;
+const WORK: usize = 1_000_000_000;
 /// Bytes of drawing in one page. The library needs many times as much memory for them.
 const PAGE: usize = 30_000_000;
 
@@ -312,7 +316,7 @@ fn ends(doc: &Document, page: ObjectId, costs: &HashMap<ObjectId, usize>) -> boo
     }
     let none = Dictionary::new();
     let resources = above.iter().find_map(|d| at(doc, d, b"Resources")?.as_dict().ok()).unwrap_or(&none);
-    let mut room = Room { parts: 2000, bytes: PAGE, fonts: 0, used: HashSet::new(), costs, saved: 0, held: 0 };
+    let mut room = Room { parts: 2000, bytes: PAGE, fonts: 0, used: HashSet::new(), costs, saved: 0, held: 0, work: 0 };
     // The page may name the same stream many times, so they are added up before the library does it.
     let mut content = Vec::new();
     for part in doc.get_page_contents(page) {
@@ -324,6 +328,28 @@ fn ends(doc: &Document, page: ObjectId, costs: &HashMap<ObjectId, usize>) -> boo
         }
     }
     part_ends(doc, &content, resources, DEEPEST, &mut room)
+}
+
+/// The streams with colour profiles.
+fn profiles(doc: &Document) -> HashSet<ObjectId> {
+    let mut found = HashSet::new();
+    let mut todo: Vec<&Object> = doc.objects.values().collect();
+    while let Some(object) = todo.pop() {
+        match object {
+            Object::Array(a) => {
+                if let [Object::Name(n), Object::Reference(id), ..] = a.as_slice() {
+                    if n == b"ICCBased" {
+                        found.insert(*id);
+                    }
+                }
+                todo.extend(a);
+            }
+            Object::Dictionary(d) => todo.extend(d.iter().map(|(_, v)| v)),
+            Object::Stream(s) => todo.extend(s.dict.iter().map(|(_, v)| v)),
+            _ => {}
+        }
+    }
+    found
 }
 
 /// Roughly the bytes of a colour space or a mask, with the streams that it names.
@@ -349,7 +375,7 @@ fn part_ends(doc: &Document, content: &[u8], resources: &Dictionary, deeper: usi
     let within = |key: &[u8]| at(doc, resources, key).and_then(|x| x.as_dict().ok());
     let [parts, faces, colours, states] = [b"XObject".as_slice(), b"Font", b"ColorSpace", b"ExtGState"].map(within);
     let before = room.saved;
-    let mut weighed = HashSet::new();
+    let mut weighed = HashMap::new();
     for o in &content.operations {
         let name = o.operands.first().and_then(|n| n.as_name().ok());
         match o.operator.as_str() {
@@ -372,19 +398,27 @@ fn part_ends(doc: &Document, content: &[u8], resources: &Dictionary, deeper: usi
             "q" => room.saved += 1,
             "Q" => room.saved = room.saved.saturating_sub(1).max(before),
             "cs" | "CS" => {
-                if let Some((name, all)) = name.zip(colours).filter(|(n, _)| weighed.insert(n.to_vec())) {
-                    room.held = room.held.max(all.get(name).map_or(0, |c| weigh(doc, c, 3)));
+                if let Some((name, all)) = name.zip(colours) {
+                    let weight = || all.get(name).map_or(0, |c| weigh(doc, c, 3));
+                    let weight = *weighed.entry((false, name)).or_insert_with(weight);
+                    room.held = room.held.max(weight);
+                    room.work = room.work.saturating_add(weight);
                 }
             }
             "gs" => {
-                let state = name.zip(states).and_then(|(n, all)| at(doc, all, n)).and_then(|s| s.as_dict().ok());
-                let mask = state.and_then(|s| at(doc, s, b"SMask"));
-                room.held = room.held.max(mask.map_or(0, |m| weigh(doc, m, 0)));
+                let Some((name, all)) = name.zip(states) else { continue };
+                let weight = || {
+                    let state = at(doc, all, name).and_then(|s| s.as_dict().ok());
+                    state.and_then(|s| at(doc, s, b"SMask")).map_or(0, |m| weigh(doc, m, 0))
+                };
+                let weight = *weighed.entry((true, name)).or_insert_with(weight);
+                room.held = room.held.max(weight);
+                room.work = room.work.saturating_add(weight);
             }
             "sc" | "SC" | "scn" | "SCN" => room.held = room.held.max(o.operands.len() * 8),
             _ => continue,
         }
-        if room.fonts > FONTS || room.saved > SAVED || room.saved.saturating_mul(room.held) > COPIES {
+        if room.fonts > FONTS || room.saved > SAVED || room.saved.saturating_mul(room.held) > COPIES || room.work > WORK {
             return false;
         }
     }
@@ -400,6 +434,7 @@ pub fn text(bytes: &[u8], pages: Option<&str>) -> Result<String, String> {
         return Err(why.into());
     }
     let open = || {
+        places::refuses(bytes)?;
         let mut doc = Document::load_mem(bytes).map_err(|e| format!("This PDF can't be read: {e}."))?;
         if doc.is_encrypted() {
             doc.decrypt("").map_err(|_| "This PDF needs a password.".to_string())?;
@@ -408,11 +443,19 @@ pub fn text(bytes: &[u8], pages: Option<&str>) -> Result<String, String> {
         let mut all = ALL;
         let mut streams = doc.objects.values().filter_map(|o| o.as_stream().ok());
         if packing.encrypted && !streams.all(|s| packing.fits(&s.content, packing.layers, &mut all)) {
-            return Err("This PDF is not read, since it would unpack to too much.".into());
+            return Err(TOO_MUCH.into());
         }
         // The library reads through a picture as if it were drawing, and a large one would use up the room of its page.
         for part in doc.objects.values_mut().filter_map(|o| o.as_stream_mut().ok()) {
             if part.dict.get(b"Subtype").and_then(Object::as_name).is_ok_and(|n| n == b"Image") {
+                part.dict.remove(b"Filter");
+                part.dict.remove(b"DecodeParms");
+                part.set_content(Vec::new());
+            }
+        }
+        // It unpacks a colour profile again each time that a page names it, and has no use for what is in there.
+        for id in profiles(&doc) {
+            if let Ok(part) = doc.get_object_mut(id).and_then(Object::as_stream_mut) {
                 part.dict.remove(b"Filter");
                 part.dict.remove(b"DecodeParms");
                 part.set_content(Vec::new());
