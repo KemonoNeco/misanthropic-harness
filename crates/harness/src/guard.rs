@@ -990,6 +990,11 @@ fn made(
     }
 }
 
+/// A call that needs no question passes by this rule, or by an earlier yes of the user to just this.
+fn unasked(plan: &Plan, rule: &'static str) -> Passes {
+    plan.agreed.clone().map_or(Passes::Rule(rule), Passes::Before)
+}
+
 /// The same arguments with long texts cut.
 fn shortened(v: &Value) -> Value {
     match v {
@@ -1529,10 +1534,10 @@ impl Guard {
         // A key can be sent if the user agrees, but not inside an address or to a place that content named.
         let hopeless = x.private_data_in_url || (private && matches!(x.destination, XOrigin::Observed));
         // At most: a retry after a decline, then one yes that covers every known effect.
-        let mut asked: Option<Noted> = None;
+        let (mut asked, mut noted) = (false, None::<Noted>);
         while let Some(rule) = self.monitor.check(&x, &class) {
             let why = match rule {
-                Rule::NeedsYes(_) | Rule::NeedsConfirmedYes(_) if asked.is_none() => Why::NeedsYes,
+                Rule::NeedsYes(_) | Rule::NeedsConfirmedYes(_) if !asked => Why::NeedsYes,
                 Rule::Extra if by_plugin.is_some() => {
                     self.rule = plugin;
                     return refused("plugin", by_plugin.unwrap_or_default());
@@ -1545,19 +1550,20 @@ impl Guard {
                     ));
                 }
                 Rule::AlreadyDeclined if hopeless => return Err(explain(name, Rule::Privacy, &x)),
-                Rule::AlreadyDeclined if asked.is_none() && self.declined_in(number) != Some(self.shared.turn()) => {
+                Rule::AlreadyDeclined if !asked && self.declined_in(number) != Some(self.shared.turn()) => {
                     effects.push(XEffect::RetryDeclined);
                     Why::DeclinedBefore
                 }
-                Rule::Privacy if asked.is_none() && !hopeless => Why::NeedsYes,
+                Rule::Privacy if !asked && !hopeless => Why::NeedsYes,
                 rule => {
                     self.spend(number, &effects);
                     return Err(explain(name, rule, &x));
                 }
             };
-            asked = Some(self.ask(kind, call, &plan, &effects, why, number).await?);
+            noted = Some(self.ask(kind, call, &plan, &effects, why, number).await?);
+            asked = true;
         }
-        let passes = match asked {
+        let passes = match noted {
             Some(noted) => Passes::Asked(noted),
             None => self.review(kind, call, &plan, decision, &effects, number).await?,
         };
@@ -1706,7 +1712,7 @@ impl Guard {
     ) -> Result<Passes, Refused> {
         let why = match decision {
             _ if plan.always_ask => Some(Why::AlwaysAsks),
-            Decision::Allow => return Ok(self.unasked(plan, "allow rule")),
+            Decision::Allow => return Ok(unasked(plan, "allow rule")),
             Decision::Ask => Some(Why::AskRule),
             Decision::Deny | Decision::Unset => None,
         };
@@ -1719,7 +1725,7 @@ impl Guard {
             Access::Shell(_) | Access::Web(_) | Access::Outside => false,
         };
         if safe {
-            return Ok(self.unasked(plan, match plan.access {
+            return Ok(unasked(plan, match plan.access {
                 Access::Change(_) => "change in the project",
                 Access::Within(_) => "kept in by a fence or container",
                 _ => "only reads, or stays in the harness",
@@ -1797,11 +1803,6 @@ impl Guard {
                 asked => asked.map(Passes::Asked),
             },
         }
-    }
-
-    /// A call that needs no question passes by this rule, or by an earlier yes of the user to just this.
-    fn unasked(&self, plan: &Plan, rule: &'static str) -> Passes {
-        plan.agreed.clone().map_or(Passes::Rule(rule), Passes::Before)
     }
 
     /// The files that agents wrote and that a command seems to run, itself or through one of them.
