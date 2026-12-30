@@ -69,7 +69,7 @@ fn past(w: &mut Work, task: TaskId, keys: &[Key], with_own: bool) -> Result<Hash
         return Ok(all);
     }
     let (whats, names): (Vec<&str>, Vec<&str>) = keys.iter().map(|(w, n)| (w.as_str(), n.as_str())).unzip();
-    let (gone, ended) = (GONE.map(State::name), TaskState::ALL.into_iter().filter(|s| s.has_ended()).map(|s| s.name()).collect::<Vec<_>>());
+    let (gone, ended) = (GONE.map(State::name), TaskState::ALL.iter().filter(|s| s.has_ended()).map(|s| s.name()).collect::<Vec<_>>());
     let sql = "SELECT t.what, t.name, k.id, n.id, n.kind, n.text, n.folders, a.hash, n.state = 'done', k.state = ANY($6), t.outside
                FROM goal_tasks k CROSS JOIN unnest($2::text[], $3::text[]) f(what, name)
                JOIN goal_things t ON t.task = k.id AND t.what = f.what AND t.name = f.name
