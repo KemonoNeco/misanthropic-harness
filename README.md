@@ -196,7 +196,7 @@ as 0. The assistant always keeps a record, and `misan-assistant stats` shows its
 
 Say what is to be reached, and agents work on it until it is, in the window of `misan` (with `--sessions DIR`) or of the assistant:
 
-```
+```text
 /goal bring this plan to completion and test it
 /goal set Make the parser twice as fast
 check: ./bench.sh
