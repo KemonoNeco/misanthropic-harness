@@ -56,6 +56,19 @@ impl View {
 }
 
 impl Task {
+    /// Nobody could look at an item that was handed in. Nothing if it is no longer that, such as since the planner dropped it. Says which it was.
+    pub(crate) fn gives_up(&self, item: NodeId, why: &str) -> Result<bool, Error> {
+        let (why, mark) = (Said::new(Words::from(why))?, mark()?);
+        self.once(|w| {
+            lock_graph(w, self.id())?;
+            if w.rows("SELECT 1 FROM goal_nodes WHERE task = $1 AND id = $2 AND state = 'reported'", &[&self.id().0, &item.0])?.is_empty() {
+                return Ok(());
+            }
+            self.sets(w, item, State::Blocked, &why, &mark)
+        })?;
+        Ok(self.view().node(item)?.is_some_and(|n| n.state == State::Blocked && n.why == why.text))
+    }
+
     /// Saves what came of the look at an item, with the facts of its worker. If the item is another one by now, such as since the user opened it
     /// again, nothing changes. Gives the state that it has then.
     fn looked_at(&self, h: &HandedIn, down: Option<&Words>, blocks: bool) -> Result<State, Error> {

@@ -78,9 +78,9 @@ pub struct Order(Arc<Inner>);
 type May = dyn Fn(&str) -> bool + Send + Sync;
 
 /// How the services of an order are, for several orders of the same models, such as those of sessions that work beside each other. What one of them
-/// found out, the others need not find out again.
+/// found out, the others need not find out again. The second part is the one of which the user heard last that it gets the requests.
 #[derive(Clone, Default)]
-pub struct Known(Arc<Mutex<(Vec<Health>, u64)>>);
+pub struct Known(Arc<Mutex<(Vec<Health>, u64)>>, Arc<Mutex<usize>>);
 
 /// Tells the user something, with data for the program.
 type Tells = dyn Fn(&str, serde_json::Value) + Send + Sync;
@@ -369,17 +369,37 @@ impl Inner {
             why.extend(against.iter().enumerate().take(at.max(before + 1)).filter_map(skipped));
             (at, before, why.join(". "))
         };
-        if at != before {
+        if let Some(tells) = &self.tells {
+            // That an earlier one is tried again says nothing yet: see `is_back`.
+            let was = {
+                let mut told = self.known.1.lock().unwrap_or_else(PoisonError::into_inner);
+                if at > *told { Some(std::mem::replace(&mut *told, at)) } else { None }
+            };
+            if let Some(was) = was {
+                let why = if was == before { why } else { self.reasons(&self.state(), &against, Instant::now()) };
+                let text = format!("Requests now go to {}, not to {}. {why}.", self.name(at), self.name(was));
+                tells(&text, json!({"from": self.name(was), "to": self.name(at), "why": why}));
+            }
+        } else if at != before {
             let text = format!("Requests now go to {}, not to {}. {why}.", self.name(at), self.name(before));
             let to = self.events.lock().unwrap_or_else(PoisonError::into_inner).clone();
             let data = json!({"from": self.name(before), "to": self.name(at), "why": why});
-            match (&self.tells, to) {
-                (Some(tells), _) => tells(&text, data),
-                (None, Some(to)) => to.tell(&text, data),
-                _ => {}
+            if let Some(to) = to {
+                to.tell(&text, data);
             }
         }
         Ok(at)
+    }
+
+    /// This one answered. If the user heard last that one behind it gets the requests, they hear that it is back.
+    fn is_back(&self, at: usize) {
+        let Some(tells) = &self.tells else { return };
+        let was = {
+            let mut told = self.known.1.lock().unwrap_or_else(PoisonError::into_inner);
+            if at < *told { std::mem::replace(&mut *told, at) } else { return }
+        };
+        let text = format!("Requests now go to {} again, not to {}.", self.name(at), self.name(was));
+        tells(&text, json!({"from": self.name(was), "to": self.name(at), "why": "it answers again"}));
     }
 
     /// What is wrong with each of them.
@@ -478,7 +498,7 @@ impl Order {
             return Err(format!("{name} does not say that it runs on this computer, so the order needs the name of its service."));
         }
         let state = State { health: vec![], active: 0, last: 0, count: 0 };
-        let known = Known(Arc::new(Mutex::new((vec![Health::default(); all.len()], 0))));
+        let known = Known(Arc::new(Mutex::new((vec![Health::default(); all.len()], 0))), Arc::default());
         let id = NUMBER.fetch_add(1, Ordering::Relaxed);
         Ok(Order(Arc::new(Inner { id, all, may: Arc::new(may), state: Mutex::new(state), known, events: Mutex::default(), tells: None })))
     }
@@ -548,6 +568,7 @@ impl Model for Order {
                 Ok(reply) => {
                     let health = &mut inner.state().health[at];
                     *health = Health { counted: health.counted, ..Health::default() };
+                    inner.is_back(at);
                     Ok(reply)
                 }
                 Err(e) => Err(inner.ended(at, began, e).await),

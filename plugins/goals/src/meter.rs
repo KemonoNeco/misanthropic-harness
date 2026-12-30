@@ -10,7 +10,7 @@
 //! - **Time** runs while the agents work. It stands still while a question waits for the user and no agent does anything else.
 
 use crate::graph::seconds;
-use crate::pool::{placed, Here, Slot};
+use crate::pool::{placed, sends, Here, Slot, Using};
 use crate::types::*;
 use crate::{lock, mark, Error, Task};
 use misan_database::Work;
@@ -560,8 +560,9 @@ impl Meter {
         tokio::task::spawn_blocking(save).await.unwrap_or_else(|_| Err(Error::Other("What was used could not be saved.".into())))
     }
 
-    /// A place for this request once there is one, and the longest reply that it may have.
-    async fn take(self: &Arc<Self>, r: &Request<'_>) -> Result<(Place, Option<u32>), ModelError> {
+    /// A place for this request once there is one, and the longest reply that it may have. As long as others have the tokens, `slot` gives its place on
+    /// this computer away with `here`. One of them can wait for just that.
+    async fn take(self: &Arc<Self>, r: &Request<'_>, slot: Option<&Slot>, here: &mut Option<Using>) -> Result<(Place, Option<u32>), ModelError> {
         let no = |kind, why: &str| Err(ModelError { unread: true, ..ModelError::new(kind, why) });
         let estimated = of(r);
         loop {
@@ -596,6 +597,8 @@ impl Meter {
             match taken.await.unwrap_or_else(|_| Err(Error::Other("What was used could not be saved.".into()))) {
                 Ok((_, _, Some(both))) => return Ok(both),
                 Ok((_, Got::Waits, _)) => {
+                    *here = None;
+                    let _gives = slot.map(Slot::gives_place);
                     // What another program has under way says nothing here once it is over.
                     let _ = tokio::time::timeout(LOOKS, freed).await;
                 }
@@ -715,41 +718,73 @@ impl Model for Metered {
             return self.0.reply(r, heard);
         }
         Box::pin(async move {
-            let (here, mut place, max_output) = loop {
-                let Some((slot, is_here)) = &self.2 else {
-                    let (place, max_output) = self.1.take(&r).await?;
-                    break (None, place, max_output);
-                };
-                slot.passes(&self.1.clock).await;
-                // The place on the computer first, so that nothing of the budget is taken for a request that waits for one.
-                let is_here = *is_here == Here::Yes || (*is_here == Here::AsItSays && self.0.is_local());
-                let here = if is_here { Some(slot.uses().await) } else { None };
-                if slot.is_held() {
-                    continue;
-                }
-                tokio::select! {
-                    taken = self.1.take(&r) => {
-                        let (place, max_output) = taken?;
-                        // What was not sent takes nothing.
-                        if !slot.is_held() {
-                            break (here, place, max_output);
+            loop {
+                let mut here = None;
+                let (mut place, max_output) = match &self.2 {
+                    None => self.1.take(&r, None, &mut here).await?,
+                    Some((slot, is_here)) => {
+                        slot.passes(&self.1.clock).await;
+                        // The place on the computer first, so that nothing of the budget is taken for a request that waits for one. An order takes its
+                        // place later, since only then it is known who is asked.
+                        let is_here = *is_here == Here::Yes || (*is_here == Here::AsItSays && self.0.is_local());
+                        if is_here {
+                            here = Some(slot.uses().await);
                         }
+                        if slot.is_held() {
+                            continue;
+                        }
+                        let taken = tokio::select! {
+                            taken = self.1.take(&r, Some(slot), &mut here) => taken?,
+                            () = slot.is_held_now() => continue,
+                        };
+                        // Somebody else had it meanwhile. Whoever has one waits for no tokens, so it comes back.
+                        if is_here && here.is_none() {
+                            tokio::select! {
+                                using = slot.uses() => here = Some(using),
+                                () = slot.is_held_now() => continue,
+                            }
+                        }
+                        // What was not sent takes nothing.
+                        if slot.is_held() {
+                            continue;
+                        }
+                        taken
                     }
-                    () = slot.is_held_now() => {}
-                }
-            };
-            // It goes out now.
-            place.took = None;
-            let bytes = &place.heard;
-            let mut hear = |t: &str| {
-                bytes.fetch_add(t.len(), Ordering::Relaxed);
-                heard(t);
-            };
-            let _works = Requests::new(&self.1.clock);
-            let ask = self.0.reply(Request { max_output, ..r }, &mut hear);
-            let reply = if here.is_some() { placed(ask).await } else { ask.await };
-            place.ends(&reply);
-            reply
+                };
+                // It goes out now.
+                place.took = None;
+                let is_sent = Arc::new(AtomicBool::new(!matches!(&self.2, Some((_, Here::Each)))));
+                let reply = {
+                    let bytes = &place.heard;
+                    let mut hear = |t: &str| {
+                        bytes.fetch_add(t.len(), Ordering::Relaxed);
+                        heard(t);
+                    };
+                    let _works = Requests::new(&self.1.clock);
+                    let ask = self.0.reply(Request { max_output, ..r }, &mut hear);
+                    let ask = sends(is_sent.clone(), async { if here.is_some() { placed(ask).await } else { ask.await } });
+                    // The user can hold the worker while one of an order still waits for its place.
+                    let is_held = async {
+                        match &self.2 {
+                            Some((slot, Here::Each)) => slot.is_held_now().await,
+                            _ => std::future::pending().await,
+                        }
+                        if is_sent.load(Ordering::SeqCst) {
+                            std::future::pending::<()>().await;
+                        }
+                    };
+                    tokio::select! {
+                        reply = ask => Some(reply),
+                        () = is_held => None,
+                    }
+                };
+                let Some(reply) = reply else {
+                    place.took = Some(0);
+                    continue;
+                };
+                place.ends(&reply);
+                return reply;
+            }
         })
     }
 }
@@ -941,7 +976,7 @@ mod tests {
         asks(&gone, 1_000).await.unwrap();
         let messages = [Message::User("x".repeat(300))];
         let request = Request { system: "", tools: &[], messages: &messages, max_output: Some(25_000) };
-        std::mem::forget(gone.take(&request).await.unwrap());
+        std::mem::forget(gone.take(&request, None, &mut None).await.unwrap());
         assert_eq!(used(&goals, id).tokens, 1_100 + 100 + REPLY);
         // There is no room beside it as long as it can still be there.
         let waits = tokio::time::timeout(Duration::from_millis(1_500), asks(&other, 1_000)).await;

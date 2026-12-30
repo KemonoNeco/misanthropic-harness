@@ -631,7 +631,12 @@ impl Prover {
 
     /// Whether what a worker handed in is right.
     pub(crate) async fn checks(&self, handed: HandedIn) -> Result<Verdict, No> {
-        self.judge.asks_item(handed, self.seen.clone()).await
+        let verdict = self.judge.asks_item(handed, self.seen.clone()).await?;
+        let Verdict::Wrong(words) = verdict else { return Ok(verdict) };
+        // Its reason can repeat what it opened with any tool.
+        let (by_others, all) = self.blocking(|p| Ok(p.heard(true))).await.map_err(No::Database)?;
+        let folders = words.folders.into_iter().chain(all.into_iter().map(PathBuf::from)).collect::<BTreeSet<_>>().into_iter().collect();
+        Ok(Verdict::Wrong(Words { folders, from_others: words.from_others || by_others, ..words }))
     }
 
     /// Closes it if nothing is missing. Else it says what is.

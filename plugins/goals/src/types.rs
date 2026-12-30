@@ -318,12 +318,19 @@ pub struct Hand {
     /// have to count for the same goal.
     pub money: Option<Arc<dyn Money>>,
     /// Who takes over when this model can't be asked, one after another, in the order of the user. Only their names, models, services and limits in
-    /// money count. One whose service may not see what the session read is skipped: without a word of the program ([`Prepared::others`]), that is
+    /// money count, unless those before one are left out, such as where only local models are allowed: then its `prepare` does as well. One whose service may not see what the session read is skipped: without a word of the program ([`Prepared::others`]), that is
     /// each one elsewhere once the session read outside of the project.
     pub then: Vec<Hand>,
 }
 
 impl Hand {
+    /// The same order with only those that fit. Nothing if there is none.
+    pub(crate) fn only(&self, fits: impl Fn(&Hand) -> bool) -> Option<Hand> {
+        let mut all = [self].into_iter().chain(&self.then).filter(|h| fits(h)).cloned();
+        let first = all.next()?;
+        Some(Hand { then: all.collect(), ..first })
+    }
+
     /// One on this computer, with nothing that the program adds.
     pub fn local(name: &str, model: Arc<dyn Model>) -> Hand {
         let prepare: Prepare = Arc::new(|config, _| Ok(Prepared { config, shows: None, others: None }));
