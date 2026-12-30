@@ -88,14 +88,15 @@ impl Keep {
         self.serves_as(c, round);
     }
 
-    /// The user began this goal in the session that they are in, which is the one that began last.
+    /// The user began this goal in the session that they are in, which is the one that began last, or went on with it there. If it isn't over,
+    /// what they agreed to where it began stays what counts.
     pub fn begins(&self, goal: i64) {
         if let Some(yeses) = self.of_the_user() {
             self.goals.begins(goal, yeses);
         }
     }
 
-    /// The goal ended, however it did. If the user goes on with it later, its workers ask again.
+    /// The goal ended, however it did. If the user goes on with it later, that is as if they began it then.
     pub fn is_over(&self, goal: i64) {
         self.goals.is_over(goal);
     }

@@ -549,8 +549,13 @@ async fn a_yes_to_a_tool_holds_for_the_workers_of_a_goal_begun_there_until_it_en
     // What the user declined stays declined for that agent, and another worker has it again.
     let mut worker = p.worker(&keep, Some(2), |s| s).await;
     assert_eq!(has(&mut worker).await.as_deref(), Some("one"));
-    // The session may be over, the goal isn't.
+    // The session may be over, the goal isn't. That the user goes on with it elsewhere takes nothing away, and brings nothing of there along.
     drop(mine);
+    let mut elsewhere = p.session(&keep, |s| s).await;
+    keep.begins(2);
+    elsewhere.go([load("ToolDraft,ToolOffer"), ("ToolDraft", json!({"name": "two", "about": "Two.", "script": "return 2"})), ("ToolOffer", json!({"draft": 1}))], &[Answer::Yes]).await;
+    let got = p.worker(&keep, Some(2), |s| s).await.go([load("own_two"), ("own_two", json!({}))], &[]).await;
+    assert!(got[1].error, "{got:?}");
     assert_eq!(has(&mut p.worker(&keep, Some(2), |s| s).await).await.as_deref(), Some("one"));
 
     keep.is_over(2);

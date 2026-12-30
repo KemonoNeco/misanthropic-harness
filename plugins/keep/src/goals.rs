@@ -56,7 +56,7 @@ pub fn takes_back(yeses: &Yeses, texts: &[String], server: Option<&str>) -> bool
 
 #[derive(Default)]
 struct Goal {
-    /// The session in which the user began it, if that was since this program started.
+    /// The session in which the user began it, or went on with it after a new start of the program or after its end.
     from: Option<Yeses>,
     /// What its own workers asked for.
     own: Yeses,
@@ -77,8 +77,9 @@ impl Goals {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// The session in which it began first stays its own, also if the user goes on with it in another one.
     pub fn begins(&self, goal: i64, from: Yeses) {
-        self.all().insert(goal, Goal { from: Some(from), ..Goal::default() });
+        self.all().entry(goal).or_default().from.get_or_insert(from);
     }
 
     pub fn is_over(&self, goal: i64) {
