@@ -1,9 +1,11 @@
 //! The report of a test, as Markdown. What the target said stands in blocks that it can't end, and is marked as its words.
 
 use crate::findings::hash;
-use crate::store::{Finding, Records, Try};
+use crate::assets;
+use crate::store::{Finding, Map, Records, Try};
 use crate::targets::Frozen;
 use misan_database::Error;
+use misan_plugin_goals::Tie;
 use serde_json::Value;
 use std::fmt::Write as _;
 
@@ -83,7 +85,7 @@ fn about_it(text: &str) -> String {
 }
 
 /// Blocks, since it reads from the database.
-pub fn write(records: &Records, test: &str, list: &Frozen, coverage: &[(String, u32)], open: bool) -> Result<String, Error> {
+pub fn write(records: &Records, map: &Map, test: &str, list: &Frozen, coverage: &[(String, u32)], open: bool) -> Result<String, Error> {
     let scope = if open {
         "The test began with these targets, which the user agreed to, and could follow what it found to other hosts. Their addresses at the start:"
     } else {
@@ -116,13 +118,20 @@ pub fn write(records: &Records, test: &str, list: &Frozen, coverage: &[(String, 
             let _ = writeln!(out, "- {} ({}): {}", line(&f.title), f.id, line(&why));
         }
     }
-    let assets = records.all_assets(test)?;
-    if !assets.is_empty() {
-        let others = if open { "What is not a target was found on the way, and may have been contacted." } else { "What is not a target was only named somewhere, and never contacted." };
+    let (graph, notes) = (map.task.view().graph()?, records.notes(map.task.id())?);
+    let things: Vec<_> = graph.things.iter().filter(|t| [assets::NAME, assets::ADDRESS, assets::SERVICE, assets::ENDPOINT].contains(&t.what.as_str())).collect();
+    if !things.is_empty() {
+        let others = if open {
+            "The test could follow all of these. What was not looked at may still have been reached by a command."
+        } else {
+            "What is not a target was only named somewhere, and never contacted."
+        };
         let _ = write!(out, "\n## What was found to exist\n\n{others} The names are by the target or another program.\n\n");
-        for (name, kind, parent, is_target, by, about) in &assets {
-            let parent = parent.as_ref().map(|p| format!(", part of {}", line(p))).unwrap_or_default();
-            let _ = writeln!(out, "- {kind} {}{parent}, from {}: {}{}", line(name), line(by), if *is_target { "target" } else { "not a target" }, about_it(about));
+        for t in things {
+            let ties: String = t.ties.iter().map(|(tie, _, name)| format!(", {} {}", if *tie == Tie::PartOf { "part of" } else { "found by" }, line(name))).collect();
+            let (by, about) = notes.get(&(t.what.clone(), t.name.clone())).cloned().unwrap_or_default();
+            let seen = if t.outside { "not a target" } else if t.by.iter().any(|(_, sum)| sum.is_some()) { if open { "looked at" } else { "target, looked at" } } else { if open { "**not looked at**" } else { "target, **not looked at**" } };
+            let _ = writeln!(out, "- {} {}{ties}, from {}: {seen}{}", t.what, line(&t.name), line(&by), about_it(&about));
         }
     }
     Ok(out)

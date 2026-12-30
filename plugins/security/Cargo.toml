@@ -11,6 +11,7 @@ html5gum = { version = "0.9.2", default-features = false }
 misan-database = { path = "../../crates/database" }
 misan-harness = { path = "../../crates/harness" }
 misan-plugin-containers = { path = "../containers" }
+misan-plugin-goals = { path = "../goals" }
 misan-plugin-traffic = { path = "../traffic" }
 reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
 serde = { version = "1.0.230", features = ["derive"] }

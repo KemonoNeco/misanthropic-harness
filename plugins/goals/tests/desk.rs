@@ -1,0 +1,281 @@
+//! What the user types about their goals, in a program that works on them and in one that only shows them. The models are made up, and all else is real.
+#![cfg(unix)]
+
+mod common;
+#[path = "common/crew.rs"]
+mod crew;
+#[path = "common/working.rs"]
+mod working;
+use common::*;
+use misan_database::Place;
+use misan_harness::guard::Answer;
+use misan_harness::model::*;
+use misan_plugin_goals::*;
+use misan_testkit::says;
+use serde_json::json;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use working::*;
+
+struct Rooms {
+    dir: PathBuf,
+    planner: Arc<dyn Model>,
+    worker: Arc<dyn Model>,
+    judge: Arc<Judges>,
+    asked: Arc<User>,
+    told: Mutex<Vec<String>>,
+    change: fn(&mut Crew),
+}
+
+impl House for Rooms {
+    fn crew(&self, project: &Path) -> Result<Crew, String> {
+        assert_eq!(project, self.dir.join("p").canonicalize().unwrap());
+        let mut c = crew::crew(&self.dir, self.planner.clone(), self.worker.clone(), self.asked.clone(), true);
+        c.judge = Some(Hand::local("Judge", self.judge.clone()));
+        (self.change)(&mut c);
+        Ok(c)
+    }
+    fn tell(&self, text: &str) {
+        self.told.lock().unwrap().push(text.into());
+    }
+}
+
+struct D {
+    dir: tempfile::TempDir,
+    place: Place,
+    house: Arc<Rooms>,
+    desk: Desk,
+}
+
+/// A planner that adds one item, a worker that does it with this command, and a model that also suggests criteria.
+fn crew_of(command: &'static str) -> (Arc<Does>, Arc<Does>) {
+    let planner = Does::new(move |r, _| Ok(match crew::replies(r) {
+        _ if r.system.starts_with("A user gives an agent a goal.") => says(
+            "{\"criteria\": [{\"text\": \"It is made\", \"command\": \"test -f made\"}, {\"text\": \"It is blue\", \"command\": \"test -f blue\"}]}"),
+        0 if !crew::all(r).contains("Make the thing") => crew::item("Make the thing"),
+        _ => says("All is planned."),
+    }));
+    let worker = Does::new(move |r, _| Ok(match crew::all(r) {
+        t if !t.contains(command) => bash(command),
+        t if !t.contains("made it") => crew::hand_in("made it"),
+        _ => says("ok"),
+    }));
+    (planner, worker)
+}
+
+fn d(command: &'static str, change: fn(&mut Crew)) -> D {
+    let (dir, place) = place();
+    std::fs::create_dir(dir.path().join("p")).unwrap();
+    let (planner, worker) = crew_of(command);
+    let house = Arc::new(Rooms { dir: dir.path().into(), planner, worker, judge: Judges::agrees(), asked: User::new(Answer::Yes), told: Mutex::default(), change });
+    let desk = Desk::new(open(&place), &dir.path().join("p"), "/goal ", Some(house.clone()));
+    D { dir, place, house, desk }
+}
+
+impl D {
+    async fn says(&self, text: &str) -> String {
+        self.desk.command(text).await.unwrap_or_else(|e| panic!("{text}: {e}"))
+    }
+    async fn over(&self) {
+        tokio::time::timeout(Duration::from_secs(60), self.desk.rests()).await.expect("it goes on and on");
+    }
+    fn told(&self) -> String {
+        self.house.told.lock().unwrap().join("\n")
+    }
+    fn state(&self, id: i64) -> TaskState {
+        open(&self.place).tasks().unwrap().iter().find(|t| t.id == TaskId(id)).unwrap().state
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_goal_that_was_typed_is_worked_on_and_the_user_hears_how_it_ended() {
+    let d = d("touch made", |_| ());
+    assert!(d.says("").await.contains("/goal set TEXT"));
+    let set = d.says("set Make the file\nmade: it has to be there\ncheck: test -f made\nrounds: 9").await;
+    // A line with a colon that is no part belongs to the goal.
+    assert!(set.contains("made: it has to be there") && set.contains("test -f made") && set.contains("9 rounds") && set.contains("It begins now."), "{set}");
+    d.over().await;
+    assert_eq!(d.state(1), TaskState::Done, "{}", d.told());
+    assert!(d.told().contains("Goal 1, Make the file, is done."), "{}", d.told());
+    // Only the call of the worker asked. The check is the user's own.
+    let asked = d.house.asked.commands();
+    assert!(asked.len() == 1 && asked[0].contains("touch made"), "{asked:?}");
+    assert!(d.says("").await.contains("1  is done: Make the file") && d.says("show").await.contains("/goal no 1 WHY"));
+    assert!(d.desk.command("go 1").await.unwrap_err().contains("is reached"));
+
+    // The user looks and finds it wanting, so it goes on with what they said.
+    std::fs::remove_file(d.dir.path().join("p/made")).unwrap();
+    assert!(d.says("no 1 it is gone").await.contains("goes on"));
+    d.over().await;
+    let planner = open(&d.place).earlier(TaskId(1)).unwrap().unwrap().graph().unwrap();
+    assert!(planner.nodes.iter().any(|n| n.kind == Kind::Hint && n.text.contains("This is not done yet: it is gone")), "{planner:?}");
+}
+
+/// Nothing of it counts before that, and then only what the user took.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_a_model_suggests_begins_only_once_the_user_agreed_to_it() {
+    let d = d("touch made", |_| ());
+    let shown = d.says("suggest Make it\ncheck: true\ncriterion: It is mine").await;
+    assert!(shown.contains("  1. It is made\n") && shown.contains("test -f made") && shown.contains("  2. It is blue\n") && shown.contains("  - It is mine\n"), "{shown}");
+    assert!(shown.contains("Nothing has begun yet") && open(&d.place).tasks().unwrap().is_empty());
+    assert!(d.desk.command("start 3").await.unwrap_err().contains("number 3"));
+    d.says("start 1").await;
+    d.over().await;
+    let r = open(&d.place).earlier(TaskId(1)).unwrap().unwrap().report().unwrap();
+    assert_eq!(r.criteria.iter().map(|(_, c)| c.text.as_str()).collect::<Vec<_>>(), ["It is mine", "It is made"], "{r}");
+    assert_eq!(r.task.state, TaskState::Done, "{r}");
+    // It is used up, so nobody starts it twice.
+    assert!(d.desk.command("start").await.is_err());
+}
+
+/// 3.8, as the user meets it: nothing is asked of a model before they say so, and they see what will run without a question.
+#[tokio::test(flavor = "multi_thread")]
+async fn after_a_restart_a_goal_waits_until_the_user_saw_its_checks_and_said_so() {
+    let d = d("sleep 30", |_| ());
+    d.says("set Make it\ncheck: test -f made").await;
+    while d.house.asked.asked.lock().unwrap().is_empty() {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    // One that never began waits as well.
+    assert!(d.says("set And this\ncheck: test -f made").await.contains("once the one before it is over"));
+    assert!(d.desk.closes(Duration::from_secs(20)).await);
+    assert_eq!((d.state(1), d.state(2)), (TaskState::Paused, TaskState::Waiting));
+
+    let (planner, worker) = crew_of("touch made");
+    let house = Arc::new(Rooms { dir: d.dir.path().into(), planner: planner.clone(), worker: worker.clone(), judge: Judges::agrees(), asked: User::new(Answer::Yes), told: Mutex::default(), change: |_| () });
+    let desk = Desk::new(open(&d.place), &d.dir.path().join("p"), "/goal ", Some(house.clone()));
+    let waits = desk.waits().unwrap().unwrap();
+    assert!(waits.contains("/goal go 1 ") && waits.contains("/goal go 2 "), "{waits}");
+    let first = desk.command("go 1").await.unwrap();
+    assert!(first.contains("test -f made") && first.contains("once more"), "{first}");
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    assert_eq!((planner.count(), worker.count(), desk.command("go 2").await.unwrap().contains("once more")), (0, 0, true));
+    assert_eq!(desk.command("go 1").await.unwrap(), "Goal 1 goes on.");
+    tokio::time::timeout(Duration::from_secs(60), desk.rests()).await.unwrap();
+    let asked = house.asked.commands();
+    // The other one still waits, since a yes to one is none to the next.
+    assert_eq!((d.state(1), d.state(2)), (TaskState::Done, TaskState::Waiting), "{:?}", house.told.lock().unwrap());
+    assert!(asked.iter().all(|a| !a.contains("test -f made")), "{asked:?}");
+}
+
+/// Such as in a chat that others could write in.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_program_that_brings_nobody_only_shows_pauses_and_stops() {
+    let d = d("sleep 30", |_| ());
+    let chat = Desk::new(open(&d.place), d.dir.path(), "!goal ", None);
+    for no in ["set x", "suggest x", "start", "go 1", "tell 1 x", "budget 1 rounds: 9", "yes 1", "no 1 x", "hold 1", "drop 1", "let-run", "freeze 1"] {
+        assert!(chat.command(no).await.unwrap_err().contains("only be shown, paused and stopped"), "{no}");
+    }
+    assert_eq!(chat.command("").await.unwrap(), "There are no goals.");
+    d.says("set Make it\ncheck: test -f made").await;
+    while d.house.asked.asked.lock().unwrap().is_empty() {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(chat.command("").await.unwrap().contains("1  is worked on: Make it"));
+    assert!(chat.command("show").await.unwrap().starts_with("Goal 1, Make it, is worked on."));
+    chat.command("pause").await.unwrap();
+    d.over().await;
+    assert_eq!(d.state(1), TaskState::Paused, "{}", d.told());
+    // The program with the window goes on with it. It knows the check, since the user typed it there.
+    assert_eq!(d.says("go").await, "Goal 1 goes on.");
+    while d.state(1) != TaskState::Running {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    chat.command("stop 1").await.unwrap();
+    d.over().await;
+    assert_eq!(d.state(1), TaskState::Stopped, "{}", d.told());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_service_elsewhere_is_named_once_and_one_that_costs_money_needs_a_limit() {
+    let paid = d("touch made", |c| c.workers[0].paid = true);
+    assert!(paid.desk.command("set Make it").await.unwrap_err().contains("costs money"));
+    assert!(open(&paid.place).tasks().unwrap().is_empty());
+    let d = d("touch made", |c| (c.workers[0].local, c.workers[0].service) = (false, Some("api.example.com".into())));
+    let shown = d.says("set Make it\ncheck: test -f made").await;
+    assert!(shown.contains("Worker at api.example.com") && open(&d.place).tasks().unwrap().is_empty(), "{shown}");
+    assert!(d.says("start").await.contains("It begins now."));
+    d.over().await;
+    assert_eq!(d.state(1), TaskState::Done, "{}", d.told());
+}
+
+/// An answer to what the work asked reaches the planner, and a goal without rounds goes on only with more.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_user_answers_and_allows_more_when_a_goal_goes_on() {
+    let d = d("touch made", |_| ());
+    d.says("set Make it\ncheck: test -f made\nrounds: 1").await;
+    d.over().await;
+    assert_eq!(d.state(1), TaskState::OutOfBudget, "{}", d.told());
+    assert!(d.desk.command("go").await.unwrap_err().contains("has used up its budget"));
+    d.says("go 1 rounds: 20 use the blue one").await;
+    d.over().await;
+    let r = d.says("show 1").await;
+    assert!(d.state(1) == TaskState::Done && r.contains("Budget: 20 rounds, 2,000,000 tokens"), "{r}");
+    let told = format!("{:?}", d.desk.command("help").await);
+    assert!(told.contains("/goal go [N] [more]"));
+    let graph = open(&d.place).earlier(TaskId(1)).unwrap().unwrap().graph().unwrap();
+    assert!(graph.nodes.iter().any(|n| n.text == "The user says: use the blue one" && !n.from_others), "{graph:?}");
+}
+
+/// What the work finds out comes with what the user can type about it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_says_what_can_be_done_about_it_and_that_works() {
+    let mut d = d("touch made", |_| ());
+    let worker = Does::new(|r, _| Ok(match crew::replies(r) {
+        0 => crew::one("GoalSuggest", json!({"kind": "limit", "path": "src", "text": "Don't touch src"})),
+        1 => bash("sleep 3; touch made"),
+        2 => crew::hand_in("made it"),
+        _ => says("ok"),
+    }));
+    let (planner, _) = crew_of("");
+    let house = Arc::new(Rooms { dir: d.dir.path().into(), planner, worker, judge: Judges::agrees(), asked: User::new(Answer::Yes), told: Mutex::default(), change: |_| () });
+    (d.desk, d.house) = (Desk::new(open(&d.place), &d.dir.path().join("p"), "/goal ", Some(house.clone())), house);
+    std::fs::create_dir(d.dir.path().join("p/src")).unwrap();
+    d.says("set Make it. Don't touch src\ncheck: test -f made").await;
+    let named = |told: &str| told.lines().find_map(|l| l.strip_prefix("/goal drop ")?.split(' ').next()?.parse::<i64>().ok());
+    while named(&d.told()).is_none() {
+        assert_ne!(d.state(1), TaskState::Done, "{}", d.told());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let (told, id) = (d.told(), named(&d.told()).unwrap());
+    assert!(told.contains("Goal 1: "), "{told}");
+    assert!(d.says(&format!("drop {id}")).await.contains("doesn't hold any more"));
+    d.over().await;
+    assert!(open(&d.place).earlier(TaskId(1)).unwrap().unwrap().limits().unwrap().iter().all(|l| l.state == LimitState::Dropped));
+}
+
+#[test]
+fn what_is_typed_is_read_as_it_is_meant() {
+    let read = |t: &str| Order::of(t, &[]).unwrap();
+    assert_eq!(read(" "), Order::List);
+    assert_eq!(read("show"), Order::Show(None));
+    assert_eq!(read("pause #3"), Order::Pause(Some(TaskId(3))));
+    assert_eq!(read("no 2 the button is red"), Order::Looked(Some(TaskId(2)), false, "the button is red".into()));
+    assert_eq!(read("tell use port 80"), Order::Tell(None, "use port 80".into()));
+    assert_eq!(read("start 1, 3"), Order::Start(Some(vec![1, 3])));
+    let more = More { rounds: Some(40), tokens: Some(2_500_000), time: Some(Duration::from_secs(5400)) };
+    assert_eq!(read("go 4 rounds: 40 tokens: 2,500k time: 90min take  the first").clone(), Order::Go(Some(TaskId(4)), more, "take the first".into()));
+    // A time in an answer is no budget.
+    assert_eq!(read("go 4 at time 5"), Order::Go(Some(TaskId(4)), More::default(), "at time 5".into()));
+    for bad in ["stop using unwrap", "sett x", "budget 3", "budget 3 more", "budget rounds: 0", "budget time: 5", "budget tokens: 99999999999999999m", "no", "tell 3", "drop it", "start 0 1", "start one"] {
+        assert!(Order::of(bad, &[]).is_err(), "{bad}");
+    }
+    // The same on a command line.
+    let parts = |all: &[(&str, &str)]| all.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect::<Vec<_>>();
+    let Order::Set(w) = Order::of("set Make it", &parts(&[("check", "make -s\nmake test"), ("rounds", "4")])).unwrap() else { panic!() };
+    assert!(matches!(w.proof, Some(Proof::Check { command, .. }) if command == "make -s\nmake test") && w.budget.rounds == Some(4));
+    assert_eq!(Order::of("budget 3", &parts(&[("rounds", "4")])).unwrap(), Order::Budget(Some(TaskId(3)), More { rounds: Some(4), ..More::default() }));
+    assert!(Order::of("show 3", &parts(&[("rounds", "4")])).is_err() && Order::of("go 3", &parts(&[("check", "true")])).is_err());
+
+    let Order::Set(w) = read("set check: this is the goal\nIt has two lines\nlook at the sky\ncriterion: Fast\ncheck: ./bench 5\ncheck: cargo test\nfiles: 80% docs/*.md\nfreeze: tests\nreads: 2") else { panic!() };
+    assert_eq!(w.goal, "check: this is the goal\nIt has two lines\nlook at the sky");
+    let proofs: Vec<_> = w.criteria.iter().map(|c| c.proof.clone()).collect();
+    assert!(matches!(&proofs[..], [Proof::Check { command: a, .. }, Proof::Check { command: b, .. }, Proof::Measure { percent: 80, .. }] if a == "./bench 5" && b == "cargo test"), "{proofs:?}");
+    assert_eq!((w.criteria[0].text.as_str(), w.proof, w.frozen, w.reads), ("Fast", None, vec![PathBuf::from("tests")], vec![TaskId(2)]));
+    let Order::Set(w) = read("set x\ncheck: a\nlook") else { panic!() };
+    assert!(matches!(w.proof, Some(Proof::Check { .. })) && w.criteria.len() == 1 && w.criteria[0].proof == Proof::Look);
+    for bad in ["set x\ncheck:", "set x\nfiles: 0% a", "set x\nfiles: 200% a", "set x\nreads: that", "set x\nrounds: many"] {
+        assert!(Order::read(bad).is_err(), "{bad}");
+    }
+}

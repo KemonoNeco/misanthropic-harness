@@ -273,6 +273,28 @@ fn missing(path: &Path) -> Output {
     Output::error(format!("{} does not exist.", display(path)))
 }
 
+/// All files that fit a pattern, for a part of the harness that counts them.
+#[derive(Debug, Default)]
+pub struct Listed {
+    pub files: Vec<PathBuf>,
+    /// How many files and folders were left out, since they hold credentials or the user's rules close them.
+    pub closed: usize,
+    /// How many could not be opened.
+    pub failed: usize,
+    /// Whether the search took too long, so that there may be more.
+    pub cut: bool,
+}
+
+/// Finds the same files in the project as the Glob tool, but not only the newest. Blocks, for a minute at most.
+pub fn list(settings: &Settings, glob: &str) -> Result<Listed, String> {
+    let at = Paths::project(settings.project());
+    let (only, left) = ([Part::new(glob, settings.project())?], Arc::<Left>::default());
+    let until = Until { gone: Arc::default(), end: Instant::now() + TIME, cut: Arc::default() };
+    let files = walk(&at, "Glob", settings, &until, &left).filter(|p| lets(&only, relative(settings.project(), p))).collect();
+    let (closed, failed) = (left.closed.load(Ordering::Relaxed), left.failed.load(Ordering::Relaxed));
+    Ok(Listed { files, closed, failed, cut: until.cut() })
+}
+
 pub struct Glob(Spec);
 
 #[derive(Deserialize)]

@@ -7,6 +7,7 @@ use misan_database::{testing, Database};
 use misan_harness::guard::{Answer, Approver, Question};
 use misan_harness::plugin::Plugin;
 use misan_harness::session::Config;
+use misan_plugin_goals::{Budget, Goals, NewTask, Proof, TaskId};
 use misan_plugin_security::{Kind, Resolver, Security, Targets, Test};
 use misan_testkit::Kit;
 use std::collections::HashMap;
@@ -189,6 +190,22 @@ impl Approver for Window {
     }
 }
 
+/// A goal of the user for one test.
+pub fn goal(goals: &Goals) -> TaskId {
+    static NUMBER: AtomicUsize = AtomicUsize::new(0);
+    let new = NewTask {
+        by: format!("test {}", NUMBER.fetch_add(1, Ordering::SeqCst)),
+        project: "/p".into(),
+        title: "Look for weaknesses".into(),
+        goals: vec![("Look for weaknesses".into(), Proof::Judged)],
+        criteria: vec![],
+        frozen: vec![],
+        budget: Budget::default(),
+        reads: vec![],
+    };
+    goals.add(&new).unwrap()
+}
+
 /// A home with its list and its database, and where names lead.
 pub struct Home {
     pub dir: tempfile::TempDir,
@@ -214,8 +231,17 @@ impl Home {
         Security::new(self.targets.clone(), self.db.clone(), None).resolver(self.names.clone())
     }
 
+    pub fn goals(&self) -> Goals {
+        Goals::open(&self.db).unwrap()
+    }
+
+    /// A new one.
+    pub fn goal(&self) -> TaskId {
+        goal(&self.goals())
+    }
+
     pub async fn begin(&self) -> Test {
-        self.security().begin(&Window::says(Answer::Yes)).await.unwrap()
+        self.security().begin(&Window::says(Answer::Yes), &self.goals(), self.goal()).await.unwrap()
     }
 
     /// Runs each session of the kit as a test of its own that the user agreed to.
@@ -229,14 +255,15 @@ impl Home {
         make: impl Fn(Security) -> Security + 'static,
         change: impl Fn(Config) -> Config + 'static,
     ) -> Kit {
-        let (targets, db, names) = (self.targets.clone(), self.db.clone(), self.names.clone());
+        let (targets, db, names, goals) = (self.targets.clone(), self.db.clone(), self.names.clone(), self.goals());
         let begin = move || {
             let security = make(Security::new(targets.clone(), db.clone(), room.clone()).resolver(names.clone()));
             // The kit makes its plugins in the middle of async work, where nothing may wait. So this gets a thread of its own.
+            let goals = goals.clone();
             let test = std::thread::scope(|s| {
                 let work = || {
                     let r = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-                    r.block_on(security.begin(&Window::says(Answer::Yes))).unwrap()
+                    r.block_on(security.begin(&Window::says(Answer::Yes), &goals, goal(&goals))).unwrap()
                 };
                 s.spawn(work).join().unwrap()
             });

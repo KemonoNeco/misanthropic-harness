@@ -5,6 +5,7 @@
 mod common;
 
 use common::*;
+use misan_database::testing;
 use misan_harness::guard::Answer;
 use misan_plugin_containers::Containers;
 use misan_plugin_security::{Kind, Security};
@@ -90,13 +91,15 @@ async fn leads_are_kept_with_where_they_came_from() {
     assert_eq!(errors, [false, false, false, true, true, true, false], "{:?}", run.results);
     let test = run.results.last().unwrap();
     assert!(test.text.contains("security-report.md"), "{}", test.text);
-    let sql = "SELECT kind, name, parent FROM security_assets ORDER BY place";
-    let rows = h.db.look(|w| w.rows(sql, &[])).unwrap();
-    let rows: Vec<(String, String, Option<String>)> = rows.iter().map(|r| (r.get(0), r.get(1), r.get(2))).collect();
-    let is = |kind: &str, name: &str, parent: Option<&str>| rows.contains(&(kind.into(), name.into(), parent.map(String::from)));
-    assert!(is("name", "shop.example", None) && is("name", "db.example", Some("shop.example")), "{rows:?}");
-    assert!(is("service", "tcp://db.example:5432", Some("db.example")) && is("name", "api.example", Some("db.example")), "{rows:?}");
-    assert!(is("endpoint", "POST https://api.example/v1", Some("https://api.example:443")) && is("address", "192.0.2.7", None), "{rows:?}");
+    let sql = "SELECT concat_ws(' ', t.what, t.name, e.what, o.name) FROM goal_things t LEFT JOIN goal_ties e ON e.thing = t.id
+               LEFT JOIN goal_things o ON o.id = e.other WHERE NOT t.outside ORDER BY t.id";
+    let rows = testing::ask(h.db.place(), sql);
+    for is in [
+        "domain shop.example", "domain db.example found_by shop.example", "service tcp://db.example:5432 part_of db.example",
+        "domain api.example found_by db.example", "endpoint POST https://api.example/v1 part_of https://api.example:443", "address 192.0.2.7",
+    ] {
+        assert!(rows.iter().any(|r| r == is), "{is}: {rows:?}");
+    }
 }
 
 /// Nobody may agree to less than what then happens, or read afterwards that less happened.
@@ -105,7 +108,7 @@ async fn the_question_and_the_report_say_that_others_can_be_reached() {
     let h = Home::new(&["http://127.0.0.1:9"]);
     for (is_open, says, not) in [(true, "not held to this list", "Only they can be reached"), (false, "Only they can be reached", "not held to this list")] {
         let user = Window::says(Answer::Yes);
-        h.security().open(is_open).begin(&user).await.unwrap();
+        h.security().open(is_open).begin(&user, &h.goals(), h.goal()).await.unwrap();
         let said = user.1.lock().unwrap()[0].says.clone().unwrap();
         assert!(said.contains(says) && !said.contains(not), "{said}");
         let kit = h.kit(move |s| s.open(is_open), allowed(&["Write"]));

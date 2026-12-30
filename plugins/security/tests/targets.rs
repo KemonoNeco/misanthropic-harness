@@ -7,6 +7,7 @@ use misan_database::testing;
 use misan_harness::guard::{Answer, Why};
 use misan_harness::plugin::{Plugin, Registry};
 use misan_harness::session::Config;
+use misan_plugin_goals::Goals;
 use misan_plugin_security::{Import, Target};
 use misan_testkit::{calls, Kit};
 use serde_json::{json, Value};
@@ -230,7 +231,8 @@ async fn a_fresh_installation_has_none_of_it() {
     let db = misan_database::Database::open(testing::place(&dir.path().join("database"))).unwrap();
     let security = misan_plugin_security::Security::new(targets.clone(), db.clone(), None);
     let user = Window::says(Answer::Yes);
-    let why = security.begin(&user).await.err().unwrap();
+    let goals = Goals::open(&db).unwrap();
+    let why = security.begin(&user, &goals, goal(&goals)).await.err().unwrap();
     assert!(why.contains("off") && user.1.lock().unwrap().is_empty(), "{why}");
     // The plugin for all sessions adds no tool and no text.
     let (with, without) = (Kit::new(move || targets.keeper()), Kit::new(|| Arc::new(Nothing)));
@@ -243,23 +245,24 @@ async fn a_fresh_installation_has_none_of_it() {
     assert!(testing::ask(db.place(), "SELECT tablename::text FROM pg_tables WHERE tablename LIKE 'security%'").is_empty());
 }
 
-/// The user sees the list with its addresses, and only their own yes begins a test, for one session.
+/// The user sees the list with its addresses, and only their own yes begins a test, for the sessions of one goal until that ends.
 #[tokio::test]
-async fn a_test_begins_only_with_the_users_yes_and_only_once() {
+async fn a_test_begins_only_with_the_users_yes_and_ends_with_its_goal() {
     let h = Home::new(&["http://127.0.0.1:81", "https://shop.example"]);
     h.names.lead("shop.example", &["192.0.2.7", "192.0.2.8"]);
     let user = Window::says(Answer::Yes);
-    let test = h.security().begin(&user).await.unwrap();
+    let of = h.goal();
+    let test = h.security().begin(&user, &h.goals(), of).await.unwrap();
     let asked = user.1.lock().unwrap().remove(0);
     let says = asked.says.unwrap();
     assert_eq!(asked.why, Why::AlwaysAsks);
     assert!(says.contains("http://127.0.0.1:81 at 127.0.0.1 (this computer)") && says.contains("https://shop.example:443 at 192.0.2.7, 192.0.2.8"), "{says}");
     for no in [Answer::No, Answer::Nobody, Answer::NoBecause("later".into())] {
-        assert!(h.security().begin(&Window::says(no)).await.is_err());
+        assert!(h.security().begin(&Window::says(no), &h.goals(), h.goal()).await.is_err());
     }
     let tests = testing::ask(h.db.place(), "SELECT id FROM security_tests");
     assert_eq!(tests, [test.id()], "a test without a yes was noted");
-    // The same yes does not open a second session.
+    // The same yes holds for each session of the goal, and for none once that has ended.
     let test = Arc::new(test);
     let start = |test: Arc<misan_plugin_security::Test>| async move {
         let dir = tempfile::tempdir().unwrap();
@@ -269,10 +272,12 @@ async fn a_test_begins_only_with_the_users_yes_and_only_once() {
         misan_harness::session::start(c).await.map(|_| ()).map_err(|e| e.to_string())
     };
     start(test.clone()).await.unwrap();
-    assert!(start(test).await.unwrap_err().contains("one session only"));
+    start(test.clone()).await.unwrap();
+    h.goals().task(of, "user").unwrap().unwrap().stop().unwrap();
+    assert!(start(test).await.unwrap_err().contains("has ended"));
     // A name that leads nowhere can't be agreed to.
     h.targets.add("http://gone.example".parse().unwrap()).unwrap();
-    assert!(h.security().begin(&Window::says(Answer::Yes)).await.err().unwrap().contains("leads nowhere"));
+    assert!(h.security().begin(&Window::says(Answer::Yes), &h.goals(), h.goal()).await.err().unwrap().contains("leads nowhere"));
 }
 
 struct Silent;

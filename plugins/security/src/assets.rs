@@ -2,12 +2,15 @@
 //! it allows nothing.
 
 use crate::gate::Gate;
+use crate::findings::hash;
+use crate::store::{Map, Records};
 use crate::targets::{address, is_name, Host, Ports, Target};
+use misan_plugin_goals::{Find, Pointer, Tie};
 use serde_json::Value;
 use std::net::IpAddr;
 use url::Url;
 
-pub const NAME: &str = "name";
+pub const NAME: &str = "domain";
 pub const ADDRESS: &str = "address";
 pub const SERVICE: &str = "service";
 pub const ENDPOINT: &str = "endpoint";
@@ -20,6 +23,55 @@ pub struct Asset {
     pub parent: Option<(&'static str, String)>,
     pub is_target: bool,
     pub about: String,
+    /// The checksum of what was seen there, if somebody looked at it just now.
+    pub seen: Option<String>,
+}
+
+impl Asset {
+    /// As the map of the goal takes it. A service is a part of its host, and a name in a record only led to the next one.
+    pub fn find(&self, open: bool) -> Find {
+        let tie = if matches!(self.kind, NAME | ADDRESS) { Tie::FoundBy } else { Tie::PartOf };
+        let ties = self.parent.iter().map(|(kind, name)| (tie, kind.to_string(), name.clone())).collect();
+        Find { thing: Pointer { what: self.kind.into(), name: self.name.clone(), sum: self.seen.clone() }, ties, outside: !self.is_target && !open }
+    }
+}
+
+/// Whether something in the map of a goal is a target of this test. An earlier test of the same goal can have had another list.
+pub fn is_target(gate: &Gate, kind: &str, name: &str) -> bool {
+    let is_url = |u: &str| Url::parse(u).is_ok_and(|u| gate.is_target(&u));
+    match kind {
+        NAME => gate.is_name_of_target(name),
+        ADDRESS => gate.targets().any(|t| *t.address_or_name() == *name),
+        SERVICE => is_url(name) || gate.ports().any(|p| p.to_string() == name),
+        ENDPOINT => name.split_once(' ').is_some_and(|(_, u)| is_url(u)),
+        _ => false,
+    }
+}
+
+/// Puts the targets into the map, where they are the first leads, and says anew of what is there already whether this test may go there.
+pub fn begins(records: &Records, map: &Map, gate: &Gate) -> Result<(), misan_database::Error> {
+    let mut all = Assets::default();
+    for t in gate.targets() {
+        if let Ok(url) = Url::parse(&t.to_string()) {
+            all.service(gate, &url, "");
+        }
+    }
+    for p in gate.ports() {
+        let host = match &p.host {
+            Host::Name(n) => n.clone(),
+            Host::Address(a) => a.to_string(),
+        };
+        let host = all.host(gate, &host, None, "");
+        all.add(SERVICE, p.to_string(), host, true, "");
+    }
+    records.assets(map, &all.all, "the user")?;
+    let known = map.task.view().graph()?.things;
+    let ours = known.into_iter().filter(|t| [NAME, ADDRESS, SERVICE, ENDPOINT].contains(&t.what.as_str()));
+    let changed = ours.filter_map(|t| {
+        let outside = !map.open && !is_target(gate, &t.what, &t.name);
+        (outside != t.outside).then(|| Find { thing: Pointer { what: t.what, name: t.name, sum: None }, ties: vec![], outside })
+    });
+    map.task.finds(map.node, &changed.collect::<Vec<_>>()).map(|_| ())
 }
 
 /// Assets in an order in which each comes after its parent, and each once.
@@ -33,7 +85,7 @@ impl Assets {
         if !self.all.iter().any(|a| a.kind == kind && a.name == name) {
             // One that would be its own parent stands alone.
             let parent = parent.filter(|p| *p != (kind, name.clone()));
-            self.all.push(Asset { kind, name: name.clone(), parent, is_target, about: about.into() });
+            self.all.push(Asset { kind, name: name.clone(), parent, is_target, about: about.into(), seen: None });
         }
         (kind, name)
     }
@@ -48,6 +100,18 @@ impl Assets {
             Err(_) if is_name(host) => Some(self.add(NAME, host.into(), parent, gate.is_name_of_target(host), about)),
             Err(_) => None,
         }
+    }
+
+    /// Notes that somebody looked at this one, and what was there.
+    pub fn looked(&mut self, kind: &str, name: &str, what: &[u8]) {
+        if let Some(a) = self.all.iter_mut().find(|a| a.kind == kind && a.name == name) {
+            a.seen = Some(hash(&String::from_utf8_lossy(what)));
+        }
+    }
+
+    /// A name by itself.
+    pub fn name(&mut self, gate: &Gate, name: &str) {
+        self.host(gate, name, None, "");
     }
 
     /// What a record of a name leads to.

@@ -1,0 +1,128 @@
+//! What the yes of the user to the check of a goal covers: this text, in this folder, run by the harness, until the goal ends. Nothing
+//! else slips through with it.
+#![cfg(unix)]
+
+mod common;
+#[path = "common/proving.rs"]
+mod proving;
+use common::*;
+use misan_database::testing::beside;
+use misan_harness::guard::Answer;
+use misan_harness::session::Config;
+use misan_plugin_goals::*;
+use misan_testkit::{says, Run};
+use proving::*;
+use serde_json::json;
+
+const TEST: &str = "echo ran >> log.txt";
+
+fn agreed(rule: fn(Config) -> Config) -> Proving {
+    let p = Proving::with(&[check(TEST)], &[], |_| {}, rule);
+    p.goals.agree(p.id, &[check(TEST)]).unwrap();
+    p
+}
+
+fn runs(p: &Proving) -> usize {
+    std::fs::read_to_string(p.project().join("log.txt")).map_or(0, |t| t.lines().count())
+}
+
+fn asked(run: &Run) -> Vec<&str> {
+    run.asked.iter().map(|q| q.input["command"].as_str().unwrap_or(&q.tool)).collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_same_command_asks_when_the_agent_calls_it() {
+    let p = agreed(|c| c);
+    // Just the call of the harness, from the agent itself and from a sub-agent of it. The user says no to each.
+    let input = json!({"command": TEST, "timeout": 60_000, "stop_at_timeout": true, "description": format!("Check whether goal {} is reached", p.goal())});
+    let agent = one("Agent", json!({"description": "d", "prompt": "p", "run_in_background": false}));
+    let replies = [one("Bash", input.clone()), agent, one("Bash", json!({"command": format!("{TEST} ")})), says("I could not."), says("done")];
+    let run = p.run(replies, [Answer::No, Answer::No]).await;
+    assert!(asked(&run).first() == Some(&TEST) && run.results[0].error, "{:?}", run.asked);
+    // They declined it, and that is their newest word about this command. So the check asks as well, and gets a no.
+    assert_eq!((runs(&p), p.states()), (0, vec![State::Open]), "{:?}", run.asked);
+
+    // Said yes to once, the next one of the agent asks again. The check in between did not.
+    let p = agreed(|c| c);
+    let run = p.run([one("Bash", input.clone()), one("Bash", input), says("done")], [Answer::Yes, Answer::Yes]).await;
+    assert_eq!((asked(&run), runs(&p), p.states()), (vec![TEST, TEST], 3, vec![State::Proven]));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_changed_text_does_not_run() {
+    let p = agreed(|c| c);
+    // Before the session began, so that it can't know what the user set. The yes does.
+    beside(&p.place, "ALTER TABLE goal_proofs DISABLE TRIGGER USER; UPDATE goal_proofs SET command = 'echo ran >> log.txt; true'");
+    let run = p.run([says("done")], [Answer::No]).await;
+    assert_eq!((asked(&run), runs(&p), p.states()), (vec!["echo ran >> log.txt; true"], 0, vec![State::Open]));
+    // The same with another tool, or for another task that has the same check.
+    let p = agreed(|c| c);
+    p.goals.agree(p.id, &[Proof::Check { tool: "PowerShell".into(), command: TEST.into(), time: LONG }]).unwrap();
+    assert_eq!(asked(&p.run([says("done")], [Answer::No]).await), [TEST]);
+    let p = agreed(|c| c);
+    let (_task, _running) = p.and_another(&p.project(), check(TEST));
+    assert_eq!(asked(&p.run([says("done")], [Answer::No]).await), [TEST]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_rules_of_the_user_still_hold() {
+    let deny = agreed(|mut c| {
+        c.settings = c.settings.deny("Bash(echo *)").unwrap();
+        c
+    });
+    let run = deny.run([says("done")], YES).await;
+    assert_eq!((run.asked.len(), runs(&deny), deny.states()), (0, 0, vec![State::Open]));
+    // An ask rule asks, also about this.
+    let ask = agreed(|mut c| {
+        c.settings = c.settings.ask("Bash(echo *)").unwrap();
+        c
+    });
+    let run = ask.run([says("done")], [Answer::No]).await;
+    assert_eq!((asked(&run), runs(&ask), ask.states()), (vec![TEST], 0, vec![State::Open]));
+    // What is closed to reading stays so, though the user set a check that reads it.
+    let p = Proving::with(&[check("cat secret.txt")], &[], |p| std::fs::write(p.join("secret.txt"), "x").unwrap(), |mut c| {
+        c.settings = c.settings.deny("Read(secret.txt)").unwrap();
+        c
+    });
+    p.goals.agree(p.id, &[check("cat secret.txt")]).unwrap();
+    let run = p.run([says("done")], YES).await;
+    assert_eq!((run.asked.len(), p.states()), (0, vec![State::Open]));
+    // What can't be undone or leaves the computer asks each time.
+    let push = check("git push --force origin main");
+    let p = Proving::new(std::slice::from_ref(&push), &[], |_| {});
+    p.goals.agree(p.id, &[push]).unwrap();
+    let run = p.run([says("done")], [Answer::No]).await;
+    assert_eq!((run.asked.len(), p.states()), (1, vec![State::Open]));
+}
+
+/// The yes is kept in no file and no table, so a program that was started anew has none until the user says to go on.
+#[tokio::test(flavor = "multi_thread")]
+async fn after_a_restart_it_asks_until_the_user_says_yes_again() {
+    let p = agreed(|c| c);
+    let (id, again) = (p.id, open(&p.place));
+    // Another program that has the task, as after a restart in which nobody answered.
+    let q = p.through(again.clone());
+    let run = q.run([says("done")], [Answer::No]).await;
+    assert_eq!((asked(&run), runs(&q), q.states()), (vec![TEST], 0, vec![State::Open]));
+    again.agree(id, &[check(TEST)]).unwrap();
+    // The user declined it just now, but that was in another session.
+    let run = q.run([says("done")], []).await;
+    assert_eq!((asked(&run), runs(&q), q.states()), (vec![], 1, vec![State::Proven]));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn it_ends_with_the_goal() {
+    let p = agreed(|c| c);
+    p.run([says("done")], []).await;
+    assert_eq!((runs(&p), p.states()), (1, vec![State::Proven]));
+    p.task().end(&End::Done).unwrap();
+    // Whoever goes on with it did not ask the user about the check.
+    p.task().go_on().unwrap();
+    let run = p.run([says("done")], [Answer::No]).await;
+    assert_eq!(asked(&run), Vec::<&str>::new(), "a task that waits is not looked at");
+    let p = p.runs_again();
+    let run = p.run([says("done")], [Answer::No]).await;
+    assert_eq!((asked(&run), runs(&p), p.states()), (vec![TEST], 1, vec![State::Open]));
+    p.goals.agree(p.id, &[check(TEST)]).unwrap();
+    assert_eq!((asked(&p.run([says("done")], []).await), runs(&p)), (vec![], 2));
+}

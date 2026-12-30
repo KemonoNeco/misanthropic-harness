@@ -114,7 +114,7 @@ async fn findings_can_be_repeated() {
     assert!(ids.iter().all(|id| lists.contains(&format!("{id} [high, confirmed]"))) && lists.contains("proposed"), "{lists}");
     let elsewhere = Home::new(&["http://127.0.0.1:9"]);
     let two = misan_plugin_security::Security::new(elsewhere.targets.clone(), h.db.clone(), None);
-    let test = Mutex::new(Some(two.begin(&Window::says(Answer::Yes)).await.unwrap()));
+    let test = Mutex::new(Some(two.begin(&Window::says(Answer::Yes), &h.goals(), h.goal()).await.unwrap()));
     let other = misan_testkit::Kit::new(move || Arc::new(test.lock().unwrap().take().unwrap()));
     let run = other.run([calls(&[("FindingList", json!({}))])], []).await;
     assert!(run.results[0].text.contains("4 more are about what is not a target") && !run.results[0].text.contains(&ids[0]), "{:?}", run.results);
@@ -264,19 +264,22 @@ async fn each_check_finds_what_was_planted() {
     assert_eq!(*called.lock().unwrap(), ["list_assets"]);
     let asked = server.asked();
     assert!(!asked.iter().any(|a| endpoints.iter().any(|(p, _)| a.contains(&p.replace("{id}", "")))), "{asked:?}");
-    let sql = "SELECT concat_ws(' ', kind, name, 'in', parent, is_target) FROM security_assets WHERE found_by = 'AssetImport' ORDER BY place";
+    let sql = "SELECT concat_ws(' ', t.what, t.name, e.what, o.name, t.outside) FROM goal_things t JOIN goal_ties e ON e.thing = t.id
+               JOIN goal_things o ON o.id = e.other JOIN security_notes n ON (n.task, n.kind, n.name) = (t.task, t.what, t.name)
+               WHERE n.by = 'AssetImport' ORDER BY t.id";
     assert_eq!(
         testing::ask(h.db.place(), sql),
         [
-            "name api.shop.example in shop.example f",
-            "service https://api.shop.example:8443 in api.shop.example f",
-            "address 192.0.2.9 in api.shop.example f",
-            "service https://192.0.2.9:8443 in 192.0.2.9 f",
-            "service http://shop.example:80 in shop.example f",
-            "endpoint GET https://api.shop.example:8443/v1 in https://api.shop.example:8443 f",
+            "domain api.shop.example found_by shop.example t",
+            "service https://api.shop.example:8443 part_of api.shop.example t",
+            "address 192.0.2.9 found_by api.shop.example t",
+            "service https://192.0.2.9:8443 part_of 192.0.2.9 t",
+            "service http://shop.example:80 part_of shop.example t",
+            "endpoint GET https://api.shop.example:8443/v1 part_of https://api.shop.example:8443 t",
         ]
     );
-    // The report names each finding with its evidence, and nothing of the target gets out of its block.
+    // The report names each finding with its evidence, and nothing of the target gets out of its block. Addresses that were asked for stand
+    // outside, without a sign that Markdown takes for more.
     assert!(!of(9).contains("not written"), "{}", of(9));
     let report = std::fs::read_to_string(kit.project().join("security-report.md")).unwrap();
     for part in ["### A backup can be read", "### The admin page needs no sign-in", "### Input comes back unescaped", "-- dump of the shop", "All customers",
@@ -294,9 +297,9 @@ async fn each_check_finds_what_was_planted() {
             Some(_) => {}
         }
     }
-    assert!(fence.is_none() && !outside.contains("Not a heading") && !outside.contains("zz91"), "{outside}");
+    assert!(fence.is_none() && !outside.contains("Not a heading") && !outside.contains("<b>"), "{outside}");
     // The made-up key was in a page, in the assets and in the environment, and is saved nowhere.
-    let tables = ["security_tests", "security_assets", "security_findings", "security_tries"];
+    let tables = ["security_tests", "security_notes", "security_findings", "security_tries", "goal_things", "goal_nodes"];
     for t in tables {
         let rows = testing::ask(h.db.place(), &format!("SELECT x::text FROM {t} x"));
         assert!(!rows.is_empty() && !rows.iter().any(|r| r.contains("MADEUP")), "{t}: {rows:?}");
@@ -321,7 +324,7 @@ async fn an_import_asks_and_respects_a_no() {
     let run = kit.run(call(), [Answer::No]).await;
     assert!(run.results[0].error && run.asked.len() == 1 && run.asked[0].tool == "mcp__scopesentry__list_assets", "{:?}", run.results);
     assert!(called.lock().unwrap().is_empty());
-    assert!(testing::ask(h.db.place(), "SELECT name FROM security_assets").is_empty());
+    assert!(testing::ask(h.db.place(), "SELECT name FROM security_notes WHERE by = 'AssetImport'").is_empty());
     let run = kit.run(call(), [Answer::Yes]).await;
     assert!(!run.results[0].error && run.results[0].text.contains("api.shop.example: not a target"), "{}", run.results[0].text);
 }

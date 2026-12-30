@@ -173,6 +173,9 @@ pub struct Output {
     pub loaded: Vec<(String, XTool)>,
     /// What the user answered. Only taken from AskUserQuestion.
     pub user_said: Option<String>,
+    /// Whether some of the text may be by others though the call touched nothing outside, such as what another session kept from a web
+    /// page. It is marked and counts as theirs then, also when an agent copies it. This only ever restricts.
+    pub by_others: bool,
 }
 
 impl Output {
