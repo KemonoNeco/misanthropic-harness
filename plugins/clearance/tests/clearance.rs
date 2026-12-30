@@ -436,8 +436,12 @@ async fn daily_commands_ask_nothing() {
     std::os::unix::fs::symlink("/usr/bin/env", project.join(".venv/bin/python")).unwrap();
     let all = ["git diff HEAD^..", "git log main..x -- src", ".venv/bin/python -m pytest", "rg 'Some(..)' src", "cargo test 2>&1 | tail -5", "npm run build",
                "git commit -F - <<'E'\nA fix\n\n* and/or (1/2), see (..)\nE", "sed -i 's/a/b/' a.txt", "ls 2>/dev/null", "echo \"10 / 2 // 3\"", "python3 -c \"print('a'.split('/'))\"", "find . -name '*.rs' -not -path './target/*'",
-               "ls \"$PWD\"/*", "for f in \"$PWD\"/*; do echo \"$f\"; done", "rm -rf \"$PWD\"/target/*", "ls \"${PWD}\"/src/*.rs", "cat \"$PWD\"/src/a.rs \"$PWD/b\"*",
-               "cd \"$(git rev-parse --show-toplevel)\" && ls", "cp -r \"src\"/* target/"];
+               "ls \"$PWD\"/src/*", "for f in \"$PWD\"/src/*; do echo \"$f\"; done", "rm -rf \"$PWD\"/target/*", "ls \"${PWD}\"/src/*.rs", "cat \"$PWD\"/src/a.rs \"$PWD/b\"*",
+               "cd \"$(git rev-parse --show-toplevel)\" && ls", "python3 -c \"print(2 * 3)\"", "awk '{ print $1 * 2 }' a.txt", "curl -H \"Accept: */*\" -V", "tar --exclude '*' -cf x.tar .venv", "x=$(dirname a\u{a0}b); echo $x",
+               "cp -r \"src\"/* target/"];
+    // One leads out, which a star in quotes doesn't mean.
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(w.at("private"), project.join("far")).unwrap();
     let cloud = model("cloud", all.iter().map(|c| calls(&[("Bash", json!({"command": c}))])).collect());
     let mut c = w.config(&cloud);
     c.settings = c.settings.allow("Bash").unwrap();
