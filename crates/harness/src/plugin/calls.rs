@@ -25,8 +25,8 @@ pub struct Answered {
 
 /// The yes that the user gave in person to one command, before it runs: with this tool, in exactly these words, in this folder. Only a
 /// program makes one, from what its user said, and never from a text that was saved, or that an agent or a page says. It counts for a call
-/// that is made with it ([`Caller::call_agreed`]) as an allow rule would, and for no other: an agent that makes the same call is asked
-/// about as ever. A deny or ask rule, a closed file, what always asks, and a later no all count more.
+/// that is made with it ([`Caller::call_agreed`]) as an allow rule would, and for the same call by an agent of a session whose plugin looks it
+/// up ([`Registry::agreed`](super::Registry::agreed)). A deny or ask rule, a closed file, what always asks, and a later no all count more.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Agreed {
     pub tool: String,

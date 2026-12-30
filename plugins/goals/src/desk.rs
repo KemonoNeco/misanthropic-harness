@@ -2,8 +2,9 @@
 //! suggests, and answer what the work asks. The window, the command line and a chat only pass on what the user typed ([`Desk::command`]).
 //!
 //! - **Only the user types here.** No tool of a model may lead here, since much of it is a yes: to a goal, to its checks, or to more budget.
-//! - **What runs without a question is shown first.** The user's own command counts as they typed it. One that a model suggested, one from before
-//!   a restart, and a service on another computer are shown in full, and nothing begins before the user says so after that.
+//! - **What runs without a question is shown.** The user's own command counts as they typed it, and to go on with a goal is a yes to its checks
+//!   again. They stand in the answer, so that the user can stop it. What a model suggested, a service on another computer, a goal of another
+//!   folder and a command with signs that nobody sees are shown first, and nothing begins before the user says so after that.
 //! - **Nothing begins by itself.** After a start of the program, a goal waits until the user says to go on, also one that never began.
 //! - **Without a [`House`]** a program only shows, pauses and stops goals that others work on.
 
@@ -11,7 +12,10 @@ use crate::care::aside;
 use crate::frozen::in_one_line;
 use crate::meter::{locked, short, NO_MONEY};
 use crate::types::*;
-use crate::{suggest_criteria, Engine, Error, Goals, Running, Suggested, Task, Tells, WorkerState};
+use crate::engine::Named;
+use crate::{suggest_criteria, Engine, Error, Goals, Mode, Running, Suggested, Task, Tells, Tools, WorkerState};
+use misan_harness::agent::{Agent, Event, Listener};
+use misan_harness::session;
 use misan_harness::local::Reach;
 use misan_harness::model::Asker;
 use misan_harness::settings::display;
@@ -64,6 +68,10 @@ pub trait House: Send + Sync {
 pub enum Order {
     List,
     Show(Option<TaskId>),
+    /// All that is kept of its work, or of this one goal, item, fact or hint, by its number.
+    Open(Option<TaskId>, Option<NodeId>),
+    /// What the goal and its facts rest on, or all that was saved of one call.
+    Evidence(Option<TaskId>, Option<i64>),
     /// A goal that begins as it is.
     Set(Wanted),
     /// A model first suggests what it needs to be reached.
@@ -104,6 +112,8 @@ pub struct Wanted {
     /// How the goal itself is proven. Without that, another agent judges it.
     pub proof: Option<Proof>,
     pub criteria: Vec<Criterion>,
+    /// One agent plans and works, without a crew.
+    pub alone: bool,
     pub frozen: Vec<PathBuf>,
     pub reads: Vec<TaskId>,
     pub budget: More,
@@ -176,12 +186,13 @@ impl More {
 
 impl Wanted {
     /// The words that begin a line of their own below a goal, or that are an option on a command line, with what follows and what it means.
-    pub const PARTS: [(&'static str, &'static str, &'static str); 10] = [
+    pub const PARTS: [(&'static str, &'static str, &'static str); 11] = [
         ("check", "COMMAND", "it is proven when this command ends without an error. After a criterion, it proves that one"),
         ("files", "PATTERN", "it is proven when all files that fit were read, such as docs/*.md, or a share: 80% docs/*.md"),
         ("criterion", "TEXT", "something that has to be so at the end. Can be repeated"),
         ("look", "", "you look at it yourself in the end, and say yes or no"),
         ("freeze", "PATH", "a file or folder that nobody may change, such as the tests. Can be repeated"),
+        ("alone", "", "one agent plans and works, without a crew"),
         ("reads", "NUMBER", "an earlier goal whose results this one can read"),
         ("rounds", "NUMBER", "at most so many rounds of planning and work items (default: 30)"),
         ("tokens", "NUMBER", "at most so many tokens, such as 500k (default: 2m)"),
@@ -192,9 +203,9 @@ impl Wanted {
     /// Takes one part of it. False if there is none of that name.
     pub fn takes(&mut self, name: &str, value: &str) -> Result<bool, String> {
         let value = value.trim();
-        let is_look = name == "look";
-        if value.is_empty() != is_look && Wanted::PARTS.iter().any(|(n, _, _)| *n == name) {
-            return Err(if is_look { "Nothing follows look.".into() } else { format!("{name} needs a value.") });
+        let part = Wanted::PARTS.iter().find(|(n, _, _)| *n == name);
+        if let Some((_, takes, _)) = part.filter(|(_, takes, _)| takes.is_empty() != value.is_empty()) {
+            return Err(if takes.is_empty() { format!("Nothing follows {name}.") } else { format!("{name} needs a value.") });
         }
         let proof = match name {
             "check" => {
@@ -210,6 +221,10 @@ impl Wanted {
                 }
             }
             "look" => Proof::Look,
+            "alone" => {
+                self.alone = true;
+                return Ok(true);
+            }
             "criterion" => {
                 self.criteria.push(Criterion { text: value.into(), proof: Proof::Judged });
                 return Ok(true);
@@ -247,7 +262,7 @@ impl Wanted {
             let (name, value) = line_.split_once(':').unwrap_or((line_, ""));
             let name = name.trim().to_lowercase();
             // The first line is the goal, whatever it looks like. A word alone in a line is only a part if nothing has to follow it.
-            let is_part = i > 0 && (line_.contains(':') || name == "look");
+            let is_part = i > 0 && (line_.contains(':') || name == "look" || name == "alone");
             if !(is_part && out.takes(&name, value)?) {
                 goal.push(line);
             }
@@ -273,6 +288,7 @@ impl Wanted {
             title,
             goals: vec![(self.goal.clone(), self.proof.clone().unwrap_or(Proof::Judged))],
             criteria: self.criteria.iter().map(|c| (0, c.clone())).collect(),
+            alone: self.alone,
             frozen: self.frozen.clone(),
             budget: self.budget.on(Budget::default()),
             reads: self.reads.clone(),
@@ -313,12 +329,13 @@ fn more(text: &str) -> Result<(More, String), String> {
 
 impl Order {
     /// What the user can type, with what it does.
-    pub const ALL: [(&'static str, &'static str); 16] = [
+    pub const ALL: [(&'static str, &'static str); 17] = [
         ("", "all goals"),
         ("set TEXT", "a new goal. Lines below it can say more: check: COMMAND, criterion: TEXT, freeze: PATH, rounds: 30"),
         ("suggest TEXT", "the same, but a model first suggests how to tell that it is reached"),
         ("start [1 3]", "begin with what was shown, or with only these of what was suggested. 0 is none of them"),
-        ("show [N]", "how a goal stands"),
+        ("show [N] [all | #12]", "how a goal stands, or all that was done and found for it, or one part of that by its number"),
+        ("evidence [N] [call C]", "what its checks printed and what the facts rest on, or all of one call"),
         ("pause [N]", "take a break"),
         ("go [N] [more]", "go on, also with one that has ended. More is a budget such as rounds: 60, or an answer"),
         ("stop [N]", "end it"),
@@ -343,10 +360,21 @@ impl Order {
         let limit = |holds| rest.trim_start_matches('#').parse().map(|id| Order::Limit(id, holds)).map_err(|_| format!("After {word} comes the number of a limit."));
         Ok(match word {
             "" => Order::List,
+            // A number with a # behind the goal, or alone, is of a part of it.
+            "show" if rest.starts_with('#') && said.is_empty() => Order::Open(None, id.map(|n| NodeId(n.0))),
+            "show" if said == "all" => Order::Open(id, None),
+            "show" if said.starts_with('#') => {
+                Order::Open(id, Some(NodeId(said[1..].parse().map_err(|_| format!("{said:?} is not the number of a part, such as #12."))?)))
+            }
             "show" => alone(Order::Show(id))?,
             "pause" if of_one.is_some() => Order::Worker(id, Turn::Pause, of_one.unwrap_or_default()),
             "go" if of_one.is_some() => Order::Worker(id, Turn::Go, of_one.unwrap_or_default()),
             "stop" | "end" if of_one.is_some() => Order::Worker(id, Turn::Stop, of_one.unwrap_or_default()),
+            "evidence" if said.is_empty() => Order::Evidence(id, None),
+            "evidence" => {
+                let call = said.strip_prefix("call").and_then(|c| c.trim().parse().ok());
+                Order::Evidence(id, Some(call.ok_or("After evidence comes the number of a goal, and perhaps a call, such as: evidence 1 call 17.")?))
+            }
             "pause" => alone(Order::Pause(id))?,
             "stop" | "end" => alone(Order::Stop(id))?,
             "freeze" => alone(Order::Freeze(id))?,
@@ -417,6 +445,14 @@ enum Asks {
     Again,
 }
 
+/// What comes of the wish to go on.
+enum Go {
+    /// This has to be shown first.
+    Asks(String),
+    /// It can begin, and this runs without a question.
+    Goes(String),
+}
+
 /// What was shown to the user and waits for their yes.
 struct Draft {
     wanted: Wanted,
@@ -426,6 +462,28 @@ struct Draft {
 
 /// Processes that stopped a check of this goal, as [`Task::let_run`] takes them.
 type Left = (TaskId, Vec<String>);
+
+/// Who works on a goal just now.
+#[derive(Clone)]
+enum AtWork {
+    Crew(Engine),
+    Alone(Mode),
+}
+
+impl AtWork {
+    fn crew(&self) -> Option<&Engine> {
+        match self { AtWork::Crew(e) => Some(e), AtWork::Alone(_) => None }
+    }
+    fn task(&self) -> &Task {
+        match self { AtWork::Crew(e) => e.task(), AtWork::Alone(m) => m.task() }
+    }
+    fn pause(&self) {
+        match self { AtWork::Crew(e) => e.pause(), AtWork::Alone(m) => m.pause() }
+    }
+    fn stop(&self) {
+        match self { AtWork::Crew(e) => e.stop(), AtWork::Alone(m) => m.stop() }
+    }
+}
 
 struct Inner {
     goals: Goals,
@@ -438,11 +496,11 @@ struct Inner {
     asks: Mutex<Option<Asks>>,
     /// What began since a program without a window was asked for something.
     begun: Mutex<BTreeSet<TaskId>>,
-    /// What the user saw of each goal that would run or be asked without a question.
+    /// What the user saw of each goal that has to be shown before it goes on ([`Desk::to_show`]).
     shown: Mutex<HashMap<TaskId, String>>,
     /// The goals that the user started here, and that are not over.
     mine: watch::Sender<BTreeSet<TaskId>>,
-    at_work: Mutex<Option<Engine>>,
+    at_work: Mutex<Option<AtWork>>,
     /// The goals for which the user saw which services get something for a suggestion.
     sent: Mutex<BTreeSet<(String, String)>>,
     /// The processes that stopped a check last.
@@ -528,6 +586,23 @@ impl Desk {
                 let task = self.one(id, |_| true)?;
                 self.report(&task)
             }
+            Order::Open(id, part) => {
+                let task = self.one(id, |_| true)?;
+                let text = task.view().for_user(part).map_err(failed)?;
+                Ok(match part {
+                    None => format!("{text}\n{}show {} #NUMBER opens one of these.", me.before, task.id()),
+                    Some(_) => text,
+                })
+            }
+            Order::Evidence(id, call) => {
+                let task = self.one(id, |_| true)?;
+                let Some(call) = call else {
+                    let all = task.view().evidence_for_user().map_err(failed)?;
+                    return Ok(format!("{all}\n{}evidence {} call NUMBER shows all that was saved of a call.", me.before, task.id()));
+                };
+                let found = task.view().call(call).map_err(failed)?;
+                found.map(|c| crate::report::whole(&c)).ok_or(format!("Goal {} has no call {call}.", task.id()))
+            }
             Order::Pause(id) => {
                 let task = self.one(id, is_open)?;
                 task.pause("You paused it.").map_err(failed)?;
@@ -585,7 +660,7 @@ impl Desk {
                 Ok(format!("What is frozen for goal {} counts as it is now.", task.id()))
             }
             Order::Worker(id, turn, n) => {
-                let e = locked(&me.at_work).clone().filter(|e| id.is_none_or(|id| e.task().id() == id));
+                let e = locked(&me.at_work).as_ref().and_then(AtWork::crew).cloned().filter(|e| id.is_none_or(|id| e.task().id() == id));
                 let e = e.ok_or("That goal is not worked on in this program just now, and only the program that does it can reach its workers.")?;
                 let who = match turn { Turn::Pause => e.pause_worker(n), Turn::Go => e.resume_worker(n), Turn::Stop => e.stop_worker(n) }?;
                 let none = e.workers().iter().all(|w| matches!(w.state, WorkerState::Paused | WorkerState::Stopped));
@@ -646,7 +721,7 @@ impl Desk {
     }
 
     /// The engine that works on this goal here.
-    fn at(&self, id: TaskId) -> Option<Engine> {
+    fn at(&self, id: TaskId) -> Option<AtWork> {
         locked(&self.0.at_work).clone().filter(|e| e.task().id() == id)
     }
 
@@ -679,8 +754,9 @@ impl Desk {
             write!(out, "\nMoney: {money}").expect("a text takes all");
         }
         // One alone has nothing that the rest doesn't say.
-        if let Some(e) = self.at(id).filter(|e| e.workers().len() > 1) {
-            write!(out, "\nWorkers:\n{}", e.workers().iter().map(|w| format!("  {w}")).collect::<Vec<_>>().join("\n")).expect("a text takes all");
+        let workers = self.at(id).as_ref().and_then(AtWork::crew).map(Engine::workers).filter(|w| w.len() > 1);
+        if let Some(all) = workers {
+            write!(out, "\nWorkers:\n{}", all.iter().map(|w| format!("  {w}")).collect::<Vec<_>>().join("\n")).expect("a text takes all");
         }
         let can = match r.task.state {
             _ if self.0.house.is_none() => String::new(),
@@ -740,7 +816,8 @@ impl Desk {
             return Err(format!("Say what the goal is: {}set TEXT", self.0.before));
         }
         let crew = self.crew_for(wanted.budget.money).await?;
-        if crew.inside.is_some() {
+        // One alone works outside.
+        if crew.inside.is_some() && !wanted.alone {
             wanted.for_containers();
         }
         let services = services(&crew);
@@ -850,7 +927,8 @@ impl Desk {
         let me = self.clone();
         aside(move || {
             if let Some(task) = me.0.goals.task(id, "user")? {
-                locked(&me.0.shown).insert(id, me.begins_with(&task, &crew)?.1);
+                let shown = me.to_show(&me.0.project, &me.begins_with(&task, &crew)?.0, &crew);
+                locked(&me.0.shown).insert(id, shown);
             }
             Ok(())
         }).await.map_err(failed)?;
@@ -897,9 +975,10 @@ impl Desk {
         if let (Some(most), Some(house)) = (more.money, self.0.house.clone()) {
             tokio::task::spawn_blocking(move || house.allows_money(id, most)).await.unwrap_or_else(|e| Err(e.to_string()))?;
         }
-        if let Some(text) = self.may_go(&task, &info.project).await? {
-            return Ok(text);
-        }
+        let runs = match self.may_go(&task, &info.project).await? {
+            Go::Asks(text) => return Ok(text),
+            Go::Goes(runs) => runs,
+        };
         let me = self.clone();
         let went = aside(move || {
             if more.is_nothing() { task.go_on()? } else { task.go_on_with(&more.on(info.budget))? }
@@ -908,26 +987,36 @@ impl Desk {
         let told = went.await.map_err(failed)?;
         self.begins(id);
         told.map_err(|e| format!("Goal {id} goes on, but what you said was not noted: {e}"))?;
-        Ok(format!("Goal {id} goes on."))
+        Ok(format!("Goal {id} goes on.\n{runs}").trim_end().into())
     }
 
-    /// Agrees to the checks of a goal, if the user saw just these in this program. Else this gives what to show them.
-    async fn may_go(&self, task: &Task, project: &str) -> Result<Option<String>, String> {
+    /// What the user has to see before a goal goes on, though they say to go on with it: where something leaves the computer, commands in a folder
+    /// that isn't the one of this program, and one that looks like another. Nothing if there is nothing like that.
+    fn to_show(&self, project: &str, checks: &[Proof], crew: &Crew) -> String {
+        let hides = |p: &&Proof| matches!(p, Proof::Check { command, .. } if command.chars().any(misan_harness::guard::hides));
+        let is_elsewhere = project != self.0.project;
+        let odd: Vec<String> = checks.iter().filter(|p| is_elsewhere || hides(p)).map(how).collect();
+        let odd = if odd.is_empty() { String::new() } else { format!("{project}\n{}\n", odd.join("\n")) };
+        odd + &services(crew)
+    }
+
+    /// Agrees to the checks of a goal, since the user says to go on with it, and gives them. What they have to see first is asked before.
+    async fn may_go(&self, task: &Task, project: &str) -> Result<Go, String> {
         let crew = self.crew(project, Some(task.id())).await?;
-        let (me, task) = (self.clone(), task.clone());
+        let (me, task, project) = (self.clone(), task.clone(), project.to_string());
         let looked = aside(move || {
             let (checks, text) = me.begins_with(&task, &crew)?;
-            let id = task.id();
-            if !text.is_empty() && locked(&me.0.shown).get(&id) != Some(&text) {
+            let (id, first) = (task.id(), me.to_show(&project, &checks, &crew));
+            if !first.is_empty() && locked(&me.0.shown).get(&id) != Some(&first) {
                 // The sum in it grows, so it is no part of what is compared.
                 let money = crew.money.as_ref().map(|m| format!("\nMoney: {}", m.say())).unwrap_or_default();
                 let says = format!("{}{money}\nSay it once more to go on with goal {id}.", text.trim_end());
-                locked(&me.0.shown).insert(id, text);
+                locked(&me.0.shown).insert(id, first);
                 *locked(&me.0.asks) = Some(Asks::Again);
-                return Ok(Some(says));
+                return Ok(Go::Asks(says));
             }
             me.0.goals.agree(id, &checks)?;
-            Ok(None)
+            Ok(Go::Goes(text))
         });
         looked.await.map_err(failed)
     }
@@ -942,11 +1031,14 @@ impl Desk {
             return Ok(format!("Goal {id} is reached already."));
         }
         // One that ended has to go on for that, with all that this means.
-        if has_ended {
-            if let Some(text) = self.may_go(&task, &info.project).await? {
-                return Ok(text);
+        let runs = if has_ended {
+            match self.may_go(&task, &info.project).await? {
+                Go::Asks(text) => return Ok(text),
+                Go::Goes(runs) => format!("\n{runs}"),
             }
-        }
+        } else {
+            String::new()
+        };
         let me = self.clone();
         let done = aside(move || {
             let graph = task.view().graph()?;
@@ -974,7 +1066,7 @@ impl Desk {
         }
         Ok(match (yes, has_ended) {
             (true, _) => format!("Noted that you looked at goal {id}. What only tests can show is still looked at."),
-            (false, true) => format!("Goal {id} is open again, and goes on with what you said."),
+            (false, true) => format!("Goal {id} is open again, and goes on with what you said.{runs}").trim_end().into(),
             (false, false) => format!("Noted. Goal {id} is not reached until something was done about it."),
         })
     }
@@ -1019,8 +1111,8 @@ impl Desk {
         let shows = |t: &TaskInfo| {
             let crew = self.0.house.as_ref()?.crew(Path::new(&t.project), Some(t.id)).ok()?;
             let task = self.0.goals.task(t.id, "user").ok()??;
-            let text = self.begins_with(&task, &crew).ok()?.1;
-            locked(&self.0.shown).insert(t.id, text.clone());
+            let (checks, text) = self.begins_with(&task, &crew).ok()?;
+            locked(&self.0.shown).insert(t.id, self.to_show(&t.project, &checks, &crew));
             Some(format!("\n{}", text.trim_end())).filter(|t| t.len() > 1)
         };
         let waiting = all.iter().filter(|t| matches!(t.state, TaskState::Paused | TaskState::Waiting));
@@ -1052,7 +1144,7 @@ impl Desk {
     pub async fn closes(&self, wait: Duration) -> bool {
         self.0.closes.store(true, Ordering::SeqCst);
         let was = locked(&self.0.at_work).clone();
-        was.iter().for_each(Engine::pause);
+        was.iter().for_each(AtWork::pause);
         let was = was.is_some() || self.0.is_busy.load(Ordering::SeqCst);
         self.0.woken.notify_one();
         let runner = locked(&self.0.runner).take();
@@ -1154,13 +1246,18 @@ impl Desk {
         let (task, id) = (run.task().clone(), run.task().id());
         let ready = async {
             let t = task.clone();
-            let project = aside(move || t.view().info()).await.map_err(failed)?.project;
-            let crew = self.crew(&project, Some(id)).await?;
+            let info = aside(move || t.view().info()).await.map_err(failed)?;
+            let crew = self.crew(&info.project, Some(id)).await?;
             let (me, tells) = (self.clone(), self.passes_on(id));
-            aside(move || me.0.goals.engine(run, crew, tells)).await.map_err(failed)
+            if info.alone {
+                let (mode, agent) = alone(&self.0.goals, run, &crew, tells).await?;
+                return Ok((AtWork::Alone(mode), Some(agent)));
+            }
+            let engine = aside(move || me.0.goals.engine(run, crew, tells)).await.map_err(failed)?;
+            Ok::<_, String>((AtWork::Crew(engine), None))
         };
-        let engine = match ready.await {
-            Ok(engine) => engine,
+        let (engine, agent) = match ready.await {
+            Ok(ready) => ready,
             Err(why) => {
                 let text = why.clone();
                 let _ = aside(move || task.pause(&text)).await;
@@ -1172,7 +1269,11 @@ impl Desk {
         if self.0.closes.load(Ordering::SeqCst) {
             engine.pause();
         }
-        let done = engine.work().await;
+        let done = match (&engine, agent) {
+            (AtWork::Alone(m), Some(mut agent)) => m.work(&mut agent, &mut |_| {}).await,
+            (AtWork::Crew(e), _) => e.work().await,
+            (AtWork::Alone(_), None) => unreachable!("one alone comes with its agent"),
+        };
         *locked(&self.0.at_work) = None;
         drop(engine);
         let (me, t) = (self.clone(), task.clone());
@@ -1207,6 +1308,7 @@ impl Desk {
                         *locked(&left) = Some((id, all));
                         out += &format!("\n{}let-run lets them run beside the checks.", me.before);
                     }
+                    "use_proof" => out += &format!("\n{}set TEXT with the line check: COMMAND below it begins one.", me.before),
                     _ => {}
                 }
             }
@@ -1215,6 +1317,48 @@ impl Desk {
             }
         })
     }
+}
+
+/// A session of one agent that plans and works. The first who works is it, and goes on in the session that it had, if there is one that it may see.
+async fn alone(goals: &Goals, run: Running, crew: &Crew, tells: Tells) -> Result<(Mode, Agent), String> {
+    let hand = crew.workers.first().unwrap_or(&crew.planner).clone();
+    let (task, id, goals, crew) = (run.task().clone(), run.task().id(), goals.clone(), crew.clone());
+    let made = tokio::task::spawn_blocking(move || {
+        let ready = (hand.prepare)((crew.make)(hand.model.clone())?, &[])?;
+        let mut mode = goals.mode(run).map_err(failed)?.waits(crew.waits.clone());
+        if let Some(shows) = &ready.shows {
+            mode = mode.shows(shows.clone());
+        }
+        if let Some(money) = hand.money.as_ref().or(crew.money.as_ref()).filter(|_| hand.paid) {
+            mode = mode.pays(money.clone());
+        }
+        let mut c = ready.config;
+        let project = task.view().info().map_err(failed)?.project;
+        c.written.extend(task.written(Path::new(&project)).map_err(failed)?);
+        // Another service would get what was cleared only for this one, so it judges only if it is here or the same. The limit in money is
+        // around the model of the session alone, so one that costs money judges itself, as another agent.
+        let judge = crew.judge.as_ref().filter(|j| (j.local || j.service == hand.service) && !j.paid && !hand.paid);
+        c.judge = judge.map(|j| j.model.clone());
+        c.approver = Arc::new(Named { user: c.approver, who: format!("Goal {id}"), turn: Arc::default(), slot: None });
+        let events = c.options.events.take();
+        c.options.events = Some(Listener::new(move |e| {
+            if let Event::Plugin { text, data, .. } = e {
+                tells(text, data.clone());
+            }
+            events.iter().for_each(|l| l.hear(e));
+        }));
+        // The whole conversation comes with the session, so the model has to be one that may see where that read.
+        let before = task.view().report().map_err(failed)?.session.filter(|_| c.store.is_some());
+        if let Some(session) = before {
+            let tools = goals.tools(id, Role::Alone, hand.model.clone()).map_err(failed)?;
+            let tools = ready.shows.into_iter().fold(tools, Tools::shows);
+            c.resume = Some(session).filter(|s| task.view().read_in(s).is_ok_and(|f| tools.may_see(&f)));
+        }
+        Ok::<_, String>((mode.prepares(c), mode))
+    });
+    let (config, mode) = made.await.unwrap_or_else(|_| Err("The session could not be made ready.".into()))?;
+    let agent = session::start(config).await.map_err(|e| format!("The session could not start: {e}"))?;
+    Ok((mode, agent))
 }
 
 /// Whether the user allowed more since it ran out, so that it can go on as it is.

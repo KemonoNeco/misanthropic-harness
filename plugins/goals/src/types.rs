@@ -1,5 +1,6 @@
 //! What tasks and their graphs consist of.
 
+use crate::Brought;
 use misan_database::Error;
 use misan_harness::model::Model;
 use misan_harness::plugin::Plugin;
@@ -433,6 +434,8 @@ pub struct NewTask {
     pub budget: Budget,
     /// The earlier tasks that this one can read.
     pub reads: Vec<TaskId>,
+    /// One agent plans and works, without a crew.
+    pub alone: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -455,12 +458,14 @@ pub struct NewNode {
     /// The saved tool calls that it rests on, by their numbers. Each has to be one of this task that ran without an error. The files
     /// that they looked at, with the checksums that the harness took, become things of this node.
     pub calls: Vec<i64>,
+    /// What else a fact rests on, beside its calls.
+    pub brought: Vec<Brought>,
 }
 
 impl NewNode {
     pub fn new(by: &str, kind: Kind, text: &str) -> NewNode {
         let (from_others, folders, session, links, things, calls) = (false, vec![], None, vec![], vec![], vec![]);
-        NewNode { by: by.into(), kind, text: text.into(), from_others, folders, session, links, things, calls }
+        NewNode { by: by.into(), kind, text: text.into(), from_others, folders, session, links, things, calls, brought: vec![] }
     }
 }
 
@@ -477,7 +482,7 @@ pub struct Pointer {
 
 /// Something new for the map, which work can follow.
 #[derive(Clone, Debug, PartialEq)]
-pub struct NewThing {
+pub struct Lead {
     pub thing: Pointer,
     /// To others that are in the map already or come before this one, by what they are and their names.
     pub ties: Vec<(Tie, String, String)>,
@@ -498,6 +503,8 @@ pub struct TaskInfo {
     pub budget: Budget,
     /// What was used of the budget so far.
     pub used: Budget,
+    /// As in [`NewTask::alone`].
+    pub alone: bool,
     /// Whether the last round, for a summary, was given.
     pub wrapped: bool,
     /// What the planner wants to do next.
@@ -543,7 +550,7 @@ pub struct Thing {
     pub by: Vec<(NodeId, Option<String>)>,
     /// What it belongs to and what led to it, each by what that is and its name.
     pub ties: Vec<(Tie, String, String)>,
-    /// See [`NewThing::outside`].
+    /// See [`Lead::outside`].
     pub outside: bool,
 }
 
@@ -569,6 +576,8 @@ pub struct Graph {
     pub nodes: Vec<Node>,
     pub links: Vec<Link>,
     pub things: Vec<Thing>,
+    /// What facts rest on beside their calls, each with the fact.
+    pub brought: Vec<(NodeId, Brought)>,
 }
 
 impl Graph {

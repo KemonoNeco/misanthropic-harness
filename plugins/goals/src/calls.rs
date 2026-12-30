@@ -10,7 +10,7 @@
 use crate::forbids::sum;
 use crate::graph::{change, folders, paths, Said};
 use crate::tools::{folder_of, named};
-use crate::{clean, lock, mark, Call, Error, NodeId, State, Task, TaskId, View};
+use crate::{clean, lock, mark, Call, Error, NodeId, State, Task, TaskId, View, Words};
 use futures::future::BoxFuture;
 use misan_database::{Row, Work};
 use misan_harness::plugin::{Called, Hooks, Look, Onlooker, Then};
@@ -279,6 +279,13 @@ impl Seen {
     pub fn heard(&self) -> Result<(bool, Vec<String>), Error> {
         let now = self.now();
         Ok((now.others, folders(&now.folders.iter().cloned().collect::<Vec<_>>())?))
+    }
+
+    /// It knows this, wherever it has it from.
+    pub fn hears(&self, words: &Words) {
+        let mut now = self.now();
+        now.others |= words.from_others;
+        now.folders.extend(words.folders.iter().cloned());
     }
 
     /// The same with what the session got by the tools for the task, such as a step of another worker. It can be repeated anywhere, also in

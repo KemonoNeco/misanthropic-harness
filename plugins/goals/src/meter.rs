@@ -324,7 +324,8 @@ struct Now {
     counted: u64,
     /// What the sessions counted themselves. It has requests that don't come through here, such as those of a reviewer with a
     /// model of its own, but each a moment later.
-    sessions: Vec<Used>,
+    /// With `false`, its main agent only repeats words and asks no model.
+    sessions: Vec<(Used, bool)>,
     /// The most that the requests may take which are under way, and what is saved for them.
     under_way: u64,
     foreseen: u64,
@@ -338,7 +339,11 @@ struct Now {
 impl Now {
     /// What came through here.
     fn own(&self) -> u64 {
-        self.sessions.iter().fold(0, |all: u64, u| all.saturating_add(u.total())).max(self.counted)
+        let of = |(used, asks): &(Used, bool)| match asks {
+            true => used.total(),
+            false => used.by_role().iter().filter(|(role, _)| *role != "talk").fold(0, |all: u64, (_, n)| all.saturating_add(*n)),
+        };
+        self.sessions.iter().fold(0, |all: u64, s| all.saturating_add(of(s))).max(self.counted)
     }
 
     fn tokens(&self) -> u64 {
@@ -415,7 +420,12 @@ impl Meter {
 
     /// One more session works on the task. All of them share the budget.
     pub fn counts(&self, session: Used) {
-        locked(&self.now).sessions.push(session);
+        locked(&self.now).sessions.push((session, true));
+    }
+
+    /// The same for one whose main agent asks no model, so that only its judge and its reviewer cost something.
+    pub fn counts_helpers(&self, session: Used) {
+        locked(&self.now).sessions.push((session, false));
     }
 
     /// Requests go out from now on.
@@ -701,6 +711,9 @@ impl Model for Metered {
         self.0.address()
     }
     fn reply<'a>(&'a self, r: Request<'a>, heard: &'a mut Heard<'a>) -> BoxFuture<'a, Result<Reply, ModelError>> {
+        if self.0.name() == crate::engine::NOBODY {
+            return self.0.reply(r, heard);
+        }
         Box::pin(async move {
             let (here, mut place, max_output) = loop {
                 let Some((slot, is_here)) = &self.2 else {
@@ -866,7 +879,7 @@ mod tests {
     fn task(place: &misan_database::Place, budget: Budget) -> (crate::Goals, TaskId) {
         let goals = crate::Goals::open(&misan_database::Database::open(place.clone()).unwrap()).unwrap();
         let new = NewTask {
-            by: "a".into(), project: "/p".into(), title: "a".into(), goals: vec![("g".into(), Proof::Judged)], criteria: vec![], frozen: vec![], budget, reads: vec![],
+            by: "a".into(), project: "/p".into(), title: "a".into(), goals: vec![("g".into(), Proof::Judged)], criteria: vec![], frozen: vec![], budget, reads: vec![], alone: false,
         };
         (goals.clone(), goals.add(&new).unwrap())
     }

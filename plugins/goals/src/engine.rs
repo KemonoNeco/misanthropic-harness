@@ -38,6 +38,7 @@ use misan_harness::steer::{Address, Steer};
 use misan_harness::tools::jobs::Notices;
 use misan_harness::tools::Access;
 use serde_json::{json, Value};
+use std::future::Future;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io;
 use std::path::PathBuf;
@@ -108,7 +109,7 @@ pub(crate) struct Hall {
     /// What the user set, from before any agent of this program could change it.
     wanted: Arc<Mutex<Wanted>>,
     /// What the looks at the proofs told the user.
-    told: Mutex<HashSet<String>>,
+    pub told: Mutex<HashSet<String>>,
     /// How the services of each order of models are.
     known: Mutex<HashMap<String, Known>>,
     refused: Mutex<Refusals>,
@@ -249,7 +250,7 @@ impl Hall {
         let me = self.clone();
         let written = aside(move || me.task().written(me.care.project())).await;
         c.written.extend(written.map_err(crate::planner::fault)?);
-        c.approver = Arc::new(Named { user: c.approver, who: p.who.clone(), turn: self.turn.clone(), slot: slot.clone() });
+        c.approver = Arc::new(Named { user: c.approver, who: p.who.clone(), turn: self.turn.clone(), slot: Some(slot.clone()) });
         (p.change)(&mut c);
         c.resume = p.resume;
         let mut c = metered(c, &self.meter, &self.missed, &slot, here);
@@ -337,23 +338,33 @@ fn metered(mut c: Config, meter: &Arc<Meter>, missed: &Arc<Missed>, slot: &Arc<S
 }
 
 /// Puts the questions of a session to the user, one at a time among all sessions, with the name of who asks.
-struct Named {
-    user: Arc<dyn Approver>,
-    who: String,
-    turn: Arc<tokio::sync::Mutex<()>>,
-    slot: Arc<Slot>,
+pub(crate) struct Named {
+    pub user: Arc<dyn Approver>,
+    pub who: String,
+    pub turn: Arc<tokio::sync::Mutex<()>>,
+    /// The place of who asks among the models that work at once, which others can have meanwhile. One that works alone has none.
+    pub slot: Option<Arc<Slot>>,
+}
+
+impl Named {
+    async fn waits_for<T>(&self, answer: impl Future<Output = T>) -> T {
+        match &self.slot {
+            Some(slot) => slot.waits_for(answer).await,
+            None => answer.await,
+        }
+    }
 }
 
 impl Approver for Named {
     fn ask<'a>(&'a self, q: &'a Question) -> BoxFuture<'a, Answer> {
-        Box::pin(self.slot.waits_for(async move {
+        Box::pin(self.waits_for(async move {
             let _turn = self.turn.lock().await;
             self.user.ask(&Question { by: Some(self.who.clone()), ..q.clone() }).await
         }))
     }
 
     fn choose<'a>(&'a self, all: &'a [Choice]) -> BoxFuture<'a, Option<Vec<String>>> {
-        Box::pin(self.slot.waits_for(async move {
+        Box::pin(self.waits_for(async move {
             let _turn = self.turn.lock().await;
             let named: Vec<_> = all.iter().map(|c| Choice { question: format!("{} asks: {}", self.who, c.question), by: Some(self.who.clone()), ..c.clone() }).collect();
             self.user.choose(&named).await
@@ -378,7 +389,7 @@ impl Plugin for Sits {
     }
 
     fn register(&self, to: &mut Registry) -> io::Result<()> {
-        self.hall.meter.counts(to.used());
+        if self.looks.is_some() { self.hall.meter.counts_helpers(to.used()) } else { self.hall.meter.counts(to.used()) }
         let mut proofs: Proofs = self.hall.goals.proofs(self.hall.task().id()).map_err(io::Error::other)?;
         let hall = self.hall.clone();
         // Each look is a session of its own, and what one of them told is not told again by the next.
@@ -392,7 +403,8 @@ impl Plugin for Sits {
             proofs = looks.shows.clone().into_iter().fold(proofs, Proofs::shows);
         }
         let prover = Arc::new(proofs.watch(to)?);
-        if self.looks.is_some() {
+        if let Some(looks) = &self.looks {
+            prover.hears(&looks.said);
             // What the prover has leads to the slot again, so this must not keep it.
             let prover = Arc::downgrade(&prover);
             let _ = self.slot.reads.set(Box::new(move || prover.upgrade().map_or(vec![crate::graph::ANYWHERE.into()], |p| p.read())));
@@ -417,6 +429,8 @@ pub(crate) struct AtLook {
     needs: Option<String>,
     /// It is about this item and not about the goals.
     item: Option<HandedIn>,
+    /// What the planner said, for where that is from.
+    said: Words,
     shows: Option<Shows>,
     found: Mutex<Option<Looked>>,
     verdict: Mutex<Option<Result<Verdict, No>>>,
@@ -424,7 +438,7 @@ pub(crate) struct AtLook {
 
 impl AtLook {
     fn new(shows: Option<Shows>) -> AtLook {
-        AtLook { needs: None, item: None, shows, found: Mutex::default(), verdict: Mutex::default() }
+        AtLook { needs: None, item: None, said: Words::default(), shows, found: Mutex::default(), verdict: Mutex::default() }
     }
 }
 
@@ -496,9 +510,12 @@ impl Hooks for Watch {
 /// Answers with what the planner said, for a session that only looks for the proofs. No service is asked.
 struct Repeats(String);
 
+/// Its name, by which the budget knows that it costs nothing.
+pub(crate) const NOBODY: &str = "[the words of the planner]";
+
 impl Model for Repeats {
     fn name(&self) -> &str {
-        "none"
+        NOBODY
     }
     fn is_local(&self) -> bool {
         true
@@ -1246,6 +1263,7 @@ async fn looks(hall: &Arc<Hall>, said: &Words) -> Looked {
         let tools = h.goals.tools(h.task().id(), Role::Checks, model)?;
         Ok(shows.into_iter().fold(tools, Tools::shows).may_see(&folders))
     });
+    let words = said;
     let said = match sees.await {
         Ok(true) => said.text.clone(),
         // The user hears the words themselves. That it says to need them has to be judged all the same.
@@ -1254,7 +1272,7 @@ async fn looks(hall: &Arc<Hall>, said: &Words) -> Looked {
         Err(e) => return Looked::Unknown(e.to_string()),
     };
     let said = said.as_str();
-    let looks = Arc::new(AtLook { needs: mode::needs(said).map(String::from), ..AtLook::new(ready.prepared.shows.clone()) });
+    let looks = Arc::new(AtLook { needs: mode::needs(said).map(String::from), said: words.clone(), ..AtLook::new(ready.prepared.shows.clone()) });
     if let Err(fault) = sits(hall, ready, "The look at the goals".into(), said, &looks).await {
         return Looked::Unknown(format!("The look came to no end: {fault:?}"));
     }

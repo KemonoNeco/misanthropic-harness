@@ -4,12 +4,14 @@ use crate::care::aside;
 use crate::digest::by_program;
 use crate::engine::{Fault, Hall, Place};
 use crate::frozen::in_one_line;
+use crate::meter::locked;
 use crate::overview::room;
 use crate::proof::without_middle;
 use crate::types::*;
 use crate::{Error, Tools};
 use misan_harness::agent::{Ended, WRAP_UP};
 use misan_harness::features::Feature;
+use serde_json::json;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
@@ -30,6 +32,7 @@ const TASK: &str = "You plan the work on a task of a user. You don't do the work
     - If the record names leads that nobody looked at, add items that follow them, with their names in about. Leads that belong together can share one. \
     What an item finds comes back as new leads. Set those aside with the action leave that are not worth it. \
     What lies outside of what the user allowed is not for you to follow.\n\
+    - If the goals say that something must not be changed, hand that in with GoalSuggest, in the user's own words, before you add the first item.\n\
     - Look at what the last items brought. If one stopped, change it, open it again with a better text, or drop it. Withdraw a fact that turned out wrong.\n\
     - What is finished for a while stands in the record in short, as a digest. GoalLook opens each part of it by its number, and GoalSearch, which you \
     load with ToolSearch, finds words in all that the agents did.\n\
@@ -123,7 +126,13 @@ pub(crate) async fn plans(hall: &Arc<Hall>, round: Round, missing: Option<Words>
         let task = h.task();
         let tools = h.goals.tools(task.id(), Role::Planner, model)?;
         let tools = shows.into_iter().fold(tools, Tools::shows);
-        by_program(task)?;
+        // The record is only longer without it, so nothing has to wait for that.
+        if let Err(e) = by_program(task) {
+            let text = format!("Finished work could not be shortened for the planner, which gets it as it is. {e}");
+            if locked(&h.told).insert(text.clone()) {
+                h.care.tell(&text, json!({}));
+            }
+        }
         let (all, graph) = (task.news()?, task.view().graph()?);
         let overview = tools.overview()?;
         let last = all.last().map(|c| c.id);

@@ -1,5 +1,6 @@
 //! Reads and changes the graph of one task.
 
+use crate::brought::{Brings, Brought};
 use crate::calls::changed;
 use crate::frozen::Sums;
 use crate::proof::LONGEST;
@@ -10,6 +11,7 @@ use crate::{claims, clean, measure, lock, lock_graph, mark, note, wrong};
 use misan_database::{Database, Error, Row, Work};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 /// Listen to this for changes ([`Database::listen`]). The word that comes is the number of the task.
@@ -163,14 +165,14 @@ pub(crate) fn add_task(db: &Database, new: &NewTask) -> Result<TaskId, Error> {
     };
     let about = aims.iter().map(|(_, proof, _)| about(proof)).collect::<Result<Vec<_>, _>>()?;
     db.work(|w| {
-        let sql = "INSERT INTO goal_tasks(by, project, title, budget_rounds, budget_tokens, budget_seconds, reads, frozen)
-                   VALUES($1, $2, $3, $4, $5, $6, $7, $8) ON CONFLICT (by) DO NOTHING RETURNING id";
-        let added = w.rows(sql, &[&new.by, &project, &title, &rounds, &tokens, &time, &reads, &frozen])?;
+        let sql = "INSERT INTO goal_tasks(by, project, title, budget_rounds, budget_tokens, budget_seconds, reads, frozen, alone)
+                   VALUES($1, $2, $3, $4, $5, $6, $7, $8, $9) ON CONFLICT (by) DO NOTHING RETURNING id";
+        let added = w.rows(sql, &[&new.by, &project, &title, &rounds, &tokens, &time, &reads, &frozen, &new.alone])?;
         let Some(id) = added.first().map(|r| TaskId(r.get(0))) else {
             // Somebody may have meant another task, which must not be lost.
             let sql = "SELECT id FROM goal_tasks WHERE by = $1 AND project = $2 AND title = $3 AND budget_rounds = $4
-                       AND budget_tokens = $5 AND budget_seconds = $6 AND reads = $7 AND frozen = $8";
-            let same = w.rows(sql, &[&new.by, &project, &title, &rounds, &tokens, &time, &reads, &frozen])?;
+                       AND budget_tokens = $5 AND budget_seconds = $6 AND reads = $7 AND frozen = $8 AND alone = $9";
+            let same = w.rows(sql, &[&new.by, &project, &title, &rounds, &tokens, &time, &reads, &frozen, &new.alone])?;
             if let Some(id) = same.first().map(|r| TaskId(r.get(0))) {
                 let all = nodes(w, id, None)?.into_iter().filter(|n| n.kind.is_aim()).collect::<Vec<_>>();
                 let sql = "SELECT from_id, to_id FROM goal_links l JOIN goal_nodes n ON n.task = l.task AND n.id = l.from_id
@@ -235,7 +237,7 @@ pub(crate) fn paths(r: &Row, at: usize) -> Vec<PathBuf> {
 /// All tasks, or this one if it is there.
 pub(crate) fn infos(w: &mut Work, one: Option<TaskId>) -> Result<Vec<TaskInfo>, Error> {
     let sql = "SELECT id, project, title, state, why, budget_rounds, budget_tokens, budget_seconds, reads, made, began, ended,
-                   rounds, tokens, seconds, wrapped, frozen, todo, todo_from_others, todo_folders
+                   rounds, tokens, seconds, wrapped, frozen, todo, todo_from_others, todo_folders, alone
                FROM goal_tasks WHERE $1::bigint IS NULL OR id = $1 ORDER BY id";
     let info = |r: &Row| {
         let budget = |at: usize| Budget {
@@ -253,6 +255,7 @@ pub(crate) fn infos(w: &mut Work, one: Option<TaskId>) -> Result<Vec<TaskInfo>, 
             frozen: paths(r, 16),
             budget: budget(5),
             used: budget(12),
+            alone: r.get(20),
             wrapped: r.get(15),
             todo: Words { text: r.get(17), from_others: r.get(18), folders: paths(r, 19) },
             reads,
@@ -266,10 +269,15 @@ pub(crate) fn infos(w: &mut Work, one: Option<TaskId>) -> Result<Vec<TaskInfo>, 
 
 /// The nodes of a task, or this one if it is there.
 pub(crate) fn nodes(w: &mut Work, task: TaskId, one: Option<NodeId>) -> Result<Vec<Node>, Error> {
+    nodes_of(w, task, one.map(|n| vec![n.0]))
+}
+
+/// The same, or those of these that are there.
+pub(crate) fn nodes_of(w: &mut Work, task: TaskId, some: Option<Vec<i64>>) -> Result<Vec<Node>, Error> {
     let sql = "SELECT n.id, n.kind, n.state, n.text, n.why, n.from_others, n.folders, n.session, n.made, n.changed,
                    p.kind, p.tool, p.command, p.seconds, p.pattern, p.percent
                FROM goal_nodes n LEFT JOIN goal_proofs p ON p.task = n.task AND p.node = n.id
-               WHERE n.task = $1 AND ($2::bigint IS NULL OR n.id = $2) ORDER BY n.id";
+               WHERE n.task = $1 AND ($2::bigint[] IS NULL OR n.id = ANY($2)) ORDER BY n.id";
     let node = |r: &Row| {
         let proof = match r.get::<_, Option<&str>>(10) {
             None => None,
@@ -297,7 +305,7 @@ pub(crate) fn nodes(w: &mut Work, task: TaskId, one: Option<NodeId>) -> Result<V
             proof,
         })
     };
-    w.rows(sql, &[&task.0, &one.map(|n| n.0)])?.iter().map(node).collect()
+    w.rows(sql, &[&task.0, &some])?.iter().map(node).collect()
 }
 
 fn changes(rows: Vec<Row>) -> Vec<Change> {
@@ -313,11 +321,16 @@ fn changes(rows: Vec<Row>) -> Vec<Change> {
 pub struct View {
     db: Database,
     id: TaskId,
+    pub(crate) brings: Brings,
 }
 
 impl View {
     pub(crate) fn new(db: &Database, id: TaskId) -> View {
-        View { db: db.clone(), id }
+        View::with(db, id, Arc::new([]))
+    }
+
+    pub(crate) fn with(db: &Database, id: TaskId, brings: Brings) -> View {
+        View { db: db.clone(), id, brings }
     }
 
     pub fn info(&self) -> Result<TaskInfo, Error> {
@@ -350,7 +363,10 @@ impl View {
                     t.by.push((NodeId(r.get(3)), r.get(4)));
                 }
             }
-            Ok(Graph { nodes, links, things })
+            let sql = "SELECT node, what, id, sha256, line FROM goal_brought WHERE task = $1 ORDER BY node, what, id";
+            let one = |r: &Row| (NodeId(r.get(0)), Brought { what: r.get(1), id: r.get(2), sha256: r.get(3), line: r.get(4) });
+            let brought = w.rows(sql, &[&self.id.0])?.iter().map(one).collect();
+            Ok(Graph { nodes, links, things, brought })
         })
     }
 
@@ -479,7 +495,7 @@ impl Task {
     pub fn earlier(&self, id: TaskId) -> Result<Option<Earlier>, Error> {
         let is_named = self.view.info()?.reads.contains(&id);
         let is_there = is_named && !self.db().look(|w| infos(w, Some(id)))?.is_empty();
-        Ok(is_there.then(|| View::new(self.db(), id)))
+        Ok(is_there.then(|| View::with(self.db(), id, self.view.brings.clone())))
     }
 
     /// Adds an item, a fact or a hint.
@@ -643,7 +659,7 @@ impl Task {
     /// Puts what was found into the map, with what it belongs to and what led there. `node` says where it is from, as in [`Task::about`]. It is
     /// no item and no hint: what these are about counts as followed, so nobody would see the lead ([`Graph::leads`]). Gives the places in `finds` of those that were not known before. Said again, it adds what is missing, and whether something lies outside is
     /// as it was said last.
-    pub fn finds(&self, node: NodeId, finds: &[NewThing]) -> Result<Vec<usize>, Error> {
+    pub fn finds(&self, node: NodeId, finds: &[Lead]) -> Result<Vec<usize>, Error> {
         let things: Vec<Pointer> = finds.iter().map(|f| f.thing.clone()).collect();
         check_things(&things)?;
         self.db().work(|w| {
@@ -910,7 +926,22 @@ fn rests_on(w: &mut Work, task: TaskId, node: NodeId, calls: &[i64]) -> Result<b
          JOIN goal_things t ON t.task = $1 AND t.what = 'file' AND t.name = c.path ORDER BY t.id, c.id DESC ON CONFLICT DO NOTHING"
     );
     w.run(&sql, &[&task.0, &calls, &node.0])?;
+    // Pages and services have no path, so they are told by the call. Whoever brought a fact from one has looked at it.
+    let sql = r"SELECT tool, input, output FROM goal_calls WHERE task = $1 AND id = ANY($2) AND (tool = 'WebFetch' OR tool LIKE 'mcp\_\_%') ORDER BY id";
+    let opened: Vec<Pointer> = w.rows(sql, &[&task.0, &calls])?.iter().flat_map(|r| opened(r.get(0), r.get(1), r.get(2))).collect();
+    map(w, task, node, &opened, false)?;
     Ok(is_new)
+}
+
+/// The page or the service that a call opened, with the checksum of what it gave. Nothing that the map can't hold as a name.
+fn opened(tool: &str, input: &str, output: &str) -> Vec<Pointer> {
+    // A long one was cut in the middle when it was saved, and then nobody can tell.
+    let input: serde_json::Value = serde_json::from_str(input).unwrap_or_default();
+    let service = tool.strip_prefix("mcp__").and_then(|t| t.split_once("__")).map(|(server, _)| ("service", server.to_string()));
+    // Another place in the same page is no other page.
+    let page = input["url"].as_str().map(|u| ("page", u.split('#').next().unwrap_or(u).trim().to_string()));
+    let all = service.into_iter().chain(page).map(|(what, name)| Pointer { what: what.into(), name, sum: Some(crate::forbids::sum_of(output)) });
+    all.filter(|p| check_things(std::slice::from_ref(p)).is_ok()).collect()
 }
 
 /// A new node that was looked over, so that it can be saved within a step.
@@ -972,6 +1003,10 @@ impl Ready<'_> {
             is_new |= connect(w, task, node, *what, *to)?;
         }
         is_new |= rests_on(w, task, node, &self.new.calls)?;
+        for b in &self.new.brought {
+            let sql = "INSERT INTO goal_brought(task, node, what, id, sha256, line) VALUES($1, $2, $3, $4, $5, $6) ON CONFLICT DO NOTHING";
+            is_new |= w.run(sql, &[&task.0, &node.0, &clean(&b.what), &clean(&b.id), &b.sha256, &clean(&b.line)])? > 0;
+        }
         Ok(is_new)
     }
 }

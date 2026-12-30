@@ -32,6 +32,11 @@ fn serve(mut s: TcpStream, command: &str) {
             break text;
         }
     };
+    // The program asks first whether this is Ollama, which can hand on some of its models.
+    if text.starts_with("POST /api/") {
+        let _ = write!(s, "HTTP/1.1 404 Not Found\r\nconnection: close\r\ncontent-length: 0\r\n\r\n");
+        return;
+    }
     let (kind, body) = if text.starts_with("POST") {
         let delta = answer(text.split_once("\r\n\r\n").map_or("", |(_, b)| b), command);
         let end = if delta["tool_calls"].is_null() { "stop" } else { "tool_calls" };

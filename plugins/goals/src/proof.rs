@@ -389,12 +389,29 @@ impl Proofs {
         };
         let known = Arc::new(known(&project, to.settings()));
         let judge = Judge::new(&self.goals, self.task.id(), self.shows.clone(), to).map_err(io::Error::other)?;
+        let (goals, view, folder) = (self.goals.clone(), self.task.view().clone(), project.clone());
+        to.agreed(move |tool, input| {
+            // In the background it would change files unseen while others work, so that is no check.
+            let is_aside = input["run_in_background"].as_bool().unwrap_or_default();
+            let command = input["command"].as_str().filter(|_| !is_aside).map(String::from);
+            let (goals, view, folder, tool) = (goals.clone(), view.clone(), folder.clone(), tool.to_string());
+            Box::pin(async move {
+                let command = command?;
+                let look = move || goals.has_agreed(&view, &tool, &command).then_some(Agreed { tool, command, folder });
+                tokio::task::spawn_blocking(look).await.ok().flatten()
+            })
+        });
         let (jobs, events) = (to.jobs(), to.events());
         Ok(Prover { seen, project, jobs, events, tells: self.tells.clone(), runs_in: self.runs_in.clone(), told: Arc::default(), wanted, known, goals: self.goals.clone(), judge })
     }
 }
 
 impl Prover {
+    /// The session says something that is from there, though it read nothing itself.
+    pub(crate) fn hears(&self, words: &Words) {
+        self.seen.hears(words);
+    }
+
     /// The time that a user has to answer whether the checks of a turn may run.
     pub const TIME: Duration = Duration::from_secs(7 * 24 * 3600);
 
@@ -596,7 +613,7 @@ impl Prover {
 
     /// The folders that this session and who judges had to do with.
     pub(crate) fn read(&self) -> Vec<PathBuf> {
-        self.heard().1.into_iter().map(PathBuf::from).collect()
+        self.heard(false).1.into_iter().map(PathBuf::from).collect()
     }
 
     /// Whether what a worker handed in is right.
@@ -615,7 +632,7 @@ impl Prover {
 
     /// Saves what the other agent said, closes what is reached by it, and gives what came of each goal.
     fn judged(&self, ready: &[assess::Ask], judged: &Judged, when: When) -> Result<Vec<(NodeId, Came)>, Error> {
-        let (task, mut all, from) = (&self.seen.task, vec![], self.heard());
+        let (task, mut all, from) = (&self.seen.task, vec![], self.heard(true));
         for ask in ready {
             let (mut whys, mut lacks) = (vec![], None);
             for id in ask.criteria.iter().chain([&ask.goal]) {
@@ -1098,9 +1115,11 @@ impl Proves for Prover {
 }
 
 impl Prover {
-    /// Whether this session or who judges heard others, and the folders that they had to do with. Without an answer of the database, nobody knows.
-    fn heard(&self) -> (bool, Vec<String>) {
-        let (by_session, folders) = self.seen.heard().unwrap_or((true, vec![crate::graph::ANYWHERE.into()]));
+    /// Whether this session or who judges heard others, and the folders that they had to do with. With `looks`, it asks the database what else the
+    /// session got, which counts from then on. Without an answer, nobody knows.
+    fn heard(&self, looks: bool) -> (bool, Vec<String>) {
+        let heard = if looks { self.seen.heard_of_all() } else { self.seen.heard() };
+        let (by_session, folders) = heard.unwrap_or((true, vec![crate::graph::ANYWHERE.into()]));
         // Its reasons can repeat what it saw.
         let (by_judge, seen) = self.judge.heard();
         let seen = crate::graph::folders(&seen).unwrap_or_default();
@@ -1127,7 +1146,7 @@ impl Prover {
         if !work.is_empty() {
             // The agent goes on, so nobody else would tell them now.
             unknown.into_iter().chain(user).for_each(|t| self.tells_once(t, json!({})));
-            let (from_others, folders) = self.heard();
+            let (from_others, folders) = self.heard(false);
             let words = Words { text: work.join("\n\n"), from_others, folders: folders.into_iter().map(PathBuf::from).collect() };
             return if is_again { Looked::NotAgain(words) } else { Looked::Not(words) };
         }
