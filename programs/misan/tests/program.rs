@@ -17,12 +17,7 @@ fn service() -> (String, Receiver<String>) {
 
 /// One that says this to the body of each request.
 fn service_that(says: impl Fn(&str) -> String + Send + 'static) -> (String, Receiver<String>) {
-    service_at("127.0.0.1".parse().unwrap(), says)
-}
-
-/// At this address of the computer.
-fn service_at(ip: std::net::IpAddr, says: impl Fn(&str) -> String + Send + 'static) -> (String, Receiver<String>) {
-    let l = TcpListener::bind((ip, 0)).unwrap();
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}/v1", l.local_addr().unwrap());
     let (to, sent) = channel();
     std::thread::spawn(move || {
@@ -174,18 +169,17 @@ fn everybody(body: &str) -> String {
     format!("data: {piece}\n\ndata: [DONE]\n\n")
 }
 
-/// A model on another computer works on a goal once its price and a limit are named, and not before.
+/// A model on another computer works on no goal before its price and a limit are named, and the user saw where all that goes. That it then does is
+/// tested in the assistant.
 #[test]
 #[cfg(unix)]
-fn a_model_that_costs_money_works_on_a_goal_within_its_limit() {
-    // Sends nothing, and only tells the address of this computer in its network, which counts as elsewhere.
-    let me = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
-    me.connect("192.0.2.1:9").expect("this test needs a computer with a network");
+fn a_model_that_costs_money_needs_a_price_a_limit_and_a_yes() {
     let home = home();
-    let (url, sent) = service_at(me.local_addr().unwrap().ip(), everybody);
+    // An address for documents, where nobody is. Nothing is sent there before the user said yes, so this needs no network.
+    let url = "http://192.0.2.1:9/v1";
     let sessions = home.path().join("sessions");
     let run = |more: &[&str]| {
-        let all = [more, &["--model", "m", "--url", &url, "--api", "chat", "--window", "60000", "--allow", "Bash(touch made)", "--sessions", sessions.to_str().unwrap()][..]].concat();
+        let all = [more, &["--model", "m", "--url", url, "--api", "chat", "--window", "60000", "--allow", "Bash(touch made)", "--sessions", sessions.to_str().unwrap()][..]].concat();
         misan(home.path(), &all)
     };
     let set = ["goal", "set", "Have a file", "--check", "test -f made"];
@@ -196,7 +190,6 @@ fn a_model_that_costs_money_works_on_a_goal_within_its_limit() {
     // The service gets what the goal needs of the project, so that is shown first, and nobody is there to say yes.
     let (out, _, told) = run(&[&set[..], &["--price", "1,2", "--money", "0.50"]].concat());
     assert!(!out.status.success() && told.contains("at most $0.50") && told.contains("Nobody is there to say yes"), "{told}");
-    assert_eq!(sent.try_iter().count(), 0);
 }
 
 /// A goal from the command line to its end, with all agents, over the same service as any session. Nobody sits at the terminal.

@@ -16,6 +16,7 @@
 //!   get at that too.
 //! - **A check can change files too**, such as a formatter. Then the goals that were proven before it are looked at again.
 
+use crate::Tells;
 use crate::calls::{changed_by_check, shorter, Saved, Seen, Sees};
 use crate::frozen::{self, in_one_line};
 use crate::measure::{known, Before};
@@ -57,6 +58,7 @@ pub struct Proofs {
     task: Task,
     shows: Option<Shows>,
     wanted: Option<Arc<Mutex<Wanted>>>,
+    tells: Option<Tells>,
 }
 
 /// Looks for the proofs of the goals when a turn ends. Copies are the same.
@@ -67,6 +69,7 @@ pub struct Prover {
     jobs: Arc<Jobs>,
     /// For what is up to the user and not to the agent.
     events: Events,
+    tells: Option<Tells>,
     /// What they were told already.
     told: Arc<Mutex<HashSet<String>>>,
     wanted: Arc<Mutex<Wanted>>,
@@ -341,7 +344,7 @@ impl Goals {
     /// Looks after the proofs of this task in one session.
     pub fn proofs(&self, task: TaskId) -> Result<Proofs, Error> {
         let Some(task) = self.task(task, "harness")? else { return wrong(format!("There is no task {task}.")) };
-        Ok(Proofs { goals: self.clone(), task, shows: None, wanted: None })
+        Ok(Proofs { goals: self.clone(), task, shows: None, wanted: None, tells: None })
     }
 }
 
@@ -349,6 +352,11 @@ impl Proofs {
     /// Who decides which folders the agent that judges may hear of, see [`Tools::shows`](crate::Tools::shows).
     pub fn shows(self, shows: Shows) -> Proofs {
         Proofs { shows: Some(shows), ..self }
+    }
+
+    /// The way to the user, if nobody listens to the events of this session.
+    pub(crate) fn tells(self, tells: Tells) -> Proofs {
+        Proofs { tells: Some(tells), ..self }
     }
 
     /// What the user set, from before other sessions of the task began. Without that, it is what stands there when this one begins.
@@ -373,7 +381,7 @@ impl Proofs {
         let known = Arc::new(known(&project, to.settings()));
         let judge = Judge::new(&self.goals, self.task.id(), self.shows.clone(), to).map_err(io::Error::other)?;
         let (jobs, events) = (to.jobs(), to.events());
-        Ok(Prover { seen, project, jobs, events, told: Arc::default(), wanted, known, goals: self.goals.clone(), judge })
+        Ok(Prover { seen, project, jobs, events, tells: self.tells.clone(), told: Arc::default(), wanted, known, goals: self.goals.clone(), judge })
     }
 }
 
@@ -656,7 +664,10 @@ impl Prover {
     /// Tells the user this, but not again and again.
     fn tells_once(&self, text: String, data: Value) {
         if self.told.lock().unwrap_or_else(PoisonError::into_inner).insert(text.clone()) {
-            self.events.tell(&text, data);
+            match &self.tells {
+                Some(tells) => tells(&text, data),
+                None => self.events.tell(&text, data),
+            }
         }
     }
 
@@ -718,7 +729,8 @@ impl Prover {
         };
         let more = if all.len() > NAMED { format!("\nand {} more", all.len() - NAMED) } else { String::new() };
         let list = format!("{}{more}", all.iter().take(NAMED).map(one).collect::<Vec<_>>().join("\n"));
-        let ids: Vec<_> = all.iter().map(|p| &p.id).collect();
+        // Only those that the user can read of. The others are named once these may run.
+        let ids: Vec<_> = all.iter().take(NAMED).map(|p| &p.id).collect();
         let text = "No goal can be proven while a process that a command left behind still runs, since it could change files unseen. The agent \
                     was told to stop it. If it may run beside the checks, such as a program that keeps keys, you can say so. This still runs, \
                     by its number:";
