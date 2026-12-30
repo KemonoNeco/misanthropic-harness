@@ -464,7 +464,9 @@ async fn the_owners_own_work_can_ask_without_a_limit() {
             }
         }
     };
-    let begins = || call("Bash", json!({"command": "true", "description": "Work", "run_in_background": true}));
+    // It ends once its file is there, so that nobody hears of that before it is asked about.
+    let file = |n: usize| t.dir.path().join(format!("go{n}"));
+    let begins = |n: usize| call("Bash", json!({"command": format!("until [ -e '{}' ]; do sleep 0.02; done", file(n).display()), "description": "Work", "run_in_background": true}));
     let news = |most: usize| {
         let (t, answers) = (&t, answers(most));
         async move {
@@ -478,13 +480,14 @@ async fn the_owners_own_work_can_ask_without_a_limit() {
             tokio::time::timeout(Duration::from_secs(20), async { futures::join!(told, answers) }).await.unwrap();
         }
     };
-    t.replies([begins()]);
+    t.replies([begins(0)]);
     t.hear(OWNER, "Go").await;
     t.hear(GUEST, "Hi all").await;
-    for again in [true, false] {
+    for (n, again) in [true, false].into_iter().enumerate() {
         t.replies(asks(4));
-        t.replies(again.then(begins));
+        t.replies(again.then(|| begins(n + 1)));
         t.replies([Reply { text: "done".into(), ..Reply::default() }]);
+        std::fs::write(file(n), "").unwrap();
         news(4).await;
     }
     // A command of the owner is theirs too, also in a copy, where nobody wrote yet.
