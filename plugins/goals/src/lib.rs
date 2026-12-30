@@ -16,6 +16,7 @@
 
 mod calls;
 mod claims;
+mod digest;
 mod engine;
 mod forbids;
 mod frozen;
@@ -28,12 +29,14 @@ mod planner;
 mod proof;
 mod queue;
 mod report;
+mod search;
 mod tables;
 mod tools;
 mod types;
 mod worker;
 
 pub use claims::{Claim, Worker};
+pub use digest::{shorten, Part, Writer, QUIET};
 pub use measure::Counted;
 pub use proof::{Came, Proofs, Prover, Tried};
 pub use graph::{Earlier, Task, View, CHANNEL};

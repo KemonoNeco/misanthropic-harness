@@ -8,10 +8,10 @@
 //! Nothing is kept of the values of columns with text (`SET STATISTICS 0`), since it would stay when they are deleted.
 
 /// All tables that hold text of a task, and so are written anew after one was deleted.
-pub(crate) const TEXTS: [&str; 16] = [
+pub(crate) const TEXTS: [&str; 17] = [
     "goal_tasks", "goal_nodes", "goal_links", "goal_proofs", "goal_calls", "goal_evidence", "goal_results", "goal_things",
     "goal_about", "goal_frozen", "goal_limits", "goal_claims", "goal_events", "goal_seen", "goal_workers",
-    "goal_limit_files",
+    "goal_limit_files", "goal_heard",
 ];
 
 pub(crate) const STEPS: &[&str] = &["
@@ -221,4 +221,20 @@ pub(crate) const STEPS: &[&str] = &["
             EXECUTE format('ALTER TABLE %I ALTER %I SET STATISTICS 0', t, c);
         END LOOP;
     END $$;
+", "
+    -- In which round of the task a node was last changed. What is quiet for some rounds can be shortened in the overview.
+    ALTER TABLE goal_nodes ADD COLUMN round BIGINT NOT NULL DEFAULT 0;
+    CREATE FUNCTION goal_node_round() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN
+        NEW.round := coalesce((SELECT rounds FROM goal_tasks WHERE id = NEW.task), 0);
+        RETURN NEW;
+    END $$;
+    CREATE TRIGGER goal_round BEFORE INSERT OR UPDATE ON goal_nodes FOR EACH ROW EXECUTE FUNCTION goal_node_round();
+    -- The folders that a session had to do with, also by what its tools for the task gave it. Its later calls can hold text from there.
+    CREATE TABLE goal_heard(
+        task BIGINT NOT NULL REFERENCES goal_tasks ON DELETE CASCADE, session TEXT NOT NULL, folder TEXT NOT NULL
+    );
+    CREATE INDEX goal_heard_by_task ON goal_heard(task);
+    ALTER TABLE goal_heard ALTER session SET STATISTICS 0;
+    ALTER TABLE goal_heard ALTER folder SET STATISTICS 0;
 "];

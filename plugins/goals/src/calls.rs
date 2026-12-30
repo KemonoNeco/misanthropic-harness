@@ -341,7 +341,11 @@ impl Seen {
         let (mark, name) = (mark()?, path.map(|p| name_of(project, p)));
         let input = shorter(&without_keys(&self.settings, input).to_string());
         let output = shorter(&self.settings.for_saving(output));
-        let (from_others, folders) = self.heard()?;
+        let (from_others, mut folders) = self.heard()?;
+        // The model can have it from the tools of the task too, such as a step of another worker, and repeat it here.
+        let sql = "SELECT folder FROM goal_heard WHERE task = $1 AND session = $2 AND folder <> ALL($3) GROUP BY folder ORDER BY folder";
+        let heard = self.task.db().look(|w| w.rows(sql, &[&self.task.id().0, &self.session, &folders]))?;
+        folders.extend(heard.iter().map(|r| r.get::<_, String>(0)));
         let tool = &clean(tool);
         let (path, mark, input, output, folders) = (name.as_deref(), &mark, &input, &output, &folders);
         let call = Saved { mark, tool, input, output, error, ran, inner, check: None, path, read, from_others, folders };
@@ -487,8 +491,16 @@ fn is_readable(path: &Path) -> bool {
 impl View {
     /// The calls of this task that were saved after the one with this number, the oldest first.
     pub fn calls(&self, after: i64) -> Result<Vec<Call>, Error> {
-        let sql = "SELECT id, session, tool, input, output, error, ran, inner_call, by_harness, node, path, from_others, folders, at
-                   FROM goal_calls WHERE task = $1 AND id > $2 ORDER BY id";
+        self.calls_where("id > $2", after)
+    }
+
+    pub(crate) fn call(&self, id: i64) -> Result<Option<Call>, Error> {
+        Ok(self.calls_where("id = $2", id)?.pop())
+    }
+
+    fn calls_where(&self, which: &str, id: i64) -> Result<Vec<Call>, Error> {
+        let sql = format!("SELECT id, session, tool, input, output, error, ran, inner_call, by_harness, node, path, from_others, folders, at
+                           FROM goal_calls WHERE task = $1 AND {which} ORDER BY id");
         let call = |r: &Row| Call {
             id: r.get(0),
             session: r.get(1),
@@ -505,7 +517,7 @@ impl View {
             folders: paths(r, 12),
             at: r.get(13),
         };
-        Ok(self.db().look(|w| w.rows(sql, &[&self.id().0, &after]))?.iter().map(call).collect())
+        Ok(self.db().look(|w| w.rows(&sql, &[&self.id().0, &id]))?.iter().map(call).collect())
     }
 }
 
