@@ -257,6 +257,10 @@ async fn a_test_begins_only_with_the_users_yes_and_ends_with_its_goal() {
     let says = asked.says.unwrap();
     assert_eq!(asked.why, Why::AlwaysAsks);
     assert!(says.contains("http://127.0.0.1:81 at 127.0.0.1 (this computer)") && says.contains("https://shop.example:443 at 192.0.2.7, 192.0.2.8"), "{says}");
+    // Who has a proxy hears that the test goes around it.
+    let names = ["http_proxy", "https_proxy", "all_proxy", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"];
+    let has_proxy = names.iter().any(|n| std::env::var(n).is_ok_and(|v| !v.is_empty()));
+    assert_eq!(says.contains("goes around it"), has_proxy, "{says}");
     for no in [Answer::No, Answer::Nobody, Answer::NoBecause("later".into())] {
         assert!(h.security().begin(&Window::says(no), &h.goals(), h.goal()).await.is_err());
     }

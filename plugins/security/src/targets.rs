@@ -440,8 +440,15 @@ pub(crate) async fn freeze(targets: &Targets, resolver: &dyn Resolver, most: Opt
         list.ports.push(PinnedPorts { ports, addresses });
     }
     let raw = if list.ports.is_empty() { "" } else { " To those with tcp://, commands can send anything. Each such command asks you first." };
+    // Behind a proxy, that one would look up the names, and nobody could say any more which address a request went to.
+    let is_set = |n: &str| [n.to_string(), n.to_uppercase()].iter().any(|n| std::env::var_os(n).is_some_and(|v| !v.is_empty()));
+    let around = if ["http_proxy", "https_proxy", "all_proxy"].into_iter().any(is_set) {
+        " Your variables name a proxy. The test goes around it and connects by itself, so don't agree if your network forbids that."
+    } else {
+        ""
+    };
     let says = format!(
-        "A security test of these targets begins. Only they can be reached, at these addresses, with {}.{raw} Say yes only if all of them are yours \
+        "A security test of these targets begins. Only they can be reached, at these addresses, with {}.{raw}{around} Say yes only if all of them are yours \
          to test, or their owner allowed it. The yes ends with this session.\n{}",
         most.map_or("no limit on the number of requests".into(), |n| format!("at most {n} requests")),
         list.lines(|a| format!("{a}{}", place(a))).join("\n")
