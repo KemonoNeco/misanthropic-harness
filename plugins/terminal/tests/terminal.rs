@@ -288,8 +288,8 @@ async fn service(all: Vec<(&'static str, Value)>) -> (String, Arc<Mutex<Vec<Stri
     let (at, got) = (l.local_addr().unwrap(), Arc::new(Mutex::new(vec![])));
     let log = got.clone();
     tokio::spawn(async move {
-        for n in 0.. {
-            let (s, _) = l.accept().await.unwrap();
+        let mut n = 0;
+        while let Ok((s, _)) = l.accept().await {
             let mut s = BufReader::new(s);
             let (mut line, mut len) = (String::new(), 0);
             while s.read_line(&mut line).await.unwrap() > 2 {
@@ -312,6 +312,7 @@ async fn service(all: Vec<(&'static str, Value)>) -> (String, Arc<Mutex<Vec<Stri
                 None => json!({"choices": [{"delta": {"content": "done"}, "finish_reason": "stop"}]}),
             };
             s.write_all(format!("HTTP/1.1 200 OK\r\nconnection: close\r\n\r\ndata: {events}\n\n").as_bytes()).await.unwrap();
+            n += 1;
         }
     });
     (format!("http://{at}/v1"), got)

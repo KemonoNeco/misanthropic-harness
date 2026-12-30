@@ -4,8 +4,8 @@ For the session that joins the steps. The code counts. **Remove this file before
 on the branch `claude/plan-n63-approvals` now.
 
 ## State
-Built, attacked by an independent agent, and repaired. Linux only. **Skipped by the developer:** Windows (compiled and read before this
-round, the last changes there were not compiled) and macOS.
+Built, attacked by an independent agent, and repaired. Linux only. **Skipped by the developer:** Windows (it compiles for
+`x86_64-pc-windows-gnu`, but never ran) and macOS (neither compiled nor run).
 
 | Criterion | Tests in `plugins/terminal/tests` |
 |---|---|
@@ -83,3 +83,16 @@ For plugin authors: "A tool that types into an open shell sets `Plan::typed`, wi
 - A line with a `!` before a sign or letter, or with a control character, is refused, also if it is harmless, such as "!important". The message says what to do.
 - What runs in the background stays in the question for all later lines of that terminal, and allow rules for TerminalSend don't hold there any more.
 - A stopped program (Ctrl-Z, `kill -STOP`): bash reads the terminal itself until Ctrl-C or Enter. The rules hold there too (tested).
+
+## Beside ScopeWeaver
+Compared with `third_party/norma/tool/shell_session.go` at 83a1303, by reading. Against the words of the plan (open, send, read, list, close, on Windows too, each line
+checked, passwords typed by the user), nothing is missing here but a run on Windows. Theirs has no terminal on Windows, and in that file neither a check of each
+line nor anything for passwords. What theirs has and the plan doesn't ask for, so it was not built:
+- Named keys such as arrows, Esc and Tab, and the screen as it looks, for programs that fill it (vim, top). Here such a program can only be stopped. A key would
+  have to be checked too: Tab and the arrows can change what a shell runs.
+- Waiting for a text that the agent names, and a notice when one shows up. Here, TerminalRead waits until the program is quiet.
+- A terminal that nobody uses is closed after 30 minutes. Here it stays until the end of the session, up to 8 at once.
+
+## A failure that is not from here
+Four tests of `misan-assistant` (`the_line_that_windows_starts_each_hour_does_what_is_due` and three in `tests/shared.rs`) fail if Cargo made the folder `target` inside of a
+checkout: their home then lies in the project, and the memory refuses that. They fail in the same way at 3913840, and pass with `CARGO_TARGET_DIR` outside of it.
