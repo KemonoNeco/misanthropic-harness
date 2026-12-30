@@ -4,6 +4,8 @@ use crate::calls::changed;
 use crate::frozen::Sums;
 use crate::proof::LONGEST;
 use crate::types::*;
+use crate::meter::settle;
+use crate::proof::{self, Found};
 use crate::{claims, clean, measure, lock, lock_graph, mark, note, wrong};
 use misan_database::{Database, Error, Row, Work};
 use std::collections::HashMap;
@@ -17,6 +19,9 @@ pub(crate) fn seconds(time: Duration) -> i64 {
     let whole = time.as_secs().saturating_add(u64::from(time.subsec_nanos() > 0));
     i64::try_from(whole).unwrap_or(i64::MAX)
 }
+
+/// The most criteria of a task. Each is read by the agent that works and by the one that judges.
+const CRITERIA: usize = 200;
 
 /// Under a changed name, nobody would notice that a model may not see what is in this folder.
 fn folder(path: &Path) -> Result<String, Error> {
@@ -55,6 +60,35 @@ fn check_mark(by: &str) -> Result<(), Error> {
     if by.is_empty() || by.len() > 200 || by.contains('\0') { wrong("A mark needs 1 to 200 bytes, and no zero.") } else { Ok(()) }
 }
 
+/// Whether this can prove anything at all.
+pub(crate) fn check_proof(proof: &Proof) -> Result<(), Error> {
+    match proof {
+        Proof::Check { tool, command, time } => {
+            has_text("the tool of a check", tool)?;
+            has_text("the command of a check", command)?;
+            // It would run as another command than the user gave.
+            if tool.contains('\0') || command.contains('\0') || time.is_zero() {
+                return wrong("A check needs a time, and a command without a zero.");
+            }
+            if !matches!(tool.as_str(), "Bash" | "PowerShell") {
+                return wrong("A check is a command for Bash or PowerShell.");
+            }
+            // It would be refused each time that the goal seems to be reached.
+            if *time > LONGEST {
+                return wrong(format!("A check can take {} seconds at most.", LONGEST.as_secs()));
+            }
+        }
+        Proof::Measure { pattern, percent } => {
+            has_text("the pattern of a number", pattern)?;
+            if pattern.contains('\0') || !(1..=100).contains(percent) {
+                return wrong("A share is 1 to 100 percent, of a pattern without a zero.");
+            }
+        }
+        Proof::Look | Proof::Judged => {}
+    }
+    Ok(())
+}
+
 fn check(new: &NewTask) -> Result<(), Error> {
     check_mark(&new.by)?;
     has_text("the title", &new.title)?;
@@ -63,30 +97,17 @@ fn check(new: &NewTask) -> Result<(), Error> {
     }
     for (text, proof) in &new.goals {
         has_text("a goal", text)?;
-        match proof {
-            Proof::Check { tool, command, time } => {
-                has_text("the tool of a check", tool)?;
-                has_text("the command of a check", command)?;
-                // It would run as another command than the user gave.
-                if tool.contains('\0') || command.contains('\0') || time.is_zero() {
-                    return wrong("A check needs a time, and a command without a zero.");
-                }
-                if !matches!(tool.as_str(), "Bash" | "PowerShell") {
-                    return wrong("A check is a command for Bash or PowerShell.");
-                }
-                // It would be refused each time that the goal seems to be reached.
-                if *time > LONGEST {
-                    return wrong(format!("A check can take {} seconds at most.", LONGEST.as_secs()));
-                }
-            }
-            Proof::Measure { pattern, percent } => {
-                has_text("the pattern of a number", pattern)?;
-                if pattern.contains('\0') || !(1..=100).contains(percent) {
-                    return wrong("A share is 1 to 100 percent, of a pattern without a zero.");
-                }
-            }
-            Proof::Look => {}
+        check_proof(proof)?;
+    }
+    for (goal, c) in &new.criteria {
+        has_text("a criterion", &c.text)?;
+        check_proof(&c.proof)?;
+        if *goal >= new.goals.len() {
+            return wrong(format!("There is no goal {goal} for the criterion {:?}.", c.text));
         }
+    }
+    if new.criteria.len() > CRITERIA {
+        return wrong(format!("A task can have {CRITERIA} criteria at most."));
     }
     if new.frozen.iter().any(|p| p.as_os_str().is_empty()) {
         return wrong("What is frozen needs a name.");
@@ -113,7 +134,11 @@ pub(crate) fn add_task(db: &Database, new: &NewTask) -> Result<TaskId, Error> {
     check(new)?;
     let (project, title) = (clean(&new.project), clean(&new.title));
     let reads: Vec<i64> = new.reads.iter().map(|t| t.0).collect();
-    let texts: Vec<String> = new.goals.iter().map(|(t, _)| clean(t)).collect();
+    // The goals, and then their criteria, each with the goal that it is for.
+    let aims: Vec<(String, &Proof, Option<usize>)> = {
+        let goals = new.goals.iter().map(|(t, p)| (clean(t), p, None));
+        goals.chain(new.criteria.iter().map(|(of, c)| (clean(&c.text), &c.proof, Some(*of)))).collect()
+    };
     let frozen = folders(&new.frozen)?;
     let tokens = i64::try_from(new.budget.tokens).unwrap_or(i64::MAX);
     let (rounds, time) = (i64::from(new.budget.rounds), seconds(new.budget.time));
@@ -125,7 +150,7 @@ pub(crate) fn add_task(db: &Database, new: &NewTask) -> Result<TaskId, Error> {
         Proof::Measure { pattern, .. } if !is_known => measure::files(root, pattern),
         _ => Ok(vec![]),
     };
-    let about = new.goals.iter().map(|(_, proof)| about(proof)).collect::<Result<Vec<_>, _>>()?;
+    let about = aims.iter().map(|(_, proof, _)| about(proof)).collect::<Result<Vec<_>, _>>()?;
     db.work(|w| {
         let sql = "INSERT INTO goal_tasks(by, project, title, budget_rounds, budget_tokens, budget_seconds, reads, frozen)
                    VALUES($1, $2, $3, $4, $5, $6, $7, $8) ON CONFLICT (by) DO NOTHING RETURNING id";
@@ -136,9 +161,13 @@ pub(crate) fn add_task(db: &Database, new: &NewTask) -> Result<TaskId, Error> {
                        AND budget_tokens = $5 AND budget_seconds = $6 AND reads = $7 AND frozen = $8";
             let same = w.rows(sql, &[&new.by, &project, &title, &rounds, &tokens, &time, &reads, &frozen])?;
             if let Some(id) = same.first().map(|r| TaskId(r.get(0))) {
-                let wanted = new.goals.iter().zip(&texts).map(|((_, proof), text)| (text.clone(), Some(in_seconds(proof))));
-                let kept = nodes(w, id, None)?.into_iter().filter(|n| n.kind == Kind::Goal).map(|n| (n.text, n.proof));
-                if kept.eq(wanted) {
+                let all = nodes(w, id, None)?.into_iter().filter(|n| n.kind.is_aim()).collect::<Vec<_>>();
+                let sql = "SELECT from_id, to_id FROM goal_links l JOIN goal_nodes n ON n.task = l.task AND n.id = l.from_id
+                           WHERE l.task = $1 AND l.what = 'part_of' AND n.kind = 'criterion'";
+                let of: HashMap<i64, i64> = w.rows(sql, &[&id.0])?.iter().map(|r| (r.get(0), r.get(1))).collect();
+                let place = |n: &Node| of.get(&n.id.0).and_then(|goal| all.iter().position(|a| a.id.0 == *goal));
+                let kept = all.iter().map(|n| (n.text.clone(), n.proof.clone(), place(n)));
+                if kept.eq(aims.iter().map(|(text, proof, of)| (text.clone(), Some(in_seconds(proof)), *of))) {
                     return Ok(id);
                 }
             }
@@ -148,9 +177,15 @@ pub(crate) fn add_task(db: &Database, new: &NewTask) -> Result<TaskId, Error> {
         if let Some(r) = w.rows(missing, &[&reads, &id.0])?.first() {
             return wrong(format!("There is no earlier task {}.", r.get::<_, i64>(0)));
         }
-        for (n, ((_, proof), text)) in new.goals.iter().zip(&texts).enumerate() {
-            let sql = "INSERT INTO goal_nodes(task, by, kind, state, text) VALUES($1, $2, 'goal', 'open', $3) RETURNING id";
-            let node: i64 = w.rows(sql, &[&id.0, &format!("goal {n}"), text])?[0].get(0);
+        let mut ids = vec![];
+        for (n, (text, proof, of)) in aims.iter().enumerate() {
+            let kind = if of.is_none() { Kind::Goal } else { Kind::Criterion };
+            let sql = "INSERT INTO goal_nodes(task, by, kind, state, text) VALUES($1, $2, $3, 'open', $4) RETURNING id";
+            let node: i64 = w.rows(sql, &[&id.0, &format!("{kind} {n}"), &kind.name(), text])?[0].get(0);
+            ids.push(node);
+            if let Some(of) = of {
+                connect(w, id, NodeId(node), What::PartOf, NodeId(ids[*of]))?;
+            }
             let (mut tool, mut command, mut time, mut pattern, mut percent) = (None, None, None, None, None);
             let kind = match proof {
                 Proof::Check { tool: t, command: c, time: most } => {
@@ -162,6 +197,7 @@ pub(crate) fn add_task(db: &Database, new: &NewTask) -> Result<TaskId, Error> {
                     "measure"
                 }
                 Proof::Look => "look",
+                Proof::Judged => "judged",
             };
             let sql = "INSERT INTO goal_proofs(task, node, kind, tool, command, seconds, pattern, percent)
                        VALUES($1, $2, $3, $4, $5, $6, $7, $8)";
@@ -232,6 +268,7 @@ pub(crate) fn nodes(w: &mut Work, task: TaskId, one: Option<NodeId>) -> Result<V
             }
             Some("measure") => Some(Proof::Measure { pattern: r.get(14), percent: r.get::<_, i64>(15).try_into().unwrap_or(100) }),
             Some("look") => Some(Proof::Look),
+            Some("judged") => Some(Proof::Judged),
             // Taken for another proof, it could close the goal wrongly.
             Some(other) => return wrong(format!("The database has a proof of an unknown kind: {other}")),
         };
@@ -301,6 +338,13 @@ impl View {
 
     pub(crate) fn db(&self) -> &Database {
         &self.db
+    }
+
+    /// The number of the change with which the task ended last, or 0.
+    pub(crate) fn last_end(&self) -> Result<i64, Error> {
+        let ends: Vec<_> = TaskState::ALL.iter().filter(|s| s.has_ended()).map(|s| s.name()).collect();
+        let sql = "SELECT coalesce(max(id), 0) FROM goal_events WHERE task = $1 AND node IS NULL AND what = ANY($2)";
+        Ok(self.db.look(|w| w.rows(sql, &[&self.id.0, &ends]))?.first().map_or(0, |r| r.get(0)))
     }
 
     pub fn id(&self) -> TaskId {
@@ -460,7 +504,7 @@ impl Task {
     /// After [`Error::Away`] it may be saved all the same. Then look before you say it again, since others may have gone on
     /// from it.
     pub fn set(&self, id: NodeId, state: State, why: impl Into<Words>) -> Result<(), Error> {
-        let why = Said::new(why.into())?;
+        let (why, mark) = (Said::new(why.into())?, mark()?);
         match state {
             State::Claimed => return wrong("Only a worker claims an item."),
             State::Withdrawn | State::TurnedDown => has_text("the reason", &why.text)?,
@@ -472,8 +516,8 @@ impl Task {
                        FROM goal_nodes WHERE task = $1 AND id = $2";
             let found = w.rows(sql, &[&self.id().0, &id.0, &state.name(), &why.text, &why.from_others, &why.folders])?;
             let Some(old) = found.first() else { return no_node(self.id(), id) };
-            if old.get::<_, &str>(0) == Kind::Goal.name() {
-                return wrong("A goal only closes through its proof, and only the user drops it.");
+            if Kind::of(old.get(0))?.is_aim() {
+                return wrong("A goal or a criterion only closes through its proof, and only the user drops it.");
             }
             claims::take_away(w, id, state)?;
             if old.get(1) {
@@ -493,23 +537,33 @@ impl Task {
             for r in w.rows(sql, &[&self.id().0, &id.0])? {
                 let text = format!("What it rested on is gone ({id}): {}", why.text);
                 let gone = Said { text, from_others: why.from_others, folders: why.folders.clone() };
-                change(w, self, NodeId(r.get(0)), State::Open, &gone)?;
+                let node = NodeId(r.get(0));
+                // What was found before must not close it again.
+                proof::result(w, self, node, &Found { by: Looks::Fact, ..Found::new(&format!("{mark} {node}"), false, "") })?;
+                change(w, self, node, State::Open, &gone)?;
             }
             Ok(())
         })
     }
 
-    /// The user doesn't want this goal any more. Programs call it for them, and no tool of a model may lead here.
+    /// The user doesn't want this goal or criterion any more. Programs call it for them, and no tool of a model may lead here.
     pub fn drop_goal(&self, id: NodeId, why: &str) -> Result<(), Error> {
         let why = Said::plain(&clean(why));
         self.db().work(|w| {
             lock_graph(w, self.id())?;
-            let sql = "SELECT state FROM goal_nodes WHERE task = $1 AND id = $2 AND kind = 'goal'";
+            let sql = "SELECT state FROM goal_nodes WHERE task = $1 AND id = $2 AND kind IN ('goal', 'criterion')";
             match w.rows(sql, &[&self.id().0, &id.0])?.first() {
-                None => wrong(format!("There is no goal with the number {id} in task {}.", self.id())),
-                Some(r) if r.get::<_, &str>(0) == State::Dropped.name() => Ok(()),
-                _ => change(w, self, id, State::Dropped, &why),
+                None => return wrong(format!("There is no goal with the number {id} in task {}.", self.id())),
+                Some(r) if r.get::<_, &str>(0) == State::Dropped.name() => return Ok(()),
+                _ => change(w, self, id, State::Dropped, &why)?,
             }
+            // Its criteria are of no use without it.
+            let sql = "SELECT n.id FROM goal_nodes n JOIN goal_links l ON l.task = n.task AND l.from_id = n.id AND l.what = 'part_of'
+                       WHERE n.task = $1 AND l.to_id = $2 AND n.kind = 'criterion' AND n.state <> 'dropped' ORDER BY n.id";
+            for r in w.rows(sql, &[&self.id().0, &id.0])? {
+                change(w, self, NodeId(r.get(0)), State::Dropped, &why)?;
+            }
+            Ok(())
         })
     }
 
@@ -658,6 +712,8 @@ impl Task {
             }
         }
         claims::give_back_all(w, self.id())?;
+        // Of what is under way, nobody can say any more what it took.
+        settle(w, self.id(), true)?;
         let line = if why.is_empty() || more.is_empty() { "" } else { "\n" };
         self.become_(w, state, &format!("{why}{line}{more}"))
     }
@@ -793,7 +849,7 @@ impl Ready<'_> {
         has_text("this", &new.text)?;
         check_things(&new.things)?;
         let state = match new.kind {
-            Kind::Goal => return wrong("Only the user sets a goal, with a new task."),
+            Kind::Goal | Kind::Criterion => return wrong("Only the user sets a goal and its criteria, with a new task."),
             Kind::Item | Kind::Hint => State::Open,
             Kind::Fact => State::Reported,
             Kind::Digest => State::Kept,

@@ -15,7 +15,7 @@ pub(crate) const TEXTS: [&str; 16] = [
 ];
 
 pub(crate) const STEPS: &[&str] = &["
-    -- `budget_` columns are what the user allows, `rounds`, `tokens` and `seconds` what was used of it.
+    -- `budget_` columns are what the user allows, `rounds`, `tokens` and `seconds` what was used of it (see `goal_meters`).
     CREATE TABLE goal_tasks(
         id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY, by TEXT NOT NULL UNIQUE CHECK (octet_length(by) BETWEEN 1 AND 200),
         project TEXT NOT NULL, title TEXT NOT NULL,
@@ -30,6 +30,8 @@ pub(crate) const STEPS: &[&str] = &["
         -- `by_checks` of them were by checks of the harness, so nobody did something about a failure with them.
         changes BIGINT NOT NULL DEFAULT 0, by_checks BIGINT NOT NULL DEFAULT 0,
         reads BIGINT[] NOT NULL DEFAULT '{}',
+        -- What was declined or blocked in its sessions, for those that come later.
+        refused TEXT NOT NULL DEFAULT '',
         frozen TEXT[] NOT NULL DEFAULT '{}',
         todo TEXT NOT NULL DEFAULT '', todo_from_others BOOLEAN NOT NULL DEFAULT FALSE, todo_folders TEXT[] NOT NULL DEFAULT '{}',
         made TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(), began TIMESTAMPTZ, ended TIMESTAMPTZ
@@ -44,6 +46,7 @@ pub(crate) const STEPS: &[&str] = &["
         UNIQUE(task, id), UNIQUE(task, by),
         CONSTRAINT goal_nodes_state CHECK ((kind, state) IN (
             ('goal', 'open'), ('goal', 'proven'), ('goal', 'dropped'),
+            ('criterion', 'open'), ('criterion', 'proven'), ('criterion', 'dropped'),
             ('item', 'open'), ('item', 'claimed'), ('item', 'reported'), ('item', 'done'), ('item', 'blocked'),
             ('item', 'out_of_steps'), ('item', 'stopped'), ('item', 'dropped'),
             ('fact', 'reported'), ('fact', 'counts'), ('fact', 'turned_down'), ('fact', 'withdrawn'),
@@ -62,7 +65,7 @@ pub(crate) const STEPS: &[&str] = &["
 
     CREATE TABLE goal_proofs(
         id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY, task BIGINT NOT NULL REFERENCES goal_tasks ON DELETE CASCADE,
-        node BIGINT NOT NULL, kind TEXT NOT NULL CHECK (kind IN ('check', 'measure', 'look')),
+        node BIGINT NOT NULL, kind TEXT NOT NULL CHECK (kind IN ('check', 'measure', 'look', 'judged')),
         tool TEXT, command TEXT, seconds BIGINT, pattern TEXT, percent BIGINT,
         set_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(), UNIQUE(task, node), UNIQUE(task, id),
         FOREIGN KEY(task, node) REFERENCES goal_nodes(task, id) ON DELETE CASCADE,
@@ -93,15 +96,17 @@ pub(crate) const STEPS: &[&str] = &["
         FOREIGN KEY(task, node) REFERENCES goal_nodes(task, id) ON DELETE CASCADE,
         FOREIGN KEY(task, call) REFERENCES goal_calls(task, id) ON DELETE CASCADE
     );
-    -- `changes` is the number of the task when the look began, and `done` the same without those by checks.
+    -- `changes` is the number of the task when the look began, and `done` the same without those by checks. `who` looked.
     CREATE TABLE goal_results(
         id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY, task BIGINT NOT NULL REFERENCES goal_tasks ON DELETE CASCADE,
         by TEXT NOT NULL CHECK (octet_length(by) BETWEEN 1 AND 200), proof BIGINT NOT NULL, call BIGINT,
+        who TEXT NOT NULL DEFAULT 'harness' CHECK (who IN ('harness', 'judge', 'user', 'fact')),
         passed BOOLEAN NOT NULL, said TEXT NOT NULL DEFAULT '', changes BIGINT, done BIGINT,
         at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(), UNIQUE(task, by),
         FOREIGN KEY(task, proof) REFERENCES goal_proofs(task, id) ON DELETE CASCADE,
         FOREIGN KEY(task, call) REFERENCES goal_calls(task, id) ON DELETE CASCADE
     );
+    CREATE INDEX goal_results_by_proof ON goal_results(task, proof, id);
 
     -- The map of what a goal is about: only where something is, and the checksum of the version that a node looked at.
     CREATE TABLE goal_things(
@@ -154,6 +159,16 @@ pub(crate) const STEPS: &[&str] = &["
         at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp()
     );
     CREATE INDEX goal_events_by_task ON goal_events(task, id);
+    -- What each program that asks models for a task took of its budget, as whole sums that only it writes. The task has the sum of all.
+    -- `held` is the most that its requests may take which are under way, and `foreseen` what is counted for them if nobody hears of it any more
+    -- after `until`.
+    CREATE TABLE goal_meters(
+        id TEXT PRIMARY KEY, task BIGINT NOT NULL REFERENCES goal_tasks ON DELETE CASCADE,
+        rounds BIGINT NOT NULL DEFAULT 0 CHECK (rounds >= 0), tokens BIGINT NOT NULL DEFAULT 0 CHECK (tokens >= 0),
+        ms BIGINT NOT NULL DEFAULT 0 CHECK (ms >= 0), foreseen BIGINT NOT NULL DEFAULT 0 CHECK (foreseen >= 0),
+        held BIGINT NOT NULL DEFAULT 0 CHECK (held >= foreseen), until TIMESTAMPTZ NOT NULL
+    );
+    CREATE INDEX goal_meters_by_task ON goal_meters(task);
     -- Which steps were saved. One whose answer got lost is tried again, and must not undo what others did since.
     CREATE TABLE goal_steps(
         id TEXT PRIMARY KEY, task BIGINT NOT NULL REFERENCES goal_tasks ON DELETE CASCADE

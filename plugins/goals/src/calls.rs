@@ -13,7 +13,7 @@ use crate::tools::{folder_of, named};
 use crate::{clean, lock, mark, Call, Error, NodeId, State, Task, TaskId, View};
 use futures::future::BoxFuture;
 use misan_database::{Row, Work};
-use misan_harness::plugin::{Called, Hooks, Look, Then};
+use misan_harness::plugin::{Called, Hooks, Look, Onlooker, Then};
 use misan_harness::settings::{display, Settings};
 use misan_harness::tools::{picture, Access};
 use serde_json::Value;
@@ -84,6 +84,8 @@ pub(crate) struct Seen {
     now: Mutex<Now>,
     /// Files may have changed and that isn't saved yet.
     owed: AtomicBool,
+    /// Those that only judge. What they read is no work for the task.
+    judges: Onlooker,
 }
 
 /// How a saved call reads.
@@ -240,8 +242,18 @@ pub(crate) fn changed_by_check(w: &mut Work, task: &Task, why: &str, of: Option<
 fn count_change(w: &mut Work, task: &Task, why: &str, by_check: bool, of: Option<NodeId>) -> Result<(), Error> {
     let sql = "UPDATE goal_tasks SET changes = changes + 1, by_checks = by_checks + $2::boolean::int WHERE id = $1";
     w.run(sql, &[&task.id().0, &by_check])?;
-    let sql = "SELECT n.id FROM goal_nodes n JOIN goal_proofs p ON p.task = n.task AND p.node = n.id
-               WHERE n.task = $1 AND n.state = 'proven' AND p.kind <> 'look' AND n.id IS DISTINCT FROM $2 ORDER BY n.id";
+    // What the user looked at stays their word, unless a part of it is open again.
+    let sql = "WITH stays AS (
+                   SELECT p.node FROM goal_proofs p CROSS JOIN LATERAL (
+                       SELECT r.who, r.passed FROM goal_results r WHERE r.task = p.task AND r.proof = p.id AND r.who IN ('user', 'fact')
+                       ORDER BY r.id DESC LIMIT 1) r
+                   WHERE p.task = $1 AND p.kind IN ('look', 'judged') AND r.who = 'user' AND r.passed),
+               moves AS (
+                   SELECT id FROM goal_nodes WHERE task = $1 AND kind IN ('goal', 'criterion') AND state <> 'dropped'
+                       AND id IS DISTINCT FROM $2 AND id NOT IN (SELECT node FROM stays))
+               SELECT n.id FROM goal_nodes n WHERE n.task = $1 AND n.state = 'proven' AND (n.id IN (SELECT id FROM moves) OR EXISTS(
+                   SELECT 1 FROM goal_links l JOIN moves m ON m.id = l.from_id WHERE l.task = $1 AND l.to_id = n.id AND l.what = 'part_of'))
+               ORDER BY n.id";
     for r in w.rows(sql, &[&task.id().0, &of.map(|n| n.0)])? {
         change(w, task, NodeId(r.get(0)), State::Open, &Said::plain(why))?;
     }
@@ -250,13 +262,13 @@ fn count_change(w: &mut Work, task: &Task, why: &str, by_check: bool, of: Option
 
 impl Seen {
     /// A session that goes on is still known by what was saved of it.
-    pub fn new(task: Task, session: &str, settings: Arc<Settings>, project: &Path) -> Result<Seen, Error> {
+    pub fn new(task: Task, session: &str, settings: Arc<Settings>, project: &Path, judges: Onlooker) -> Result<Seen, Error> {
         let sql = "SELECT coalesce(bool_or(from_others), FALSE), ARRAY(SELECT DISTINCT f FROM goal_calls c, unnest(c.folders) f
                        WHERE c.task = $1 AND c.session = $2) FROM goal_calls WHERE task = $1 AND session = $2";
         let rows = task.db().look(|w| w.rows(sql, &[&task.id().0, &session]))?;
         let mut now = Now { others: rows[0].get(0), folders: paths(&rows[0], 1).into_iter().collect(), ..Now::default() };
         now.folders.insert(settings.project().to_path_buf());
-        Ok(Seen { task, session: session.into(), settings, project: project.into(), now: Mutex::new(now), owed: AtomicBool::new(false) })
+        Ok(Seen { task, session: session.into(), settings, project: project.into(), now: Mutex::new(now), owed: AtomicBool::new(false), judges })
     }
 
     fn now(&self) -> MutexGuard<'_, Now> {
@@ -404,6 +416,11 @@ impl Hooks for Sees {
             Access::Change(_) | Access::Within(_) => real.to_vec(),
             _ => vec![],
         };
+        // It reads for its judgement, which then knows these folders. No number comes nearer by it, and no fact can rest on it.
+        if self.0.judges.is_one(call.agent) {
+            self.0.now().folders.extend(folders);
+            return Box::pin(async { Ok(()) });
+        }
         {
             let mut now = self.0.now();
             if let Some(c) = now.checks.iter_mut().find(is_this) {
@@ -441,6 +458,9 @@ impl Hooks for Sees {
     }
 
     fn after_call<'a>(&'a self, call: &'a Called<'a>) -> BoxFuture<'a, Then> {
+        if self.0.judges.is_one(call.agent) {
+            return Box::pin(async { Then::GoOn });
+        }
         let begun = {
             let mut now = self.0.now();
             let is_check = |c: &Check| c.agent == call.agent.id && c.tool == call.tool && c.input == *call.input;

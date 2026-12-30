@@ -40,6 +40,8 @@ macro_rules! words {
 words!(Kind {
     /// What the user wants. Each has a [`Proof`].
     Goal = "goal",
+    /// Something that has to be so for a goal to be reached. The user sets it with the goal, and it has a [`Proof`] of its own.
+    Criterion = "criterion",
     /// A piece of work, for one worker.
     Item = "item",
     /// Something that was found.
@@ -49,6 +51,13 @@ words!(Kind {
     /// Stands for older nodes in an overview. They stay.
     Digest = "digest",
 });
+
+impl Kind {
+    /// Whether it is something that the user wants, and so has a proof.
+    pub fn is_aim(self) -> bool {
+        matches!(self, Kind::Goal | Kind::Criterion)
+    }
+}
 
 words!(/// What a node can be in. Which of them its kind can have is up to the database.
 State {
@@ -90,6 +99,17 @@ words!(TaskState {
     NeedsUser = "needs_user",
     OutOfBudget = "out_of_budget",
     Stopped = "stopped",
+});
+
+words!(/// Who looked at whether a goal is reached.
+Looks {
+    /// By running a check or counting files.
+    Harness = "harness",
+    /// Another agent, which judged it.
+    Judge = "judge",
+    User = "user",
+    /// Nobody did. A fact that it rested on was withdrawn, so what was found before counts no longer.
+    Fact = "fact",
 });
 
 words!(LimitState {
@@ -153,7 +173,8 @@ ids! {
     NodeId,
 }
 
-/// How a goal is proven. The user says so when they set it.
+/// How a goal or a criterion is proven. The user says so when they set it. A goal also needs that another agent judges it to be reached,
+/// unless the user looked at it themselves.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Proof {
     /// This command, with this tool, has to end without an error within this time. Kept in whole seconds.
@@ -162,6 +183,15 @@ pub enum Proof {
     Measure { pattern: String, percent: u8 },
     /// The user looks.
     Look,
+    /// No test or number shows it. Another agent looks at the work and judges, or else the user does.
+    Judged,
+}
+
+/// Something that has to be so for a goal to be reached, in the words of the user or ones that they agreed to.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Criterion {
+    pub text: String,
+    pub proof: Proof,
 }
 
 /// What a task may use. Kept in whole seconds.
@@ -240,19 +270,77 @@ pub enum Role {
 /// says why for the model, keeps the text from it.
 pub type Shows = Arc<dyn Fn(&[PathBuf]) -> Result<(), String> + Send + Sync>;
 
+/// A session as the program made it ready.
+pub struct Prepared {
+    pub config: Config,
+    /// Who decides which folders it may hear of. Without that, a model that is not on this computer only gets texts from the project.
+    pub shows: Option<Shows>,
+}
+
 /// Adds the guards of the program to a session that is to get text from these folders. An error keeps the work from this model.
-pub type Prepare = Arc<dyn Fn(Config, &[PathBuf]) -> Result<Config, String> + Send + Sync>;
+pub type Prepare = Arc<dyn Fn(Config, &[PathBuf]) -> Result<Prepared, String> + Send + Sync>;
 
 /// A model that the program lets work on tasks, as a planner or a worker.
 #[derive(Clone)]
 pub struct Hand {
     pub name: String,
-    /// Whether it runs on this computer.
+    /// Whether it runs on this computer. Those share what the computer has, so only so many work at once.
     pub local: bool,
     /// Where its requests go, as the user cleared it. Nothing for a local one.
     pub service: Option<String>,
+    /// Whether its requests cost money. Such a one only works with a limit for that ([`Crew::money`]).
+    pub paid: bool,
     pub model: Arc<dyn Model>,
     pub prepare: Prepare,
+}
+
+impl Hand {
+    /// One on this computer, with nothing that the program adds.
+    pub fn local(name: &str, model: Arc<dyn Model>) -> Hand {
+        let prepare: Prepare = Arc::new(|config, _| Ok(Prepared { config, shows: None }));
+        Hand { name: name.into(), local: true, service: None, paid: false, model, prepare }
+    }
+}
+
+/// The limit in money of one goal. It is the fourth part of the budget, and nothing passes it at all: a request goes out only if the most that
+/// it can cost is still left. Who keeps the prices and the sum is up to the program.
+pub trait Money: Send + Sync {
+    /// Puts the limit around a model that costs money.
+    fn around(&self, model: Arc<dyn Model>) -> Arc<dyn Model>;
+    /// Whether there is no room for a request any more.
+    fn is_used_up(&self) -> bool;
+    /// How it stands, for the user, such as `1.20 of 5.00 EUR`.
+    fn say(&self) -> String;
+}
+
+/// Makes a session as the program makes each: with the settings of the project, the way to the user, and where it is saved.
+pub type Make = Arc<dyn Fn(Arc<dyn Model>) -> Result<Config, String> + Send + Sync>;
+
+/// Who works on a task: one that plans, and those that do the work.
+#[derive(Clone)]
+pub struct Crew {
+    pub make: Make,
+    pub planner: Hand,
+    /// They take turns. At least one.
+    pub workers: Vec<Hand>,
+    /// Judges whether a goal is reached. Without one, the model of the planner does.
+    pub judge: Option<Hand>,
+    /// How many work at once, and how many models on this computer among all, the planner too.
+    pub at_once: usize,
+    pub local_at_once: usize,
+    /// After this time in which nothing happened, the planner looks how it stands, with one request.
+    pub quiet: Duration,
+    /// How long to wait before each new try when a model can't be asked.
+    pub waits: Vec<Duration>,
+    pub money: Option<Arc<dyn Money>>,
+}
+
+impl Crew {
+    /// With one worker at a time.
+    pub fn new(make: Make, planner: Hand, workers: Vec<Hand>) -> Crew {
+        let waits = [60, 300, 900].map(Duration::from_secs).into();
+        Crew { make, planner, workers, judge: None, at_once: 1, local_at_once: 1, quiet: Duration::from_secs(600), waits, money: None }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -263,6 +351,9 @@ pub struct NewTask {
     pub project: String,
     pub title: String,
     pub goals: Vec<(String, Proof)>,
+    /// For the goal at this place in `goals`. All of them have to be proven for it. If a model suggested one, it only belongs here once the
+    /// user agreed to its exact words.
+    pub criteria: Vec<(usize, Criterion)>,
     /// Files and folders that nobody may change while the task is worked on, such as the tests. Taken as they are given here.
     pub frozen: Vec<PathBuf>,
     pub budget: Budget,
@@ -274,7 +365,7 @@ pub struct NewTask {
 pub struct NewNode {
     /// As in [`NewTask::by`], but only for this task.
     pub by: String,
-    /// All but a goal, which only comes with a new task.
+    /// All but a goal and a criterion, which only come with a new task.
     pub kind: Kind,
     /// This and the next two as in [`Words`]. They hold for the names of its things too.
     pub text: String,
@@ -347,7 +438,7 @@ pub struct Node {
     pub session: Option<String>,
     pub made: SystemTime,
     pub changed: SystemTime,
-    /// Of a goal.
+    /// Of a goal or a criterion.
     pub proof: Option<Proof>,
 }
 
@@ -376,6 +467,12 @@ pub struct Graph {
 }
 
 impl Graph {
+    /// What has to be so for this goal, without what the user dropped.
+    pub fn criteria(&self, goal: NodeId) -> Vec<&Node> {
+        let is_part = |n: &Node| self.links.iter().any(|l| l.from == n.id && l.what == What::PartOf && l.to == goal);
+        self.nodes.iter().filter(|n| n.kind == Kind::Criterion && n.state != State::Dropped && is_part(n)).collect()
+    }
+
     /// Whether anyone looked at this thing as it is now, by its checksum. What was withdrawn, turned down or dropped since
     /// doesn't count, nor what was looked at in another version.
     pub fn is_checked(&self, thing: &Thing, now: &str) -> bool {
@@ -453,6 +550,7 @@ pub struct Call {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Try {
     pub passed: bool,
+    pub by: Looks,
     /// What came of it. A part of it can be the output of a command.
     pub said: String,
     /// The call of the harness, for a check.

@@ -31,6 +31,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 const TEXT: usize = 10_000;
 /// How many calls are named to a model that gave none, or a wrong one.
 const CALLS: i64 = 5;
+/// What work and facts can be for.
+const OF: &[Kind] = &[Kind::Goal, Kind::Criterion, Kind::Item];
 
 /// The tools of one session for a task, as a plugin. It also keeps the session to the limits of the user. Copies are the same.
 #[derive(Clone)]
@@ -88,7 +90,26 @@ impl Tools {
     /// The overview that a session of this role would get now. Hand it on only as a text of others, and note its folders before.
     pub fn overview(&self) -> Result<Words, Error> {
         let (may, wrote) = (|f: &[PathBuf]| self.seen.may(f), |t: &str| self.seen.wrote(t));
-        overview::overview(self.task.view(), overview::room(self.seen.model.window()), &mut Sight::new(&may, &wrote))
+        overview::overview(self.task.view(), overview::room(self.seen.model.window()), self.own_item(), &mut Sight::new(&may, &wrote))
+    }
+
+    fn own_item(&self) -> Option<NodeId> {
+        if let Role::Worker(item) = self.who { Some(item) } else { None }
+    }
+
+    /// The folders that the session had to do with so far.
+    pub(crate) fn read(&self) -> Vec<PathBuf> {
+        self.seen.all()
+    }
+
+    /// The tool that shows the record, for an agent that only judges.
+    pub(crate) fn looker(&self) -> Arc<dyn Tool> {
+        Arc::new(GoalTool { which: Which::Look, spec: Which::Look.spec(self.who), with: self.clone() })
+    }
+
+    /// Whether the session may get a text from these folders. If so, it counts as having read there.
+    pub(crate) fn may_see(&self, folders: &[PathBuf]) -> bool {
+        self.seen.may(folders).is_ok()
     }
 
     /// Takes what the agent said last about a goal that it believes to be reached. The proof has to show it.
@@ -483,7 +504,7 @@ impl Which {
                     "text": text("For item, hint, change and todo. A worker only knows what stands in the item, so say what to do and when \
                                   it is done"),
                     "id": number("For change, drop and again: the item or hint"),
-                    "goal": number("For item: the goal or item that it is a part of, if there are several goals"),
+                    "goal": number("For item: the goal, criterion or item that it is a part of, if there are several goals"),
                     "why": text("For change, drop and again: the reason")
                 }),
                 json!(["action"]),
@@ -500,7 +521,8 @@ impl Which {
                 json!(["text"]),
             ),
             Which::Done => (
-                "Says that an item is done or a goal is reached. This closes no goal: the harness looks for its proof when you end your turn.",
+                "Says that an item is done or a goal is reached. This closes no goal: when you end your turn, the harness looks for its proof, and \
+                 another agent judges the work.",
                 json!({"text": text("What was done, and what is open"), "calls": calls, "id": number("The item or goal. Default: the open goal")}),
                 json!(["text"]),
             ),
@@ -670,7 +692,7 @@ impl Tools {
         }
         let wanted = kinds.iter().map(|k| k.name()).collect::<Vec<_>>().join(" or ");
         Err(match node.kind {
-            Kind::Goal => format!("#{id} is a goal of the user, and this needs {wanted}. Only its proof closes it, and only the user changes it."),
+            Kind::Goal | Kind::Criterion => format!("#{id} is a {} of the user, and this needs {wanted}. Only its proof closes it, and only the user changes it.", node.kind),
             other => format!("#{id} is a {other}, and this needs {wanted}."),
         })
     }
@@ -695,7 +717,7 @@ impl Tools {
         match a.action {
             Action::Item => {
                 let of = match a.goal {
-                    Some(n) => self.find(NodeId(n), &[Kind::Goal, Kind::Item])?,
+                    Some(n) => self.find(NodeId(n), OF)?,
                     None => self.find(self.only_goal()??, &[Kind::Goal])?,
                 };
                 if matches!(of.state, State::Proven | State::Dropped | State::Done) {
@@ -707,7 +729,7 @@ impl Tools {
             }
             Action::Hint => {
                 let links = match a.goal {
-                    Some(n) => vec![(What::About, self.find(NodeId(n), &[Kind::Goal, Kind::Item])?.id)],
+                    Some(n) => vec![(What::About, self.find(NodeId(n), OF)?.id)],
                     None => vec![],
                 };
                 let id = self.task.add(&NewNode { links, ..self.node(Kind::Hint, &a.text, job)? }).map_err(say)?;
@@ -769,7 +791,7 @@ impl Tools {
 
     fn note(&self, a: NoteArgs, job: &Job) -> Result<String, String> {
         let of = match (a.goal, self.who) {
-            (Some(n), _) => Some(self.find(NodeId(n), &[Kind::Goal, Kind::Item])?.id),
+            (Some(n), _) => Some(self.find(NodeId(n), OF)?.id),
             (None, Role::Worker(item)) => Some(item),
             (None, _) => self.only_goal()?.ok(),
         };
@@ -794,7 +816,7 @@ impl Tools {
             return Ok(format!("Item #{item} is handed in. End your turn now."));
         }
         let of = match a.id {
-            Some(n) => self.find(NodeId(n), &[Kind::Goal, Kind::Item])?,
+            Some(n) => self.find(NodeId(n), OF)?,
             None => self.find(self.only_goal()??, &[Kind::Goal])?,
         };
         let stopped = matches!(of.state, State::Blocked | State::Stopped | State::OutOfSteps);
@@ -815,14 +837,14 @@ impl Tools {
         }
         *self.claimed.lock().unwrap_or_else(PoisonError::into_inner) = Some(Claimed { goal: of.id, words });
         let how = of.proof.as_ref().map(overview::proof).unwrap_or_default();
-        Ok(format!("Noted for goal #{}. It stays open until its proof shows it: {how}.", of.id))
+        Ok(format!("Noted for #{}. It stays open until its proof shows it, and another agent finds the work complete: {how}.", of.id))
     }
 
     fn suggest(&self, a: SuggestArgs, job: &Job) -> Result<String, String> {
         let words = self.words(&a.text, job);
         if let Wish::Proof = a.kind {
             let of = match a.goal {
-                Some(n) => self.find(NodeId(n), &[Kind::Goal])?.id,
+                Some(n) => self.find(NodeId(n), &[Kind::Goal, Kind::Criterion])?.id,
                 None => self.only_goal()??,
             };
             let text = format!("For the goal #{of}: {}", words.text);
@@ -882,7 +904,7 @@ impl Tools {
             (Some(n), _) => overview::one(&view, NodeId(n), &mut sight).map_err(say)??,
             (_, Some(PartOfTask::Todo)) => overview::todo(&view, &mut sight).map_err(say)??,
             (_, Some(PartOfTask::Limits)) => overview::limits(&view, &mut sight).map_err(say)?,
-            _ => overview::overview(&view, most, &mut sight).map_err(say)?,
+            _ => overview::overview(&view, most, self.own_item().filter(|_| view.id() == self.task.id()), &mut sight).map_err(say)?,
         };
         let mut text = words.text;
         if text.len() > most.max(TEXT) {
