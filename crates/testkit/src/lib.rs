@@ -52,13 +52,11 @@ pub fn elsewhere() -> std::net::IpAddr {
 pub fn home() -> tempfile::TempDir {
     let _server = testing::server();
     let mut new = tempfile::Builder::new();
-    // As root, the server runs as another user, who can't enter most temporary folders.
+    // Not in the folder of the build: that mostly lies in the repository, and then all in it counts as the project of an agent.
+    // As root, the server runs as another user, who has to be able to enter this.
     #[cfg(unix)]
     new.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o711));
-    // With `target` in the checkout, all of that would be the project of whoever works in the home, and nothing may be saved in it.
-    let folder = testing::folder();
-    let is_in_project = folder.ancestors().any(|f| f.join(".git").exists());
-    let home = new.prefix("home-").tempdir_in(if is_in_project { std::env::temp_dir() } else { folder }).expect("a home");
+    let home = new.prefix("home-").tempdir().expect("a home");
     testing::bring_programs(&home.path().join("sessions-database")).expect("the program files");
     home
 }

@@ -31,7 +31,7 @@ still changing.
 | [crates/gate](crates/gate) | The rule check, proven with [Verus](https://github.com/verus-lang/verus) |
 | [crates/harness](crates/harness) | The base harness: core loop, guard, tools, model connections, record |
 | [crates/database](crates/database) | PostgreSQL for the harness, with a private server that needs [nothing installed](docs/architecture.md#the-database) |
-| [crates/import](crates/import) | Takes over sessions that were saved with SQLite. No program uses it yet |
+| [crates/import](crates/import) | How programs open their saved sessions, and the takeover of those that earlier versions saved with SQLite |
 | [crates/testkit](crates/testkit) | Runs what you build in a real session with a scripted model and user, for tests |
 | [crates/tui](crates/tui) | Optional: the window in the terminal, and the program `misan` |
 | [plugins](plugins) | Features built on the base, one crate each. [plugins/example](plugins/example) is there to copy, [plugins/keyed-requests](plugins/keyed-requests) lets an agent use web services without getting their keys, and [plugins/phrase-check](plugins/phrase-check) holds back text such as "ignore previous instructions" until you agree |
@@ -87,7 +87,7 @@ A few things that a program can set in its `Config`:
 
 | Field | What for |
 |---|---|
-| `store`, `resume` | `Store::open(folder)` saves sessions there, and lists, searches, branches and deletes them. `resume` goes on with one. With a store, the agent can also [search](#history) them. `Store::in_database` does the same with [PostgreSQL](docs/architecture.md#the-database), which will replace SQLite |
+| `store`, `resume` | `Store::in_database(folder, place)` saves sessions in a [PostgreSQL database](docs/architecture.md#the-database), and lists, searches, branches and deletes them. Long output lies in the folder. `resume` goes on with one. With a store, the agent can also [search](#history) them. `misan_import::open` also starts the server and takes over old sessions |
 | `memory` | The folder for what agents [remember](#memory) across sessions |
 | `off` | [Parts](crates/harness/src/features.rs) that the session does without, such as `vec![Feature::Memory, Feature::Web]` |
 | `agents`, `agent` | The folder with the user's agents, and which one this session is with |
@@ -149,7 +149,12 @@ In the window, `/` shows the commands and Tab completes them:
 | `/status`, `/copy` | the state of the session, and the last answer to the clipboard |
 | `/continue`, `/undo`, `/help`, `/quit` | go on after an error, take a message back, all commands and keys, the end |
 
-Sessions are only saved with `--sessions DIR`. An app gets `/clear`, `/resume`, `/branch`, `/model` and `/effort` if it calls
+Sessions are only saved with `--sessions DIR`. The first start with it fetches PostgreSQL once (about 30 MB) and sets it up in
+`DIR-database`. After that it needs no network. `--database DIR` puts it elsewhere, for example if the program runs as root or if
+PostgreSQL can't take the name of the folder, and that is remembered. Sessions of earlier versions are taken over at the first start.
+The old `sessions.db` stays until you delete it. Without `--sessions`, no database is needed.
+
+An app gets `/clear`, `/resume`, `/branch`, `/model` and `/effort` if it calls
 `misan_tui::run_with` with its own `misan_tui::Program`, which says how it makes sessions and models.
 
 `--record DIR` keeps a record of what was said and done, in a folder outside the project. Known keys are left out, but it holds
@@ -244,6 +249,18 @@ cargo run -p misan-assistant -- --url http://127.0.0.1:8080/v1 --model your-mode
 ```
 
 It remembers these options. `--help` shows the others.
+
+The first start fetches PostgreSQL once (about 30 MB) and sets it up in `sessions-database` in its home. After that it needs no
+network. If the server can't run there, for example as root in a private folder, `--database DIR` puts it elsewhere, and that is
+remembered. Conversations, counts and cleared folders of earlier versions are taken over at the first start, and the old files
+stay as they are. Don't go on using an earlier version with the same home. On Windows, start the assistant once by hand before you
+turn on `hourly`.
+
+The database belongs to its home. It knows from which folders the assistant learned, which ones you cleared, and what was spent
+this month. With another one, or an old copy, nothing starts, and the assistant says so. If the right one is gone for good, start
+once with `--accept-database`, which makes a new one if there is none: then no folder is cleared for a service any more, also not
+what the assistant knows, and the costs of the month are counted on from what is in that database. If you want to put a backup in
+its place, close the assistant first.
 
 | What it learns | From what | Where it lies, in the agent's folder |
 |---|---|---|
