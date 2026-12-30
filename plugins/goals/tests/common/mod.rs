@@ -32,6 +32,7 @@ pub fn new(title: &str) -> NewTask {
         criteria: vec![],
         frozen: vec![],
         reads: vec![],
+        alone: false,
     }
 }
 

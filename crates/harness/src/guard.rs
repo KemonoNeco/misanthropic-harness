@@ -1305,9 +1305,9 @@ impl Guard {
         let mut decision = self.settings.decide(name, &subject, &plan.names);
         if decision == Decision::Unset {
             let mut own = agreed.cloned();
-            if let (None, Access::Shell(c)) = (&own, &plan.access) {
+            if own.is_none() && matches!(plan.access, Access::Shell(_)) {
                 for yes_to in &self.plugins.agreed {
-                    own = own.or(yes_to(name, c).await);
+                    own = own.or(yes_to(name, &call.input).await);
                 }
             }
             if self.agreed_before(name, &plan, own.as_ref()) {

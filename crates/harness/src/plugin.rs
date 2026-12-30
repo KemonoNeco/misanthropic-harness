@@ -80,8 +80,8 @@ pub type Rule = dyn Fn(&Look) -> Option<String> + Send + Sync;
 /// and also where a reviewer decides.
 pub type Asks = dyn Fn(&Look) -> Option<String> + Send + Sync;
 
-/// Gives the yes of the user to just this command of this tool, if they gave one in person that still holds.
-pub type YesTo = dyn Fn(&str, &str) -> BoxFuture<'static, Option<Agreed>> + Send + Sync;
+/// Gives the yes of the user to just what this tool runs with these arguments, if they gave one in person that still holds.
+pub type YesTo = dyn Fn(&str, &Value) -> BoxFuture<'static, Option<Agreed>> + Send + Sync;
 
 /// Text by others on its way to an agent: a web page, a result of an MCP server or of another tool that reaches outside,
 /// the output of a command that may get something from another computer, or what an MCP tool says about itself.
@@ -414,7 +414,7 @@ impl Registry {
     /// Looks up whether the user agreed to a command before an agent of this session runs it. It is asked about each command that no rule of
     /// theirs decides, and only an [`Agreed`] with just its tool, its words and its folder counts, as an allow rule would. Nothing of what
     /// always asks, what was declined or what is closed becomes free by it.
-    pub fn agreed(&mut self, yes_to: impl Fn(&str, &str) -> BoxFuture<'static, Option<Agreed>> + Send + Sync + 'static) {
+    pub fn agreed(&mut self, yes_to: impl Fn(&str, &Value) -> BoxFuture<'static, Option<Agreed>> + Send + Sync + 'static) {
         self.say.agreed.push(Box::new(yes_to));
     }
 

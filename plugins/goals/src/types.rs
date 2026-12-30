@@ -389,6 +389,8 @@ pub struct NewTask {
     pub budget: Budget,
     /// The earlier tasks that this one can read.
     pub reads: Vec<TaskId>,
+    /// One agent plans and works, without a crew.
+    pub alone: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -456,6 +458,8 @@ pub struct TaskInfo {
     pub budget: Budget,
     /// What was used of the budget so far.
     pub used: Budget,
+    /// As in [`NewTask::alone`].
+    pub alone: bool,
     /// Whether the last round, for a summary, was given.
     pub wrapped: bool,
     /// What the planner wants to do next.

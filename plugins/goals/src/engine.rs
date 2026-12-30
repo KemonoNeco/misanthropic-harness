@@ -254,10 +254,10 @@ fn metered(mut c: Config, meter: &Arc<Meter>, missed: &Arc<Missed>) -> Config {
 }
 
 /// Puts the questions of a session to the user, one at a time among all sessions, with the name of who asks.
-struct Named {
-    user: Arc<dyn Approver>,
-    who: String,
-    turn: Arc<tokio::sync::Mutex<()>>,
+pub(crate) struct Named {
+    pub user: Arc<dyn Approver>,
+    pub who: String,
+    pub turn: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl Approver for Named {

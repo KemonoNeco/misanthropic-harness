@@ -3,6 +3,7 @@
 
 use crate::frozen::in_one_line;
 use crate::meter::{short, NO_MONEY};
+use crate::overview;
 use crate::proof::without_middle;
 use crate::types::*;
 use crate::{Error, View};
@@ -21,6 +22,8 @@ const STUCK: usize = 5;
 const FILES: usize = 100;
 /// Facts whose evidence is shown, and bytes of what each call was given.
 const FACTS: usize = 50;
+/// The last looks at one goal.
+const TRIES: usize = 5;
 const LINE: usize = 200;
 
 /// How a task stands, for the user. No model gets it, since nothing says where its texts come from.
@@ -53,6 +56,8 @@ pub struct Report {
     /// What nobody may change while the task is worked on, and what an agent only suggests for that. The user can drop each, or let one
     /// hold that is only suggested ([`Task::drop_limit`](crate::Task::drop_limit), [`Task::hold_limit`](crate::Task::hold_limit)).
     pub limits: Vec<Limit>,
+    /// Proofs that agents suggested. Only a new goal can have one.
+    pub suggested: Vec<String>,
     /// What changed there all the same, as far as it was compared, a line for each file.
     pub broken: Vec<String>,
     /// The files that look like tests, are not frozen and are different since the task was set, as of the end of the work.
@@ -124,6 +129,7 @@ impl View {
             runs: vec![],
             brought: self.brought(&graph),
             limits: self.limits()?.into_iter().filter(|l| l.state != LimitState::Dropped).collect(),
+            suggested: self.suggested_proofs()?.into_iter().map(|(_, t)| t).collect(),
             broken: self.broken_limits()?.iter().map(|l| in_one_line(l)).collect(),
             tests: last.remove("tests").unwrap_or_default().lines().map(String::from).collect(),
             task,
@@ -145,6 +151,23 @@ fn plain(text: &str, before: &str) -> String {
     text.trim_end().lines().map(|l| format!("\n{before}{}", in_one_line(l))).collect()
 }
 
+/// What came of one look at a goal.
+fn looked(t: &Try) -> String {
+    let who = match t.by {
+        Looks::Harness => "The harness tested it",
+        Looks::Judge => "Another agent judged it",
+        Looks::User => "You looked at it",
+        Looks::Fact => "What it rested on was withdrawn",
+    };
+    let how = if t.passed { "and it was reached" } else { "and it was not reached" };
+    format!("\n  {who}, {how}.{}", plain(&without_middle(t.said.trim(), LOOK), "    "))
+}
+
+fn printed(c: &Call) -> String {
+    let output = plain(&without_middle(c.output.trim(), LOOK), "      ");
+    format!("\n    Call {} was: {}\n    It printed:{output}", c.id, short(&in_one_line(&c.input), GOAL))
+}
+
 /// All that was saved of a call, for the user.
 pub(crate) fn whole(c: &Call) -> String {
     let who = if c.by_harness { "by the harness, for a proof" } else { "by an agent" };
@@ -153,6 +176,31 @@ pub(crate) fn whole(c: &Call) -> String {
 }
 
 impl View {
+    /// All that is kept of the work, for the user, who gets all of it. With a number, one part of it and what that rests on.
+    pub(crate) fn for_user(&self, part: Option<NodeId>) -> Result<String, Error> {
+        let mut sight = overview::Sight::of_user();
+        let Some(id) = part else {
+            // Each line after the first tells a text from the next one.
+            let text = overview::overview(self, usize::MAX, None, &mut sight)?.text;
+            return Ok(plain(&text, "").trim_start().into());
+        };
+        let words = match overview::one(self, id, &mut sight)? {
+            Ok(words) => words,
+            Err(why) => return Ok(why.split(" Without a number").next().unwrap_or_default().into()),
+        };
+        let mut out = plain(&words.text, "").trim_start().to_string();
+        for t in self.tries(id)?.iter().rev().take(TRIES) {
+            out += &looked(t);
+            if let Some(c) = t.call.map(|c| self.call(c)).transpose()?.flatten() {
+                out += &printed(&c);
+            }
+        }
+        for c in self.calls_of(&self.evidence(id)?)? {
+            out += &format!("\n{}", whole(&c));
+        }
+        Ok(out)
+    }
+
     /// What each goal and each fact rests on, for the user, who can open each call. No model gets it.
     pub(crate) fn evidence_for_user(&self) -> Result<String, Error> {
         let (graph, mut out) = (self.graph()?, format!("What goal {} rests on:", self.id()));
@@ -163,16 +211,9 @@ impl View {
             // The last of each kind, since a judge can have looked after the harness.
             for by in Looks::ALL {
                 let Some(t) = tries.iter().rev().find(|t| t.by == *by) else { continue };
-                let who = match by {
-                    Looks::Harness => "The harness tested it",
-                    Looks::Judge => "Another agent judged it",
-                    Looks::User => "You looked at it",
-                    Looks::Fact => "What it rested on was withdrawn",
-                };
-                let how = if t.passed { "and it was reached" } else { "and it was not reached" };
-                out += &format!("\n  {who}, {how}.{}", plain(&without_middle(t.said.trim(), LOOK), "    "));
+                out += &looked(t);
                 if let Some(c) = t.call.map(|id| self.call(id)).transpose()?.flatten() {
-                    out += &format!("\n    Call {} was: {}\n    It printed:{}", c.id, short(&in_one_line(&c.input), GOAL), plain(&without_middle(c.output.trim(), LOOK), "      "));
+                    out += &printed(&c);
                 }
             }
         }
@@ -279,6 +320,8 @@ impl fmt::Display for Report {
                 _ => writeln!(f, "Suggested: nobody may change {path}, \"{words}\". You can let this limit ({}) hold, or drop it.", l.id)?,
             }
         }
+        let suggested: Vec<_> = self.suggested.iter().map(|t| short(&in_one_line(t), GOAL)).collect();
+        listed(f, &format!("Agents suggested these proofs. {}", crate::care::ONLY_NEW), &suggested)?;
         listed(f, "Kept with what was found:", &self.brought)?;
         listed(f, "Changed though nobody may change it. Nobody can tell who did it, so it may have been you:", &self.broken)?;
         listed(f, "Look at these. They look like tests, were not frozen, and are different since the goal was set:", &self.tests)?;

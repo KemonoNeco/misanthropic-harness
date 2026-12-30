@@ -381,9 +381,13 @@ impl Proofs {
         let known = Arc::new(known(&project, to.settings()));
         let judge = Judge::new(&self.goals, self.task.id(), self.shows.clone(), to).map_err(io::Error::other)?;
         let (goals, view, folder) = (self.goals.clone(), self.task.view().clone(), project.clone());
-        to.agreed(move |tool, command| {
-            let (goals, view, folder, tool, command) = (goals.clone(), view.clone(), folder.clone(), tool.to_string(), command.to_string());
+        to.agreed(move |tool, input| {
+            // In the background it would change files unseen while others work, so that is no check.
+            let is_aside = input["run_in_background"].as_bool().unwrap_or_default();
+            let command = input["command"].as_str().filter(|_| !is_aside).map(String::from);
+            let (goals, view, folder, tool) = (goals.clone(), view.clone(), folder.clone(), tool.to_string());
             Box::pin(async move {
+                let command = command?;
                 let look = move || goals.has_agreed(&view, &tool, &command).then_some(Agreed { tool, command, folder });
                 tokio::task::spawn_blocking(look).await.ok().flatten()
             })
