@@ -13,7 +13,7 @@
 //!
 //! - Keys, cookies and passwords are [taken out](crate::clean) before anything is saved, and only the cleaned text gets a hash.
 //! - Of requests to models, only the address, the status, the sizes and the times are kept. Of MCP servers, the calls are.
-//! - After 7 days all goes that is no [evidence](Store::keep) for a goal.
+//! - After a set time, 7 days by default, all goes that is no [evidence](Store::keep) for a goal.
 //!
 //! **Recording is no protection.** A program that ignores the variables for proxies isn't recorded, and nothing says so. MCP servers and
 //! language servers that run on this computer don't get the variables.
@@ -22,7 +22,7 @@ pub mod clean;
 pub mod proxy;
 mod store;
 
-pub use store::{By, Kept, Store, Tidied, KEEP};
+pub use store::{By, Kept, Limits, Store, Tidied};
 
 use clean::Cleaner;
 use futures::future::BoxFuture;
@@ -141,7 +141,11 @@ fn works(store: &Store, jobs: &Receiver<Job>, shared: &Shared) {
 }
 
 impl Recorder {
-    fn give(&self, by: By, session: Option<String>, passed: Passed) {
+    fn give(&self, by: By, session: Option<String>, mut passed: Passed) {
+        let most = self.store.limits().most;
+        for h in [&mut passed.sent, &mut passed.got] {
+            h.body.take_if(|b| b.len() > most);
+        }
         let size = [&passed.sent, &passed.got].iter().filter_map(|h| Some(h.body.as_ref()?.len())).sum();
         if self.shared.waiting.fetch_add(size, Ordering::Relaxed) + size > ROOM {
             self.shared.waiting.fetch_sub(size, Ordering::Relaxed);

@@ -20,6 +20,8 @@ pub enum Outcome {
     Unreadable(String),
     /// The [`Gate`](super::Gate) said no. Nothing went out.
     Refused(String),
+    /// The gate gave the answer. Nothing went out.
+    Answered,
     /// No answer came.
     Failed(String),
 }
@@ -95,7 +97,7 @@ impl Open {
         self.half(way, |h| h.size += bytes as u64);
     }
 
-    fn hears(&self, way: Way, bytes: &[u8]) {
+    pub fn hears(&self, way: Way, bytes: &[u8]) {
         self.half(way, |h| {
             h.size += bytes.len() as u64;
             let Some(body) = &mut h.body else { return };
