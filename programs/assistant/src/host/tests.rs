@@ -923,15 +923,15 @@ async fn a_no_after_a_message_with_files_reaches_the_work_that_goes_on() {
     let write = |name: &str| ToolCall { id: name.into(), ..call("Write", json!({"file_path": t.dir.path().join(name), "content": "x"})).calls.remove(0) };
     t.replies([Reply { calls: vec![write("a"), write("b")], stop: Stop::Tools, ..Reply::default() }]);
     let (loaded, loads) = tokio::sync::oneshot::channel::<()>();
+    let (arrives, arrived) = tokio::sync::oneshot::channel();
     let files = async {
-        while lock(&t.host.room(THREAD).known).said.is_empty() {
-            tokio::task::yield_now().await;
-        }
+        let place = Some(arrived.await.unwrap());
         let came = Box::pin(async { drop(loads.await) });
-        t.host.hear(THREAD, Said { came, ..said(OWNER, "Also this list") }).await
+        t.host.hear(THREAD, Said { came, place, ..said(OWNER, "Also this list") }).await
     };
     let no = async {
         let (id, _) = t.question().await;
+        assert!(arrives.send(t.host.line_up(THREAD, OWNER)).is_ok());
         assert!(t.steer(THREAD, "No, stop writing", "").await);
         assert_eq!(known_words(&t), ["Write both", "No, stop writing"]);
         t.front.answer(&id, Answer::Yes);
@@ -990,7 +990,19 @@ async fn work_belongs_to_whoever_caused_it() {
         let output = format!("Agent {name} works in the background as task 1. A notice will bring its report.");
         calls.after_call(&Called { agent: &main, tool: "Agent", input: &input, project, output: &output, error: false, ran: true, wrote: &[], inner: false, step: 1 }).await;
     }
-    lock(&known).cause = OWNER;
+    // Those of a workflow are known by its number.
+    for (by, number) in [(OWNER, 7), (GUEST, 8)] {
+        lock(&known).cause = by;
+        let output = format!("The workflow runs in the background as task {number}. A notice will bring its result.");
+        calls.after_call(&Called { agent: &main, tool: "Workflow", input: &json!({}), project, output: &output, error: false, ran: true, wrote: &[], inner: false, step: 1 }).await;
+        assert_eq!(lock(&known).cause_of(Some(&format!("look {number}/x")), OWNER), by);
+    }
+    assert_eq!(lock(&known).cause_of(Some("look 7/x"), OWNER), OWNER);
+    // A start of a turn that was stopped says nothing about later ones.
+    lock(&known).begins(OWNER);
+    calls.before_run(&Look { agent: &main, tool: "Agent", input: &json!({}), access: &Access::Own, effects: &[], project, leaves: false }).await.unwrap();
+    lock(&known).begins(OWNER);
+    assert_eq!(lock(&known).cause_of(Some("new"), OWNER), 0);
     let of = |name: &str| lock(&known).cause_of(Some(name), OWNER);
     assert_eq!((of("agent-1"), of("agent-2"), of("unknown"), lock(&known).cause_of(None, OWNER)), (OWNER, GUEST, 0, OWNER));
 }
@@ -1470,9 +1482,16 @@ fn an_agent_that_failed_and_goes_on_keeps_who_caused_it() {
     let i = json!({"prompt": "p"});
     before(&calls, "Agent", &i);
     after(&calls, &i, "Report of agent agent-1:\nIt reached its limit of steps before it was done.", true);
+    lock(&known).others_began = true;
+    assert_eq!(lock(&known).cause_of(Some("agent-1"), OWNER), OWNER);
     before(&calls, "SendMessage", &json!({"to": "agent-1", "message": "go on"}));
     lock(&known).cause = GUEST;
     assert_eq!(lock(&known).cause_of(Some("agent-1"), OWNER), OWNER);
+    // What someone else has it do is theirs, and stays so.
+    before(&calls, "SendMessage", &json!({"to": "agent-1", "message": "do this"}));
+    lock(&known).cause = OWNER;
+    before(&calls, "SendMessage", &json!({"to": "agent-1", "message": "go on"}));
+    assert_eq!(lock(&known).cause_of(Some("agent-1"), OWNER), GUEST);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1557,14 +1576,31 @@ async fn an_error_of_the_model_loses_no_text_that_came_later() {
     assert_eq!(users(&sent), ["Hello", "FILE1", "TTT"]);
 }
 
+#[tokio::test]
+async fn nobody_waits_for_a_message_in_another_thread() {
+    let t = at_work();
+    let _elsewhere = t.host.line_up(THREAD + 1, OWNER);
+    tokio::time::timeout(Duration::from_secs(5), t.hear(GUEST, "Hi")).await.unwrap();
+}
+
 /// Whatever becomes of a message, nobody waits for it for ever.
 #[tokio::test]
 async fn a_message_that_goes_away_before_it_is_heard_holds_nobody_up() {
     let t = at_work();
     t.hear(OWNER, "Hello").await;
-    let never = Box::pin(std::future::pending());
-    let gone = tokio::time::timeout(Duration::from_millis(50), t.host.hear(THREAD, Said { came: never, ..said(OWNER, "FILE") })).await;
-    assert!(gone.is_err());
+    // While its files load, and right before the agent hears it.
+    for nearly in [false, true] {
+        let came = Box::pin(async {
+            if nearly {
+                let room = t.host.room(THREAD);
+                let (steer, others) = lock(&room.steer).clone().unwrap();
+                lock(&room.known).next = Some(("FILE".into(), t.host.line_up(THREAD, OWNER), steer, others));
+            }
+            std::future::pending().await
+        });
+        let gone = tokio::time::timeout(Duration::from_millis(50), t.host.hear(THREAD, Said { came, ..said(OWNER, "FILE") })).await;
+        assert!(gone.is_err());
+    }
     tokio::time::timeout(Duration::from_secs(5), t.hear(GUEST, "Hi")).await.unwrap();
     assert!(lock(&t.host.room(THREAD).known).next.is_none());
 }
