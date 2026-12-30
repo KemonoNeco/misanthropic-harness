@@ -53,6 +53,8 @@ use std::time::SystemTime;
 /// The agent's folder in `agents/`.
 pub const AGENT: &str = "assistant";
 const CHOICES: &str = "choices.json";
+/// The home in the user's own folder, if they name no other.
+pub const USUAL: &str = ".misan-assistant";
 
 /// What the user chose with the options. The program keeps it, so that the next start needs none, nor the one that Windows
 /// does. Never a key, only the name of its variable.
@@ -562,8 +564,8 @@ impl Assistant {
         let (own, learned) = self.missing(resume)?;
         if let Some(first) = own.iter().chain(&learned).next() {
             let service = self.service().unwrap_or_default();
-            let first = misan_harness::settings::display(first);
-            return Err(format!("{service} may not see what is in {first}, which this conversation needs. Close the assistant, and allow it with: misan-assistant clear {service} \"{first}\""));
+            let (clear, first) = (first, misan_harness::settings::display(first));
+            return Err(format!("{service} may not see what is in {first}, which this conversation needs. Close the assistant, and allow it with: {}", p.clears(&service, clear)));
         }
         let project = self.project(resume)?;
         let mut c = p.config(&project)?;
@@ -718,6 +720,14 @@ impl Assistant {
 }
 
 impl Parts {
+    /// What the user types to clear this folder for this service.
+    fn clears(&self, service: &str, folder: &Path) -> String {
+        let show = misan_harness::settings::display;
+        let is_usual = std::env::home_dir().is_some_and(|h| h.join(USUAL) == self.home);
+        let home = if is_usual { String::new() } else { format!(" --home \"{}\"", show(&self.home)) };
+        format!("misan-assistant clear {service} \"{}\"{home}", show(folder))
+    }
+
     /// What a conversation and a review of it have in common.
     fn config(&self, project: &Path) -> Result<Config, String> {
         let settings = Settings::new(project).map_err(|e| format!("{}: {e}", project.display()))?;

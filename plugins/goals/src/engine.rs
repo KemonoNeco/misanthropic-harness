@@ -557,7 +557,11 @@ impl Goals {
             }
         }
         let info = run.task().view().info()?;
-        let (crew, project, run) = (crew.of(&info), PathBuf::from(info.project), Arc::new(run));
+        let crew = crew.of(&info);
+        if crew.no_containers {
+            self.forgets_yes(info.id);
+        }
+        let (project, run) = (PathBuf::from(info.project), Arc::new(run));
         let project = project.canonicalize().unwrap_or(project);
         let has = run.clone();
         let meter = Arc::new(Meter::new(run.task().clone(), Box::new(move |w| has.held.check(w)))?);

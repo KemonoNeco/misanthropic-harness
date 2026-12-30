@@ -36,7 +36,8 @@ fn rooms(args: &Arc<Args>, db: Database, local: Option<LocalOnly>, user: Arc<dyn
         // Claude's own API charges a quarter more for what goes into its cache, and a reply doesn't tell that apart here.
         let price = args.price.map(|p| if args.claude { Price { input: p.input.saturating_add(p.input.div_ceil(4)), ..p } } else { p });
         let service = misan_plugin_crew::service_of(model.as_ref(), args.url.as_deref());
-        Ok(Own { name: name.into(), model, service, url: args.url.clone(), price, sizes: None })
+        Ok(Own { name: name.into(), model, service, // The usual one of Ollama, if they named none.
+            url: args.url.clone().or_else(|| (!args.claude).then(|| crate::OLLAMA.into())), price, sizes: None })
     };
     // With models of several services, each has to be cleared for the project.
     let clearance = args.crew.as_ref().map(|_| args.clearance(&db)).transpose()?;

@@ -387,6 +387,9 @@ pub struct Crew {
     pub judge: Option<Hand>,
     /// Where the calls of the workers run. Without it, on this computer.
     pub inside: Option<Inside>,
+    /// The user wanted containers, and there are none here. Then a check asks each time, since it runs what the workers wrote, and the user agreed to
+    /// that for a container.
+    pub no_containers: bool,
     /// Whether the planner is a manager: it also looks at each result before it counts, and turns down what isn't right. For a strong model
     /// that leads cheaper ones.
     pub manager: bool,
@@ -406,7 +409,7 @@ impl Crew {
     /// With one worker at a time.
     pub fn new(make: Make, planner: Hand, workers: Vec<Hand>) -> Crew {
         let waits = [60, 300, 900].map(Duration::from_secs).into();
-        Crew { make, planner, workers, judge: None, inside: None, manager: false, times_down: 3, at_once: 1, local_at_once: 1, quiet: Duration::from_secs(600), waits, money: None }
+        Crew { make, planner, workers, judge: None, inside: None, no_containers: false, manager: false, times_down: 3, at_once: 1, local_at_once: 1, quiet: Duration::from_secs(600), waits, money: None }
     }
 
     /// The name of one that costs money, if there is one.
@@ -416,7 +419,7 @@ impl Crew {
 
     /// As the user wants it for this goal.
     pub(crate) fn of(self, info: &TaskInfo) -> Crew {
-        Crew { inside: self.inside.and_then(|i| i.of(info)), ..self }
+        Crew { inside: self.inside.and_then(|i| i.of(info)), no_containers: self.no_containers && !info.outside && !info.alone, ..self }
     }
 
     /// All models that can be asked, also those that only take over.

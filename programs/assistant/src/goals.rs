@@ -4,7 +4,6 @@ use crate::{cloud, Assistant, Part};
 use misan_harness::features::Feature;
 use misan_harness::guard::Approver;
 use misan_harness::plugin::Plugin;
-use misan_harness::settings::display;
 use misan_plugin_budget::{Budget, Price};
 use misan_plugin_crew::{Own, Rooms};
 use misan_plugin_goals::{Desk, Goals, House, Make};
@@ -31,7 +30,7 @@ impl Assistant {
             sizes: None,
         };
         let others = p.cloud.get().map(|c| (cloud::NAME.to_string(), c.for_goals())).into_iter().collect();
-        let (parts, counts) = (p.clone(), p.clone());
+        let (parts, counts, clears) = (p.clone(), p.clone(), p.clone());
         let make = move |project: &Path| -> Make {
             let (parts, user, folder) = (parts.clone(), user.clone(), project.to_path_buf());
             Arc::new(move |model| {
@@ -66,7 +65,7 @@ impl Assistant {
             claude: Arc::new(|name, window, key| crate::claude(name, Some(window), key)),
             around: Some(Arc::new(around)),
             clearance: p.clearance.clone(),
-            clears: Box::new(|service, folder| format!("misan-assistant clear {service} \"{}\"", display(folder))),
+            clears: Box::new(move |service, folder| clears.clears(service, folder)),
             local_only: p.choices.local_only().cloned(),
             budget: Box::new(budget),
             tell,

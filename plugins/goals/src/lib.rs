@@ -121,6 +121,11 @@ impl Goals {
         Ok(())
     }
 
+    /// Their yes was for another place than the one where the checks of this task would run now.
+    fn forgets_yes(&self, task: TaskId) {
+        self.agreed.lock().unwrap_or_else(PoisonError::into_inner).remove(&task);
+    }
+
     /// Whether the user agreed to this check, and the task didn't end since. If that can't be looked up, they are asked.
     fn has_agreed(&self, task: &View, tool: &str, command: &str) -> bool {
         let end = {
