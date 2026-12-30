@@ -7,6 +7,7 @@
 use crate::env::Hidden;
 use crate::secrets::{is_key, without_keys};
 use crate::model::{Asker, ErrorKind, ModelError, Reply, Request, Speed, Stop};
+use crate::plugin::JUDGE;
 use crate::used;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -185,12 +186,37 @@ pub(crate) struct Asked<'a> {
     pub heard: usize,
 }
 
-/// Who asked, as the counts call them.
-fn role(about: Option<About>, agent: Option<&str>) -> String {
+/// What the main agent of a session is, for the counts of a program with several sessions. See [`Config::counts_as`](crate::session::Config::counts_as).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum CountsAs {
+    /// The user talks with it.
+    #[default]
+    Talk,
+    /// What it works as, such as `planner`.
+    Named(Arc<str>),
+    /// Its [judge](crate::session::Config::judge) works as this, and it only repeats what was said, with no model behind it. Such a reply is
+    /// written down, but not counted, since nobody was asked.
+    Judge(Arc<str>),
+}
+
+impl CountsAs {
+    /// How a reply of this agent is marked in the record, if its own name doesn't say what it counts as. Empty if it isn't counted.
+    fn mark(&self, agent: Option<&str>, result: &Result<Reply, ModelError>) -> Option<Arc<str>> {
+        match (self, agent) {
+            (CountsAs::Named(name), None) | (CountsAs::Judge(name), Some(JUDGE)) => Some(name.clone()),
+            // Whatever took tokens is counted.
+            (CountsAs::Judge(_), None) if result.as_ref().is_ok_and(|r| r.usage.input == 0 && r.usage.output == 0) => Some("".into()),
+            _ => None,
+        }
+    }
+}
+
+/// Who asked, as the counts call them. `named` is what the line says that it counts as.
+fn role(about: Option<About>, agent: Option<&str>, named: Option<&str>) -> String {
     match (about, agent) {
         (Some(About::Summary), _) => "summaries".into(),
-        (Some(About::Helper), Some(name)) => name.into(),
-        (_, None) => "talk".into(),
+        (Some(About::Helper), Some(name)) => named.unwrap_or(name).into(),
+        (_, None) => named.unwrap_or("talk").into(),
         (Some(About::Talk), Some(_)) => "sub-agents".into(),
         (None, Some(_)) => "sub-agents and side tasks".into(),
     }
@@ -282,6 +308,10 @@ struct Line {
     /// The sub-agent this is about. Nothing for the main agent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     agent: Option<Arc<str>>,
+    /// What a reply counts as, if `agent` doesn't say so. Empty if no model gave it. A summary
+    /// has it too, but counts as that.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    role: Option<Arc<str>>,
     #[serde(flatten)]
     entry: Entry,
 }
@@ -297,6 +327,8 @@ pub struct Recorder {
     keys: Mutex<Vec<Hidden>>,
     /// The tokens of all requests that are told here, also if nothing is kept.
     used: used::Used,
+    /// What the main agent is.
+    main: CountsAs,
 }
 
 pub fn ms(d: Duration) -> f64 {
@@ -348,12 +380,23 @@ impl Recorder {
                 }
             }
         })?;
-        Ok(Recorder { to: Some(to), thread: Some(thread), lost, keys: Mutex::default(), used: used::Used::default() })
+        Ok(Recorder { to: Some(to), thread: Some(thread), lost, keys: Mutex::default(), used: used::Used::default(), main: CountsAs::Talk })
     }
 
     /// Keeps nothing.
     pub fn off() -> Recorder {
-        Recorder { to: None, thread: None, lost: Arc::default(), keys: Mutex::default(), used: used::Used::default() }
+        Recorder { to: None, thread: None, lost: Arc::default(), keys: Mutex::default(), used: used::Used::default(), main: CountsAs::Talk }
+    }
+
+    /// What the main agent is that writes here.
+    pub(crate) fn of(mut self, main: CountsAs) -> Recorder {
+        // In a line, an empty name says that nobody was asked.
+        self.main = match main {
+            CountsAs::Named(name) if name.is_empty() => CountsAs::Talk,
+            CountsAs::Judge(name) if name.is_empty() => CountsAs::Judge(JUDGE.into()),
+            main => main,
+        };
+        self
     }
 
     /// Hides these keys in all entries from here on, also those that become known later.
@@ -371,19 +414,27 @@ impl Recorder {
 
     /// The same for a sub-agent.
     pub fn write_for(&self, agent: Option<&Arc<str>>, entry: impl FnOnce() -> Entry) {
+        self.write_as(agent, None, entry);
+    }
+
+    fn write_as(&self, agent: Option<&Arc<str>>, role: Option<Arc<str>>, entry: impl FnOnce() -> Entry) {
         let Some(to) = &self.to else { return };
         let mut entry = entry();
         self.keys.lock().unwrap_or_else(PoisonError::into_inner).iter().for_each(|k| entry.hide(&|t| k.hide(t)));
         entry.hide(&without_keys);
-        if to.try_send(Line { at: now(), agent: agent.cloned(), entry }).is_err() {
+        if to.try_send(Line { at: now(), agent: agent.cloned(), role, entry }).is_err() {
             self.lost.fetch_add(1, Ordering::Relaxed);
         }
     }
 
     /// Counts a request to a model and writes it down. All requests of a session come here.
     pub(crate) fn asked(&self, who: Option<&Arc<str>>, a: Asked) {
-        self.used.add(role(Some(a.about), who.map(|name| &**name)), a.request, a.result, a.heard);
-        self.write_for(who, || Entry::reply(a.model, a.about, a.attempt, a.result, a.took));
+        let agent = who.map(|name| &**name);
+        let named = self.main.mark(agent, a.result);
+        if named.as_deref() != Some("") {
+            self.used.add(role(Some(a.about), agent, named.as_deref()), a.request, a.result, a.heard);
+        }
+        self.write_as(who, named, || Entry::reply(a.model, a.about, a.attempt, a.result, a.took));
     }
 
     pub(crate) fn used(&self) -> used::Used {
@@ -626,7 +677,8 @@ pub struct Summary {
     pub input_tokens: u64,
     pub cached_tokens: u64,
     pub output_tokens: u64,
-    /// By model, and by what it worked at: `talk`, `summaries`, `sub-agents` or the name of a side task.
+    /// By model, and by what it worked at: `talk` or what the session [is for](crate::session::Config::counts_as), `summaries`,
+    /// `sub-agents` or the name of a side task.
     pub work: BTreeMap<(String, String), Work>,
     /// The tokens by role, whatever model it had: the same names as in `work`. Together they are the three figures above.
     pub roles: BTreeMap<String, Tokens>,
@@ -669,12 +721,13 @@ impl Summary {
                     continue;
                 }
                 match line.entry {
+                    Entry::Reply { .. } if line.role.as_deref() == Some("") => {}
                     Entry::Prompt { .. } | Entry::Notice { .. } => {}
                     Entry::Compacted { .. } => s.compactions += 1,
                     Entry::Reply { model, refused, input, cached, output, first_ms, took_ms, speed, about, attempt, .. } => {
                         // Before there were attempts, 0 was also written when the service did not say.
                         let cached = cached.filter(|n| *n > 0 || attempt.is_some());
-                        let at = role(about, line.agent.as_deref());
+                        let at = role(about, line.agent.as_deref(), line.role.as_deref());
                         s.roles.entry(at.clone()).or_default().add(input, cached, output);
                         s.work.entry((model, at)).or_default().add(input, cached, speed, attempt.is_some_and(|n| n > 1));
                         replies.push(took_ms);

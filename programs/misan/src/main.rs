@@ -53,7 +53,8 @@ misan goal WHAT --model NAME [options]    a goal that agents work on until it is
                     what a million tokens of the model cost in dollars, such as 0.28,0.03,0.42, with those from its cache in the
                     middle, or left out. A goal needs it if the model costs money
   --dollars-a-month N
-                    what all goals together can cost in a month (default: 50)
+                    what all goals in the same database can cost together in a month (default: 50). Another folder for
+                    --sessions has a database of its own, unless --database names the same, and so a count of its own
   --project DIR     the folder to work in (default: this one)
   --allow RULE      calls to allow without asking, such as \"Bash(cargo test *)\". Can be repeated
   --sessions DIR    save sessions in this folder, which must lie outside the project. Their database is a PostgreSQL server
@@ -82,7 +83,8 @@ misan goal WHAT --model NAME [options]    a goal that agents work on until it is
                     only off lifts it, or another list widens it, for the session that the program begins with
   --browser on|off  let the agent use a browser, with a profile of its own in .misan/browser in your own folder. Yours is not
                     touched. This starts the MCP server of Playwright, which needs Node.js and Chrome, and is fetched once.
-                    You are asked about each step, unless a rule allows it. Off without this
+                    You are asked about each step that does something, unless a rule allows it, but not about looks at the open
+                    page. Agents of a goal each get an empty profile for that time, so your sign-ins are not there. Off without this
   -p, --print TASK  no window: do this task, print the answer and end. Nobody is asked, so what
                     needs a yes does not run
   -h, --help        this text
@@ -99,6 +101,11 @@ Goals need --sessions, which also holds them. With another computer in --url, na
 nothing. Else it counts as one that costs money: then give --price, and each goal a limit, such as --money 5.
 For goal set and goal suggest, each of these can be an option, or a line below the goal, such as check: cargo test
 ";
+
+/// How many minutes the user's clock is ahead of UTC. A month of costs begins with theirs.
+fn utc_offset() -> i32 {
+    jiff::ZonedDateTime::now().offset().seconds() / 60
+}
 
 type Failed = Box<dyn std::error::Error + Send + Sync>;
 
@@ -201,11 +208,11 @@ impl Args {
         if a.sessions.is_none() && (a.database.is_some() || a.password_env.is_some()) {
             return Err("--database is for saved sessions, so say with --sessions where they are.".into());
         }
-        if a.sessions.is_none() && a.traffic.is_some() {
-            return Err("Web requests are recorded in the database of the sessions, so say with --sessions where they are.".into());
-        }
         let helps = a.help || a.goal.as_ref().is_some_and(|(text, _)| text == "help");
         a.help = helps;
+        if a.sessions.is_none() && a.traffic.is_some() && !helps {
+            return Err("Web requests are recorded in the database of the sessions, so say with --sessions where they are.".into());
+        }
         if a.goal.is_some() && !helps && a.sessions.is_none() {
             return Err("Goals are kept with the sessions, so say with --sessions where they are.".into());
         }
@@ -390,7 +397,7 @@ impl Args {
     /// `resume` goes before what the options say.
     fn config(&self, resume: Option<&str>, newest: bool) -> Result<Config, Failed> {
         let name = self.model.as_deref().ok_or("Say with --model which model to use. --help shows all options.")?;
-        let mut config = self.config_in(self.project(), self.model(name, self.effort.as_deref())?)?;
+        let mut config = self.config_in(self.project(), self.model(name, self.effort.as_deref())?, false)?;
         if let Some(keep) = self.keep_for(self.project()) {
             keep.joins(&mut config);
         }
@@ -406,7 +413,7 @@ impl Args {
     }
 
     /// A new session with this model in this folder, still without what [`Args::keep_for`] gives it.
-    fn config_in(&self, project: &Path, model: Arc<dyn Model>) -> Result<Config, Failed> {
+    fn config_in(&self, project: &Path, model: Arc<dyn Model>, for_goal: bool) -> Result<Config, Failed> {
         let mut settings = Settings::new(project)?;
         for rule in &self.allow {
             settings = settings.allow(rule)?;
@@ -450,7 +457,8 @@ impl Args {
                 if let Some(why) = browser::missing() {
                     return Err(why.into());
                 }
-                browser::add(&mut config, &folder)?;
+                // The session in the window can have the one with the user's sign-ins open.
+                if for_goal { browser::add_passing(&mut config, &folder)? } else { browser::add(&mut config, &folder)? }
             }
             // Another session may have one.
             Some(folder) => browser::keeps_from(&mut config.settings, &folder)?,

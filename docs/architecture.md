@@ -73,11 +73,11 @@ plugin, which `crates/harness/tests/layers.rs` checks.
 
 ## The window
 
-`crates/tui` stands beside your program in the picture above, not inside the base. The program `misan` in `programs/misan` is a small one that uses it. It uses only what every program can use: it is
+`crates/tui` stands beside your program in the picture above, not inside the base. It uses only what every program can use: it is
 the `Approver`, it hears `Options::events`, a small plugin tells it about messages and calls, and it reaches the agent
 through `Steer`. The agent runs in a task of its own, so the window never waits for it.
 
-How sessions and models are made is the program's matter, so the commands that need another one ask it through the `Program` trait.
+The program `misan` in `programs/misan` is a small one with this window. How sessions and models are made is the program's matter, so the commands that need another one ask it through the `Program` trait.
 With its `Beside`, a program can go along with one session: it can stand between the agent and the user, and hears how each turn
 ended.
 A new session starts beside the old one, which ends only once the new one is there. If that fails, the old one goes on.
@@ -102,6 +102,25 @@ request, it gets several, and each has to allow the call.
 A judge answers only what holds for one call. Which service may see a folder, and what a changed MCP server says about its tool, go to the user. It
 sees the scripts that a command would run, and the calls that the user declined. Its yes stands in the record with the name of its model.
 
+## What the guard knows of commands
+
+- A deny or ask rule can name a program as it is written, such as `Bash(./deploy.sh *)`. It then holds for `bash ./deploy.sh x` and
+  `X=1 ./deploy.sh` too, but not for the same file by another path. It also holds for what `find -exec`, `fd -x`, `trap` and the like start.
+- Git commands that can lose work ask, such as `worktree remove --force`, `branch -f`, `switch -C`, `checkout -f`, `gc --prune` and `filter-branch`.
+  `git checkout -b x`, `git stash list` and `git stash show` don't.
+- An allow rule for `grep` or `rg` also covers signs such as `|` within single quotes.
+- If a wildcard stands for too much to look through and could stand for a file with keys, the user is asked.
+- On Linux and macOS a command has no terminal, so a program that asks for a password fails at once. If a signal ended a command, its output says so.
+
+## Where content comes from
+
+- Text that was copied from others is also recognised behind JSON escapes. In Chinese, Japanese, Thai, Lao, Burmese and Khmer, 16 characters
+  count like 8 words.
+- For the clearance, the name of a folder in a command counts whole, also with spaces. Before the user was asked, nothing on another computer is
+  opened to find out where a name leads. It also asks about the folder of a script that a workflow is read from.
+- Keys that an MCP server gets are hidden in its results. A server on this computer is asked directly, and never through a proxy.
+- A reply that ended for a reason that nobody knows counts as cut off, and no call in it runs.
+
 ## Ollama, and who goes first
 
 `model::ollama` uses Ollama's own interface, since the other one has no place for the size of the context. Each request says that size, the
@@ -122,7 +141,8 @@ followed. So it covers the model, helpers, reviewers, sub-agents, the search, MC
 it leads is refused. It is saved with the session, and only the user lifts it.
 
 A model of Ollama whose name ends in `:cloud` or `-cloud` runs at ollama.com although the user's own Ollama answers. It counts as a service
-everywhere: for this switch, the clearance, the budget and reviews. If a name hides that and Ollama says so, the request is refused.
+everywhere: for this switch, the clearance, the budget and reviews. A name can hide that. If Ollama says so, the assistant and the bot refuse the
+request, since nobody was asked about that service. `misan` has no clearance, and refuses it only with the switch.
 
 Programs on this computer are not held to it, such as commands or an MCP server that is started as one. Nor are web pages.
 
@@ -170,18 +190,18 @@ gone learns nothing. A copy of the folder names the same port and has the same p
 `postmaster.pid` a random time, and only goes on if the server sees that time. A copy gets a server of its own. If another PostgreSQL has the
 old port after a crash, a new server is started on another one. The programs of the server get only the few variables of the environment that
 they need. The first program starts the server, others join, and the last one stops it, also if its own start failed. If a program
-is killed, the server goes on until the next one ends. Instead, the user can
-name a server that they run, with `--database postgresql://me@localhost:5432/misan`. It has to be on this computer, since the line isn't
-encrypted. The password comes from the variable named with `--database-password-env`, which no command gets. The address and the name of the
-variable are remembered with the sessions, the password never is. It is only sent if the server asks by SCRAM or MD5, and never through a socket.
-With MD5, whoever listens on the port while the server is down gets a sum that they can guess against, so SCRAM is better. Each home of the
-assistant needs a database of its own, and the check for a wrong database holds there too.
-The program files can also lie in another folder that several servers share (`Server::start_with_programs`). The programs of the user
-don't use that. The measure in eval/growth does. The last program that uses a server stops it. A thread can have the last copy of the
+is killed, the server goes on until the next one ends. The program files can also lie in another folder
+that several servers share (`Server::start_with_programs`). The programs of the user don't use that. The measure in eval/growth does. The last program that uses a server stops it. A thread can have the last copy of the
 database when a program ends, so misan, the assistant and Discord wait up to 5 seconds for that at their end (`all_let_go`). On Linux
 and macOS, the windows and Discord also end in good order if they get SIGTERM or their terminal is closed. After `nohup`, a closed
 terminal ends nothing. If a program is killed, or gets such a signal before its window is there, its server goes on until the next
 program ends. So does that of `upkeep --due` and of the other commands of the assistant.
+
+**A server of the user.** Instead, the user can name a server that they run, with `--database postgresql://me@localhost:5432/misan`. It has to be on this computer, since the line isn't
+encrypted. The password comes from the variable named with `--database-password-env`, which no command gets. The address and the name of the
+variable are remembered with the sessions, the password never is. It is only sent if the server asks by SCRAM or MD5, and never through a socket.
+With MD5, whoever listens on the port while the server is down gets a sum that they can guess against, so SCRAM is better. Each home of the
+assistant needs a database of its own, and the check for a wrong database holds there too.
 
 **One server for the data.** Two containers that share the folder see neither each other's processes nor ports, and two servers on the same
 data would destroy them. So the server holds a lock on the file `runs` as long as one of its processes lives, which all containers on the same
@@ -400,6 +420,40 @@ and instructions of its own. `host::Stage` is the side of the front in one open 
 So another way to talk is a program with a `Front` of its own. `programs/discord/tests/layers.rs` fails if the assistant needs Discord, or if the bot takes
 in the plugins that learn. Both run in one process.
 
+Messages keep the order in which they came, though the files of one may still load. `Host::line_up` gives each its place. `stop` also holds for a
+message whose files still load: the agent hears of it later, as one that asks for nothing. In auto mode, the judge answers nothing for a background
+agent that someone else caused. The owner is asked.
+
+Only a message of the owner changes a long task. A next step that was written in a conversation with others is marked as one that they may have
+had a say in. When a task is stopped, its round ends before the next request or call. A round that may read web pages reads nothing in the folder
+where the bot keeps its data.
+
+## Tools that come later
+
+Tools can come while a session runs. They come to a shelf (`tools/shelf.rs`), where ToolSearch looks each time it is called. The system prompt, the list of tools at
+the start and what ToolSearch says about itself stay the same. Only the main agent has these tools, and they go with the session. A name that stood for one tool can only come back
+with the same description and arguments, since the model may still have it.
+
+With `Config::mcp_add` the main agent can propose an MCP server with the tool McpAdd: a program with its arguments, or an address. The user is asked each time and sees all of it.
+Until the yes nothing starts. The server is called `added-NAME`, gets no keys, and ends with the session. It carries `Server::proposed`, and an allow rule only covers its tools
+if it names exactly that server: `mcp__added-NAME(/usr/bin/thing --flag)`. Such a program runs with the user's rights and is not held by the guard.
+
+The schemas of all MCP servers are made valid for JSON Schema 2020-12 at every depth (`tools/mcp_schema.rs`), since a service that refuses one tool refuses the whole request.
+What can't be said in a valid way is told in words where it stood.
+
+`tools/browser.rs` sets up the MCP server of Playwright at a fixed version. It runs in a folder of its own, which no agent reads, and gets no variable that leads elsewhere.
+`Plan::opens` has the guard hold each address that a call names to the user's rules for WebFetch. Where links, forms and redirects of a page lead, the harness can't see. Only looks
+at the open page ask nobody (`browser::only_looks`), and they count as text by others like all that it gives.
+
+The engine in `tools/workflow/script.rs` runs two kinds of scripts. Those of a workflow have `agent`, `parallel`, `pipeline`, `phase` and `log`. Those of a plugin have `call`,
+`print` and `console.log`, and the plugin has to make each call with `Job::caller`. If one call brought text by others, all that the script gives back is marked as theirs.
+
+**`programs/bridge`** shows goals to Claude Code and Codex over MCP, on its standard input and output. It joins the database of the home, asks no
+model and starts no work. For each text, it asks the clearance about the folders that this came from, and once more right before the answer goes
+out. A text of unknown origin is held back. Which service it is says the command line, never the client. A hint from there is saved as a text by
+others, from the folder `bridge/from-claude` or `bridge/from-codex` in the home, so no other service gets it unless you clear that folder. It lets
+go of the database two seconds after a call, since Claude Code kills its servers half a second after it asks them to end.
+
 ## What keeps the work in bounds
 
 These are plugins too, on top of the guard, which stays the one that decides:
@@ -412,9 +466,38 @@ These are plugins too, on top of the guard, which stays the one that decides:
 - **`fence`** runs a script in an AppContainer of Windows that reaches one folder and nothing else, so it needs no question
   (`Access::Within`). It gives each file the right that it needs, writes that down first, and takes it back after.
 - **`clearance`** goes around every model of a session. It notes from which folders the session read, and lets no request out to a service
-  that may not see one of them.
+  that may not see one of them. What a command names is looked up on the disk. That only spares a question if the command is so plain that nothing
+  in it can mean something else (`named::plain`). Any other one is asked about for all that it could mean.
+- **`scripts`** runs a script of the agent that can do nothing but call tools that read. Once it has read a file, or if it holds a key, it can't go to the web any more.
+- **`own-tools`** lets an agent write tools as scripts that can only call other tools. The user says yes to the exact text. The files are read again before
+  each use, and what was read is what runs. The yes ends with the session.
+- **`keep`** holds what the user wants to last: the fingerprints of such texts, and proposed MCP servers with their exact program and a hash of each file that
+  they name. Only the user's commands write that, the files are closed to all agents (`Settings::close`), and no tool offers it. While a goal runs, it also
+  knows what the user agreed to in the session in which they began it (`Keep::begins`), and what they answered its workers. The session of a worker
+  (`Keep::joins_goal`) has those tools without a question, and those servers from its start (`Config::mcp_agreed`), as if its agent had just proposed them.
+  The end of the goal (`Keep::is_over`) or of the program ends it.
+- **`terminal`** gives the main agent shells that stay open. Each line counts as a command, together with what the shell remembers, for the user's rules and
+  questions. Closing one ends what was started in it, and so do the end of the session and a crash. A password goes from the user to the program, and is taken
+  out of all that the shell shows.
 - **`budget`** goes around a model that costs money. It takes the highest price of a request from the month's limit before anything is
   sent, and puts it right after.
+
+## Terminals
+
+The plugin `terminal` gives the main agent a shell that stays open, for programs that ask questions. Its tools are held back until the model looks for them: TerminalOpen, TerminalSend, TerminalRead, TerminalPassword, TerminalList, TerminalClose. Up to 8 can be open.
+- Each line that is sent is asked about like a command, together with what the shell remembers. With `answers`, one question covers a command and the answers to it; those that the program did not ask for are not typed, and the agent is told so. To open, read, list, close and press Ctrl-C needs no question.
+- Your deny and ask rules for Bash (on Windows: PowerShell) hold here too. Allow rules for Bash don't, since an open shell has other folders and variables. To allow lines without a question, write rules for TerminalSend. A rule that denies all of Bash closes terminals as well.
+- Passwords are typed by you, never by the model. The question shows what runs, all that was sent to that terminal and which files it may run that the agent wrote or could have written. The password is taken out of what the terminal shows and is not saved. Without a program that can ask you, nobody types one.
+- Closing a terminal ends all that was started in it, and so do the end of the session and a crash. A resumed session has no terminals, and the agent is told so.
+
+**Limits:**
+- A program that you let run can do anything, as with Bash. What a line does is a guess from its text. A command that is put together in ways that the guard doesn't
+  follow, such as from pieces that `read` took in, leads to a question like all others, but a deny rule may not see it.
+- A program outlives the terminal if it leaves the session, and clears its environment or writes over it, and has no parent in the terminal any more. So
+  may one that runs as root. If the harness still runs, it must also have let go of the terminal.
+- A password of less than 8 characters is only hidden in the terminals. Any password that a program changes, for example by encoding it, is shown.
+- No more than 4050 bytes can wait for a program that doesn't read (macOS: 1010).
+- Keys that commands don't get are missing here too. On Windows, Ctrl-C can end the shell.
 
 ## Base or plugin?
 

@@ -32,7 +32,7 @@ pub const ALL: &[Command] = &[
     command("tasks", "[stop name]", "the long tasks that I work on by myself, or end one", false),
     command("tools", "[show, keep, ask or remove, and a name]", "the tools that I wrote for myself, and which run without a question", false),
     command("mcp", "[show, keep or remove, and a name]", "the MCP servers that I proposed, and which start each time", false),
-    command("traffic", "[id]", "the newest web requests, or one of them. Only in private", false),
+    command("traffic", "[id, goal, session or before]", "the newest web requests, or one of them. Only in private", false),
     command("goal", "[show, pause or stop, and its number]", "your goals that agents work on, or pause or end one", false),
     command("channels", "[all or this]", "where I talk: in the whole server, or only in this channel", false),
     command("off", "", "unload the model, to free the memory of the computer", false),

@@ -38,7 +38,7 @@ mod tools;
 pub use area::Area;
 pub use resolve::{Kind, Resolver, System};
 pub use store::{Finding, Map, Records, Try};
-pub use desk::{as_goal, Tests};
+pub use desk::{as_goal, Findings, Tests};
 pub use targets::{Frozen, Limits, Pinned, PinnedPorts, Ports, Target, Targets};
 
 use gate::Gate;
@@ -57,8 +57,8 @@ use url::Url;
 
 /// The tools of the base that a test has beside its own: for files, its task list, and questions to the user. And those of its goal, which only
 /// touch the graph.
-const BESIDE: [&str; 17] = [
-    "GoalPlan", "GoalNote", "GoalDone", "GoalSuggest", "GoalLook", "GoalWithdraw", "Read", "Glob", "Grep", "Write", "Edit", "TaskCreate", "TaskGet", "TaskUpdate", "TaskList", "AskUserQuestion", "ToolSearch",
+const BESIDE: [&str; 18] = [
+    "GoalPlan", "GoalSearch", "GoalNote", "GoalDone", "GoalSuggest", "GoalLook", "GoalWithdraw", "Read", "Glob", "Grep", "Write", "Edit", "TaskCreate", "TaskGet", "TaskUpdate", "TaskList", "AskUserQuestion", "ToolSearch",
 ];
 
 fn wrong(why: impl Into<String>) -> io::Error {

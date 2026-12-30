@@ -88,13 +88,13 @@ impl Folder {
         folder.is_some_and(|f| is_of_connector(&f))
     }
 
-    /// The same folder for a tool that hides these keys in what it keeps.
     /// Whether the folder lies in this one, so that a search there goes through what others said too.
     pub(crate) fn is_below(&self, path: &Path) -> bool {
         let temporary = self.0.temporary.lock().unwrap_or_else(PoisonError::into_inner).as_ref().map(|d| d.path().to_path_buf());
         self.0.fixed.clone().or(temporary).and_then(|f| f.canonicalize().ok()).is_some_and(|f| f != path && f.starts_with(path))
     }
 
+    /// The same folder for a tool that hides these keys in what it keeps.
     pub(crate) fn keeper(&self, hidden: &Hidden) -> Keeper {
         Keeper(self.clone(), hidden.clone())
     }

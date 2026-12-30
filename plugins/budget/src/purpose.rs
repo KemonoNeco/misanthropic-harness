@@ -25,6 +25,8 @@ pub struct Purpose {
     /// The last request that was asked for didn't go out, since too little is left here or for the month, and no request that is still
     /// under way can change that. Another limit takes this back.
     pub ran_out: bool,
+    /// The limit of the month, if that and not its own is the one that ran out, such as `2026-12 of $50.00`.
+    pub by_month: Option<String>,
 }
 
 impl Purpose {
@@ -46,7 +48,8 @@ impl fmt::Display for Purpose {
             Some(limit) => write!(f, " of {limit}")?,
             None => write!(f, ", with no limit but that of the month")?,
         }
-        crate::count::list(&self.models, f)
+        crate::count::list(&self.models, f)?;
+        self.by_month.iter().try_for_each(|month| write!(f, "\nToo little is left of the limit of the month for its next request: {month}"))
     }
 }
 
@@ -137,6 +140,16 @@ impl Purse {
         crate::count::used(&mut self.models, &o.model, &o.at)
     }
 
+    /// All that another one has, which is closed by that.
+    pub fn takes(&mut self, other: &mut Purse) {
+        other.close_old(u64::MAX);
+        for (model, more) in std::mem::take(&mut other.models) {
+            crate::count::add_all(crate::count::used(&mut self.models, &model, &more.at), &more);
+        }
+        self.last = self.last.max(other.last);
+        other.set(Some(Money::default()));
+    }
+
     /// Those that are open since before this count at their highest price for good.
     pub fn close_old(&mut self, before: u64) {
         let old: Vec<_> = self.open.iter().filter(|(_, o)| o.since < before).map(|(id, _)| *id).collect();
@@ -169,7 +182,8 @@ impl Purse {
     pub fn show(self, name: &str, month: &str) -> Purpose {
         let mut models = self.models;
         self.open.values().for_each(|o| keep(crate::count::used(&mut models, &o.model, &o.at), o.price));
-        Purpose { name: name.into(), limit: self.limit, models, ran_out: self.ran_out.is_some_and(|r| r == ITS_OWN || r == month) }
+        let out = self.ran_out.filter(|r| r == ITS_OWN || r == month);
+        Purpose { name: name.into(), limit: self.limit, models, ran_out: out.is_some(), by_month: out.filter(|r| r != ITS_OWN) }
     }
 }
 

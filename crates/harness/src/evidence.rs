@@ -16,6 +16,8 @@ pub struct Shown {
     pub from_others: bool,
     /// The folders that it can hold something of. None, with `from_others`, says that nobody knows them.
     pub folders: Vec<PathBuf>,
+    /// The session that it came from. Whoever knows what that had read can tell the folders, if there are none here.
+    pub session: Option<String>,
 }
 
 /// Things of one kind that can be evidence. All of these can wait for a database or files, so don't call them in async code or within a step

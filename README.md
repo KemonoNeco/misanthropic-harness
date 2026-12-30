@@ -38,6 +38,7 @@ still changing.
 | [plugins](plugins) | Features built on the base, one crate each. [plugins/example](plugins/example) is there to copy, [plugins/keyed-requests](plugins/keyed-requests) lets an agent use web services without getting their keys, and [plugins/phrase-check](plugins/phrase-check) holds back text such as "ignore previous instructions" until you agree. [plugins/security](plugins/security) looks for weaknesses in what you list as yours, and is off until you turn it on with `/targets` |
 | [programs/assistant](programs/assistant) | Optional: a personal assistant in the terminal that [learns](#an-assistant-that-learns), put together from the plugins `growth`, `upkeep`, `outcomes` and `handover`. Its [host](programs/assistant/src/host) runs it for people who talk with it from elsewhere |
 | [programs/discord](programs/discord) | Optional: a [Discord bot](programs/discord/README.md) as a way to talk with the assistant. Anyone in a channel can, and it trusts its owner alone |
+| [programs/bridge](programs/bridge) | Optional: shows your goals to [Claude Code and Codex](#goals-in-claude-code-and-codex), which start it as an MCP server |
 | [spec](spec) | The [rules](spec/tool_rules.rs), [what they cover](spec/COVERAGE.md), and [what is to be built next](spec/NEXT_PHASE.md) |
 | [docs](docs) | [How it fits together](docs/architecture.md), and [how to build on the base](docs/plugins.md) |
 
@@ -151,8 +152,23 @@ In the window, `/` shows the commands and Tab completes them:
 | `/model [name]`, `/effort [level]` | another model, or how much it thinks. Without a name, there is a list to choose from |
 | `/resume [id]`, `/branch`, `/rename name` | go on with a saved session, go on in a copy, name this one |
 | `/folders [folder]` | in an app that tells which folders were granted: shows them, and takes one back, also while the agent works |
+| `/tools`, `/tools show NAME [VERSION]` | the tools that agents wrote, and the whole text of one |
+| `/tools keep NAME [VERSION]`, `/tools ask NAME`, `/tools remove NAME` | lets this exact text run without a question in later sessions, takes every yes to it back, takes the tool away |
+| `/mcp`, `/mcp show NAME`, `/mcp keep NAME`, `/mcp remove NAME` | the MCP servers that an agent proposed. A kept one starts with each session, and its tools still ask |
 | `/status`, `/copy` | the state of the session, and the last answer to the clipboard |
 | `/continue`, `/undo`, `/help`, `/quit` | go on after an error, take a message back, all commands and keys, the end |
+
+**Tools that an agent writes, and MCP servers that it proposes**, need your yes to their exact text, command or address. It holds for the session, and for the workers of the goals
+that you begin there, until each ends. If a worker asks, your yes is for all workers of that goal, and the question says so. A server that names something in the project, or that loads its
+program without a fixed version, is not passed on. What a tool or the tools of a server do is asked about as always. To keep something for later sessions, type its command twice: the first
+time shows all of it.
+
+**A browser**: `--browser on` gives the agent one with a profile of its own, through the MCP server of Playwright. It needs Node.js and Chrome. You are asked about each step that does
+something, and not about looks at the page that is open. If you sign in there, the agent can use that, so a rule that allows its tools covers your accounts there too. Each agent of a goal has an
+empty profile for that time, without your sign-ins. Two conversations can't use the browser at once.
+
+**Terminals**: the agent can open a shell that stays open, for programs that ask questions. You are asked about each line. Only you type passwords, in a prompt that shows nothing, and no model
+gets them. `misan goal` and `misan-assistant goal` ask for one in the terminal too, but not on Windows. The agent never gets one over Discord.
 
 Sessions are only saved with `--sessions DIR`. The first start with it fetches PostgreSQL once (about 30 MB) and sets it up in
 `DIR-database`. After that it needs no network. `--database DIR` puts it elsewhere, for example if the program runs as root or if
@@ -179,7 +195,7 @@ asked, so calls that need a yes don't run unless `--allow` covers them. For Clau
 
 ### Settings that all programs share
 
-`misan`, the assistant and the [Discord bot](programs/discord/README.md) have these. `--help` of each says the rest.
+`misan` and the assistant have all of these, and the [Discord bot](programs/discord/README.md) all but the last two. `--help` of each says the rest.
 
 - **Ollama by its own interface:** `--api ollama`. Only then does `--window` set how much the model holds, and what you wait for goes before what
   the program does by itself. This tests the connection, and shows the real context, whether calling a tool works, the speed, and how much of the
@@ -202,6 +218,8 @@ asked, so calls that need a yes don't run unless `--allow` covers them. For Clau
 - **Keeping requests to models** as they went out, to look at: `misan --requests DAYS`, or `misan-assistant requests on DAYS`. Off by default.
   Keys are left out, but all else is in there. The agent can't reach them, and they go when their time is over.
 - **What was used:** `misan --stats DIR` and `misan-assistant stats` show the tokens of each role, and how often each tool ran and failed.
+- **For the bot with `--work`**, both of these go through the assistant, whose home it is: `misan-assistant stats --home DATA/assistant-YOUR_ID`, where
+  `DATA` is `~/.misan-discord` unless you named another one.
 
 ### What was sent to the web
 
@@ -213,11 +231,13 @@ misan --model NAME --sessions DIR --traffic 7
 misan-assistant traffic on 7     # and later: misan-assistant traffic off
 ```
 
-`/traffic` lists the newest, and `/traffic ID` shows one. The Discord bot shows them to its owner alone, in direct messages. After the set time
+`/traffic` lists the newest, and `/traffic ID` shows one. `/traffic goal 3` lists those that a goal rests on, `/traffic session ID` those of a
+session, and `/traffic before ID` goes further back. The Discord bot shows them to its owner alone, in direct messages. After the set time
 all of it is deleted, except what a goal rests on. The agent can neither read what is recorded nor turn it on or off.
 
 - **It is no protection.** Commands get a proxy on this computer through their environment. A program that ignores that is not recorded, and
-  nothing says so. Nor is what runs in a terminal of the agent, in its browser, in containers, in MCP servers or in language servers.
+  nothing says so. Nor is what runs in a terminal of the agent, in its browser, in containers, in MCP servers or in language servers, nor
+  what the tools of [discord-server](plugins/discord-server) ask of Discord.
 - **Keys, cookies and passwords** are taken out before anything is saved, but only where a name beside them says what they are. A secret
   that stands alone in a text can be saved.
 - **If your variables name a proxy,** such as that of a company, commands go on using it and are not recorded. You are told.
@@ -358,7 +378,8 @@ its place, close the assistant first.
     login. You see the text that goes out and are asked each time. It works in its auto mode, in a copy of your last commit, on a branch that you can
     merge if you want it. It is told to stay there, but nothing holds it there.
   - **To a model at a service**, if you set one in `cloud.json` in its home, as [cloud.rs](programs/assistant/src/cloud.rs) shows. It only gets something
-    once you cleared the folders for that service. No more than $50 a month is spent, or what you set. `misan-assistant costs` shows the sum.
+    once you cleared the folders for that service. No more than $50 a month is spent on it and on goals together, or what you set there or with
+    `--dollars-a-month`. `misan-assistant costs` shows the sum. This counts for one home. In `misan`, it counts for the goals in one database.
 - **Its check for keys and private folders is a safety net.** It goes by what a command says. A program that opens such a file by itself, such as a
   Python script outside the fence, is not noticed, so what it read could later go to Claude or a service.
 - **Each part can be off:** `--off character`, `skills`, `kinds` (of memory: people, projects and tasks), `reviews`, `outcomes`, `folders`, `undo`, `scripts`,
@@ -375,6 +396,7 @@ The parts are crates of their own, for use in other programs:
 | [plugins/handover](plugins/handover) | Hands a task to the installed Claude Code, in a copy of the project |
 | [plugins/folders](plugins/folders) | Lets the agent ask for more folders to work in |
 | [plugins/fence](plugins/fence) | Runs scripts where they reach one folder and no network. Only on Windows so far |
+| [plugins/terminal](plugins/terminal) | A shell that stays open, for programs that ask questions. No program uses it yet. Tried on Linux only |
 | [plugins/undo](plugins/undo) | Keeps files as they were before a change, and puts them back. Can give new folders Git |
 | [plugins/habits](plugins/habits) | Offers once to make a rule of what you allowed several times |
 | [plugins/clearance](plugins/clearance) | Keeps what is in a folder from services that you have not cleared for it |
@@ -387,6 +409,23 @@ The parts are crates of their own, for use in other programs:
 
 How well this works with real models is measured by [eval/growth](eval/growth). What was measured and what was not is in
 [COVERAGE.md](spec/COVERAGE.md#agents-that-learn).
+
+### Goals in Claude Code and Codex
+
+`misan-bridge` shows them your goals, what was found and tried for each, and how much of the project was looked at. They start it themselves:
+
+```sh
+claude mcp add --scope user misan -- /path/to/misan-bridge --home /home/me/.misan-assistant --for claude
+codex mcp add misan -- /path/to/misan-bridge --home /home/me/.misan-assistant --for codex
+```
+
+- **`--home`** is the home of the assistant. For the goals of `misan`, give `--sessions DIR` in its place, with the same folder as there.
+- **Both are cloud services**, so they only see what came from folders that you cleared for them. If something is held back, the
+  answer says so, and names the command that clears a folder: `misan-assistant clear Anthropic "/home/me/shop" --home "/home/me/.misan-assistant"`, or `OpenAI` for Codex.
+  What was saved under `--local-only` stays hidden until you lift that.
+- **It only reads.** To let them add hints and withdraw work items too, write `{"changes": true}` into `bridge/settings.json` in the home. They
+  can never set or close a goal, and no agent of the harness can write that file. What they add counts as a text by others.
+- **What was asked and shown** is in the record in the home.
 
 ## Features of the crate
 

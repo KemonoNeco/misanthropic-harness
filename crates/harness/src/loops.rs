@@ -67,7 +67,7 @@ impl LoopGuard {
         let step = Step {
             all: text(&[call.tool, &in_order(&what_counts(call)), &without_files(call.output)]),
             // A refusal reads the same for each call, and so does a command that fails without a word.
-            failure: (call.error && call.ran && says_much(call.output)).then(|| text(&[call.tool, call.output])),
+            failure: (call.error && call.ran && says_much(call.output)).then(|| text(&[call.tool, &without_files(call.output)])),
         };
         let mut all = self.agents.lock().unwrap_or_else(PoisonError::into_inner);
         let known = all.iter().position(|(id, _)| *id == call.agent.id).and_then(|at| all.remove(at));

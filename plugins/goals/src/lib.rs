@@ -17,6 +17,7 @@
 //! All of it waits for the database, so async code calls it on a thread of its own.
 
 mod assess;
+mod brought;
 mod calls;
 mod care;
 mod claims;
@@ -26,6 +27,7 @@ mod engine;
 mod forbids;
 mod frozen;
 mod graph;
+mod manager;
 mod measure;
 mod meter;
 mod mode;
@@ -43,6 +45,7 @@ mod tools;
 mod types;
 mod worker;
 
+pub use brought::Brought;
 pub use care::Tells;
 pub use claims::{Claim, Worker};
 pub use desk::{Desk, House, Limited, More, Order, Wanted};
@@ -79,6 +82,7 @@ pub struct Goals {
     agreed: Arc<Mutex<HashMap<TaskId, Agreed>>>,
     /// The workers that the user paused or stopped in this program.
     held: pool::HeldWorkers,
+    brings: brought::Brings,
 }
 
 /// What the user agreed to for a task: each a tool with a command. It holds as long as the task has not ended since.
@@ -93,7 +97,7 @@ impl Goals {
     /// says so.
     pub fn open(db: &Database) -> Result<Goals, Error> {
         db.migrate("goals", tables::STEPS)?;
-        let goals = Goals { db: db.clone(), agreed: Arc::default(), held: Arc::default() };
+        let goals = Goals { db: db.clone(), agreed: Arc::default(), held: Arc::default(), brings: Arc::new([]) };
         goals.pause_left_behind()?;
         Ok(goals)
     }
@@ -108,8 +112,8 @@ impl Goals {
     }
 
     /// The user says yes, in person, to these checks of a task, in these exact words. Until the task ends or the program does, the harness
-    /// runs them in the folder of the task without asking each time. It is no rule for the agent: the same command is asked about when that
-    /// calls it, and so is any other text. What a rule of the user refuses or asks about, and what always asks, still does.
+    /// and the agents of the task run them in its folder without asking each time. Any other text is asked about as ever, and so is the same one
+    /// in another session. What a rule of the user refuses or asks about, and what always asks, still does.
     ///
     /// A program calls it once the user says to go on with a task, with the checks that it showed them. No tool of a model may lead here.
     pub fn agree(&self, task: TaskId, checks: &[Proof]) -> Result<(), Error> {
@@ -121,14 +125,17 @@ impl Goals {
 
     /// Whether the user agreed to this check, and the task didn't end since. If that can't be looked up, they are asked.
     fn has_agreed(&self, task: &View, tool: &str, command: &str) -> bool {
-        let end = task.last_end();
-        let all = self.agreed.lock().unwrap_or_else(PoisonError::into_inner);
-        let is_it = |a: &Agreed| end.is_ok_and(|end| end == a.end) && a.checks.iter().any(|(t, c)| t == tool && c == command);
-        all.get(&task.id()).is_some_and(is_it)
+        let end = {
+            let all = self.agreed.lock().unwrap_or_else(PoisonError::into_inner);
+            let is_it = |a: &&Agreed| a.checks.iter().any(|(t, c)| t == tool && c == command);
+            all.get(&task.id()).filter(is_it).map(|a| a.end)
+        };
+        // Only for what was agreed to at all, since each command of an agent is looked up here.
+        end.is_some_and(|end| task.last_end().is_ok_and(|now| now == end))
     }
 
     fn view(&self, id: TaskId) -> View {
-        View::new(&self.db, id)
+        View::with(&self.db, id, self.brings.clone())
     }
 
     /// All tasks, the oldest first.
@@ -144,7 +151,7 @@ impl Goals {
     /// One to read only.
     pub fn earlier(&self, id: TaskId) -> Result<Option<Earlier>, Error> {
         let is_there = !self.db.look(|w| graph::infos(w, Some(id)))?.is_empty();
-        Ok(is_there.then(|| View::new(&self.db, id)))
+        Ok(is_there.then(|| self.view(id)))
     }
 
     /// Deletes a task with all that belongs to it, also from the files of the database. One that isn't there is no error.
@@ -161,7 +168,8 @@ impl Goals {
             w.deleted_from(&tables::TEXTS)
         })?;
         self.db.clean_up(CLEAN);
-        Ok(())
+        // Also if it was gone already, since this can have failed the last time.
+        self.release(id)
     }
 }
 

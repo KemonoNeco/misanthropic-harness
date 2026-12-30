@@ -23,16 +23,30 @@ const AGAIN: usize = 100;
 /// words of it count, but no longer all of their order.
 const MORE: usize = 100;
 
-/// The words of a text, each with its place.
+/// Whether this belongs to a script that puts no space between words, such as Japanese, Chinese or Thai.
+fn runs_on(c: char) -> bool {
+    matches!(c, '\u{e00}'..='\u{eff}' | '\u{1000}'..='\u{109f}' | '\u{1780}'..='\u{17ff}' | '々' | '\u{3040}'..='\u{30ff}'
+        | '\u{31f0}'..='\u{31ff}' | '\u{3400}'..='\u{4dbf}' | '\u{4e00}'..='\u{9fff}' | '\u{f900}'..='\u{faff}' | '\u{ff66}'..='\u{ff9f}'
+        | '\u{20000}'..='\u{3ffff}')
+}
+
+/// The words of a text, each with its place. Where no spaces show the words, each letter counts as one. What is looked for has to follow
+/// each other then, so it is found wherever it stands.
 fn split(text: &str) -> Vec<(Range<usize>, String)> {
     let is_part = |c: char| c.is_alphanumeric() || is_combining_mark(c);
     let mut all = vec![];
     let mut from = None;
+    let mut before = ' ';
     for (at, c) in text.char_indices().chain([(text.len(), ' ')]) {
+        // A mark belongs to the letter before it.
+        let is_new = !is_combining_mark(c) && (runs_on(c) || runs_on(before));
+        if !is_combining_mark(c) {
+            before = c;
+        }
         match (from, is_part(c)) {
             (None, true) => from = Some(at),
-            (Some(start), false) => {
-                from = None;
+            (Some(start), goes_on) if !goes_on || is_new => {
+                from = goes_on.then_some(at);
                 let word = text[start..at].nfd().filter(|c| !is_combining_mark(*c)).flat_map(char::to_lowercase);
                 let mut word: String = word.filter(|c| c.is_alphanumeric()).collect();
                 word.truncate(word.floor_char_boundary(WORD));
@@ -193,7 +207,7 @@ mod tests {
     }
 
     /// The words that SQLite made of these, noted from this test while the sessions were still kept there. It leaves some accents, so
-    /// those are taken off here.
+    /// those are taken off here. Only `東京都` and `テスト` were one word each, so that no part of them was found.
     #[test]
     fn words_are_split_as_sqlite_splits_them() {
         let texts: [(&str, &[&str]); 4] = [
@@ -207,7 +221,7 @@ mod tests {
             ),
             (
                 "Привет мир Ёлка Ελληνικά 東京都 テスト 한국어 x² ½ 3.14 1,000",
-                &["привет", "мир", "ёлка", "ελληνικά", "東京都", "テスト", "한국어", "x²", "½", "3", "14", "1", "000"],
+                &["привет", "мир", "ёлка", "ελληνικά", "東", "京", "都", "テ", "ス", "ト", "한국어", "x²", "½", "3", "14", "1", "000"],
             ),
             (
                 "don't it's 'quoted' \"double\" <tag> & * ( ) | ! :* e\u{301}cole \u{0}nul",

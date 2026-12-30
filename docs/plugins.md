@@ -52,6 +52,7 @@ project.
 | `deny(rule)` | Calls that are refused, written as the user's own rules: `Bash(some-program *)` |
 | `command_env(name, value)` | A variable for each command of an agent, in place of the user's own. MCP and language servers don't get it. A password in it is hidden from the model |
 | `lock_away(folder)` | A folder that no tool of an agent reads, whatever the user allows, and that it changes only after asking, such as for a password |
+| `shelf()` | A handle for tools that come and go while the session runs: `put` and `take`. The agent hears of each change by a notice, and loads the tool with ToolSearch. `Shelf::servers` and `Shelf::end_server` are for a program that shows its user the MCP servers that an agent added |
 | `state()` | A JSON value that is saved with the session and there again when it goes on |
 | `judge()` | The model that the user chose for judging whether something is done |
 | `address()` | Where other sessions can write to this one |
@@ -141,6 +142,8 @@ outside, the output of commands that get something from another computer (such a
 files that hold such text, and what an MCP tool says about itself. If it returns a reason, the user is asked with that reason. Without a yes the text is held back, and
 the model only hears that. The call itself has run by then. An MCP tool whose own description was held back is not in the session.
 
+A tool that types into an open shell sets `Plan::typed`, with all that the shell remembers in the text of `Access::Shell`. A program that can show a hidden prompt implements `Approver::secret`; it must not record what is typed, and no model and no chat service may answer it.
+
 `Access::Within` is for a tool that runs something in a fence. It needs no question in folders where files may be changed without one, so
 it has to make sure that nothing else is reached, no key file either.
 
@@ -163,6 +166,12 @@ let found = caller.call("Grep", json!({"pattern": "TODO"})).await;
 - It can call what the agent itself has, but tools that are called this way can't call others.
 - Files that are read this way don't count as read by the model, so it can't edit them before it has looked itself.
 - Dropping the call stops it. The number of calls and the time they take are for the plugin to limit.
+- Once the user sends a message for now, calls that have not started come back as an error that says so.
+
+[plugins/scripts](../plugins/scripts/src/lib.rs) does this. `Job::holds_key` tells whether a text holds a key or password.
+
+A tool that types into an open shell sets `Plan::typed`, with all that the shell remembers in the text of `Access::Shell`. A program that can show a hidden prompt implements
+`Approver::secret`. It must not record what is typed, and no model and no chat service may answer it. Whoever stands between the agent and the user passes it on.
 
 ## Recorded web requests
 
@@ -174,10 +183,11 @@ checks the certificate of a server like any program would, before it passes anyt
 What it can't do:
 
 - **It is no protection.** A program that ignores the proxy is not recorded, and nothing says so. Not recorded either are terminals, the browser,
-  containers, MCP and language servers, and what `discord-server` and `upkeep` ask on this computer.
+  containers, MCP and language servers, what `discord-server` asks of Discord, and what `upkeep` asks on this computer.
 - **Secrets are found by the names beside them.** One without a name is saved, as is one in a column of a table, in base64 under a
-  harmless name, in lines such as `ENV TOKEN x` or `| password | x |`, and in some pages a password without a digit. Sometimes more is hidden than
-  needed.
+  harmless name, in lines such as `ENV TOKEN x` or `| password | x |`, and in some pages a password without a digit. Nor is one found
+  whose name only stands in a label before its field, in a field of its own as in `name=password&value=x`, or in XML that is written as text in
+  other XML. Sometimes more is hidden than needed.
 - **Commands are not recorded if your own variables name a proxy.** They go on using that one, and you are told. A session with a gate for
   requests doesn't start then, since the gate would see nothing.
 - **HTTP/1.1 only.** WebSockets pass without being read, and other upgrades, such as that of `docker attach`, fail. Servers that only know old
@@ -193,7 +203,9 @@ time and the sizes.
 
 What one plugin keeps can be what a goal rests on: the trait `Evidence` in [evidence.rs](../crates/harness/src/evidence.rs). The recorded requests
 have it. Something that is evidence stays after its time until it is let go, and its SHA-256 shows whether it is still the same. The program
-brings both plugins together, and neither knows the other.
+brings both plugins together, and neither knows the other: `Goals::open(&db)?.brings(recording.evidence())`. An agent then names a request beside the
+calls that show a fact, and once the goal is deleted, the request goes when its time is over. A request says which session it is from. Goals know what their
+sessions had read by then, so a model elsewhere that judges gets only those whose folders it may see.
 
 ## Messages to other sessions
 

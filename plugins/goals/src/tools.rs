@@ -106,7 +106,7 @@ impl Tools {
 
     /// The tool that shows the record, for an agent that only judges.
     pub(crate) fn looker(&self) -> Arc<dyn Tool> {
-        Arc::new(GoalTool { which: Which::Look, spec: Which::Look.spec(self.who), with: self.clone(), marks: None })
+        Arc::new(GoalTool { which: Which::Look, spec: Which::Look.spec(self.who, &[]), with: self.clone(), marks: None })
     }
 
     /// Whether the session may get a text from these folders. If so, it counts as having read there.
@@ -140,9 +140,10 @@ impl Plugin for Tools {
         marks.save().map_err(io::Error::other)?;
         to.hooks(marks.clone());
         to.main_tool(Search::new(self.task.clone(), self.seen.clone(), marks.clone()));
+        let whats: Vec<_> = self.view().brings.iter().map(|e| e.what().to_string()).collect();
         for which in Which::ALL {
             if which.is_for(self.who) {
-                to.main_tool(GoalTool { which, spec: which.spec(self.who), with: self.clone(), marks: Some(marks.clone()) });
+                to.main_tool(GoalTool { which, spec: which.spec(self.who, &whats), with: self.clone(), marks: Some(marks.clone()) });
                 if !matches!(which, Which::Look | Which::Suggest) {
                     to.saves(which.name());
                 }
@@ -426,6 +427,8 @@ struct NoteArgs {
     text: String,
     #[serde(default)]
     calls: Vec<i64>,
+    #[serde(default)]
+    brought: Vec<String>,
     goal: Option<i64>,
 }
 
@@ -435,6 +438,8 @@ struct DoneArgs {
     text: String,
     #[serde(default)]
     calls: Vec<i64>,
+    #[serde(default)]
+    brought: Vec<String>,
     id: Option<i64>,
 }
 
@@ -520,12 +525,13 @@ impl Which {
         }
     }
 
-    fn spec(self, who: Role) -> Spec {
+    /// `brings` is what facts can bring beside calls.
+    fn spec(self, who: Role, brings: &[String]) -> Spec {
         let text = |about: &str| json!({"type": "string", "description": about});
         let number = |about: &str| json!({"type": "integer", "description": about});
         let calls = json!({"type": "array", "items": {"type": "integer"}, "description":
             "Numbers of the saved calls that show it. A wrong number gets you a list of the right ones"});
-        let (about, fields, required) = match self {
+        let (about, mut fields, required) = match self {
             Which::Plan => (
                 "Changes the plan of the task, one thing at a time. A goal is up to the user, and only its proof closes it.",
                 json!({
@@ -586,6 +592,14 @@ impl Which {
                 json!(["id", "why"]),
             ),
         };
+        if let (Some(what), Which::Note | Which::Done) = (brings.first(), self) {
+            let about = format!(
+                "What else shows it, beside the calls: something that was recorded ({}), by what it is and the start of its id, such as \
+                 \"{what} 1a2b\". A wrong one gets you a list of yours",
+                brings.join(", ")
+            );
+            fields["brought"] = json!({"type": "array", "items": {"type": "string"}, "description": about});
+        }
         let schema = json!({"type": "object", "properties": fields, "required": required, "additionalProperties": false});
         Spec::new(self.name(), about, schema)
     }
@@ -678,16 +692,28 @@ impl Tool for GoalTool {
     fn run(&self, job: Job) -> BoxFuture<'static, Output> {
         let (ask, with, marks) = (self.which.ask(job.input()), self.with.clone(), self.marks.clone());
         blocking(move || {
-            let done = ask.and_then(|ask| match ask {
-                Ask::Plan(a) => with.plan(a, &job).map(Output::ok),
+            let done = ask.map_err(No::from).and_then(|ask| match ask {
+                Ask::Plan(a) => with.plan(a, &job).map(Output::ok).map_err(No::from),
                 Ask::Note(a) => with.note(a, &job).map(Output::ok),
                 Ask::Done(a) => with.done(a, &job).map(Output::ok),
-                Ask::Suggest(a) => with.suggest(a, &job).map(Output::ok),
-                Ask::Look(a) => with.look(a, &job).and_then(|out| marks.map_or(Ok(()), |m| m.save()).map(|()| out).map_err(say)),
-                Ask::Withdraw(a) => with.withdraw(a, &job).map(Output::ok),
+                Ask::Suggest(a) => with.suggest(a, &job).map(Output::ok).map_err(No::from),
+                Ask::Look(a) => with.look(a, &job).and_then(|out| marks.map_or(Ok(()), |m| m.save()).map(|()| out).map_err(say)).map_err(No::from),
+                Ask::Withdraw(a) => with.withdraw(a, &job).map(Output::ok).map_err(No::from),
             });
-            done.unwrap_or_else(Output::error)
+            done.unwrap_or_else(|no| Output { by_others: no.by_others, ..Output::error(no.why) })
         })
+    }
+}
+
+/// Why nothing was done, and whether that names something in the words of others.
+struct No {
+    why: String,
+    by_others: bool,
+}
+
+impl From<String> for No {
+    fn from(why: String) -> No {
+        No { why, by_others: false }
     }
 }
 
@@ -759,9 +785,13 @@ impl Tools {
         if names.is_empty() {
             return Ok(vec![]);
         }
-        let (all, mut out) = (self.view().graph().map_err(say)?.things, vec![]);
+        let (graph, mut out) = (self.view().graph().map_err(say)?, vec![]);
+        let told: BTreeSet<NodeId> = graph.nodes.iter().filter(|n| self.seen.may(&n.folders).is_ok()).map(|n| n.id).collect();
+        let all = graph.things;
         for name in names {
-            let mut found = all.iter().filter(|t| t.name == name.trim()).peekable();
+            // One that only stands where the session may not look is as good as not there.
+            let is_told = |t: &&crate::Thing| t.name == name.trim() && t.by.iter().any(|(id, _)| told.contains(id));
+            let mut found = all.iter().filter(is_told).peekable();
             match found.peek() {
                 None => return Err(format!("The map has nothing with the name {name:?}. Take it exactly as the record has it, without what it is.")),
                 Some(t) if t.outside => return Err(format!("{name} lies outside of what the user allowed, so nobody can follow it. It waits for them.")),
@@ -847,12 +877,16 @@ impl Tools {
     }
 
     /// Records a fact. A worker does it by the right of their claim.
-    fn fact(&self, text: &str, calls: &[i64], of: Option<NodeId>, job: &Job) -> Result<NodeId, String> {
+    fn fact(&self, text: &str, (calls, brought): (&[i64], &[String]), of: Option<NodeId>, job: &Job) -> Result<NodeId, No> {
         if calls.is_empty() {
-            return Err(self.with_calls("Nothing was saved, since a fact needs the numbers of the calls that show it, in `calls`.".into(), job));
+            return Err(self.with_calls("Nothing was saved, since a fact needs the numbers of the calls that show it, in `calls`.".into(), job).into());
         }
         let links = of.map(|of| (What::Supports, of)).into_iter().collect();
-        let new = NewNode { links, calls: calls.to_vec(), ..self.node(Kind::Fact, text, job)? };
+        let taken = self.view().take(brought, &job.sender().session).map_err(|(why, by_others)| No { why: job.settings().for_saving(&why), by_others })?;
+        let mut new = NewNode { links, calls: calls.to_vec(), brought: taken.all, ..self.node(Kind::Fact, text, job)? };
+        new.from_others |= taken.from_others;
+        new.folders.extend(taken.folders);
+        new.brought.iter_mut().for_each(|b| b.line = job.settings().for_saving(&b.line));
         let added = match &self.claim {
             Some(claim) => claim.add(&new),
             None => self.task.add(&new),
@@ -860,30 +894,30 @@ impl Tools {
         added.map_err(|e| match e {
             Error::Other(why) if why.starts_with("Call ") => self.with_calls(format!("Nothing was saved. {why}"), job),
             e => say(e),
-        })
+        }.into())
     }
 
-    fn note(&self, a: NoteArgs, job: &Job) -> Result<String, String> {
+    fn note(&self, a: NoteArgs, job: &Job) -> Result<String, No> {
         let of = match (a.goal, self.who) {
             (Some(n), _) => Some(self.find(NodeId(n), OF)?.id),
             (None, Role::Worker(item)) => Some(item),
             (None, _) => self.only_goal()?.ok(),
         };
-        let id = self.fact(&a.text, &a.calls, of, job)?;
+        let id = self.fact(&a.text, (&a.calls, &a.brought), of, job)?;
         Ok(format!("Recorded as fact #{id}{}.", of.map(|of| format!(" for #{of}")).unwrap_or_default()))
     }
 
-    fn done(&self, a: DoneArgs, job: &Job) -> Result<String, String> {
+    fn done(&self, a: DoneArgs, job: &Job) -> Result<String, No> {
         if let (Role::Worker(item), Some(claim)) = (self.who, &self.claim) {
             if a.id.is_some_and(|n| n != item.0) {
-                return Err(format!("You can only hand in your own item, which is #{item}."));
+                return Err(format!("You can only hand in your own item, which is #{item}.").into());
             }
             // Handed in twice, the second text would be lost.
             if self.find(item, &[Kind::Item])?.state != State::Claimed {
-                return Err(say(Error::Taken(item.to_string())));
+                return Err(say(Error::Taken(item.to_string())).into());
             }
-            if !a.calls.is_empty() {
-                self.fact(&a.text, &a.calls, Some(item), job)?;
+            if !a.calls.is_empty() || !a.brought.is_empty() {
+                self.fact(&a.text, (&a.calls, &a.brought), Some(item), job)?;
             }
             // Whoever looks at it, or the program, decides whether it is done.
             claim.end(Left::Reported, self.words(&a.text, job)).map_err(say)?;
@@ -895,10 +929,10 @@ impl Tools {
         };
         let stopped = matches!(of.state, State::Blocked | State::Stopped | State::OutOfSteps);
         if of.state != State::Open && !(of.kind == Kind::Item && stopped) {
-            return Err(format!("#{} is {}, so it can't be handed in.", of.id, of.state));
+            return Err(format!("#{} is {}, so it can't be handed in.", of.id, of.state).into());
         }
-        if !a.calls.is_empty() {
-            self.fact(&a.text, &a.calls, Some(of.id), job)?;
+        if !a.calls.is_empty() || !a.brought.is_empty() {
+            self.fact(&a.text, (&a.calls, &a.brought), Some(of.id), job)?;
         }
         let words = self.words(&a.text, job);
         if of.kind == Kind::Item {
@@ -907,7 +941,7 @@ impl Tools {
         }
         // Whether the task still takes something, since the claim itself is not saved.
         if self.view().info().map_err(say)?.state.has_ended() {
-            return Err("The task has ended, so nothing in it can change.".into());
+            return Err("The task has ended, so nothing in it can change.".to_string().into());
         }
         *self.claimed.lock().unwrap_or_else(PoisonError::into_inner) = Some(Claimed { goal: of.id, words });
         let how = of.proof.as_ref().map(overview::proof).unwrap_or_default();

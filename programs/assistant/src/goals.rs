@@ -13,7 +13,7 @@ use misan_plugin_habits::Habits;
 use misan_plugin_scripts::Scripts;
 use misan_plugin_terminal::Terminals;
 use misan_plugin_upkeep::Upkeep;
-use misan_plugin_security::{as_goal, Targets, Tests};
+use misan_plugin_security::{as_goal, Findings, Targets, Tests};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -70,9 +70,7 @@ impl Rooms {
         let price = p.choices.price.ok_or("Say with --price what a million of its tokens cost in dollars, such as --price 0.28,0.03,0.42.")?;
         // Claude's own API charges a quarter more for what goes into its cache, and a reply doesn't tell that apart here.
         let price = if p.choices.url.is_none() { Price { input: price.input.saturating_add(price.input.div_ceil(4)), ..price } } else { price };
-        let month = p.cloud.get().map_or(Budget::DEFAULT, |c| c.limit);
-        let budget = Budget::open(&p.shared, &p.home.join("budget"), month, crate::now().utc_offset).map_err(|e| e.to_string())?;
-        Ok((budget, price))
+        Ok((p.budget()?, price))
     }
 }
 
@@ -89,13 +87,18 @@ impl House for Rooms {
         self.budget().ok()?.0.purpose(&purpose(goal)).ok()?.map(|p| p.to_string())
     }
 
+    fn out_of_month(&self, goal: TaskId) -> Option<String> {
+        let month = self.budget().ok()?.0.purpose(&purpose(goal)).ok()??.by_month?;
+        Some(format!("The limit of the month is used up: {month}. It is for all goals together. --dollars-a-month sets another one at the next start, unless cloud.json has a smaller one."))
+    }
+
     fn crew(&self, project: &Path, goal: Option<TaskId>) -> Result<Crew, String> {
         let p = &self.parts;
         let service = p.choices.service();
         let mut withheld = false;
         if let (Some(c), Some(s)) = (&p.clearance, &service) {
             if let Some(f) = c.missing(s, project, false).map_err(|e| e.to_string())?.first() {
-                return Err(format!("{s} may not see what is in {}. This allows it: misan-assistant clear {s} \"{}\"", display(f), display(f)));
+                return Err(format!("{s} may not see what is in {}. This allows it: {}", display(f), crate::to_clear(s, f, &p.home)));
             }
             withheld = !c.withheld(s).map_err(|e| e.to_string())?.is_empty();
         }
@@ -129,7 +132,8 @@ impl House for Rooms {
                     c = clearance.session(false).guards(c, |_| at.clone());
                 }
                 if parts.choices.browser {
-                    browser::add(&mut c, &parts.home.join(BROWSER))?;
+                    // The conversation can have the one with the user's sign-ins open.
+                    browser::add_passing(&mut c, &parts.home.join(BROWSER))?;
                 }
                 if parts.choices.has(Part::Terminal) {
                     c.plugins.push(Arc::new(Terminals));
@@ -139,7 +143,7 @@ impl House for Rooms {
                     // The agent may have written into its tools what it learned in folders that the service may not see.
                     if withheld { parts.keep.serves_goal(&mut c, worker_of) } else { parts.keep.joins_goal(&mut c, worker_of) }
                 }
-                Ok(Prepared { config: c, shows: None })
+                Ok(Prepared { config: c, shows: None, others: None })
             })
         };
         let tests = self.tests.clone();
@@ -219,7 +223,8 @@ impl Assistant {
 
     async fn desk(&self, before: &str, house: Option<Arc<dyn House>>) -> Result<Desk, String> {
         let (db, project, before) = (self.parts.shared.clone(), self.project.clone(), before.to_string());
-        let made = tokio::task::spawn_blocking(move || Ok(Desk::new(Goals::open(&db).map_err(|e| e.to_string())?, &project, &before, house)));
+        let brings = Findings::beside(self.traffic().evidence(), &db);
+        let made = tokio::task::spawn_blocking(move || Ok(Desk::new(Goals::open(&db).map_err(|e| e.to_string())?.brings(brings), &project, &before, house)));
         made.await.unwrap_or_else(|_| Err("The goals could not be opened.".into()))
     }
 }

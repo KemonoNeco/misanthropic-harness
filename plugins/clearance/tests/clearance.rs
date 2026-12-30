@@ -358,6 +358,7 @@ async fn a_folder_with_a_space_in_its_name_counts_whole_and_alone() {
     }
     let at = |f: &str| display(&w.at(f));
     let (own, other, home) = (at("project private"), at("my private"), std::env::home_dir().unwrap());
+    let above = display(w.at("project").parent().unwrap());
     let to_home = "../".repeat(home.components().count());
     // The folder beside the project through the home folder.
     let by_home = |home: &str| format!("cat {home}/{to_home}{}/a.txt", at("private").trim_start_matches('/'));
@@ -375,6 +376,9 @@ async fn a_folder_with_a_space_in_its_name_counts_whole_and_alone() {
         (by_home("${HOME}"), &at("private")),
         (by_home("$HOME"), &at("private")),
         ("cd sub && cat ../../private/a.txt".into(), &at("private")),
+        // `..` only says where it goes, and names no folder further up.
+        ("cd .. && cat private/a.txt".into(), &above),
+        ("cd ../private && cat a.txt".into(), &at("private")),
     ];
     for (command, folder) in &all {
         let cloud = model("cloud", vec![calls(&[("Bash", json!({"command": command}))])]);
@@ -456,6 +460,63 @@ async fn a_variable_with_a_known_value_asks_only_about_that() {
     }
 }
 
+/// A yes is kept, so one to a folder above would clear far more than was meant.
+#[tokio::test]
+async fn a_path_that_is_cut_asks_for_no_folder_above() {
+    let w = World::new();
+    let project = w.config(&model("cloud", vec![])).settings.project().to_path_buf();
+    std::fs::create_dir(project.join("src")).unwrap();
+    std::fs::create_dir(w.at("my private")).unwrap();
+    std::fs::write(w.at("my private").join("a.txt"), SECRET).unwrap();
+    let (at, private, spaced) = (display(&w.at("")).trim_end_matches('/').to_string(), display(&w.at("private")), display(&w.at("my private")));
+    let all = [
+        ("ls \"src\"/*".to_string(), None), ("ls \"$PWD\"/*".into(), None), ("ls {src,x}/*".into(), None), ("ls $(git rev-parse --show-toplevel)/*".into(), None),
+        // A command that stands in no file starts in this folder, so that is the one above.
+        ("cd \"$(dirname \"$0\")\"/..".into(), Some(&at)), ("cat > a.c <<'E'\n/* a */\nE".into(), None), ("docker run x ls /not-there/*".into(), None),
+        ("rsync -a \"src\"/ x".into(), None), (format!("ls '{at}'/private/*"), Some(&private)), (format!("cat {at}/{{private,x}}/a.txt"), Some(&private)),
+        (format!("cat {at}/priv*/a.txt"), Some(&private)), (format!("cat '{spaced}'/a.txt"), Some(&spaced)), (format!("cat '{spaced}/a.txt'"), Some(&spaced)),
+        (format!("cat \"${{NOT_SET_x:-{private}}}/a.txt\""), Some(&private)),
+    ];
+    for (command, folder) in &all {
+        let cloud = model("cloud", vec![calls(&[("Bash", json!({"command": command}))])]);
+        let mut c = w.config(&cloud);
+        c.settings = c.settings.allow("Bash").unwrap();
+        say(&mut w.start(c, false).await, "go").await.unwrap();
+        w.clearance.take_back("cloud", &w.at("")).unwrap();
+        let asked: Vec<_> = w.asked().into_iter().filter(|a| a.contains("May cloud see")).collect();
+        let folders: Vec<_> = asked.iter().flat_map(|a| a.lines().skip(1)).filter(|l| !l.is_empty()).collect();
+        assert_eq!(folders, folder.iter().map(|f| f.as_str()).collect::<Vec<_>>(), "{command}");
+        assert!(!cloud.sent().contains(SECRET), "{command}");
+    }
+}
+
+/// On Windows, the name that the link leads to is a share. Here a folder can have that name, so what happens after a yes shows too.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_link_to_another_computer_asks_also_within_a_cleared_folder() {
+    let mut w = World::new();
+    let project = w.config(&model("cloud", vec![])).settings.project().to_path_buf();
+    let share = std::path::Path::new(r"\\?\UNC\server\share");
+    for folder in [&project, &w.at("shop")] {
+        std::fs::create_dir_all(folder.join(share)).unwrap();
+        std::fs::write(folder.join(share).join("a.txt"), SECRET).unwrap();
+        std::os::unix::fs::symlink(share, folder.join("away")).unwrap();
+    }
+    w.clearance.allow("cloud", &w.at("shop")).unwrap();
+    for command in ["cat away/a.txt".to_string(), "cat aw*/a.txt".into(), format!("cat {}/away/a.txt", display(&w.at("shop")))] {
+        for answer in [false, true] {
+            let cloud = model("cloud", vec![calls(&[("Bash", json!({"command": command}))])]);
+            w.user = Arc::new(User(Mutex::new(VecDeque::from([if answer { Answer::Yes } else { Answer::No }])), Mutex::default()));
+            let mut c = w.config(&cloud);
+            c.settings = c.settings.allow("Bash").unwrap();
+            say(&mut w.start(c, false).await, "go").await.unwrap();
+            let asked = w.asked();
+            assert!(asked.len() == 1 && asked[0].contains("May cloud see") && asked[0].contains("away"), "{command}: {asked:?}");
+            assert_eq!(cloud.sent().contains(SECRET), answer, "{command}");
+        }
+    }
+}
+
 /// Whoever says yes to this clears all, so it has to be asked where it is meant.
 #[tokio::test]
 async fn a_command_for_the_whole_disk_still_asks() {
@@ -479,7 +540,9 @@ async fn daily_commands_ask_nothing() {
     #[cfg(unix)]
     std::os::unix::fs::symlink("/usr/bin/env", project.join(".venv/bin/python")).unwrap();
     let all = ["git diff HEAD^..", "git log main..x -- src", ".venv/bin/python -m pytest", "rg 'Some(..)' src", "cargo test 2>&1 | tail -5", "npm run build",
-               "git commit -F - <<'E'\nA fix\n\n* and/or (1/2), see (..)\nE", "sed -i 's/a/b/' a.txt", "ls 2>/dev/null", "echo \"10 / 2 // 3\"", "python3 -c \"print('a'.split('/'))\"", "find . -name '*.rs' -not -path './target/*'"];
+               "git commit -F - <<'E'\nA fix\n\n* and/or (1/2), see (..)\nE", "sed -i 's/a/b/' a.txt", "ls 2>/dev/null", "echo \"10 / 2 // 3\"", "python3 -c \"print('a'.split('/'))\"", "find . -name '*.rs' -not -path './target/*'",
+               "ls \"$PWD\"/*", "for f in \"$PWD\"/*; do echo \"$f\"; done", "rm -rf \"$PWD\"/target/*", "ls \"${PWD}\"/src/*.rs", "cat \"$PWD\"/src/a.rs \"$PWD/b\"*",
+               "cd \"$(git rev-parse --show-toplevel)\" && ls", "cp -r \"src\"/* target/"];
     let cloud = model("cloud", all.iter().map(|c| calls(&[("Bash", json!({"command": c}))])).collect());
     let mut c = w.config(&cloud);
     c.settings = c.settings.allow("Bash").unwrap();
@@ -487,7 +550,7 @@ async fn daily_commands_ask_nothing() {
     let _ = say(&mut agent, "go").await;
     let asked = w.asked();
     assert!(!asked.iter().any(|a| a.contains("May cloud see")), "{asked:?}");
-    assert!(cloud.sent().contains("not -path"), "not all of them were made");
+    assert!(cloud.sent().contains("not -path") && cloud.sent().contains("cp: cannot stat"), "not all of them were made");
 }
 
 #[cfg(windows)]
@@ -973,4 +1036,17 @@ async fn a_folder_counts_also_if_that_could_not_be_saved() {
     assert!(session.counts(&[w.at("private")]).is_err());
     testing::beside(&testing::place(w.dir.path()), &format!("UPDATE misan.shared SET data = '{before}' WHERE name = 'clearance'"));
     assert!(say(&mut agent, SECRET).await.is_err() && cloud.sent().is_empty());
+}
+
+/// Of issue 206: the clearance did not hear in which folder the script of a workflow is.
+#[tokio::test]
+async fn the_script_of_a_workflow_counts_by_its_folder() {
+    let w = World::new();
+    std::fs::write(w.at("private/a.js"), format!("export const meta = {{name: 'x', description: 'y'}}\nreturn '{SECRET}'")).unwrap();
+    let first = [("ToolSearch", json!({"query": "select:Workflow"})), ("Skill", json!({"skill": "workflow-authoring"}))];
+    let cloud = model("cloud", vec![calls(&first), calls(&[("Workflow", json!({"scriptPath": "../private/a.js"}))])]);
+    say(&mut w.start(w.config(&cloud), false).await, "go").await.unwrap();
+    let asked = w.asked();
+    assert!(asked.iter().any(|a| a.contains("May cloud see") && a.contains(&display(&w.at("private")))), "{asked:?}");
+    assert!(!cloud.sent().contains(SECRET));
 }

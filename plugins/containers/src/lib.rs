@@ -42,7 +42,8 @@ const WRITE: &str = "ContainerWrite";
 const EDIT: &str = "ContainerEdit";
 const GLOB: &str = "ContainerGlob";
 const GREP: &str = "ContainerGrep";
-const RUN: &str = "ContainerRun";
+/// The tool for commands. It takes the text in `command` and the time in `seconds`.
+pub const RUN: &str = "ContainerRun";
 
 /// Where all programs of this user keep what they have to know of each other's containers. It is the same for each of them, whatever home of its
 /// own a program has. Two places would not know of each other, and commands of both could run in one task folder at once.
@@ -112,7 +113,7 @@ impl Containers {
     /// session. `network` is for the user to turn on in the settings of the task, never for a model.
     pub fn room(&self, task: &str, network: bool) -> Room {
         let way = Way { task: task.into(), network, limits: Limits::default(), shown: vec![], env: vec![] };
-        Room { engine: self.0.clone(), way }
+        Room { engine: self.0.clone(), way, only_commands: false }
     }
 }
 
@@ -121,11 +122,20 @@ impl Containers {
 pub struct Room {
     engine: Arc<Engine>,
     way: Way,
+    /// Files are read outside as usual, and nothing else is done there.
+    only_commands: bool,
 }
 
 impl Room {
     pub fn limits(mut self, limits: Limits) -> Room {
         self.way.limits = limits;
+        self
+    }
+
+    /// For a session that only looks at the work of others and runs their code to test it: just commands run in the container, with [`RUN`]. Files can be
+    /// read outside, by the rules of the user, and nothing outside can be changed or started.
+    pub fn only_commands(mut self) -> Room {
+        self.only_commands = true;
         self
     }
 
@@ -199,16 +209,19 @@ impl Plugin for Room {
         text += if self.way.network { " It has a network." } else { " It has no network, and nothing that you do can turn it on. If the task needs one, say so." };
         to.instructions(&text);
 
-        let network = self.way.network;
+        let (network, only_commands) = (self.way.network, self.only_commands);
         let rules = settings.clone();
-        to.rule(move |look| refuses(look, network, &rules));
+        to.rule(move |look| match look.access {
+            Access::Read(_) if only_commands && !TOOLS.contains(&look.tool) => None,
+            _ => refuses(look, network, &rules),
+        });
         // What the user wants to be asked about for a command, they are asked about here too.
         to.asks(move |look| {
             let command = look.input["command"].as_str().filter(|_| look.tool == RUN)?;
             let asks = settings.decide("Bash", &Subject::Command(command), &[]) == Decision::Ask;
             asks.then(|| "A rule of yours wants a question before such a command. It would run in a container.".into())
         });
-        tools::add(to, Arc::new(room::Inner::new(self.engine.clone(), self.way.clone())));
+        tools::add(to, Arc::new(room::Inner::new(self.engine.clone(), self.way.clone())), self.only_commands);
         Ok(())
     }
 }

@@ -8,10 +8,10 @@
 //! Nothing is kept of the values of columns with text (`SET STATISTICS 0`), since it would stay when they are deleted.
 
 /// All tables that hold text of a task, and so are written anew after one was deleted.
-pub(crate) const TEXTS: [&str; 18] = [
+pub(crate) const TEXTS: [&str; 19] = [
     "goal_tasks", "goal_nodes", "goal_links", "goal_proofs", "goal_calls", "goal_evidence", "goal_results", "goal_things",
     "goal_about", "goal_frozen", "goal_limits", "goal_claims", "goal_events", "goal_seen", "goal_workers",
-    "goal_limit_files", "goal_heard", "goal_ties",
+    "goal_limit_files", "goal_heard", "goal_ties", "goal_brought",
 ];
 
 pub(crate) const STEPS: &[&str] = &["
@@ -272,4 +272,17 @@ pub(crate) const STEPS: &[&str] = &["
     ALTER TABLE goal_ties ALTER what SET STATISTICS 0;
     CREATE TRIGGER goal_stays BEFORE INSERT OR UPDATE OR DELETE ON goal_ties FOR EACH ROW EXECUTE FUNCTION goal_graph_stays();
     CREATE TRIGGER goal_stays_whole BEFORE TRUNCATE ON goal_ties FOR EACH STATEMENT EXECUTE FUNCTION goal_graph_stays();
+", "
+    -- What a fact rests on beside its calls, such as a recorded request that another plugin keeps. Here is only what it was then.
+    CREATE TABLE goal_brought(
+        task BIGINT NOT NULL REFERENCES goal_tasks ON DELETE CASCADE, node BIGINT NOT NULL,
+        what TEXT NOT NULL, id TEXT NOT NULL, sha256 TEXT NOT NULL, line TEXT NOT NULL,
+        PRIMARY KEY(task, node, what, id), FOREIGN KEY(task, node) REFERENCES goal_nodes(task, id) ON DELETE CASCADE
+    );
+    ALTER TABLE goal_brought ALTER what SET STATISTICS 0, ALTER id SET STATISTICS 0, ALTER sha256 SET STATISTICS 0,
+        ALTER line SET STATISTICS 0;
+    CREATE TRIGGER goal_stays BEFORE INSERT OR UPDATE OR DELETE ON goal_brought FOR EACH ROW EXECUTE FUNCTION goal_graph_stays();
+    CREATE TRIGGER goal_stays_whole BEFORE TRUNCATE ON goal_brought FOR EACH STATEMENT EXECUTE FUNCTION goal_graph_stays();
+    -- The user wants one agent that plans and works, and no crew.
+    ALTER TABLE goal_tasks ADD COLUMN alone BOOLEAN NOT NULL DEFAULT FALSE;
 "];

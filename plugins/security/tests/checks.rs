@@ -428,4 +428,12 @@ async fn a_confirmed_finding_is_evidence_until_it_is_gone() {
     assert!(e.check(&all[1], "task 1").unwrap_err().contains("gone"));
     e.release("task 1").unwrap();
     assert!(e.check(&all[0], "task 1").is_ok());
+    // As a program brings it: off, there is nothing of it, also not in a new database.
+    let f = misan_plugin_security::Findings::new(h.targets.clone(), h.db.clone());
+    assert!(f.check(&all[0], "task 1").is_ok() && f.newest(&sessions[0], 10).unwrap().len() == 2);
+    h.targets.turn(false).unwrap();
+    assert!(f.check(&all[0], "task 1").is_err() && f.newest(&sessions[0], 10).unwrap().is_empty());
+    let new = misan_database::Database::open(testing::place(&h.dir.path().join("new"))).unwrap();
+    misan_plugin_security::Findings::new(h.targets.clone(), new.clone()).newest("x", 1).unwrap();
+    assert!(testing::ask(new.place(), "SELECT tablename::text FROM pg_tables WHERE tablename LIKE 'security%'").is_empty());
 }

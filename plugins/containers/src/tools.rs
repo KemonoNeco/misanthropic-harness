@@ -58,13 +58,15 @@ const LARGE: [&str; 2] = ["-size", "+65535k"];
 
 /// Registers the tools. Those that change something are for the worker alone: an agent that it starts to look around must not have
 /// them, and nothing here tells which kind an agent is.
-pub fn add(to: &mut Registry, room: Arc<Inner>) {
+pub fn add(to: &mut Registry, room: Arc<Inner>, only_commands: bool) {
     let tool = |which| ToolIn::new(which, &room);
-    to.tool(Like(tool(Which::Read), XTool::Read));
-    to.tool(tool(Which::Glob));
-    to.tool(tool(Which::Grep));
-    to.main_tool(Like(tool(Which::Write), XTool::Write));
-    to.main_tool(Like(tool(Which::Edit), XTool::Edit));
+    if !only_commands {
+        to.tool(Like(tool(Which::Read), XTool::Read));
+        to.tool(tool(Which::Glob));
+        to.tool(tool(Which::Grep));
+        to.main_tool(Like(tool(Which::Write), XTool::Write));
+        to.main_tool(Like(tool(Which::Edit), XTool::Edit));
+    }
     // Without a network it is held in the folder. Else it is a command like others, so that a no to it is remembered as for those.
     if room.way.network {
         to.main_tool(Like(tool(Which::Run), XTool::Bash));

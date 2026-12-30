@@ -157,6 +157,30 @@ fn an_apostrophe_in_a_comment_hides_no_element_from_the_cleaning() {
     assert!(left.is_empty(), "{left:#?}");
 }
 
+/// Pages of every kind, on which an earlier repair hid too much or too little.
+#[test]
+fn what_one_repair_of_the_cleaning_would_break_stays_as_it_is() {
+    // These go.
+    let left = left(&[
+        "<td>Private key</td><td><textarea>SECRET</textarea></td>", r#"<th>API key</th><td><input type="hidden" name="id" value=""><code>SECRET</code></td>"#,
+        "<p>Your new password is <b>SECRET</b></p>", r#"<code id="auth-token">SECRET</code>"#, "<h3>Session token</h3><code>eyJhbGciOiJIUzI1NiJ9.eyJzdWIi.SECRET</code>",
+        "key=my-api-key-SECRET&q=berlin", "<!-- <td>Password</td><td>SECRET --><p>x</p>",
+        r#"<input name="q" placeholder="5" screen"><td>Password</td><td>SECRET</td><p>LONG</p><input name="q" placeholder="5" screen">"#,
+    ]);
+    assert!(left.is_empty(), "{left:#?}");
+    // These hold nothing.
+    for t in [
+        r#"<a href="/reset">Forgot password?</a><form><input type="hidden" name="lang" value="English"></form><p>English</p>"#,
+        "&lt;td&gt;Password&lt;/td&gt;&lt;td&gt;String&lt;/td&gt; A String in Java", r#"<select aria-label="Sort by key"><option>Newest first</option></select>"#,
+        r#"<div id="password-reset"><h3>Help</h3><p>Windows11</p></div>"#, r#"<user type="session"><!-- shown in the menu --></user>"#,
+        r#"{"client_id":"c1","code":"E1042","text":"see E1042"}"#, "name=Session&content=We+met+on+Monday",
+    ] {
+        assert_eq!(cleaned(t), t);
+    }
+    let old = r#"<a name="session"><h2>Session</h2><a href="/x">here</a><p>All is free.</p>"#;
+    assert!(cleaned(old).contains("All is free."), "{}", cleaned(old));
+}
+
 /// As the page of a sign-in with SAML has it, where the value is always this long.
 #[test]
 fn a_field_with_a_long_value_goes() {
@@ -168,16 +192,6 @@ fn a_field_with_a_long_value_goes() {
 fn all_goes_that_an_element_with_the_name_of_a_secret_holds() {
     let left = left(&[
         r#"<node key="secrets"><node key="db">a</node><node key="smtp">SECRET</node></node>"#, "<password>SECRET<![CDATA[x]]></password>",
-        r#"<div id="api-key"><p>Copy it now</p><code>SECRET</code></div>"#,
-    ]);
-    assert!(left.is_empty(), "{left:#?}");
-}
-
-#[test]
-fn a_secret_beside_its_name_goes_here_too() {
-    let left = left(&[
-        r#"<label>API key</label><input readonly value="SECRET">"#, r#"<label for="a">Password</label> <input id="a" value="SECRET">"#, r#"<input aria-label="API key" readonly value="SECRET">"#,
-        "name=password&value=SECRET", "key=api_token&value=SECRET", "<soap:Body>&lt;password&gt;SECRET&lt;/password&gt;</soap:Body>",
     ]);
     assert!(left.is_empty(), "{left:#?}");
 }

@@ -194,6 +194,7 @@ impl Approver for Window {
 pub fn goal(goals: &Goals) -> TaskId {
     static NUMBER: AtomicUsize = AtomicUsize::new(0);
     let new = NewTask {
+        alone: false,
         by: format!("test {}", NUMBER.fetch_add(1, Ordering::SeqCst)),
         project: "/p".into(),
         title: "Look for weaknesses".into(),

@@ -167,7 +167,9 @@ impl Hidden {
     /// The same for a variable or header of an MCP server, if its name or form says that it is a key.
     pub(crate) fn learn_if_key(&self, name: &str, value: &str) {
         let low = name.to_lowercase();
-        if ["auth", "cookie"].iter().any(|w| low.contains(w)) || holds_key(name, value) {
+        // Not `AUTHOR` or `AUTH_MODE`.
+        let is_login = low.contains("authorization") || low.split(['-', '_']).next_back().is_some_and(|w| matches!(w, "auth" | "cookie"));
+        if is_login || holds_key(name, value) {
             // As in `Authorization: Bearer x`.
             self.learn(name, value.split_once(' ').filter(|(kind, _)| kind.chars().all(char::is_alphabetic)).map_or(value, |(_, key)| key));
         }

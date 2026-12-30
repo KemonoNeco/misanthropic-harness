@@ -17,6 +17,9 @@ use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 
 /// Nobody presses two keys within this time, but a terminal that pastes does.
 const AT_ONCE: Duration = Duration::from_millis(8);
+/// How long the end waits for the thread that reads keys. Once the terminal is gone, crossterm never comes back from that. Then it goes on
+/// until the program ends.
+const LETS_GO: Duration = Duration::from_secs(1);
 
 pub struct Pressed {
     pub event: Event,
@@ -70,7 +73,13 @@ impl Drop for Open {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
         if let Some(t) = self.keys.take() {
-            let _ = t.join();
+            let since = Instant::now();
+            while !t.is_finished() && since.elapsed() < LETS_GO {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            if t.is_finished() {
+                let _ = t.join();
+            }
         }
         let _ = execute!(io::stdout(), DisableBracketedPaste);
         let _ = execute!(io::stdout(), Print("\u{1b}[?1007r"), LeaveAlternateScreen, cursor::Show);

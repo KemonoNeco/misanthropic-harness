@@ -206,7 +206,11 @@ impl Plugin for Door {
         // Nobody is asked about this tool, and the next round does the step alone, with the rights that the owner gave the task.
         let (owner, known) = (self.owner, self.known.clone());
         to.rule(move |call| {
-            let is_theirs = call.tool != "LongTaskUpdate" || lock(&known).speaker == owner;
+            let is_theirs = call.tool != "LongTaskUpdate" || {
+                // News of what someone else began is no word of the owner either, nor is the rest of a turn for someone else.
+                let known = lock(&known);
+                known.speaker == owner && known.cause == owner
+            };
             (!is_theirs).then(|| "Only your owner can change a long task, with a message of their own.".into())
         });
         to.hooks(Hears { owner: self.owner, known: self.known.clone() });
@@ -802,6 +806,7 @@ impl<F: Front> Host<F> {
             }
             self.tell_shown(thread, &others);
             tell_earlier(&others, earlier);
+            // What runs there may have begun by itself.
             room.awaited.fetch_add(1, Ordering::SeqCst);
             room.steered.fetch_add(1, Ordering::SeqCst);
             Reach::Works(steer)
@@ -1093,11 +1098,11 @@ impl<F: Front> Host<F> {
         };
         let Some(came) = came else {
             let who = (said.by != self.setup.owner).then(|| format!("{} {}", self.front.person(), said.by));
-            place.later(|later| {
+            place.given_up(|later| {
                 let mut known = lock(&room.known);
                 later.iter().for_each(|t| known.take_back(t));
-                let all = [said.text].into_iter().chain(later).filter(|t| !t.is_empty());
-                lock(&room.unheard).extend(all.map(|t| (who.clone(), t.to_string())));
+                let all = [said.text.to_string()].into_iter().chain(later).filter(|t| !t.is_empty());
+                lock(&room.unheard).extend(all.map(|t| (who.clone(), t)));
             });
             return ("Stopped. I did not begin with this message.".into(), false);
         };

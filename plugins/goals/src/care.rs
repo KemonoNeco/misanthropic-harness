@@ -4,7 +4,7 @@
 use crate::frozen::in_one_line;
 use crate::meter::{locked, short};
 use crate::types::*;
-use crate::{note, Error, Report, Running, Task};
+use crate::{note, Error, Report, Running, Task, View};
 use misan_harness::guard::{Refusals, Shared};
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -14,6 +14,9 @@ use std::sync::{Arc, Mutex};
 /// Files that are named to the user at once, and bytes of words that are repeated to them.
 const FILES: usize = 100;
 const WHY: usize = 1_500;
+
+/// What the user can do with the suggestion of a proof.
+pub(crate) const ONLY_NEW: &str = "The proof of a goal never changes. A new goal can have this one.";
 
 /// Tells the user something, with what a program can offer for it.
 pub type Tells = Arc<dyn Fn(&str, Value) + Send + Sync>;
@@ -29,11 +32,13 @@ pub(crate) struct Care {
     tells: Tells,
     /// The limits that the user heard of.
     limits: Mutex<HashMap<i64, LimitState>>,
+    /// The last suggestion of a proof that they heard of.
+    proofs: Mutex<i64>,
 }
 
 impl Care {
     pub fn new(task: Task, project: PathBuf, tells: Tells) -> Arc<Care> {
-        Arc::new(Care { task, project, tells, limits: Mutex::default() })
+        Arc::new(Care { task, project, tells, limits: Mutex::default(), proofs: Mutex::default() })
     }
 
     pub fn project(&self) -> &Path {
@@ -78,8 +83,25 @@ impl Care {
         }
     }
 
-    /// Tells the user of limits that are new, and what they can do with each. Of those that `is_known`, only what waits for them.
+    /// Tells the user of proofs that an agent suggests. What was there when the work begins stands in the report.
+    async fn offers_proofs(self: &Arc<Self>, is_known: bool) {
+        let me = self.clone();
+        let all = match aside(move || me.task.view().suggested_proofs()).await {
+            Ok(all) => all,
+            Err(e) => return self.tell(&format!("What proofs were suggested could not be looked up: {e}"), json!({})),
+        };
+        for (id, text) in all {
+            let is_new = std::mem::replace(&mut *locked(&self.proofs), id) < id;
+            if is_new && !is_known {
+                let text = format!("An agent suggests another proof. {}\n{ONLY_NEW}", short(&in_one_line(&text), WHY));
+                self.tell(&text, json!({"suggested": id, "offers": ["use_proof"]}));
+            }
+        }
+    }
+
+    /// Tells the user of limits and proofs that are new, and what they can do with each. Of those that `is_known`, only what waits for them.
     pub async fn offers_limits(self: &Arc<Self>, is_known: bool) {
+        self.offers_proofs(is_known).await;
         let me = self.clone();
         let all = match aside(move || me.task.view().limits()).await {
             Ok(all) => all,
@@ -127,6 +149,14 @@ pub(crate) fn both(a: &Refusals, b: &Refusals) -> Refusals {
     all.refusals()
 }
 
+impl View {
+    /// The proofs that agents suggested to the user, the oldest first, each with a number that grows.
+    pub fn suggested_proofs(&self) -> Result<Vec<(i64, String)>, Error> {
+        let sql = "SELECT min(id), words FROM goal_events WHERE task = $1 AND what = 'suggested' AND words <> '' GROUP BY words ORDER BY min(id)";
+        Ok(self.db().look(|w| w.rows(sql, &[&self.id().0]))?.iter().map(|r| (r.get(0), r.get(1))).collect())
+    }
+}
+
 impl Task {
     /// What was declined or blocked in the sessions of this task. The next ones take it over. It only ever restricts.
     pub(crate) fn refused(&self) -> Result<Refusals, Error> {
@@ -137,7 +167,7 @@ impl Task {
 
     /// The files that agents of this task changed with a tool.
     pub(crate) fn written(&self, project: &Path) -> Result<Vec<PathBuf>, Error> {
-        let sql = "SELECT path FROM goal_calls WHERE task = $1 AND ran AND NOT error AND path IS NOT NULL AND tool <> 'Read' GROUP BY path ORDER BY max(id)";
+        let sql = "SELECT path FROM goal_calls WHERE task = $1 AND ran AND NOT error AND path IS NOT NULL AND tool NOT IN ('Read', 'ContainerRead') GROUP BY path ORDER BY max(id)";
         Ok(self.db().look(|w| w.rows(sql, &[&self.id().0]))?.iter().map(|r| project.join(r.get::<_, &str>(0))).collect())
     }
 

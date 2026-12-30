@@ -86,6 +86,9 @@ pub struct Choices {
     /// What the model costs, which goals need if it is one that costs money.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub price: Option<misan_plugin_budget::Price>,
+    /// The most in dollars that all goals and the model in `cloud.json` can cost together in a month. It holds for whatever model.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dollars_a_month: Option<u64>,
     /// Folders that a model on another computer may see, with the conversations in them. The user can clear more for its service in a
     /// conversation, which are in the database: see [`Choices::share`].
     pub cleared: Vec<PathBuf>,
@@ -309,16 +312,24 @@ impl Choices {
         }
     }
 
-    /// Does what asks the service outside of a conversation, held to the switch for local models only if it is on.
+    /// Does what asks the service outside of a conversation, held as [`Choices::held`] does it.
     pub async fn under<T>(&self, work: impl Future<Output = T>) -> T {
         match self.local_only() {
             Some(l) => l.hold(work).await,
+            None if self.is_local() => LocalOnly::default().hold(work).await,
             None => work.await,
         }
     }
 }
 
 /// One that is gone keeps nobody from talking.
+/// The command that clears a folder in this very home. Without its name, that would be done in the usual one.
+pub fn to_clear(service: &str, folder: &Path, home: &Path) -> String {
+    let home = std::path::absolute(home).unwrap_or_else(|_| home.into());
+    let show = misan_harness::settings::display;
+    format!("misan-assistant clear {service} \"{}\" --home \"{}\"", show(folder), show(&home))
+}
+
 fn allow(all: &Clearance, service: &str, folder: &Path) -> io::Result<()> {
     all.allow(service, folder).or_else(|e| if folder.is_dir() { Err(e) } else { Ok(()) })
 }
@@ -352,7 +363,7 @@ struct Parts {
     /// The database, for what programs share.
     shared: Database,
     /// As long as this is there, the home gets no other database.
-    _used: Option<Arc<File>>,
+    _used: Option<Arc<base::Used>>,
     /// The variable with the password of the database, and the password, if the user runs its server.
     secret: Option<(String, String)>,
     choices: Choices,
@@ -619,14 +630,20 @@ impl Assistant {
         p.kept().map_or_else(Some, |k| k.fence.err())
     }
 
+    /// The command with which the user clears a folder for this assistant.
+    pub fn to_clear(&self, service: &str, folder: &Path) -> String {
+        to_clear(service, folder, &self.parts.home)
+    }
+
     /// A conversation: a new one, or the saved one with this id in the folder where it was.
     pub fn conversation(&self, resume: Option<&str>) -> Result<Config, String> {
         let p = &self.parts;
         let (own, learned) = self.missing(resume)?;
         if let Some(first) = own.iter().chain(&learned).next() {
             let service = self.service().unwrap_or_default();
+            let how = self.to_clear(&service, first);
             let first = misan_harness::settings::display(first);
-            return Err(format!("{service} may not see what is in {first}, which this conversation needs. Close the assistant, and allow it with: misan-assistant clear {service} \"{first}\" --home \"{}\"", misan_harness::settings::display(&p.home)));
+            return Err(format!("{service} may not see what is in {first}, which this conversation needs. Close the assistant, and allow it with: {how}"));
         }
         let project = self.project(resume)?;
         let mut c = p.config(&project)?;
@@ -715,7 +732,7 @@ impl Assistant {
         }
         if let Some(cloud) = p.cloud.get() {
             // It is at another service than the rest.
-            let paid = Arc::new(cloud.paid(&p.shared, &p.home, now().utc_offset).map_err(|e| e.to_string())?);
+            let paid = Arc::new(cloud.paid(p.budget()?));
             c.plugins.push(paid.clone());
             let model = match &session {
                 Some(s) => s.model(paid, Some(&cloud.service)),
@@ -798,6 +815,12 @@ impl Assistant {
 }
 
 impl Parts {
+    /// Where all that costs money is counted, with the limit of the month: goals and the model in `cloud.json` alike.
+    fn budget(&self) -> Result<misan_plugin_budget::Budget, String> {
+        let limit = cloud::limit(self.choices.dollars_a_month, self.cloud.get().and_then(|c| c.limit));
+        misan_plugin_budget::Budget::open(&self.shared, &self.home.join("budget"), limit, now().utc_offset).map_err(|e| e.to_string())
+    }
+
     /// What a conversation and a review of it have in common.
     fn config(&self, project: &Path) -> Result<Config, String> {
         let settings = Settings::new(project).map_err(|e| format!("{}: {e}", project.display()))?;

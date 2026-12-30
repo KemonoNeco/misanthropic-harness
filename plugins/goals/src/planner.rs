@@ -4,13 +4,15 @@ use crate::care::aside;
 use crate::digest::by_program;
 use crate::engine::{Fault, Hall, Place};
 use crate::frozen::in_one_line;
+use crate::meter::locked;
 use crate::overview::room;
-use crate::pool::Slot;
 use crate::proof::without_middle;
 use crate::types::*;
 use crate::{Error, Tools};
 use misan_harness::agent::{Ended, WRAP_UP};
 use misan_harness::features::Feature;
+use misan_harness::record::CountsAs;
+use serde_json::json;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
@@ -31,6 +33,11 @@ const TASK: &str = "You plan the work on a task of a user. You don't do the work
     - If the record names leads that nobody looked at, add items that follow them, with their names in about. Leads that belong together can share one. \
     What an item finds comes back as new leads. Set those aside with the action leave that are not worth it. \
     What lies outside of what the user allowed is not for you to follow.\n\
+    - If a goal names a plan or another text in the project, find it and read it before the first item, and add an item for each of its points that is not done \
+    yet. If the goal or that text wants something tested, the last item is to run the tests, repair what fails, and record what came out with the \
+    number of the call.\n\
+    - The goal can't be reached while an item is neither done nor dropped. Drop one only with a reason that holds, since whoever judges the work reads it.\n\
+    - If the goals say that something must not be changed, hand that in with GoalSuggest, in the user's own words, before you add the first item.\n\
     - Look at what the last items brought. If one stopped, change it, open it again with a better text, or drop it. Withdraw a fact that turned out wrong.\n\
     - What is finished for a while stands in the record in short, as a digest. GoalLook opens each part of it by its number, and GoalSearch, which you \
     load with ToolSearch, finds words in all that the agents did.\n\
@@ -39,6 +46,10 @@ const TASK: &str = "You plan the work on a task of a user. You don't do the work
     complete. Only that closes a goal, not what you say. If something is missing, you hear what.\n\
     - If only the user can bring it on, and no item would help, begin your answer with \"NEEDS THE USER:\" and say what you need.\n\
     - You can't change the goals, their proofs or the budget, and the plan allows no call.";
+
+const MANAGER: &str = "The workers are smaller models than you. So give them small items that say exactly what has to be there in the end and how that is shown. \
+    Each result is looked at in your name before it counts. One that was turned down goes back to a worker with the reason, and after a few times it is \
+    blocked: then plan it in another way.";
 
 const HIDDEN: &str = "A goal is still open. What is missing is in a text that you may not see. Look at the goals and their criteria, and at what is there.";
 
@@ -64,6 +75,8 @@ fn wakes(c: &Change) -> bool {
     let is_users = c.who == "user";
     match c.what.as_str() {
         _ if c.who == "planner" => false,
+        // What it turned down itself goes back to a worker, and only what that is no good for needs another plan.
+        _ if c.who == crate::manager::NAME => matches!(c.what.as_str(), "done" | "blocked"),
         "limit" => is_users,
         _ if c.node.is_none() => false,
         "added" | "linked" | "map" => is_users,
@@ -108,18 +121,23 @@ fn news(all: &[Change], graph: &Graph, tools: &Tools) -> Words {
 pub(crate) async fn plans(hall: &Arc<Hall>, round: Round, missing: Option<Words>) -> Result<Planned, Fault> {
     let hand = &hall.crew.planner;
     // First, since what it is told should be from then.
-    let slot = Slot::new(&hall.pool, None);
-    if hand.local {
-        slot.has_place().await;
-    }
     let ready = hall.ready(hand).await?;
-    let window = hand.model.window();
-    let (h, model, shows) = (hall.clone(), hand.model.clone(), ready.shows.clone());
+    if ready.is_here {
+        ready.slot.has_place().await;
+    }
+    let window = ready.model.window();
+    let (h, model, shows) = (hall.clone(), ready.model.clone(), ready.prepared.shows.clone());
     let look = move || {
         let task = h.task();
         let tools = h.goals.tools(task.id(), Role::Planner, model)?;
         let tools = shows.into_iter().fold(tools, Tools::shows);
-        by_program(task)?;
+        // The record is only longer without it, so nothing has to wait for that.
+        if let Err(e) = by_program(task) {
+            let text = format!("Finished work could not be shortened for the planner, which gets it as it is. {e}");
+            if locked(&h.told).insert(text.clone()) {
+                h.care.tell(&text, json!({}));
+            }
+        }
         let (all, graph) = (task.news()?, task.view().graph()?);
         let overview = tools.overview()?;
         let last = all.last().map(|c| c.id);
@@ -128,8 +146,13 @@ pub(crate) async fn plans(hall: &Arc<Hall>, round: Round, missing: Option<Words>
         Ok((tools.clone(), overview, news(&all, &graph, &tools), last, missing))
     };
     let (tools, overview, news, last, missing) = aside(look).await.map_err(fault)?;
+    let _ = ready.slot.reads.set({
+        let tools = tools.clone();
+        Box::new(move || tools.read())
+    });
     let place = Place {
         who: format!("The planner ({})", hand.name),
+        counts: CountsAs::Named(if hall.crew.manager { "manager" } else { "planner" }.into()),
         tools: Some(tools),
         resume: None,
         looks: None,
@@ -146,14 +169,15 @@ pub(crate) async fn plans(hall: &Arc<Hall>, round: Round, missing: Option<Words>
             };
         }),
         ready,
-        is_here: hand.local,
-        slot,
     };
     let mut seat = hall.seat(place).await?;
     // From here on it knows all of these.
     let before = hall.given.swap(last.unwrap_or(0), Ordering::SeqCst);
     let most = room(window);
     seat.notices.send(TASK);
+    if hall.crew.manager {
+        seat.notices.send(MANAGER);
+    }
     let tell = |what: &str, words: Words| {
         if words.text.trim().is_empty() {
         } else if words.from_others {

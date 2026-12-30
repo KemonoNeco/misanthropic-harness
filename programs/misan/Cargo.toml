@@ -12,6 +12,7 @@ claude = ["dep:anthropic", "misan-harness/claude"]
 [dependencies]
 anthropic = { version = "0.4", optional = true }
 futures = "0.3.34"
+jiff = "1.1"
 misan-database = { path = "../../crates/database" }
 misan-harness = { path = "../../crates/harness" }
 misan-import = { path = "../../crates/import" }

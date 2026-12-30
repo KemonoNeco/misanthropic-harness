@@ -4,7 +4,7 @@ use common::*;
 use misan_harness::agent::{Compacting, Summaries};
 use misan_harness::guard::Answer;
 use misan_harness::model::*;
-use misan_harness::record::{Recorder, Summary, Tokens};
+use misan_harness::record::{CountsAs, Recorder, Summary, Tokens};
 use misan_harness::retry::Retries;
 use misan_harness::review::{ModelReviewer, Review};
 use misan_harness::session::{self, Config};
@@ -34,7 +34,7 @@ async fn the_counts_are_right() {
     let book = Book::default();
     let read = |f: &str| ("Read", json!({"file_path": f}));
     let bash = |c: &str| ("Bash", json!({"command": c}));
-    let config = |script: Vec<Result<Reply, ModelError>>| {
+    let config = |main_is: &'static str, script: Vec<Result<Reply, ModelError>>| {
         let user = Arc::new(Script::default());
         // One question comes back from the reviewer.
         user.will(Answer::No);
@@ -42,7 +42,7 @@ async fn the_counts_are_right() {
         let main = Does::new(move |r, n| match r.messages.iter().any(|m| matches!(m, Message::User(t) | Message::Note(t) if t.contains("count the words"))) {
             true if matches!(r.messages.last(), Some(Message::Results(_))) => took(&of_sub, "sub-agents", 500 + n as u64, says("one word")),
             true => took(&of_sub, "sub-agents", 500 + n as u64, calls(&[read("a.txt"), read("gone.txt")])),
-            false => took(&of_main, "talk", n as u64, script.lock().unwrap().remove(0)),
+            false => took(&of_main, main_is, n as u64, script.lock().unwrap().remove(0)),
         });
         let of = book.clone();
         let judge = Does::new(move |r, n| {
@@ -57,6 +57,9 @@ async fn the_counts_are_right() {
         c.review = Some(Review::By(judge));
         c.summaries = Some(Summaries { model: sums, fall_back: false });
         c.record = Recorder::to(&at("log")).unwrap();
+        if main_is != "talk" {
+            c.counts_as = CountsAs::Named(main_is.into());
+        }
         c.store = Some(Store::in_database(&at("sessions"), misan_database::testing::place(&at("sessions"))).unwrap());
         c.options.retries = Retries { waits: vec![Duration::ZERO], in_turn: 1 };
         c
@@ -68,15 +71,37 @@ async fn the_counts_are_right() {
         calls(&[("Agent", json!({"description": "count", "prompt": "count the words", "run_in_background": false}))]),
         says("done"),
     ];
-    let mut a = session::start(config(first)).await.unwrap();
+    let mut a = session::start(config("talk", first)).await.unwrap();
     a.say("do the work", &mut |_| {}).await.unwrap();
     assert!(matches!(a.compact("").await, Compacting::Done));
     drop(a);
     // The session goes on in another run of the program, with a record of its own.
-    let mut c = config(vec![calls(&[read("a.txt")]), says("done")]);
+    let mut c = config("talk", vec![calls(&[read("a.txt")]), says("done")]);
     c.resume = Some(c.store.as_ref().unwrap().list(&Which::default()).unwrap()[0].id.clone());
     let mut a = session::start(c).await.unwrap();
     a.say("go on", &mut |_| {}).await.unwrap();
+    drop(a);
+    // Another session of the same program, which works as something else. What it starts counts as everywhere.
+    let count = ("Agent", json!({"description": "count", "prompt": "count the words", "run_in_background": false}));
+    let mut a = session::start(config("planner", vec![calls(&[bash("rm a.txt")]), calls(&[count]), says("done")])).await.unwrap();
+    a.say("plan the work", &mut |_| {}).await.unwrap();
+    assert!(matches!(a.compact("").await, Compacting::Done));
+    let used = a.used().by_role();
+    assert!(used.contains_key("planner") && !used.contains_key("talk"), "{used:?}");
+    drop(a);
+    // And one in which no model answers. What it says is written down, but nobody was asked.
+    let mut c = config("talk", vec![]);
+    (c.model, c.counts_as) = (Does::new(|_, _| says("what was said before")), CountsAs::Judge("judge".into()));
+    let mut a = session::start(c).await.unwrap();
+    a.say("say it again", &mut |_| {}).await.unwrap();
+    assert!(a.used().by_role().is_empty());
+    drop(a);
+    // Without a name, nothing is lost.
+    let mut c = config("talk", vec![says("done")]);
+    c.counts_as = CountsAs::Named("".into());
+    let mut a = session::start(c).await.unwrap();
+    a.say("one more", &mut |_| {}).await.unwrap();
+    assert!(a.used().by_role().contains_key("talk"));
     drop(a);
 
     let sum = Summary::read(&at("log")).unwrap();
@@ -87,22 +112,22 @@ async fn the_counts_are_right() {
         t.replies += 1;
         (t.input, t.cached, t.output) = (t.input + u.input, t.cached + u.cached.unwrap_or(0), t.output + u.output);
     }
-    assert_eq!(want.keys().collect::<Vec<_>>(), ["reviewer", "sub-agents", "summaries", "talk"], "the script did not go as it should");
+    assert_eq!(want.keys().collect::<Vec<_>>(), ["planner", "reviewer", "sub-agents", "summaries", "talk"], "the script did not go as it should");
     assert_eq!(sum.roles, want);
     let all = |f: fn(&Tokens) -> u64| sum.roles.values().map(f).sum::<u64>();
     assert_eq!((all(|t| t.input), all(|t| t.cached), all(|t| t.output)), (sum.input_tokens, sum.cached_tokens, sum.output_tokens));
     assert_eq!(sum.input_tokens, book.iter().map(|(_, u)| u.input).sum::<u64>());
     // How often each ran, failed, and was not run.
     let tools: Vec<_> = sum.tools.iter().map(|(n, t)| (n.as_str(), t.time.count, t.errors, t.not_run)).collect();
-    assert_eq!(tools, [("Agent", 1, 0, 0), ("Bash", 2, 1, 1), ("NoSuchTool", 0, 0, 1), ("Read", 5, 2, 0)]);
+    assert_eq!(tools, [("Agent", 2, 0, 0), ("Bash", 2, 1, 2), ("NoSuchTool", 0, 0, 1), ("Read", 7, 3, 0)]);
     assert_eq!(sum.model_errors, 1);
     let text = sum.to_string();
     let talk = &sum.roles["talk"];
     for line in [
         format!("\n  talk: {} in, {} of them from the cache, {} out", talk.input, talk.cached, talk.output),
         format!("\n  all: {} in, {} of them from the cache, {} out", sum.input_tokens, sum.cached_tokens, sum.output_tokens),
-        "\n  Bash: 2 calls, 1 failed, 1 not run".into(),
-        "\n  Agent: 1 call\n".into(),
+        "\n  Bash: 2 calls, 1 failed, 2 not run".into(),
+        "\n  Agent: 2 calls\n".into(),
     ] {
         assert!(text.contains(&line), "{line:?}: {text}");
     }

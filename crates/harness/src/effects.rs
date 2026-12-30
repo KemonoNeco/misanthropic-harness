@@ -1706,6 +1706,11 @@ pub fn runs_any(text: &str) -> bool {
     })
 }
 
+/// The command with its lists in braces written out, in each way to read it.
+pub(crate) fn with_lists(text: &str) -> Vec<String> {
+    unfold::unfolded(text, true).0
+}
+
 /// Splits a command into the simple commands it seems to contain, each as lower-case words without quotes.
 fn commands(text: &str) -> Vec<Vec<String>> {
     let lower = |w: Vec<String>| w.iter().map(|w| w.to_lowercase()).collect();
@@ -1759,7 +1764,7 @@ const BEFORE: &[&str] = &[
 ];
 const STARTS_TOO: &[&str] = &[
     "iex", "invoke-expression", "su", "watch", "ssh", "wsl", "busybox", "ksh", "ash", "fish", "csh", "tcsh", "ionice", "flock",
-    "chroot", "unbuffer", "pkexec", "runuser", "strace", "ltrace", "chronic", "call", "script",
+    "chroot", "unbuffer", "pkexec", "runuser", "strace", "ltrace", "chronic", "call", "script", "source", ".", "coproc", "parallel",
 ];
 
 fn led(i: usize, w: &str) -> bool {
@@ -1925,7 +1930,9 @@ pub(crate) fn plainly(text: &str) -> (Vec<String>, bool) {
             let reading = from(words, i);
             // A rule can also name the program as it is written here, such as `./deploy.sh`.
             let written = (program(&words[i]) != words[i]).then(|| words[i..].join(" "));
-            for reading in std::iter::once(reading).chain(written) {
+            // The same file in its shortest spelling. A shell also takes a script without `./`.
+            let shortest = shortest(&words[i], i > 0).filter(|w| *w != words[i]).map(|w| std::iter::once(w.as_str()).chain(words[i + 1..].iter().map(String::as_str)).collect::<Vec<_>>().join(" "));
+            for reading in std::iter::once(reading).chain(written).chain(shortest) {
                 // The command as it starts is no more than its text, so it always has room.
                 if i > 0 {
                     let Some(left) = room.checked_sub(reading.len()) else { return (unique(found), false) };
@@ -1936,6 +1943,16 @@ pub(crate) fn plainly(text: &str) -> (Vec<String>, bool) {
         }
     }
     (unique(found), true)
+}
+
+/// The path of a program below the folder that the command runs in, as `./x`. Of `x` alone only if `alone`.
+fn shortest(word: &str, alone: bool) -> Option<String> {
+    let below = ["$PWD/", "${PWD}/", "$(pwd)/"].iter().find_map(|p| word.strip_prefix(p)).unwrap_or(word);
+    if below.starts_with(['/', '-', '$', '~']) || below.contains(['\\', '=', ':']) || !(word.contains('/') || alone) {
+        return None;
+    }
+    let parts: Vec<_> = below.split('/').filter(|p| !p.is_empty() && *p != ".").collect();
+    (!parts.is_empty()).then(|| format!("./{}", parts.join("/")))
 }
 
 /// The words of each command as a shell reads them, also of the scripts in it. Unlike in `simple`, a `$` stays in its word
@@ -1980,6 +1997,18 @@ fn started_by(words: &[String]) -> Vec<Vec<String>> {
     // Each ends where the next one begins, so that many of them take no longer.
     for part in words.split(|w| w == ";").flat_map(|p| p.split(|w| begins(w)).skip(1)) {
         all.extend((!part.is_empty()).then(|| part.to_vec()));
+    }
+    // As in `--exec=psql`, and in a group such as `-Hx`.
+    for (at, w) in words.iter().enumerate().filter(|_| of_fd) {
+        let given = ["--exec=", "--exec-batch="].iter().find_map(|o| w.strip_prefix(o)).filter(|v| !v.is_empty());
+        let group = w.len() > 2 && w.starts_with('-') && !w.starts_with("--") && w.ends_with(['x', 'X']);
+        all.extend(given.map(|v| [&[v.to_string()], &words[at + 1..]].concat()).or_else(|| group.then(|| words[at + 1..].to_vec())).filter(|c| !c.is_empty()).filter(|_| all.len() < MOST_STARTS));
+    }
+    // Programs of Git that start one for each folder or commit.
+    let git = named(&["git"]).map(|at| behind_git(&words[at + 1..]));
+    if let Some([does, how, rest @ ..]) = git {
+        let starts = matches!((does.as_str(), how.as_str()), ("submodule", "foreach") | ("bisect", "run"));
+        all.extend((starts && !rest.is_empty()).then(|| rest.to_vec()));
     }
     if let Some(at) = named(&["trap"]) {
         // A text of several words is read as a script.
@@ -2388,9 +2417,9 @@ pub fn of_command(text: &str) -> Vec<XEffect> {
         found.push(XEffect::SkipGitHooks);
     }
     // Also as a shell reads it: a comment or a quoted text then holds no word such as `--help` that would excuse.
-    let lower = |w: Vec<String>| w.iter().map(|w| w.to_lowercase()).collect::<Vec<_>>();
-    for words in commands(text).into_iter().chain(spoken(text).into_iter().map(lower)) {
-        let after = After::new(&words);
+    for written in simple(text).into_iter().chain(spoken(text)) {
+        let words: Vec<_> = written.iter().map(|w| w.to_lowercase()).collect();
+        let after = After::new(&words, &written);
         // Any word may be the program: `sudo rm`, `xargs rm`, `bash -c "rm a"`, `X=1 rm`.
         for (i, word) in words.iter().enumerate() {
             of_program(program(word), &after, i + 1, &mut found);
@@ -2419,13 +2448,7 @@ pub fn of_command(text: &str) -> Vec<XEffect> {
 /// is not here.
 fn forces_git(words: &[String]) -> bool {
     let of = |at: usize| {
-        let rest = &words[at + 1..];
-        // Those of its own options that take the next word.
-        let mut from = 0;
-        while let Some(w) = rest.get(from).filter(|w| w.starts_with('-')) {
-            from += if ["-C", "-c", "--git-dir", "--work-tree", "--namespace", "--config-env", "--super-prefix"].contains(&w.as_str()) { 2 } else { 1 };
-        }
-        let Some((does, args)) = rest.get(from..).and_then(<[_]>::split_first) else { return false };
+        let Some((does, args)) = behind_git(&words[at + 1..]).split_first() else { return false };
         let args = || args.iter().take_while(|w| *w != "--");
         // Git takes a long option also if it is cut short.
         let long = |name: &str| args().any(|w| w.len() > 4 && w.starts_with("--") && name.starts_with(w.split('=').next().unwrap_or(w)));
@@ -2437,13 +2460,21 @@ fn forces_git(words: &[String]) -> bool {
                 Some("add") => short(&['B']),
                 _ => false,
             },
+            // The usual step in a new repository only names one, and never asked.
+            "branch" if args().filter(|w| *w != "-M").count() == 1 && short(&['M']) => false,
             "branch" => short(&['f', 'M', 'C']) || long("--force"),
+            "update-ref" => args().filter(|w| !w.starts_with('-')).count() > 1,
+            // What is known of the branches of another repository is had back from there.
+            "fetch" | "pull" => args().any(|w| w.starts_with('+') && w.split_once(':').is_some_and(|(_, to)| !to.contains("remotes/"))),
+            "apply" => short(&['R']) || long("--reverse"),
             "switch" => short(&['C']) || long("--force-create"),
             "reflog" => matches!(first, Some("expire" | "delete")),
             "gc" => args().any(|w| w.starts_with("--prune") && w != "--prune=never"),
             "prune" => !short(&['n']) && !long("--dry-run"),
             "reset" => long("--merge"),
-            "rm" | "submodule" | "tag" => short(&['f']) || long("--force"),
+            // What `foreach` starts is a command of its own.
+            "submodule" if first == Some("foreach") => false,
+            "rm" | "submodule" => short(&['f']) || long("--force"),
             // `-b` only makes a new one.
             "checkout" => short(&['B', 'f']) || long("--force"),
             "checkout-index" => short(&['f']) || long("--force"),
@@ -2452,13 +2483,26 @@ fn forces_git(words: &[String]) -> bool {
             _ => false,
         }
     };
-    words.iter().enumerate().any(|(at, w)| program(w).eq_ignore_ascii_case("git") && of(at))
+    // Only as the program, since any text can name such a command.
+    (0..behind_options(words).end).any(|at| program(&words[at]).eq_ignore_ascii_case("git") && of(at))
+}
+
+/// The words behind Git's own options, some of which take the next word.
+fn behind_git(rest: &[String]) -> &[String] {
+    const VALUES: &[&str] = &["-C", "-c", "--git-dir", "--work-tree", "--namespace", "--config-env", "--super-prefix", "--attr-source"];
+    let mut from = 0;
+    while let Some(w) = rest.get(from).filter(|w| w.starts_with('-')) {
+        from += if VALUES.contains(&w.as_str()) { 2 } else { 1 };
+    }
+    rest.get(from..).unwrap_or_default()
 }
 
 /// Whether a command of Git only makes a branch or shows what was put aside, although its name can also throw changes away. `words` are all
 /// that follow, so nothing else may stand there.
 fn only_adds(words: &[String]) -> bool {
-    let name = |w: &String| !w.is_empty() && !w.starts_with('-') && w.chars().all(|c| c.is_alphanumeric() || "/._-".contains(c));
+    let name = |w: &String| !w.is_empty() && !w.starts_with('-') && w.chars().all(|c| c.is_alphanumeric() || "/._-~".contains(c));
+    let words = behind_git(words);
+    let words = words.strip_suffix(&["2>/dev/null".to_string()]).unwrap_or(words);
     match words {
         [does, b, new, from @ ..] if does == "checkout" && b == "-b" => name(new) && from.len() < 2 && from.iter().all(name),
         [does, list, rest @ ..] if does == "stash" && list == "list" => rest.is_empty(),
@@ -2527,6 +2571,8 @@ const VALUES: [&[&str]; 5] = [OF_GH, OF_DOCKER, OF_PACKAGES, OF_DOCKER_TOO, OF_P
 /// program, and a look through the rest for each of them would take very long for a long command.
 struct After<'a> {
     words: &'a [String],
+    /// The same with their letter case.
+    written: &'a [String],
     /// Where each word last stands, and the last of those that begin or look like these.
     last: HashMap<&'a str, usize>,
     hooks: Option<usize>,
@@ -2546,7 +2592,7 @@ struct After<'a> {
 }
 
 impl<'a> After<'a> {
-    fn new(words: &'a [String]) -> Self {
+    fn new(words: &'a [String], written: &'a [String]) -> Self {
         let n = words.len();
         let last: HashMap<_, _> = words.iter().enumerate().map(|(i, w)| (w.as_str(), i)).collect();
         let find = |f: &dyn Fn(&str) -> bool| words.iter().rposition(|w| f(w));
@@ -2565,6 +2611,7 @@ impl<'a> After<'a> {
         });
         Self {
             words,
+            written,
             last,
             hooks: find(&|w| w.starts_with("core.hookspath")),
             get: find(&|w| w.starts_with("--get")),
@@ -2776,7 +2823,7 @@ fn of_program(name: &str, after: &After, from: usize, found: &mut Vec<XEffect>) 
             if skips || any(after.hooks) {
                 found.push(SkipGitHooks);
             }
-            let drops = (has("checkout") || has("restore") || has("clean") || has("stash")) && !only_adds(after.words.get(from..).unwrap_or_default());
+            let drops = (has("checkout") || has("restore") || has("clean") || has("stash")) && !only_adds(after.written.get(from..).unwrap_or_default());
             // Also `-f` and `-d` in a group of options, such as `-qf` and `-Df`.
             let forced = has("--force") || has("--discard-changes") || any(after.force);
             let deletes = has("-d") || has("--delete") || any(after.delete);

@@ -47,7 +47,8 @@ fn names_filters(project: &Path) -> bool {
 pub fn start(project: &Path) -> Result<Start, String> {
     let commit = git(project, &["rev-parse", "--verify", "HEAD"])
         .map_err(|_| "This only works in a Git repository with a commit, since the task is done in a copy of the last one.".to_string())?;
-    let left_behind = if names_filters(project) { None } else { Some(git(project, &["status", "--porcelain"])?.lines().count()) };
+    // Not into submodules, since their settings can name filters too.
+    let left_behind = if names_filters(project) { None } else { Some(git(project, &["status", "--porcelain", "--ignore-submodules=dirty"])?.lines().count()) };
     let top = git(project, &["rev-parse", "--show-toplevel"])?.into();
     Ok(Start { commit, top, prefix: git(project, &["rev-parse", "--show-prefix"])?, left_behind })
 }

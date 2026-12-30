@@ -14,7 +14,7 @@ while read -r line; do
         *'"method":"initialize"'*)
             say '{"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"stand-in","version":"1"}}' ;;
         *'"method":"tools/list"'*)
-            say "{\"tools\":[$(tool browser_navigate url),$(tool browser_tabs url),$(tool browser_click target),$(tool browser_evaluate function),$(tool browser_run_code_unsafe code),$(tool browser_file_upload paths),$(tool browser_drop paths)]}" ;;
+            say "{\"tools\":[$(tool browser_navigate url),$(tool browser_tabs url),$(tool browser_click target),$(tool browser_evaluate function),$(tool browser_run_code_unsafe code),$(tool browser_file_upload paths),$(tool browser_drop paths),$(tool browser_snapshot target),$(tool browser_console_messages level)]}" ;;
         *'"method":"tools/call"'*)
             say '{"content":[{"type":"text","text":"Page Title: the harbour master keeps nine grey sloops ready for the winter"}]}' ;;
     esac

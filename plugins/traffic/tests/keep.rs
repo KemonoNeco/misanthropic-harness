@@ -283,6 +283,15 @@ fn a_request_is_evidence_by_the_trait_of_the_base() {
     let store = h.open();
     let (id, _) = (page(&store, &h.clock, "one", "short"), page(&store, &h.clock, "two", "short"));
     let e: Arc<dyn misan_harness::evidence::Evidence> = Arc::new(store.clone());
+    // An agent asks a model with each step, and of that there are only figures.
+    let t = Traffic::new(&store).unwrap();
+    let nothing = Half::default;
+    t.wire().went(Exchange {
+        part: Part::Model, session: Some("s".into()), at: h.clock.now(), took: Duration::ZERO, method: "POST".into(), address: "https://model.example/".into(),
+        status: Some(200), sent: nothing(), got: nothing(),
+    });
+    drop(t);
+    assert_eq!(store.newest(Some("s"), 9).unwrap().len(), 3);
     let newest = e.newest("s", 9).unwrap();
     assert!(newest.len() == 2 && newest.iter().any(|(i, line)| *i == id && line.contains("https://a.example/one -> 200")), "{newest:?}");
     assert!(e.newest("other", 9).unwrap().is_empty());
@@ -291,14 +300,53 @@ fn a_request_is_evidence_by_the_trait_of_the_base() {
     assert_eq!(store.of_goal("task 1").unwrap(), [(id.clone(), sum.clone())]);
     let shown = e.check(&id[..12], "task 1").unwrap();
     // A page is what others wrote, and nobody knows what its session had read when it asked for it.
-    assert!(shown.id == id && shown.sha256 == sum && shown.from_others && shown.folders.is_empty() && shown.line.contains("a.example/one"), "{shown:?}");
-    assert!(e.check(&id, "task 2").is_err() && e.keep("zz", "task 1").is_err() && e.keep("", "task 1").is_err());
+    assert!(shown.id == id && shown.sha256 == sum && shown.from_others && shown.folders.is_empty() && shown.session.as_deref() == Some("s") && shown.line.contains("a.example/one"), "{shown:?}");
+    assert!(e.check(&id, "task 2").is_err() && e.keep("zzzz", "task 1").is_err() && e.keep(&id[..3], "task 1").is_err() && e.keep("", "task 1").is_err());
     h.clock.goes_on(KEEP + HOUR);
     store.tidy().unwrap();
     assert_eq!(e.newest("s", 9).unwrap().iter().map(|(i, _)| i).collect::<Vec<_>>(), [&id]);
     e.release("task 1").unwrap();
     store.tidy().unwrap();
     assert!(e.newest("s", 9).unwrap().is_empty() && e.check(&id, "task 1").is_err());
+}
+
+/// The user finds the requests of a goal or a session, also if they are older than the newest few.
+#[test]
+fn the_user_sees_the_requests_of_a_goal_or_a_session_and_older_ones() {
+    let h = Home::new();
+    let store = h.open();
+    let old = page(&store, &h.clock, "first", "short");
+    store.keep(&old, "goal 3").unwrap();
+    for i in 0..45 {
+        // Some at the same moment.
+        h.clock.goes_on(Duration::from_millis(i % 3));
+        page(&store, &h.clock, &format!("page-{i:02}"), "short");
+    }
+    let db = h.db.clone();
+    let r = misan_plugin_traffic::Recording::for_days(&db, store.folder(), None).unwrap();
+    let ids = |t: &str| t.lines().filter(|l| l.contains(" UTC ")).map(|l| l.split(' ').next().unwrap().to_string()).collect::<Vec<_>>();
+    // From list to list by what each says at its end, with none missing and none twice.
+    let (mut all, mut rest) = (vec![], "session s".to_string());
+    for count in [20, 20, 6] {
+        let shown = r.command(&rest, 0).unwrap();
+        assert_eq!(ids(&shown).len(), count, "{shown}");
+        all.extend(ids(&shown));
+        let next = shown.lines().find_map(|l| l.strip_prefix("/traffic ")?.strip_suffix(" goes further back."));
+        assert_eq!(next.is_some(), count == 20, "{shown}");
+        rest = next.unwrap_or_default().into();
+        assert!(rest.is_empty() || rest.starts_with("session s before "), "{rest}");
+    }
+    let expected: Vec<_> = store.newest(None, 100).unwrap().iter().map(|k| k.id[..8].to_string()).collect();
+    assert_eq!(all, expected);
+    assert_eq!(ids(&r.command("goal 3", 0).unwrap()), [&old[..8]]);
+    assert_eq!(ids(&r.command("goal #3", 0).unwrap()), [&old[..8]]);
+    assert!(r.command(&old[..8], 0).unwrap().contains("Got, 5 bytes"));
+    for nothing in ["goal 4", "session other"] {
+        assert!(r.command(nothing, 0).unwrap().contains("No such web request"));
+    }
+    for wrong in ["goal", "since yesterday", "session", "before zz"] {
+        assert!(r.command(wrong, 0).is_err(), "{wrong}");
+    }
 }
 
 /// Another program with a shorter time, or another database for the same folder, takes nothing away.

@@ -242,6 +242,8 @@ async fn a_service_gets_nothing_in_a_proof_from_folders_that_are_not_cleared() {
     for folder in ["p", "skill", "tasks"] {
         let why = next(Some((base.shared(), &book, "S"))).await.unwrap_err();
         assert!(why.contains("misan-assistant clear S") && why.contains(&format!("{folder}\"")) && sent().is_empty(), "{folder}: {why}");
+        let why = misan_assistant::trial::next_in(Some(&at("home")), &at("p"), model.clone(), None, vec![], Some((base.shared(), &book, "S"))).await.unwrap_err();
+        assert!(why.ends_with(&format!("{folder}\" --home \"{}\"", at("home").display())), "{why}");
         book.allow("S", &at(folder)).unwrap();
     }
     let before = (book.cleared().unwrap(), book.read().unwrap());
@@ -359,6 +361,8 @@ async fn a_service_sees_no_folder_that_was_not_cleared_and_not_what_was_learned_
     assert_eq!(a.missing(None).unwrap().0, Some(private.clone()));
     let Err(e) = a.conversation(None) else { panic!("it began") };
     assert!(e.contains("models.example may not see"), "{e}");
+    // In this home, and not in the usual one.
+    assert!(e.ends_with(&format!("{}\" --home \"{}\"", private.display(), home.path().display())), "{e}");
     // In its own folder, which is cleared, it is what it learned.
     let a = at(&far, None);
     assert_eq!(a.missing(None).unwrap(), (None, vec![private.clone()]));
@@ -677,8 +681,16 @@ async fn a_task_goes_to_the_model_elsewhere_only_from_cleared_folders_and_its_co
     let sent = far.0.lock().unwrap().clone();
     assert!(sent.len() == 1 && sent[0].contains("Do this: Hello") && !sent[0].contains("PRIVATE"), "{sent:?}");
     // $3 and $15 for a million: 1,000 tokens and 10.
-    let costs = misan_assistant::cloud::costs(home.path(), Some(&base(home.path())), 0).unwrap();
+    let costs = misan_assistant::cloud::costs(home.path(), Some(&base(home.path())), &Choices::default(), 0).unwrap();
     assert!(costs.contains("cloud (far.example): $0.01 for 1 requests"), "{costs}");
+    // What the user says with an option holds for it too. The file allows a dollar.
+    let cloud = misan_assistant::cloud::Cloud::read(home.path(), |_| Ok("a-key".into())).unwrap().unwrap();
+    let c = Choices { url: Some("http://127.0.0.1:1/v1".into()), off: vec![Part::Reviews], dollars_a_month: Some(0), ..Choices::default() };
+    let a = Assistant::open(&base(home.path()), c, None, here.clone(), Some(project.path()), Reviews::default()).unwrap().with_cloud(cloud.with(far.clone()));
+    say(&a, None, "Hello").await;
+    let told = here.0.lock().unwrap().pop().unwrap();
+    assert!(told.contains("Nothing was sent") && far.0.lock().unwrap().len() == 1, "{told}");
+    drop(a);
     // Without the file, nothing is left of it, and a conversation starts as before.
     std::fs::remove_file(&file).unwrap();
     say(&local(), None, "Hello").await;

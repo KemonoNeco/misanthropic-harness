@@ -5,7 +5,7 @@ mod common;
 use common::*;
 use misan_plugin_goals::*;
 use serde_json::{json, Value};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::time::Duration;
 
 /// 5.6. Lists and reads, and changes nothing until the user allows two things.
@@ -136,6 +136,7 @@ fn the_bridge_tells_nothing_that_is_not_cleared() {
     task.about(NodeId(fine), &[thing]).unwrap();
     std::fs::write(private.join("tests"), "").unwrap();
     let naming = w.goals.add(&NewTask {
+            alone: false,
         by: "names".into(),
         project: open.to_str().unwrap().into(),
         title: format!("As in {named}"),
@@ -265,9 +266,21 @@ fn local_models_only_refuses_everything() {
     misan_harness::store::Store::in_database(&w.home().join("sessions"), w.place.clone()).unwrap();
     w.call(&task, "true", "", &[&p]);
     w.sql("INSERT INTO state(session, key, data) VALUES('s1', 'local_only', '[]')");
-    c.fails("read_goal", input.clone());
+    // The reason isn't the clearance, so no command for that helps.
+    let lifts = format!("misan-assistant --local-only off --home \"{}\"", w.home().display());
+    for said in [c.fails("read_goal", input.clone()), c.reads("list_goals", json!({})), c.fails("add_hint", json!({"goal": task.id().0, "text": "x"}))] {
+        assert!(said.contains("ran under \"local models only\"") && said.contains(&lifts) && !said.contains("assistant clear"), "{said}");
+    }
+    // Of one that isn't cleared either, only that is said.
+    let other = w.goal(&w.folder("other"), MARKER);
+    let said = c.fails("read_goal", json!({ "goal": other.id().0 }));
+    assert!(said.contains("cleared") && !said.contains("local"), "{said}");
     assert!(!c.got.contains(MARKER));
-    // Until the user lifts it.
+    // The user went on with that session without it.
+    w.sql("UPDATE state SET data = 'null'");
+    assert!(c.reads("read_goal", input.clone()).contains(MARKER));
+    w.sql("UPDATE state SET data = '[]'");
+    // Until the user lifts it for all.
     choices(Some(Reach::Anywhere));
     assert!(c.reads("read_goal", input).contains(MARKER));
 }
@@ -408,6 +421,7 @@ fn criteria_judgements_and_what_the_user_is_needed_for_are_shown() {
     let tests = Proof::Check { tool: "Bash".into(), command: "cargo test".into(), time: LONG };
     let of = |text: &str, proof: Proof| (0, Criterion { text: text.into(), proof });
     let id = w.goals.add(&NewTask {
+            alone: false,
         by: "c".into(),
         project: p.to_str().unwrap().into(),
         title: "Repair the shop".into(),
@@ -469,7 +483,7 @@ fn coverage_is_counted_as_the_harness_does_it() {
     ["a.rs", "b.rs", "c.rs"].iter().for_each(|f| std::fs::write(p.join(f), format!("fn {f}")).unwrap());
     let project: String = p.to_str().unwrap().into();
     let goals = vec![("All is looked at".to_string(), Proof::Measure { pattern: "*.rs".into(), percent: 100 })];
-    let new = NewTask { by: "c".into(), project, title: "Look".into(), goals, criteria: vec![], frozen: vec![], budget: Budget::default(), reads: vec![] };
+    let new = NewTask { alone: false, by: "c".into(), project, title: "Look".into(), goals, criteria: vec![], frozen: vec![], budget: Budget::default(), reads: vec![] };
     let id = w.goals.add(&new).unwrap().0;
     // Two of them were read as they are.
     w.sql(&format!("INSERT INTO goal_calls(task, by, session, tool, input, output, ran, folders, path, hash)
@@ -550,6 +564,44 @@ fn a_goal_that_was_left_behind_stays_as_it_is() {
     let mut c = w.client("claude");
     assert!(c.reads("list_goals", json!({})).contains("running"));
     assert_eq!(task.view().info().unwrap().state, TaskState::Running);
+}
+
+/// `misan` keeps its goals in whatever folder the user names, and the one around it is the home.
+#[test]
+fn the_goals_of_misan_are_found_in_a_folder_of_any_name() {
+    let w = world_of("talks");
+    let (p, sessions) = (w.folder("shop"), w.home().join("talks"));
+    std::fs::create_dir(&sessions).unwrap();
+    let task = w.goal(&p, "Repair the shop");
+    let client = || {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_misan-bridge"));
+        c.arg("--sessions").arg(&sessions).args(["--for", "claude"]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        Client::of(c)
+    };
+    let mut c = client();
+    // It says how the folder is cleared in this place, and not in the usual one.
+    let clears = format!("misan clear Anthropic \"FOLDER\" --sessions \"{}\"", sessions.display());
+    let said = c.reads("list_goals", json!({}));
+    assert!(said.contains(&clears) && !said.contains("Repair the shop"), "{said}");
+    w.clear(&p);
+    assert!(c.reads("list_goals", json!({})).contains("Repair the shop"));
+    let hint = json!({"goal": task.id().0, "text": "Look at basket.rs"});
+    let file = w.home().join("bridge/settings.json");
+    assert!(c.fails("add_hint", hint.clone()).contains(file.to_str().unwrap()));
+    w.allow_changes(r#"{"changes": true}"#);
+    c.reads("add_hint", hint);
+    assert!(w.record().contains("list_goals"));
+    // As the home of the assistant, there is nothing here.
+    assert!(w.client("claude").fails("list_goals", json!({})).contains("not saved anything"));
+}
+
+/// Without the name of the home, the command would clear the folder in the usual one.
+#[test]
+fn the_command_that_clears_a_folder_names_the_home() {
+    let w = world();
+    w.goal(&w.folder("shop"), "Repair the shop");
+    let said = w.client("codex").reads("list_goals", json!({}));
+    assert!(said.contains(&format!("misan-assistant clear OpenAI \"FOLDER\" --home \"{}\"", w.home().display())), "{said}");
 }
 
 #[test]
@@ -779,7 +831,7 @@ fn looking_makes_no_table() {
     let goals = Goals::open(&misan_database::Database::open(place.clone()).unwrap()).unwrap();
     let project = home.path().join("p");
     std::fs::create_dir(&project).unwrap();
-    let new = NewTask { by: "a".into(), project: project.to_str().unwrap().into(), title: MARKER.into(), goals: vec![("a".into(), Proof::Look)],
+    let new = NewTask { alone: false, by: "a".into(), project: project.to_str().unwrap().into(), title: MARKER.into(), goals: vec![("a".into(), Proof::Look)],
                         criteria: vec![], frozen: vec![], budget: Budget::default(), reads: vec![] };
     goals.add(&new).unwrap();
     let tables = || misan_database::testing::ask(&place, "SELECT relname::text FROM pg_class WHERE relnamespace = 'misan'::regnamespace ORDER BY 1");
@@ -878,7 +930,7 @@ fn coverage_does_not_read_what_nobody_checked() {
     std::fs::write(p.join("a.md"), "a").unwrap();
     let project: String = p.to_str().unwrap().into();
     let goals = vec![("All is looked at".to_string(), Proof::Measure { pattern: "*.md".into(), percent: 100 })];
-    let new = NewTask { by: "c".into(), project, title: "Look".into(), goals, criteria: vec![], frozen: vec![], budget: Budget::default(), reads: vec![] };
+    let new = NewTask { alone: false, by: "c".into(), project, title: "Look".into(), goals, criteria: vec![], frozen: vec![], budget: Budget::default(), reads: vec![] };
     let id = w.goals.add(&new).unwrap().0;
     // Takes no room on the disk, and hours to read.
     std::fs::File::create(p.join("big.md")).unwrap().set_len(1 << 42).unwrap();

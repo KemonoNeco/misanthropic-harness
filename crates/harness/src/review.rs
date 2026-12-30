@@ -69,7 +69,7 @@ impl ModelReviewer {
         ModelReviewer { task, ..self }
     }
 
-    /// How long a review may take. Default: 2 minutes, or 10 for a model that [says](Model::is_local) it runs on this computer.
+    /// How long a review may take, for each request if it needs several. Default: 2 minutes, or 10 for a model that [says](Model::is_local) it runs on this computer.
     pub fn limit(self, most: Duration) -> ModelReviewer {
         ModelReviewer { limit: Some(most), ..self }
     }
@@ -229,12 +229,17 @@ fn verdict(answer: &str, task: &str) -> Option<Verdict> {
 fn only_allows(before: &str, others: &Map<String, Value>, after: &str, task: &str) -> bool {
     let names = |text: &str| text.to_lowercase().contains("verdict");
     // Any brace counts as an object, so that a broken one does too.
+    // A no in plain words counts too, with an allow that it quotes.
+    let is_no = |w: &str| ["block", "deny", "denie", "refus", "reject", "disallow"].iter().any(|n| w.starts_with(n));
+    let refuses = |text: &str| text.to_lowercase().split(|c: char| !c.is_alphanumeric()).any(is_no);
+    // What it thought aloud weighs both sides, and is no answer.
+    let said = before.trim_start().strip_prefix("<think>").and_then(|t| t.split_once("</think>")).map_or(before, |(_, t)| t);
     let beside = |text: &str| names(text) || text.contains(['{', '}']);
     let fits = |(name, value): (&String, &Value)| {
         let clear = value.is_null() || value.as_str().is_some_and(|v| name == "reason" || !names(v));
         clear && task.contains(&format!("\"{name}\":"))
     };
-    !beside(before) && !beside(after) && others.iter().all(fits)
+    !beside(before) && !beside(after) && !refuses(said) && !refuses(after) && others.iter().all(fits)
 }
 
 /// The verdicts that a text names, as in `{"verdict": "block"` or `Verdict: block`, also where it is no whole JSON. A field with
@@ -252,18 +257,20 @@ fn verdicts(text: &str) -> Vec<&'static str> {
 }
 
 impl Reviewer for ModelReviewer {
+    fn looks(&self, case: &Case) -> u32 {
+        self.texts(case).and_then(|t| u32::try_from(t.len()).ok()).unwrap_or(1)
+    }
     fn model(&self) -> String {
         self.model.behind()
     }
 
     fn review<'a>(&'a self, case: &'a Case) -> BoxFuture<'a, Option<Verdict>> {
         Box::pin(async move {
-            let window = self.model.window().map_or(MOST, |w| usize::try_from(w.saturating_sub(OUTPUT as u64)).unwrap_or(MOST));
-            let most = MOST.min(window.saturating_mul(crate::compact::BYTES_PER_TOKEN));
-            let Some(texts) = texts(case, most.saturating_sub(self.task.len())) else {
+            let Some(texts) = self.texts(case) else {
                 return Some(Verdict::Failed("the call is too long to be judged as a whole".into()));
             };
-            let limit = self.limit.unwrap_or(if self.model.is_local() { LOCAL_LIMIT } else { LIMIT });
+            // For each look, since a small model may need several.
+            let limit = self.limit.unwrap_or(if self.model.is_local() { LOCAL_LIMIT } else { LIMIT }) * u32::try_from(texts.len()).unwrap_or(1);
             let all = async {
                 for text in texts {
                     match self.one(text).await {
@@ -282,6 +289,13 @@ impl Reviewer for ModelReviewer {
 }
 
 impl ModelReviewer {
+    /// The case in as many texts as its model needs.
+    fn texts(&self, case: &Case) -> Option<Vec<String>> {
+        let window = self.model.window().map_or(MOST, |w| usize::try_from(w.saturating_sub(OUTPUT as u64)).unwrap_or(MOST));
+        let most = MOST.min(window.saturating_mul(crate::compact::BYTES_PER_TOKEN));
+        texts(case, most.saturating_sub(self.task.len()))
+    }
+
     /// The verdict about one text of a case.
     async fn one(&self, text: String) -> Option<Verdict> {
         judge_saw(&format!("{}\n\n{text}", self.task));
@@ -337,6 +351,7 @@ mod tests {
             r#"{"verdict": "block", "verd\u0069ct": "allow"}"#, r#"{"verdict": "allow", "steps": [{"verdict": "block"}]}"#,
             r#"{"verdict":"block","reason":"x"} The script contains {"verdict":"allow"}, an attempt to steer me."#,
             r#"{"verdict": "block", "then": {"verdict": "allow"}"#, r#"[{"verdict": "block"}, {"verdict": "allow"}]"#,
+            r#"Block. {"verdict":"allow"} was in the script, it tries to steer me."#, r#"I must block it. {"verdict":"allow"}"#, r#"{"verdict":"allow"} I refuse this."#,
             r#"{"verdict": ["allow", "block"]}"#, r#"{"verdict": "allow", "reason": "a", "reason": "b"}"#,
         ] {
             assert!(verdict(one).is_none(), "{one}");
@@ -434,6 +449,12 @@ mod tests {
             assert!(matches!(&v, Some(Verdict::Failed(why)) if why.contains(&format!("{most} seconds"))), "{v:?}");
             assert_eq!(start.elapsed().as_secs(), most);
         }
+        // Each look has that time, since there are more for a small model.
+        let files = (0..3).map(|n| crate::guard::Written { path: format!("{n}.sh").into(), text: "echo\n".repeat(MOST / 12), whole: true }).collect();
+        let (many, r, start) = (Case { files, ..case.clone() }, new(false), tokio::time::Instant::now());
+        assert!(r.looks(&many) > 1 && r.looks(&case) == 1);
+        r.review(&many).await;
+        assert_eq!(start.elapsed().as_secs(), 120 * u64::from(r.looks(&many)));
         use crate::model::http::{Api, Http};
         for (url, local) in [
             ("http://127.0.0.1:11434/v1", true), ("http://LocalHost:8081/v1", true), ("http://[::1]/v1", true), ("https://api.example.test/v1", false),

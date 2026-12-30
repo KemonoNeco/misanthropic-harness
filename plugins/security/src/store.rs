@@ -246,7 +246,7 @@ impl Evidence for Records {
 
     fn check(&self, id: &str, _: &str) -> Result<Shown, String> {
         let sql = format!("SELECT {FINDING} FROM security_findings WHERE starts_with(id, $1) ORDER BY place LIMIT 2");
-        let sql_of = "SELECT g.project FROM security_findings f JOIN security_tests t ON t.id = f.test JOIN goal_tasks g ON g.id = t.task WHERE f.id = $1";
+        let sql_of = "SELECT g.project, f.session FROM security_findings f JOIN security_tests t ON t.id = f.test JOIN goal_tasks g ON g.id = t.task WHERE f.id = $1";
         let id = id.trim();
         let found = self.db.look(|w| w.rows(&sql, &[&id])).map_err(|e| e.to_string())?;
         let f = match found.as_slice() {
@@ -264,7 +264,8 @@ impl Evidence for Records {
         // What it claims and not its last answer, which can differ each time that it is there.
         let sha256 = hash(&serde_json::json!([f.id, f.title, f.severity, f.request, f.looks_for]).to_string());
         let folders = rows.iter().map(|r| PathBuf::from(r.get::<_, String>(0))).collect();
-        Ok(Shown { line: in_line(&f), id: f.id, sha256, from_others: true, folders })
+        let session = rows.first().map(|r| r.get::<_, String>(1)).filter(|s| !s.is_empty());
+        Ok(Shown { line: in_line(&f), id: f.id, sha256, from_others: true, folders, session })
     }
 
     fn release(&self, _: &str) -> Result<(), String> {

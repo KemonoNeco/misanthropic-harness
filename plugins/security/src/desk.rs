@@ -7,8 +7,10 @@
 
 use crate::area::Area;
 use crate::targets::{Limits, Ports, Target, Targets};
+use crate::store::Records;
 use crate::{assets, Security, Test};
 use misan_database::Database;
+use misan_harness::evidence::{Evidence, Shown};
 use misan_harness::guard::Approver;
 use misan_plugin_containers::{Containers, Room};
 use misan_plugin_goals::{Goals, Prepare, TaskId};
@@ -246,5 +248,49 @@ impl Tests {
                 None
             }
         }
+    }
+}
+
+/// The confirmed findings of the user as evidence for their goals, for [`Goals::brings`]. As long as testing is off there are none, and nothing
+/// of it is in the database.
+pub struct Findings {
+    targets: Targets,
+    db: Database,
+}
+
+impl Findings {
+    pub fn new(targets: Targets, db: Database) -> Findings {
+        Findings { targets, db }
+    }
+
+    /// Those of this user, beside what else goals can rest on.
+    pub fn beside(mut others: Vec<Arc<dyn Evidence>>, db: &Database) -> Vec<Arc<dyn Evidence>> {
+        others.extend(Targets::of_user().map(|t| Arc::new(Findings::new(t, db.clone())) as Arc<dyn Evidence>));
+        others
+    }
+
+    fn records(&self) -> Result<Records, String> {
+        if !self.targets.is_on() {
+            return Err("Security testing is off, so there are no findings.".into());
+        }
+        Records::open(self.db.clone()).map_err(|e| e.to_string())
+    }
+}
+
+impl Evidence for Findings {
+    fn what(&self) -> &str {
+        "finding"
+    }
+    fn newest(&self, session: &str, most: usize) -> Result<Vec<(String, String)>, String> {
+        if self.targets.is_on() { self.records()?.newest(session, most) } else { Ok(vec![]) }
+    }
+    fn keep(&self, id: &str, goal: &str) -> Result<String, String> {
+        self.records()?.keep(id, goal)
+    }
+    fn check(&self, id: &str, goal: &str) -> Result<Shown, String> {
+        self.records()?.check(id, goal)
+    }
+    fn release(&self, _: &str) -> Result<(), String> {
+        Ok(())
     }
 }

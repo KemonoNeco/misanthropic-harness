@@ -97,7 +97,7 @@ async fn a_go_right_after_a_pause_is_not_lost() {
     d.says("set Make it\ncheck: test -f made").await;
     d.at_work().await;
     d.says("pause 1").await;
-    assert_eq!(d.says("go 1").await, "Goal 1 goes on.");
+    assert!(d.says("go 1").await.starts_with("Goal 1 goes on."));
     d.over().await;
     assert_eq!(d.state(1), TaskState::Done, "{}", d.told());
 }

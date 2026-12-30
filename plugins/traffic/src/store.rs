@@ -103,6 +103,17 @@ pub struct Kept {
     pub what: Clean,
 }
 
+/// Which requests somebody wants to see. All that is said has to hold.
+#[derive(Clone, Debug, Default)]
+pub struct Which {
+    /// The start of the id of their session.
+    pub session: Option<String>,
+    /// What they are evidence for.
+    pub goal: Option<String>,
+    /// The start of the id of one. Only those before it.
+    pub before: Option<String>,
+}
+
 type Clock = dyn Fn() -> SystemTime + Send + Sync;
 
 /// The recorded requests of a home. Copies share it. While one is there, it deletes what is too old each hour, so open it also in a
@@ -260,7 +271,29 @@ impl Store {
 
     /// The newest requests, of one session or of all.
     pub fn newest(&self, session: Option<&str>, most: u32) -> Result<Vec<Kept>, Error> {
-        let sql = format!("SELECT {COLUMNS} FROM traffic WHERE $1::text IS NULL OR session = $1 ORDER BY at DESC, id LIMIT $2");
+        self.newest_of("$1::text IS NULL OR session = $1", session, most)
+    }
+
+    /// The newest of those that are meant.
+    pub fn list(&self, which: &Which, most: u32) -> Result<Vec<Kept>, Error> {
+        let before = which.before.as_deref().map(|b| self.find(b)).transpose()?.map(|k| (ms(k.at), k.id));
+        let (at, id) = before.unzip();
+        let sql = format!(
+            "SELECT {COLUMNS} FROM traffic WHERE ($1::text IS NULL OR starts_with(session, $1))
+             AND ($2::text IS NULL OR id IN (SELECT id FROM traffic_evidence WHERE goal = $2))
+             AND ($3::bigint IS NULL OR at < $3 OR (at = $3 AND id > $4)) ORDER BY at DESC, id LIMIT $5"
+        );
+        let rows = self.0.shelf.db.look(|w| w.rows(&sql, &[&which.session, &which.goal, &at, &id, &i64::from(most)]))?;
+        rows.iter().map(|r| self.0.shelf.read(r, false)).collect()
+    }
+
+    /// Those of a session that can show something. Of a request to a model there are only figures, and an agent makes one with each step.
+    pub(crate) fn newest_shown(&self, session: &str, most: u32) -> Result<Vec<Kept>, Error> {
+        self.newest_of("session = $1 AND by <> 'model'", Some(session), most)
+    }
+
+    fn newest_of(&self, which: &str, session: Option<&str>, most: u32) -> Result<Vec<Kept>, Error> {
+        let sql = format!("SELECT {COLUMNS} FROM traffic WHERE {which} ORDER BY at DESC, id LIMIT $2");
         let rows = self.0.shelf.db.look(|w| w.rows(&sql, &[&session, &i64::from(most)]))?;
         rows.iter().map(|r| self.0.shelf.read(r, false)).collect()
     }

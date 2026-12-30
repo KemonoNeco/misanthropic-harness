@@ -11,7 +11,7 @@ use misan_harness::plugin::Plugin;
 use misan_plugin_budget::{Budget, Paid, Price};
 use misan_plugin_goals::{Crew, Desk, Goals, Hand, House, Limited, Make, Money, Order, Prepare, Prepared, TaskId, Wanted};
 use misan_plugin_keep::Keep;
-use misan_plugin_security::{as_goal, Targets, Tests};
+use misan_plugin_security::{as_goal, Findings, Targets, Tests};
 use misan_tui::{Apart, AtTerminal, Beside, Command, Program};
 use std::io::Write;
 use std::path::Path;
@@ -86,7 +86,7 @@ impl Rooms {
         // No earlier version counted anything here.
         let old = self.args.sessions.as_deref().unwrap_or(Path::new(".")).join("budget");
         let month = self.args.month.map_or(Budget::DEFAULT, misan_plugin_budget::Money::dollars);
-        Ok((Budget::open(&self.db, &old, month, 0).map_err(|e| e.to_string())?, price))
+        Ok((Budget::open(&self.db, &old, month, crate::utc_offset()).map_err(|e| e.to_string())?, price))
     }
 }
 
@@ -103,12 +103,17 @@ impl House for Rooms {
         self.budget().ok()?.0.purpose(&purpose(goal)).ok()?.map(|p| p.to_string())
     }
 
+    fn out_of_month(&self, goal: TaskId) -> Option<String> {
+        let month = self.budget().ok()?.0.purpose(&purpose(goal)).ok()??.by_month?;
+        Some(format!("The limit of the month is used up: {month}. It is for all goals together. --dollars-a-month sets another one at the next start."))
+    }
+
     fn crew(&self, project: &Path, goal: Option<TaskId>) -> Result<Crew, String> {
         let name = self.args.model.as_deref().ok_or("Say with --model which model works on goals.")?;
         let model = self.args.model(name, self.args.effort.as_deref()).map_err(|e| e.to_string())?;
         let (args, user, folder, reach) = (self.args.clone(), self.user.clone(), project.to_path_buf(), self.local.clone().map(Reach::LocalOnly));
         let make: Make = Arc::new(move |model| {
-            let mut c = args.config_in(&folder, model).map_err(|e| e.to_string())?;
+            let mut c = args.config_in(&folder, model, true).map_err(|e| e.to_string())?;
             (c.approver, c.reach) = (user.clone(), reach.clone());
             Ok(c)
         });
@@ -121,7 +126,7 @@ impl House for Rooms {
             let keep = self.args.keep_for(project).cloned();
             Arc::new(move |mut config, _| {
                 keep.iter().for_each(|k| k.joins_goal(&mut config, worker_of));
-                Ok(Prepared { config, shows: None })
+                Ok(Prepared { config, shows: None, others: None })
             })
         };
         let money = match goal.filter(|_| paid) {
@@ -172,7 +177,7 @@ impl Args {
             args.store(folder, args.project())?;
             let place = args.opened.get().ok_or("The sessions are not open.")?.place.clone();
             let db = Database::open(place)?;
-            let goals = Goals::open(&db)?;
+            let goals = Goals::open(&db)?.brings(Findings::beside(args.recording()?.evidence(), &db));
             let local = args.local_only()?;
             args.keep.iter().for_each(Keep::has_goals);
             let project = args.project().to_path_buf();
@@ -255,7 +260,7 @@ impl Program for Window {
         if self.desk.is_some() {
             all.push(Command::new(GOAL, "[what]", "goals that agents work on until they are reached. /goal help shows all"));
             all.push(Command::new(TARGETS, "[what]", "what of yours may be tested for weaknesses, and such tests. /targets help shows all"));
-            all.push(Command::new(TRAFFIC, "[id]", "the newest web requests, if they are recorded, or one of them"));
+            all.push(Command::new(TRAFFIC, "[which]", "the newest web requests, if they are recorded, or one of them"));
         }
         all
     }
@@ -362,7 +367,7 @@ mod tests {
         let goals = Goals::open(&db).unwrap();
         let new = |title: &str| misan_plugin_goals::NewTask {
             by: title.into(), project: project.display().to_string(), title: title.into(), goals: vec![(title.into(), misan_plugin_goals::Proof::Judged)],
-            criteria: vec![], frozen: vec![], budget: Default::default(), reads: vec![],
+            criteria: vec![], frozen: vec![], budget: Default::default(), reads: vec![], alone: false,
         };
         let (plain, test) = (goals.add(&new("Make it")).unwrap(), goals.add(&new("Security test: my shop")).unwrap());
         let tests = Tests::new(Targets::in_home(&home), db.clone(), goals, Arc::new(Nobody), |_| ());

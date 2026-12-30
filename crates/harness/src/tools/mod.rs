@@ -101,6 +101,9 @@ pub struct Plan {
     /// What this gives back is not by others, whatever it touches: it only says what the tool did. Else the result of a call that
     /// reaches out is marked as text from outside.
     pub own_text: bool,
+    /// It reaches out, but only looks at what is open there already, and sends and changes nothing. So nobody is asked, unless a rule of the user says so.
+    /// What it gives back is by others all the same. For the harness's own [browser](browser); a plugin's tool that asks nobody is [`Access::Own`].
+    pub only_looks: bool,
     /// Names that rules can put in brackets, such as `computer(left_click)` or `Skill(deploy)`. Deny and ask rules look
     /// at all of them, allow rules only at the first, but a look at MCP resources needs one for each server.
     pub names: Vec<String>,
@@ -207,6 +210,7 @@ impl From<Access> for Plan {
             in_full: false,
             lasts: false,
             own_text: false,
+            only_looks: false,
             names: vec![],
             typed: None,
         }

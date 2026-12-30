@@ -1,7 +1,7 @@
 //! What the tools do. The reading ones make a text of what the database has, as far as the client may see it, and the other two change one
 //! thing each.
 
-use crate::home::{Base, Home, REFUSED};
+use crate::home::{Base, Home};
 use crate::sight::{of_call, of_file, of_limit, of_node, of_text, of_user, Sight};
 use crate::text::{name, part, quote, short, HEAD};
 use crate::tools::{Ask, Sort};
@@ -54,6 +54,11 @@ fn no<T>(why: impl Into<String>) -> Result<T, No> {
 /// The same whether it isn't there or isn't cleared, since that is nobody's business either.
 fn nothing<T>(home: &Home, what: &str) -> Result<T, No> {
     no(format!("There is no such {what}, or it is held back because the user hasn't cleared it for {}.", home.whom.service()))
+}
+
+fn for_local(home: &Home) -> String {
+    let lifts = home.lifts();
+    format!("A goal is held back, since a session for it ran under \"local models only\". No clearing of a folder changes that. Only the user can lift it, {lifts}")
 }
 
 /// A task that the client may hear of, with all that is read at once.
@@ -180,7 +185,11 @@ impl<'a> Answers<'a> {
 
     fn one(&self, goals: &Goals, id: i64, page: &Page) -> Result<Seen, No> {
         let Some(view) = goals.earlier(TaskId(id))? else { return nothing(self.home, "goal") };
-        self.load(view, page)?.map_or_else(|| nothing(self.home, "goal"), Ok)
+        match self.load(view, page)? {
+            Some(seen) => Ok(seen),
+            None if page.sight.held_for_local() => no(for_local(self.home)),
+            None => nothing(self.home, "goal"),
+        }
     }
 
     /// All tasks that the client may hear of, the newest first.
@@ -220,8 +229,12 @@ impl<'a> Answers<'a> {
             let service = self.home.whom.service();
             text += &format!(
                 "\nSomething is held back, since the user hasn't cleared all folders that it came from for {service}, or nobody can tell where it \
-                 came from. Only the user can clear a folder, with: misan-assistant clear {service} FOLDER\n"
+                 came from. Only the user can clear a folder, with: {}\n",
+                self.home.clears()
             );
+        }
+        if page.sight.held_for_local() {
+            text += &format!("\n{}\n", for_local(self.home));
         }
         Ok(done(text))
     }
@@ -571,7 +584,7 @@ impl<'a> Answers<'a> {
 
     /// Looked up right before the change, and first of all, so that whoever may not change learns nothing.
     fn is_allowed(&self) -> Result<(), No> {
-        if self.home.may_change() { Ok(()) } else { no(REFUSED) }
+        if self.home.may_change() { Ok(()) } else { no(self.home.refused()) }
     }
 
     fn add_hint(&self, goals: &Goals, goal: i64, text: &str) -> Result<Done, No> {
