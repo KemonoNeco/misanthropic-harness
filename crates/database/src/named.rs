@@ -26,7 +26,7 @@ impl Address {
         // Such as `me:password@localhost`. A plain path that has these signs begins in another way.
         let is_path = text.starts_with(['/', '.', '~', '\\']) || matches!(text.as_bytes(), [d, b':', b'/' | b'\\', ..] if d.is_ascii_alphabetic());
         let names_user = !is_path && text.rsplit_once('@').is_some_and(|(user, _)| user.contains(':'));
-        text.contains("://") || text.contains("password=") || ["postgresql", "postgres"].iter().any(|s| begins(s)) || names_user
+        text.contains("://") || text.contains("password=") || ["postgresql", "postgres"].iter().any(begins) || names_user
     }
 
     /// No error repeats any of it.
