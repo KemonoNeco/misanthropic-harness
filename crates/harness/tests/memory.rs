@@ -141,6 +141,20 @@ async fn a_memory_is_not_replaced_unseen_and_its_earlier_versions_stay() {
     assert!(std::fs::read_dir(&old).unwrap().any(|e| std::fs::read_to_string(e.unwrap().path()).unwrap().contains("Version 15.")));
 }
 
+/// As the old Notepad saves it.
+#[tokio::test]
+async fn a_memory_in_utf16_is_listed_and_read() {
+    let p = place();
+    let text = "---\ndescription: Größen\n---\nDie Säge ist blau.";
+    let file = p.user_file("saw.md");
+    put(&file, "");
+    std::fs::write(&file, [0xff, 0xfe].into_iter().chain(text.encode_utf16().flat_map(u16::to_le_bytes)).collect::<Vec<u8>>()).unwrap();
+    let (agent, model) = p.run_in(&p.root, &[read("saw")], |_| {}).await;
+    drop(agent);
+    let said = told(&model);
+    assert!(said.contains("Größen") && said.contains("Die Säge ist blau."), "{said}");
+}
+
 fn for_all(name: &str, about: &str, text: &str) -> Call<'static> {
     ("MemorySave", json!({"name": name, "description": about, "text": text, "scope": "user", "from_user": true}))
 }

@@ -379,13 +379,18 @@ async fn a_message_for_now_also_stops_the_calls_that_wait_to_run_beside_each_oth
 /// Ends the turn after the first call.
 struct Ender(Mutex<bool>);
 
-/// Says something with a stop, once as a reply ends, or once while the agent hears a message.
-struct Late(Arc<Mutex<Option<Steer>>>, bool);
+/// Says something with a stop, once as a reply ends, or once while the agent hears a message. The stop can also come by itself.
+struct Late(Arc<Mutex<Option<Steer>>>, bool, bool);
 
 impl Late {
     fn speaks(&self) {
         if let Some(s) = self.0.lock().unwrap().take() {
-            s.stop_and_say("do this instead");
+            if self.2 {
+                s.say(When::Now, "do this instead");
+                s.stop();
+            } else {
+                s.stop_and_say("do this instead");
+            }
         }
     }
 }
@@ -409,24 +414,24 @@ impl Hooks for Late {
     }
 }
 
-struct SpeaksLate(Arc<Mutex<Option<Steer>>>, bool);
+struct SpeaksLate(Arc<Mutex<Option<Steer>>>, bool, bool);
 
 impl Plugin for SpeaksLate {
     fn name(&self) -> &str {
         "late"
     }
     fn register(&self, to: &mut Registry) -> io::Result<()> {
-        to.hooks(Late(self.0.clone(), self.1));
+        to.hooks(Late(self.0.clone(), self.1, self.2));
         Ok(())
     }
 }
 
 #[tokio::test]
 async fn a_message_with_a_stop_is_answered_however_late_it_comes() {
-    for at_the_end in [true, false] {
+    for (at_the_end, apart) in [(true, false), (true, true), (false, false)] {
         let late = Arc::new(Mutex::new(None));
         let by = late.clone();
-        let mut s = set(vec![says("one"), says("two")], |c| c.plugins.push(Arc::new(SpeaksLate(by, at_the_end)))).await;
+        let mut s = set(vec![says("one"), says("two")], |c| c.plugins.push(Arc::new(SpeaksLate(by, at_the_end, apart)))).await;
         *late.lock().unwrap() = Some(s.agent.steer());
         let end = s.go().await.unwrap();
         assert_eq!(end, Ended::Answer(if at_the_end { "two" } else { "one" }.into()), "{at_the_end}");

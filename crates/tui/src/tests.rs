@@ -450,6 +450,73 @@ async fn the_window_closes_while_the_agent_works_and_the_session_can_go_on() {
     assert!(seen.contains("› go") && seen.contains("This session goes on."), "{seen}");
 }
 
+/// Git takes its time with a worktree, which can't be broken off.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_that_ends_while_git_makes_a_worktree_is_not_waited_for_and_that_is_said() {
+    let begins = async || {
+        let (dir, _, mut c) = config(vec![calls("", "EnterWorktree", json!({"name": "tree"}))]);
+        let project = dir.path().join("project");
+        let git = |args: &[&str]| {
+            let who = ["-c", "user.name=a", "-c", "user.email=a@example.com"];
+            assert!(std::process::Command::new("git").args(who).args(args).current_dir(&project).output().unwrap().status.success());
+        };
+        git(&["init", "-q"]);
+        git(&["commit", "-q", "--allow-empty", "-m", "start"]);
+        let hook = project.join(".git/hooks/post-checkout");
+        std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+        std::fs::write(&hook, "#!/bin/sh\ntouch \"$(git rev-parse --git-common-dir)/begun\"\nsleep 8\n").unwrap();
+        std::fs::set_permissions(&hook, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        c.hold_back.clear();
+        (dir, project.join(".git/begun"), begin(c, None).await.unwrap())
+    };
+    // As for `/clear`: the next session says it.
+    let (_dir, begun, ready) = begins().await;
+    let (mut app, mut running) = Running::new(ready);
+    app.press(key(KeyCode::Char('g'), KeyModifiers::NONE), Instant::now());
+    app.press(key(KeyCode::Enter, KeyModifiers::NONE), Instant::now());
+    let mut screen = Terminal::new(TestBackend::new(80, 30)).unwrap();
+    let mut asked = Instant::now();
+    while !begun.exists() {
+        while let Ok(n) = running.news.try_recv() {
+            app.hear(n);
+        }
+        screen.draw(|f| app.draw(f)).unwrap();
+        // A question takes no key at first.
+        if asked.elapsed() > Duration::from_millis(1500) {
+            app.press(key(KeyCode::Char('y'), KeyModifiers::NONE), Instant::now());
+            asked = Instant::now();
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let since = Instant::now();
+    let left = running.end(app).await;
+    assert!(left == Left::Unsure && since.elapsed() < LAST_WORDS, "{left:?} {:?}", since.elapsed());
+    let mut d = Desk::new(vec![]).await;
+    d.app.begins(Some(true), &left);
+    assert!(d.look().contains("Git was still making or removing a worktree"), "{}", d.look());
+    assert!(!IS_UNSURE.load(Ordering::SeqCst));
+
+    // And as the last one: the program says it when it ends.
+    let (_dir, begun, ready) = begins().await;
+    let (press, keys) = unbounded_channel();
+    let closes = async {
+        for k in [KeyCode::Char('g'), KeyCode::Char('o'), KeyCode::Enter] {
+            press.send(key(k, KeyModifiers::NONE)).unwrap();
+        }
+        while !begun.exists() {
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+            press.send(key(KeyCode::Char('y'), KeyModifiers::NONE)).unwrap();
+            tokio::time::sleep(Duration::from_millis(1000)).await;
+        }
+        press.send(key(KeyCode::Char('d'), KeyModifiers::CONTROL)).unwrap();
+        Instant::now()
+    };
+    let (closed, since) = futures::join!(drive(&mut screen, keys, ready), closes);
+    assert!(closed.unwrap().worktrees.is_empty() && since.elapsed() < LAST_WORDS, "{:?}", since.elapsed());
+    assert!(IS_UNSURE.load(Ordering::SeqCst));
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn every_row_of_a_call_is_shown_before_a_yes_however_fast_the_keys_come() {
     let command = (0..40).map(|i| format!("echo row{i}.")).collect::<Vec<_>>().join("\n");

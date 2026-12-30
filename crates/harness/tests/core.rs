@@ -456,6 +456,8 @@ async fn a_worktree_can_be_kept_and_wrong_calls_are_explained() {
 struct Echo {
     main: Mutex<std::collections::VecDeque<Result<Reply, ModelError>>>,
     sent: Mutex<Vec<Message>>,
+    /// The tools of the last request, as text.
+    offered: Mutex<String>,
 }
 
 impl Model for Echo {
@@ -470,6 +472,7 @@ impl Model for Echo {
         let reply = match (r.messages.first(), r.messages.last()) {
             (Some(Message::User(t)), _) if t == "go" => {
                 *self.sent.lock().unwrap() = r.messages.to_vec();
+                *self.offered.lock().unwrap() = r.tools.iter().map(|t| format!("{}: {}\n", t.name, t.description)).collect();
                 self.main.lock().unwrap().pop_front().unwrap_or_else(|| says("ok"))
             }
             (_, Some(Message::User(t))) if t == "wait" => return Box::pin(std::future::pending()),
@@ -753,6 +756,25 @@ async fn an_address_from_a_skills_description_does_not_count_as_the_users_wish()
     .await;
     let r = s.go().await;
     assert!(r[0].error && r[0].text.contains("not from the user"), "{}", r[0].text);
+}
+
+/// As the old Notepad saves it.
+#[tokio::test]
+async fn a_skill_in_utf16_is_listed_and_gives_its_text() {
+    let mut s = crew(vec![calls(&[("Skill", json!({"skill": "cake"}))])], |mut c| {
+        let skills = c.settings.project().join("skills");
+        std::fs::create_dir_all(skills.join("cake")).unwrap();
+        let text = "---\nname: cake\ndescription: Bäckt\n---\nRühren.";
+        let bytes: Vec<u8> = [0xff, 0xfe].into_iter().chain(text.encode_utf16().flat_map(u16::to_le_bytes)).collect();
+        std::fs::write(skills.join("cake/SKILL.md"), bytes).unwrap();
+        c.skills = vec![skills];
+        c
+    })
+    .await;
+    let r = s.go().await;
+    let offered = s.model.offered.lock().unwrap().clone();
+    assert!(offered.contains("cake: Bäckt"), "{offered}");
+    assert!(r[0].text.contains("Rühren."), "{}", r[0].text);
 }
 
 /// Else a project could put its own words under the name of a skill that the user keeps to himself.

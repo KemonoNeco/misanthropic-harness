@@ -33,7 +33,7 @@ pub use text::clean;
 
 use app::{App, Want};
 use futures::future::BoxFuture;
-use link::{News, Side, Wish};
+use link::{Left, News, Side, Wish};
 use misan_harness::agent::{Agent, Ended};
 use misan_harness::guard::Approver;
 use misan_harness::model::Model;
@@ -55,7 +55,7 @@ const FRAME: Duration = Duration::from_millis(16);
 /// How long an agent gets to end its turn when the window closes.
 const LAST_WORDS: Duration = Duration::from_secs(3);
 
-/// A session ended while git still made or removed a worktree.
+/// The last session ended while git still made or removed a worktree. For those before it, the window said so.
 static IS_UNSURE: AtomicBool = AtomicBool::new(false);
 
 /// Ends the program's runtime. That waits for tools that were stopped but can't break off in the middle, such as git with a worktree, and
@@ -187,7 +187,7 @@ async fn begin(mut config: Config, program: Option<Arc<dyn Program>>) -> io::Res
 
 /// A session in the window.
 struct Running {
-    work: JoinHandle<Option<PathBuf>>,
+    work: JoinHandle<Left>,
     steer: Steer,
     news: UnboundedReceiver<News>,
 }
@@ -200,8 +200,8 @@ impl Running {
         (app, Running { work: tokio::spawn(link::work(agent, wished, side)), steer, news })
     }
 
-    /// Ends the agent. Gives the worktree that it was still in.
-    async fn end(self, app: App) -> Option<PathBuf> {
+    /// Ends the agent.
+    async fn end(self, app: App) -> Left {
         let Running { mut work, steer, news } = self;
         // Questions that are open count as not answered.
         drop(app);
@@ -211,12 +211,12 @@ impl Running {
         }
         steer.stop();
         match tokio::time::timeout(LAST_WORDS, &mut work).await {
-            Ok(done) => done.ok().flatten(),
+            Ok(done) => done.unwrap_or_default(),
             Err(_) => {
                 work.abort();
                 // It lets go of its programs and its store before this returns.
                 let _ = work.await;
-                None
+                Left::Nothing
             }
         }
     }
@@ -290,8 +290,10 @@ async fn drive<B: Backend>(terminal: &mut Terminal<B>, mut keys: UnboundedReceiv
                     let before = app.spoken().then_some(app.session.is_some());
                     let old = std::mem::replace(&mut app, new);
                     let left = std::mem::replace(&mut running, now_running).end(old).await;
-                    app.begins(before, left.as_deref());
-                    worktrees.extend(left);
+                    app.begins(before, &left);
+                    if let Left::In(folder) = left {
+                        worktrees.push(folder);
+                    }
                 }
                 Err(e) => app.fails(&format!("The other session could not start, so this one goes on: {e}")),
             }
@@ -310,7 +312,11 @@ async fn drive<B: Backend>(terminal: &mut Terminal<B>, mut keys: UnboundedReceiv
         return result.map(|()| Closed { session, worktrees });
     }
     let session = session.filter(|_| app.spoken());
-    worktrees.extend(running.end(app).await);
+    match running.end(app).await {
+        Left::Nothing => {}
+        Left::In(folder) => worktrees.push(folder),
+        Left::Unsure => IS_UNSURE.store(true, Ordering::SeqCst),
+    }
     result.map(|()| Closed { session, worktrees })
 }
 

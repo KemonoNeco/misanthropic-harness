@@ -2,7 +2,7 @@
 
 use crate::ask::{field, type_in, Open};
 use crate::command::{self, Command, Needs, Typed};
-use crate::link::{Call, News, Side, Wish};
+use crate::link::{Call, Left, News, Side, Wish};
 use crate::menu::{Menu, Of, Row, Then};
 use crate::terminal::Pressed;
 use crossterm::event::{Event as Input, KeyCode, KeyModifiers};
@@ -198,7 +198,7 @@ impl App {
     }
 
     /// Says that another session is here now. `before` tells of the last one whether it was saved, if anything was said in it.
-    pub fn begins(&mut self, before: Option<bool>, worktree: Option<&Path>) {
+    pub fn begins(&mut self, before: Option<bool>, left: &Left) {
         let new = if self.spoken() { "" } else { "A new session. " };
         match before {
             Some(true) => self.note(format!("{new}The one before is saved, and /resume leads back to it.")),
@@ -206,8 +206,10 @@ impl App {
             None if !new.is_empty() => self.note(new.trim()),
             None => {}
         }
-        if let Some(folder) = worktree {
-            self.note(format!("The agent of the one before was still in the worktree {}.", folder.display()));
+        match left {
+            Left::Nothing => {}
+            Left::In(folder) => self.note(format!("The agent of the one before was still in the worktree {}.", folder.display())),
+            Left::Unsure => self.note("Git was still making or removing a worktree for the one before. If it is there, it stays in .claude/worktrees."),
         }
     }
 

@@ -197,3 +197,19 @@ impl Address {
         Ok(self.steer.add(when, Word::Letter(job.sender(), text.into())))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_stop_ends_with_the_message_that_brought_it_unless_there_was_another() {
+        let steer = Steer::default();
+        steer.stop_and_say("do this");
+        assert!(steer.is_stopped() && steer.next(false).is_some() && !steer.is_stopped());
+        // One for itself after that still ends the turn.
+        steer.stop_and_say("do this");
+        steer.stop();
+        assert!(steer.next(false).is_some() && steer.is_stopped());
+    }
+}
