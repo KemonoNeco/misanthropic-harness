@@ -17,6 +17,7 @@ tokio = { version = "1.55.0", features = ["rt", "macros", "sync", "time"] }
 
 [dev-dependencies]
 misan-database = { path = "../../crates/database", features = ["testing"] }
+misan-plugin-budget = { path = "../budget" }
 misan-testkit = { path = "../../crates/testkit" }
 tempfile = "3.27.0"
 tokio = { version = "1.55.0", features = ["rt-multi-thread"] }

@@ -9,7 +9,7 @@
 
 use crate::care::aside;
 use crate::frozen::in_one_line;
-use crate::meter::{locked, short};
+use crate::meter::{locked, short, NO_MONEY};
 use crate::types::*;
 use crate::{suggest_criteria, Engine, Error, Goals, Running, Suggested, Task, Tells};
 use misan_harness::local::Reach;
@@ -40,6 +40,19 @@ pub trait House: Send + Sync {
     fn crew(&self, project: &Path, goal: Option<TaskId>) -> Result<Crew, String>;
     /// The user just began this goal in this program, or said to go on with it. What they agreed to in the session where they said so can go along.
     fn begins(&self, _goal: TaskId) {}
+    /// Whether a limit in money can be kept here. If not, this says why, and then no model that costs money works on a goal.
+    fn may_pay(&self) -> Result<(), String> {
+        Err("This program knows no price for its model, so it can't keep a limit.".into())
+    }
+    /// The user says how much this goal can cost in all. What was spent for it stays. It is kept for after a restart, and [`Crew::money`] of this
+    /// goal draws from it. It waits for the database, as does the next.
+    fn allows_money(&self, _goal: TaskId, _most: Limited) -> Result<(), String> {
+        self.may_pay()
+    }
+    /// How the money of this goal stands, for the user. Nothing if it has none.
+    fn money(&self, _goal: TaskId) -> Option<String> {
+        None
+    }
     /// It has ended, so what went along holds no longer. A pause is no end. It can be said more than once.
     fn is_over(&self, _goal: TaskId) {}
     /// Something that the user should read, while they do something else. It can hold what others wrote.
@@ -86,12 +99,32 @@ pub struct Wanted {
     pub budget: More,
 }
 
+/// How much a goal can cost in money.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Limited {
+    /// Millionths of a dollar.
+    To(u64),
+    /// The user wants no limit for the goal itself, only that of the month.
+    ByTheMonth,
+}
+
+impl std::fmt::Display for Limited {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        match self {
+            // Rounded up, so that it never looks like less.
+            Limited::To(micros) => write!(f, "at most ${}.{:02}", micros.div_ceil(10_000) / 100, micros.div_ceil(10_000) % 100),
+            Limited::ByTheMonth => write!(f, "no limit but that of the month"),
+        }
+    }
+}
+
 /// The parts of a budget that the user named. Each is for the whole work, with what was used before.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct More {
     pub rounds: Option<u32>,
     pub tokens: Option<u64>,
     pub time: Option<Duration>,
+    pub money: Option<Limited>,
 }
 
 impl More {
@@ -105,7 +138,7 @@ impl More {
 
     /// Takes one part, if it is one.
     fn takes(&mut self, name: &str, value: &str) -> Result<bool, String> {
-        let bad = || format!("{value:?} is no value for {name}. Say it such as rounds: 40, tokens: 3m or time: 90min.");
+        let bad = || format!("{value:?} is no value for {name}. Say it such as rounds: 40, tokens: 3m, time: 90min or money: 5.");
         let value = value.trim();
         match name {
             "rounds" => self.rounds = Some(value.parse().ok().filter(|n| *n > 0).ok_or_else(bad)?),
@@ -120,6 +153,11 @@ impl More {
                 let by = match &v[at..] { "h" => 3600, "min" | "m" => 60, "s" => 1, _ => return Err(bad()) };
                 self.time = Some(Duration::from_secs(v[..at].parse::<u64>().ok().and_then(|n| n.checked_mul(by)).filter(|n| *n > 0).ok_or_else(bad)?));
             }
+            "money" if value == "month" => self.money = Some(Limited::ByTheMonth),
+            "money" => {
+                let dollars = value.trim_start_matches('$').parse::<f64>().ok().filter(|d| (0.0001..1_000_000.0).contains(d));
+                self.money = Some(Limited::To((dollars.ok_or_else(bad)? * 1e6).round() as u64));
+            }
             _ => return Ok(false),
         }
         Ok(true)
@@ -128,7 +166,7 @@ impl More {
 
 impl Wanted {
     /// The words that begin a line of their own below a goal, or that are an option on a command line, with what follows and what it means.
-    pub const PARTS: [(&'static str, &'static str, &'static str); 9] = [
+    pub const PARTS: [(&'static str, &'static str, &'static str); 10] = [
         ("check", "COMMAND", "it is proven when this command ends without an error. After a criterion, it proves that one"),
         ("files", "PATTERN", "it is proven when all files that fit were read, such as docs/*.md, or a share: 80% docs/*.md"),
         ("criterion", "TEXT", "something that has to be so at the end. Can be repeated"),
@@ -138,6 +176,7 @@ impl Wanted {
         ("rounds", "NUMBER", "at most so many rounds of planning and work items (default: 30)"),
         ("tokens", "NUMBER", "at most so many tokens, such as 500k (default: 2m)"),
         ("time", "TIME", "at most this long, such as 90min or 3h (default: 2h)"),
+        ("money", "DOLLARS", "at most so much for a model that costs money, such as 5 or 0.50, or month for no limit but that of the month"),
     ];
 
     /// Takes one part of it. False if there is none of that name.
@@ -239,7 +278,7 @@ fn which(text: &str) -> (Option<TaskId>, &str) {
 fn more(text: &str) -> Result<(More, String), String> {
     let (mut out, mut left, mut words) = (More::default(), vec![], text.split_whitespace().peekable());
     while let Some(w) = words.next() {
-        match w.strip_suffix(':').filter(|n| ["rounds", "tokens", "time"].contains(&n.to_lowercase().as_str())) {
+        match w.strip_suffix(':').filter(|n| ["rounds", "tokens", "time", "money"].contains(&n.to_lowercase().as_str())) {
             Some(name) => drop(out.takes(&name.to_lowercase(), words.next().unwrap_or_default())?),
             None => left.push(w),
         }
@@ -260,7 +299,7 @@ impl Order {
         ("go [N] [more]", "go on, also with one that has ended. More is a budget such as rounds: 60, or an answer"),
         ("stop [N]", "end it"),
         ("tell [N] TEXT", "something that it should know"),
-        ("budget [N] rounds: 60", "how much it can use in all: rounds, tokens or time"),
+        ("budget [N] rounds: 60", "how much it can use in all: rounds, tokens, time or money"),
         ("yes [N]", "you looked, and it is reached"),
         ("no [N] WHY", "you looked, and it isn't"),
         ("hold LIMIT", "let a suggested limit hold. drop LIMIT takes one back"),
@@ -327,7 +366,7 @@ impl Order {
             }
         }
         if matches!(&order, Order::Budget(_, more) if more.is_nothing()) {
-            return Err("Say how much it can use in all: rounds, tokens or time.".into());
+            return Err("Say how much it can use in all: rounds, tokens, time or money.".into());
         }
         Ok(order)
     }
@@ -461,9 +500,15 @@ impl Desk {
             }
             Order::Budget(id, more) => {
                 let task = self.one(id, is_open)?;
-                let budget = more.on(task.view().info().map_err(failed)?.budget);
-                task.set_budget(&budget).map_err(failed)?;
-                Ok(format!("Goal {} can use this in all: {budget}.", task.id()))
+                if let (Some(most), Some(h)) = (more.money, &me.house) {
+                    h.allows_money(task.id(), most)?;
+                }
+                let now = task.view().info().map_err(failed)?.budget;
+                let budget = more.on(now);
+                if budget != now {
+                    task.set_budget(&budget).map_err(failed)?;
+                }
+                Ok(format!("Goal {} can use this in all: {budget}{}.", task.id(), more.money.map(|m| format!(", {m}")).unwrap_or_default()))
             }
             Order::Tell(id, text) => {
                 let task = self.one(id, is_open)?;
@@ -558,8 +603,12 @@ impl Desk {
     fn report(&self, task: &Task) -> Result<String, String> {
         let (r, id, before) = (task.view().report().map_err(failed)?, task.id(), &self.0.before);
         let mut out = r.to_string().trim_end().to_string();
+        if let Some(money) = self.0.house.as_ref().and_then(|h| h.money(id)) {
+            write!(out, "\nMoney: {money}").expect("a text takes all");
+        }
         let can = match r.task.state {
             _ if self.0.house.is_none() => String::new(),
+            TaskState::OutOfBudget if r.task.why.contains(NO_MONEY) => format!("{before}go {id} money: 10 goes on with that much in all."),
             TaskState::Waiting | TaskState::Paused if !self.0.mine.borrow().contains(&id) => format!("{before}go {id} goes on with it."),
             TaskState::OutOfBudget => format!("{before}go {id} rounds: {} goes on with more. tokens: and time: go the same way.", r.task.budget.rounds.saturating_mul(2)),
             TaskState::NeedsUser => format!("{before}go {id} goes on, with your answer behind it if you were asked something. {before}yes {id} says that you looked and it is reached."),
@@ -585,7 +634,27 @@ impl Desk {
         let project = PathBuf::from(project);
         let made = tokio::task::spawn_blocking(move || house.crew(&project, goal));
         let crew = made.await.unwrap_or_else(|_| Err("Who works on it could not be made ready.".into()))?;
-        crew.is_allowed().map_err(failed)?;
+        crew.is_allowed().map_err(|e| match crew.pays() {
+            Some(_) if goal.is_some() => format!("{e} {}budget {} money: 5 sets one.", self.0.before, goal.map_or(0, |g| g.0)),
+            _ => e.to_string(),
+        })?;
+        Ok(crew)
+    }
+
+    /// Who would work on a new goal with this limit in money, before it is there.
+    async fn crew_for(&self, money: Option<Limited>) -> Result<Crew, String> {
+        let house = self.0.house.clone().ok_or("This program can't work on goals.")?;
+        let project = PathBuf::from(&self.0.project);
+        let made = tokio::task::spawn_blocking(move || house.crew(&project, None).map(|c| (c, house)));
+        let (crew, house) = made.await.unwrap_or_else(|_| Err("Who works on it could not be made ready.".into()))?;
+        match (crew.pays(), money) {
+            (Some(name), limit) => {
+                house.may_pay().map_err(|why| format!("{name} costs money. {why}"))?;
+                limit.ok_or(format!("{name} costs money. Say with money: 5 how many dollars this goal can cost at most."))?;
+            }
+            (None, Some(_)) => return Err("No model that works here costs money, so leave money out.".into()),
+            (None, None) => crew.is_allowed().map_err(failed)?,
+        }
         Ok(crew)
     }
 
@@ -594,7 +663,7 @@ impl Desk {
         if wanted.goal.is_empty() {
             return Err(format!("Say what the goal is: {}set TEXT", self.0.before));
         }
-        let crew = self.crew(&self.0.project, None).await?;
+        let crew = self.crew_for(wanted.budget.money).await?;
         let services = services(&crew);
         if suggested == 0 && services.is_empty() {
             *locked(&self.0.draft) = None;
@@ -617,7 +686,7 @@ impl Desk {
             let mark = if i < own { "  -".to_string() } else { format!("{:>3}.", i - own + 1) };
             out += &format!("{mark} {}\n     {}\n", c.text, how(&c.proof));
         }
-        out += &format!("Budget: {}.\n", w.budget.on(Budget::default()));
+        out += &format!("Budget: {}{}.\n", w.budget.on(Budget::default()), w.budget.money.map(|m| format!(", {m}")).unwrap_or_default());
         if !services.is_empty() {
             out += &format!("{services}\n");
         }
@@ -633,12 +702,15 @@ impl Desk {
         if wanted.goal.is_empty() {
             return Err(format!("Say what the goal is: {}suggest TEXT", self.0.before));
         }
-        let crew = self.crew(&self.0.project, None).await?;
+        let crew = self.crew_for(wanted.budget.money).await?;
+        if let Some(name) = crew.pays() {
+            // The limit belongs to a goal, and there is none yet.
+            return Err(format!("{name} costs money, so it suggests nothing before there is a goal. {}set TEXT begins one.", self.0.before));
+        }
         let goal = wanted.goal.clone();
         let made = tokio::task::spawn_blocking(move || {
             let hand = &crew.planner;
-            let model = if let (true, Some(m)) = (hand.paid, &crew.money) { m.around(hand.model.clone()) } else { hand.model.clone() };
-            Ok::<_, String>((hand.prepare)((crew.make)(model)?, &[])?.config)
+            Ok::<_, String>((hand.prepare)((crew.make)(hand.model.clone())?, &[])?.config)
         });
         let config = made.await.unwrap_or_else(|_| Err("The model could not be made ready.".into()))?;
         // As in a session, which this isn't: what the user said about models elsewhere holds, and the request is kept if they want that.
@@ -674,13 +746,21 @@ impl Desk {
     }
 
     async fn adds(&self, wanted: Wanted) -> Result<String, String> {
-        let me = self.clone();
+        let (me, money) = (self.clone(), wanted.budget.money);
         let added = aside(move || {
             let new = wanted.task(&me.0.project)?;
             let id = me.0.goals.add(&new)?;
             Ok((id, me.0.goals.tasks()?.iter().any(|t| t.id != id && t.state == TaskState::Running)))
         });
         let (id, waits) = added.await.map_err(failed)?;
+        if let (Some(most), Some(house)) = (money, self.0.house.clone()) {
+            if let Err(why) = tokio::task::spawn_blocking(move || house.allows_money(id, most)).await.unwrap_or_else(|e| Err(e.to_string())) {
+                // Else it would stand there and could never begin.
+                let me = self.clone();
+                let _ = aside(move || Ok(me.quick(Order::Stop(Some(id))))).await;
+                return Err(format!("Goal {id} was stopped, since its limit in money could not be saved: {why}"));
+            }
+        }
         // They typed or saw it all, so it isn't shown again when it goes on.
         let (me, crew) = (self.clone(), self.crew(&self.0.project, Some(id)).await?);
         aside(move || {
@@ -723,6 +803,15 @@ impl Desk {
         if info.state == TaskState::OutOfBudget && more.is_nothing() && !has_room(&info) {
             return Err(format!("Goal {id} has used up its budget: {}. Say how much it can use in all, such as {}go {id} rounds: {}.", info.budget, self.0.before, info.budget.rounds.saturating_mul(2)));
         }
+        // They can have raised the limit before.
+        let money = if more.money.is_none() { self.crew(&info.project, Some(id)).await?.money } else { None };
+        let is_out = tokio::task::spawn_blocking(move || money.is_some_and(|m| m.is_used_up())).await.unwrap_or(false);
+        if info.state == TaskState::OutOfBudget && is_out {
+            return Err(format!("Goal {id} has used up its money. Say how many dollars it can cost in all, such as {}go {id} money: 10.", self.0.before));
+        }
+        if let (Some(most), Some(house)) = (more.money, self.0.house.clone()) {
+            tokio::task::spawn_blocking(move || house.allows_money(id, most)).await.unwrap_or_else(|e| Err(e.to_string()))?;
+        }
         if let Some(text) = self.may_go(&task, &info.project).await? {
             return Ok(text);
         }
@@ -745,7 +834,9 @@ impl Desk {
             let (checks, text) = me.begins_with(&task, &crew)?;
             let id = task.id();
             if !text.is_empty() && locked(&me.0.shown).get(&id) != Some(&text) {
-                let says = format!("{}\nSay it once more to go on with goal {id}.", text.trim_end());
+                // The sum in it grows, so it is no part of what is compared.
+                let money = crew.money.as_ref().map(|m| format!("\nMoney: {}", m.say())).unwrap_or_default();
+                let says = format!("{}{money}\nSay it once more to go on with goal {id}.", text.trim_end());
                 locked(&me.0.shown).insert(id, text);
                 me.0.asks.store(true, Ordering::SeqCst);
                 return Ok(Some(says));
@@ -1036,6 +1127,5 @@ fn services(crew: &Crew) -> String {
     if all.is_empty() {
         return String::new();
     }
-    let money = crew.money.as_ref().map(|m| format!(" The limit for that is {}.", m.say())).unwrap_or_default();
-    format!("For this goal, these get what they need of the project without a question each time: {}.{money}", all.into_iter().collect::<Vec<_>>().join(", "))
+    format!("For this goal, these get what they need of the project without a question each time: {}.", all.into_iter().collect::<Vec<_>>().join(", "))
 }

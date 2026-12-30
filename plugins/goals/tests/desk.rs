@@ -268,8 +268,8 @@ fn what_is_typed_is_read_as_it_is_meant() {
     assert_eq!(read("no 2 the button is red"), Order::Looked(Some(TaskId(2)), false, "the button is red".into()));
     assert_eq!(read("tell use port 80"), Order::Tell(None, "use port 80".into()));
     assert_eq!(read("start 1, 3"), Order::Start(Some(vec![1, 3])));
-    let more = More { rounds: Some(40), tokens: Some(2_500_000), time: Some(Duration::from_secs(5400)) };
-    assert_eq!(read("go 4 rounds: 40 tokens: 2,500k time: 90min take  the first").clone(), Order::Go(Some(TaskId(4)), more, "take the first".into()));
+    let more = More { rounds: Some(40), tokens: Some(2_500_000), time: Some(Duration::from_secs(5400)), money: Some(Limited::To(2_500_000)) };
+    assert_eq!(read("go 4 rounds: 40 tokens: 2,500k time: 90min money: $2.50 take  the first").clone(), Order::Go(Some(TaskId(4)), more, "take the first".into()));
     // A time in an answer is no budget.
     assert_eq!(read("go 4 at time 5"), Order::Go(Some(TaskId(4)), More::default(), "at time 5".into()));
     for bad in ["stop using unwrap", "sett x", "budget 3", "budget 3 more", "budget rounds: 0", "budget time: 5", "budget tokens: 99999999999999999m", "no", "tell 3", "drop it", "start 0 1", "start one"] {
