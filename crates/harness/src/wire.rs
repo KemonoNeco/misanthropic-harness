@@ -38,6 +38,7 @@ pub enum Part {
 /// One direction of an exchange.
 #[derive(Clone, Debug, Default)]
 pub struct Half {
+    /// Of what is sent, only those of this one request. A client adds a few that are the same for all of its requests.
     pub headers: HeaderMap,
     /// Nothing if it is not told, or was longer than [`MOST`].
     pub body: Option<Vec<u8>>,

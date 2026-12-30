@@ -13,6 +13,7 @@ mod certificates;
 mod exchange;
 mod pass;
 
+pub use certificates::pem;
 pub use exchange::{Outcome, Passed};
 
 use certificates::Certificates;
