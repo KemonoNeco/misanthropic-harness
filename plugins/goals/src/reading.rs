@@ -19,7 +19,7 @@ impl Goals {
         })?;
         match version {
             0 => Ok(None),
-            v if v == tables::STEPS.len() as i64 => Ok(Some(Goals { db: db.clone() })),
+            v if v == tables::STEPS.len() as i64 => Ok(Some(Goals { db: db.clone(), agreed: Default::default() })),
             v => wrong(format!("The goals were saved by another version of this program ({v}).")),
         }
     }

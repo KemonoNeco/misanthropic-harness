@@ -4,7 +4,7 @@
 //! server of the database, which would then be left behind if nobody else uses it.
 
 use crate::home::{Base, Home, REFUSED};
-use crate::look::{Done, Looks, No};
+use crate::look::{Answers, Done, No};
 use crate::tools::Ask;
 use misan_harness::local::Reach;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -82,5 +82,5 @@ fn answer(home: &Home, base: &mut Option<Base>, ask: &Ask) -> Result<Done, No> {
         *base = Base::open(home).inspect_err(|_| IS_AT_SERVER.store(false, Ordering::SeqCst))?;
     }
     let Some(there) = base else { return Err(No("The harness has not saved anything in this home yet.".into(), "no database".into())) };
-    Looks::new(home, there, reach).answer(ask)
+    Answers::new(home, there, reach).answer(ask)
 }

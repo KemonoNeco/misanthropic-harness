@@ -9,6 +9,8 @@ use serde_json::{json, Value};
 #[serde(rename_all = "lowercase")]
 pub enum Sort {
     Goal,
+    /// What has to be so for a goal.
+    Criterion,
     Item,
     Fact,
     Hint,
@@ -137,11 +139,11 @@ pub fn list() -> Value {
         tool(
             "read_goal",
             "Read a goal",
-            "Shows one goal: its state, how it is proven, its work items and facts, and the tool calls that these rest on as evidence. With `number` \
-             or `call`, one of these as a whole.",
+            "Shows one goal: its state and budget, its criteria with how each is proven and who found it so, whether it needs the user, its work items \
+             and facts, and the tool calls that these rest on as evidence. With `number` or `call`, one of these as a whole.",
             json!({
                 "goal": number("The number of the goal"),
-                "number": number("Only this work item, fact or hint of it, as a whole: the number after #"),
+                "number": number("Only this criterion, work item, fact or hint of it, as a whole: the number after #"),
                 "call": number("Only this saved call of it, as a whole"),
                 "from": from
             }),
@@ -155,7 +157,7 @@ pub fn list() -> Value {
             json!({
                 "words": text("The words, or parts of words, up to 1,000 bytes"),
                 "goal": number("Only in this goal"),
-                "kind": {"type": "string", "enum": ["fact", "item", "hint", "goal"], "description": "Only of this kind"},
+                "kind": {"type": "string", "enum": ["fact", "item", "hint", "goal", "criterion"], "description": "Only of this kind"},
                 "state": {"type": "string", "enum": misan_plugin_goals::State::ALL.iter().map(|s| s.name()).collect::<Vec<_>>(), "description":
                     "Only in this state. A fact is reported, counts, turned_down or withdrawn"},
                 "from": from

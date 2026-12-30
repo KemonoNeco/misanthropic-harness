@@ -97,7 +97,7 @@ impl Page<'_> {
     /// Who wrote it, so that nobody takes it for the word of the user.
     fn by(n: &Node) -> &'static str {
         match (n.kind, n.from_others) {
-            (Kind::Goal, _) => "set by the user",
+            (k, _) if k.is_aim() => "set by the user",
             (_, true) => "written by an agent or another program that had read texts by others",
             _ => "written by an agent",
         }
@@ -123,6 +123,14 @@ impl Page<'_> {
         }
     }
 
+    /// With what all agents of the goal took together.
+    fn budget(&mut self, i: &TaskInfo) {
+        self.line(&format!("  Budget: {}. Used of it: {}.", i.budget, i.used));
+        if i.state == TaskState::OutOfBudget {
+            self.line("  It ran out, and only the user can allow more.");
+        }
+    }
+
     fn call(&mut self, s: &Seen, c: &Call, most: usize) {
         let how = match (c.ran, c.error) {
             (false, _) => "refused, so it did not run",
@@ -138,15 +146,15 @@ impl Page<'_> {
     }
 }
 
-pub struct Looks<'a> {
+pub struct Answers<'a> {
     home: &'a Home,
     base: &'a Base,
     reach: Option<Reach>,
 }
 
-impl<'a> Looks<'a> {
-    pub fn new(home: &'a Home, base: &'a Base, reach: Option<Reach>) -> Looks<'a> {
-        Looks { home, base, reach }
+impl<'a> Answers<'a> {
+    pub fn new(home: &'a Home, base: &'a Base, reach: Option<Reach>) -> Answers<'a> {
+        Answers { home, base, reach }
     }
 
     pub fn answer(&self, ask: &Ask) -> Result<Done, No> {
@@ -237,12 +245,16 @@ impl<'a> Looks<'a> {
             let of = |kind, states: &[State]| seen.iter().filter(|n| n.kind == kind && (states.is_empty() || states.contains(&n.state))).count();
             let items = seen.iter().filter(|n| n.kind == Kind::Item && !is_void(n)).count();
             page.line(&format!(
-                "  Reached: {} of {}. Work items done: {} of {items}. Facts: {}.\n",
+                "  Reached: {} of {}. Criteria met: {} of {}. Work items done: {} of {items}. Facts: {}.",
                 of(Kind::Goal, &[State::Proven]),
                 of(Kind::Goal, &[State::Open, State::Proven]),
+                of(Kind::Criterion, &[State::Proven]),
+                of(Kind::Criterion, &[State::Open, State::Proven]),
                 of(Kind::Item, &[State::Done]),
                 of(Kind::Fact, &[State::Reported, State::Counts])
             ));
+            page.budget(&s.info);
+            page.line("");
         }
         Ok(())
     }
@@ -252,28 +264,22 @@ impl<'a> Looks<'a> {
         let (i, evidence) = (&s.info, s.view.all_evidence()?);
         page.head(&s);
         page.line(&format!("Project: {}", name(&self.home.settings, &display(&s.project))));
-        page.line(&format!("Allowed: {}. Used: {}.", i.budget, i.used));
+        page.budget(i);
         for (what, when) in [("Begun", i.began), ("Ended", i.ended)] {
             when.iter().for_each(|t| page.line(&format!("{what}: {}", time(*t))));
         }
         page.line("\nWhat has to be reached. Only its own proof closes each:");
         let mut calls = vec![];
         for n in s.graph.nodes.iter().filter(|n| n.kind == Kind::Goal) {
-            if !page.sees_node(&s, n) {
-                continue;
+            self.aim(&s, n, page, &mut calls)?;
+            // Also if the goal itself is held back, since each is a text of its own.
+            let is_of = |c: &Node| s.graph.links.iter().any(|l| l.from == c.id && l.what == What::PartOf && l.to == n.id);
+            for c in s.graph.nodes.iter().filter(|c| c.kind == Kind::Criterion && is_of(c)) {
+                self.aim(&s, c, page, &mut calls)?;
             }
-            let tries = s.view.tries(n.id)?;
-            let last: Vec<i64> = tries.last().and_then(|t| t.call).into_iter().collect();
-            let last: Vec<i64> = self.calls(&s, &last, page)?.iter().map(|c| c.id).collect();
-            calls.extend(&last);
-            page.node(&s, n, ONE);
-            self.proof(&s, n, page);
-            if let Some(t) = tries.last() {
-                let how = if t.passed { "passed" } else { "did not pass" };
-                // What it said is not here: only what a call gave has its folders noted.
-                let call = last.first().map_or(String::new(), |c| format!(" It is call {c}."));
-                page.line(&format!("    Looked at {} time(s), last {}, and it {how}.{call}", tries.len(), time(t.at)));
-            }
+        }
+        if i.state == TaskState::NeedsUser {
+            self.needs(&s, page);
         }
         let limits: Vec<_> = s.view.limits()?.into_iter().filter(|l| l.state == LimitState::On).collect();
         let limits: Vec<_> = limits.iter().filter(|l| page.sight.sees(&of_limit(&s.project, l))).collect();
@@ -316,6 +322,47 @@ impl<'a> Looks<'a> {
         Ok(())
     }
 
+    /// A goal or a criterion, with how it is proven, and who looked at it with what result.
+    fn aim(&self, s: &Seen, n: &Node, page: &mut Page, calls: &mut Vec<i64>) -> Result<(), No> {
+        if !page.sees_node(s, n) {
+            return Ok(());
+        }
+        page.node(s, n, ONE);
+        self.proof(s, n, page);
+        let tries = s.view.tries(n.id)?;
+        // The last word of each, since a goal needs the harness and another agent.
+        let of = |by: Looks| tries.iter().rev().find(|t| t.by == by);
+        for t in Looks::ALL.iter().filter_map(|by| of(*by)) {
+            let call: Vec<i64> = t.call.into_iter().collect();
+            let call: Vec<i64> = self.calls(s, &call, page)?.iter().map(|c| c.id).collect();
+            calls.extend(&call);
+            // The words are not here: only what a call gave has its folders noted.
+            let line = match (t.by, t.passed) {
+                (Looks::Harness, true) => "The harness looked, and it passed",
+                (Looks::Harness, false) => "The harness looked, and it did not pass",
+                (Looks::Judge, true) => "Another agent judged that it is reached",
+                (Looks::Judge, false) => "Another agent judged that it is not reached yet",
+                (Looks::User, true) => "The user said that it is reached",
+                (Looks::User, false) => "The user said that it is not reached",
+                (Looks::Fact, _) => "A fact that it rested on is gone, so what was found before that counts no longer",
+            };
+            let call = call.first().map_or(String::new(), |c| format!(", in call {c}"));
+            page.line(&format!("    {line} ({}{call}).", time(t.at)));
+        }
+        Ok(())
+    }
+
+    /// What is asked of the user, as far as that can be told from what was set.
+    fn needs(&self, s: &Seen, page: &mut Page) {
+        page.line("\nIt needs the user, and goes on once they answered in the harness. Nobody can answer from here.");
+        let waits = |n: &&Node| n.kind.is_aim() && n.state == State::Open && n.proof == Some(Proof::Look);
+        for n in s.graph.nodes.iter().filter(waits).filter(|n| page.sees_node(s, n)).map(|n| n.id).collect::<Vec<_>>() {
+            page.line(&format!("  #{n} is open until the user has looked at it."));
+        }
+        page.line("  The question itself is held back, since nothing says where its words came from.");
+        page.sight.holds_back();
+    }
+
     /// Those of these calls that the client may see.
     fn calls(&self, s: &Seen, ids: &[i64], page: &Page) -> Result<Vec<Call>, No> {
         let all = if ids.is_empty() { vec![] } else { s.view.calls_of(ids)? };
@@ -329,6 +376,7 @@ impl<'a> Looks<'a> {
             }
             Some(Proof::Measure { pattern, percent }) => (format!("    Proven when {percent}% of the files are checked that fit:"), pattern),
             Some(Proof::Look) => return page.line("    Proven when the user looks at it and says so."),
+            Some(Proof::Judged) => return page.line("    Proven when another agent judges it so, or the user says so."),
             None => return,
         };
         if page.sight.sees(&of_user(&s.project, text)) {
@@ -408,6 +456,7 @@ impl<'a> Looks<'a> {
         let words: HashSet<String> = words.to_lowercase().split_whitespace().map(String::from).collect();
         let kind = match sort {
             Some(Sort::Goal) => Some(Kind::Goal),
+            Some(Sort::Criterion) => Some(Kind::Criterion),
             Some(Sort::Item) => Some(Kind::Item),
             Some(Sort::Hint) => Some(Kind::Hint),
             Some(Sort::Fact) => Some(Kind::Fact),

@@ -61,6 +61,7 @@ impl World {
             project: project.to_str().unwrap().into(),
             title: title.into(),
             goals: vec![(format!("{title}: all tests pass"), check)],
+            criteria: vec![],
             frozen: vec![],
             budget: Budget::default(),
             reads: vec![],

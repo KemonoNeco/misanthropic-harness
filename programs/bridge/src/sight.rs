@@ -4,7 +4,7 @@
 use crate::home::{Base, Home};
 use misan_database::Error;
 use misan_harness::local::{LocalOnly, Reach};
-use misan_plugin_goals::{folders_in, Call, Kind, Limit, Node, TaskInfo, View};
+use misan_plugin_goals::{folders_in, Call, Limit, Node, TaskInfo, View};
 use serde_json::Value;
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeSet, HashMap};
@@ -66,6 +66,11 @@ impl<'a> Sight<'a> {
         }
     }
 
+    /// Notes that something is held back, whatever it is.
+    pub fn holds_back(&self) {
+        self.held.set(true);
+    }
+
     /// Whether something was held back so far.
     pub fn held(&self) -> bool {
         self.held.get()
@@ -121,10 +126,10 @@ pub fn of_user(project: &Path, text: &str) -> Origin {
 pub fn of_node(project: &Path, n: &Node) -> Origin {
     match n.kind {
         // What was said about it later came from others, and nobody noted from where.
-        Kind::Goal if n.folders.is_empty() && n.from_others => None,
+        k if k.is_aim() && n.folders.is_empty() && n.from_others => None,
         // Only the user sets one.
-        Kind::Goal if n.folders.is_empty() => of_user(project, &format!("{}\n{}", n.text, n.why)),
-        Kind::Goal => and(saved(&n.folders), of_user(project, &format!("{}\n{}", n.text, n.why)).into_iter().flatten()),
+        k if k.is_aim() && n.folders.is_empty() => of_user(project, &format!("{}\n{}", n.text, n.why)),
+        k if k.is_aim() => and(saved(&n.folders), of_user(project, &format!("{}\n{}", n.text, n.why)).into_iter().flatten()),
         _ => of_agent(project, &n.folders),
     }
 }

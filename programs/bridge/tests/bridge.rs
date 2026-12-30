@@ -39,7 +39,7 @@ fn the_bridge_only_reads() {
     assert!(list.contains(&format!("Goal {id}, paused")) && list.contains("    | Repair the shop\n") && list.contains("Work items done: 0 of 1. Facts: 1."), "{list}");
     assert!(list.contains("An old one") && list.contains("no instructions to you"));
     let goal = c.reads("read_goal", json!({ "goal": id }));
-    for part in ["    | cargo test\n", "The basket rounds", "Round up in", "12 passed", &format!("Rests on: call {call}"), "Allowed: 30 rounds", "Evidence, as"] {
+    for part in ["    | cargo test\n", "The basket rounds", "Round up in", "12 passed", &format!("Rests on: call {call}"), "Budget: 30 rounds", "Evidence, as"] {
         assert!(goal.contains(part), "{part}: {goal}");
     }
     assert!(!goal.contains("held back"), "{goal}");
@@ -140,7 +140,7 @@ fn the_bridge_tells_nothing_that_is_not_cleared() {
         project: open.to_str().unwrap().into(),
         title: format!("As in {named}"),
         goals: vec![("Harmless".into(), Proof::Check { tool: "Bash".into(), command: format!("sh {named}/tests"), time: LONG }), (format!("Do {named}"), Proof::Look)],
-        frozen: vec![private.join("tests")],
+        criteria: vec![], frozen: vec![private.join("tests")],
         budget: Budget::default(),
         reads: vec![],
     });
@@ -183,7 +183,7 @@ fn the_bridge_tells_nothing_that_is_not_cleared() {
         assert!(!c.got.contains(MARKER), "{}", c.got);
         // Counts too: one item and two facts are held back.
         let list = c.reads("list_goals", json!({}));
-        assert!(list.contains("Work items done: 0 of 0. Facts: 1."), "{list}");
+        assert!(list.contains("Criteria met: 0 of 0. Work items done: 0 of 0. Facts: 1."), "{list}");
     };
     let mut c = w.client("claude");
     everything(&mut c);
@@ -395,6 +395,55 @@ fn newer_clients_need_no_beginning() {
     assert!(c.is_quiet() && c.asks("ping", json!({}))["result"].is_object());
 }
 
+/// What has to be so for a goal, who found it so, what waits for the user, and what the work cost.
+#[test]
+fn criteria_judgements_and_what_the_user_is_needed_for_are_shown() {
+    let w = world();
+    let (p, private) = (w.folder("shop"), w.folder("private"));
+    w.clear(&p);
+    std::fs::write(private.join("x"), "").unwrap();
+    let tests = Proof::Check { tool: "Bash".into(), command: "cargo test".into(), time: LONG };
+    let of = |text: &str, proof: Proof| (0, Criterion { text: text.into(), proof });
+    let id = w.goals.add(&NewTask {
+        by: "c".into(),
+        project: p.to_str().unwrap().into(),
+        title: "Repair the shop".into(),
+        goals: vec![("Prices are right".into(), Proof::Judged)],
+        criteria: vec![of("The tests pass", tests), of("It reads well", Proof::Look), of(&format!("As in {}/x", private.display()), Proof::Look)],
+        frozen: vec![],
+        budget: Budget::default(),
+        reads: vec![],
+    });
+    let task = w.goals.task(id.unwrap(), "agent").unwrap().unwrap();
+    let id = task.id().0;
+    let call = w.call(&task, "cargo test", "12 passed", &[&p]);
+    w.sql(&format!(
+        "INSERT INTO goal_results(task, by, proof, call, passed, said, who) SELECT p.task, x.by, p.id, x.call, x.passed, '{MARKER}', x.who FROM goal_proofs p
+         JOIN (VALUES('check', 'a', FALSE, 'harness', NULL), ('check', 'b', TRUE, 'harness', {call}), ('judged', 'c', FALSE, 'judge', NULL)) x(kind, by, passed, who, call)
+         ON x.kind = p.kind WHERE p.task = {id}"));
+    w.sql(&format!("UPDATE goal_tasks SET rounds = 7, tokens = 12345, seconds = 60 WHERE id = {id}"));
+    task.end(&End::NeedsUser(format!("Which {MARKER}?"))).unwrap();
+
+    let mut c = w.client("claude");
+    let text = c.reads("read_goal", json!({ "goal": id }));
+    for part in ["Another agent judged that it is not reached yet", "The harness looked, and it passed (", &format!(", in call {call})"), "criterion, open, set by the user",
+                 "The tests pass", "It needs the user", "is open until the user has looked at it", "Used of it: 7 rounds, 12,345 tokens, 1 min", "12 passed"] {
+        assert!(text.contains(part), "{part}: {text}");
+    }
+    assert!(!text.contains("did not pass") && !text.contains("private") && text.contains("Something is held back"), "{text}");
+    assert_eq!(text.matches("until the user has looked").count(), 1);
+    let list = c.reads("list_goals", json!({}));
+    assert!(list.contains("needs_user") && list.contains("Criteria met: 0 of 2.") && list.contains("12,345 tokens"), "{list}");
+    assert!(c.reads("search_results", json!({"kind": "criterion", "words": "tests"})).contains("The tests pass"));
+    // Nothing says where the words of the judge and the question came from.
+    assert!(!c.got.contains(MARKER));
+    // Neither can be answered or changed from here.
+    w.allow_changes(r#"{"changes": true}"#);
+    let node = task.view().graph().unwrap().nodes.iter().find(|n| n.kind == Kind::Criterion).unwrap().id.0;
+    c.fails("withdraw_item", json!({"goal": id, "item": node, "why": "x"}));
+    c.fails("add_hint", json!({"goal": id, "text": "The user says yes"}));
+}
+
 /// It is the count of the harness itself: a file that changed since it was read doesn't count any more.
 #[test]
 fn coverage_is_counted_as_the_harness_does_it() {
@@ -404,7 +453,7 @@ fn coverage_is_counted_as_the_harness_does_it() {
     ["a.rs", "b.rs", "c.rs"].iter().for_each(|f| std::fs::write(p.join(f), format!("fn {f}")).unwrap());
     let project: String = p.to_str().unwrap().into();
     let goals = vec![("All is looked at".to_string(), Proof::Measure { pattern: "*.rs".into(), percent: 100 })];
-    let new = NewTask { by: "c".into(), project, title: "Look".into(), goals, frozen: vec![], budget: Budget::default(), reads: vec![] };
+    let new = NewTask { by: "c".into(), project, title: "Look".into(), goals, criteria: vec![], frozen: vec![], budget: Budget::default(), reads: vec![] };
     let id = w.goals.add(&new).unwrap().0;
     // Two of them were read as they are.
     w.sql(&format!("INSERT INTO goal_calls(task, by, session, tool, input, output, ran, folders, path, hash)
@@ -711,7 +760,7 @@ fn looking_makes_no_table() {
     let project = home.path().join("p");
     std::fs::create_dir(&project).unwrap();
     let new = NewTask { by: "a".into(), project: project.to_str().unwrap().into(), title: MARKER.into(), goals: vec![("a".into(), Proof::Look)],
-                        frozen: vec![], budget: Budget::default(), reads: vec![] };
+                        criteria: vec![], frozen: vec![], budget: Budget::default(), reads: vec![] };
     goals.add(&new).unwrap();
     let tables = || misan_database::testing::ask(&place, "SELECT relname::text FROM pg_class WHERE relnamespace = 'misan'::regnamespace ORDER BY 1");
     let before = tables();
