@@ -125,6 +125,8 @@ impl Certificates {
 /// Why there is no encrypted connection to a server.
 pub enum Fault {
     Certificate(String),
+    /// It answered, but we can't come to terms with it. The program itself perhaps can.
+    Unlike(String),
     Other(String),
 }
 
@@ -134,8 +136,8 @@ fn fault(e: &io::Error) -> Fault {
     let why = match e.get_ref().and_then(|e| e.downcast_ref::<rustls::Error>()) {
         Some(rustls::Error::InvalidCertificate(e)) => e,
         Some(rustls::Error::NoCertificatesPresented) => return Fault::Certificate("it has none".into()),
-        Some(rustls::Error::AlertReceived(_)) => return Fault::Other("the server ended the start of the encryption".into()),
-        Some(_) => return Fault::Other("the encryption could not start".into()),
+        Some(rustls::Error::AlertReceived(_)) => return Fault::Unlike("the server ended the start of the encryption".into()),
+        Some(_) => return Fault::Unlike("the encryption could not start".into()),
         None => return Fault::Other(format!("the connection broke off while the encryption started ({:?})", e.kind())),
     };
     Fault::Certificate(match why {

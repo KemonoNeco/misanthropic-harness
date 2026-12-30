@@ -16,7 +16,7 @@ use std::fmt;
 use std::fs::File;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{channel, RecvTimeoutError, Sender};
 use std::sync::Arc;
 use std::thread::JoinHandle;
@@ -121,6 +121,8 @@ struct Shelf {
     /// Files that are too old and could not be deleted, and looks that failed in a row.
     stuck: Arc<AtomicU64>,
     failed: Arc<AtomicU64>,
+    /// Whether the last look saw requests from the future.
+    ahead: Arc<AtomicBool>,
 }
 
 /// What was deleted.
@@ -189,7 +191,7 @@ impl Store {
         let folder = std::path::absolute(folder)?;
         make(&folder.join("bodies"))?;
         make(&folder.join("certificates"))?;
-        let shelf = Shelf { db: db.clone(), folder: folder.canonicalize()?, limits, clock: Arc::new(clock), stuck: Arc::default(), failed: Arc::default() };
+        let shelf = Shelf { db: db.clone(), folder: folder.canonicalize()?, limits, clock: Arc::new(clock), stuck: Arc::default(), failed: Arc::default(), ahead: Arc::default() };
         // What fails now is tried again, and told by `trouble`.
         let _ = shelf.tidy();
         let (stop, stopped) = channel::<()>();
@@ -244,13 +246,13 @@ impl Store {
     pub fn newest(&self, session: Option<&str>, most: u32) -> Result<Vec<Kept>, Error> {
         let sql = format!("SELECT {COLUMNS} FROM traffic WHERE $1::text IS NULL OR session = $1 ORDER BY at DESC, id LIMIT $2");
         let rows = self.0.shelf.db.look(|w| w.rows(&sql, &[&session, &i64::from(most)]))?;
-        rows.iter().map(|r| self.0.shelf.read(r)).collect()
+        rows.iter().map(|r| self.0.shelf.read(r, false)).collect()
     }
 
     /// One request, or nothing if there is none of this id any more.
     pub fn get(&self, id: &str) -> Result<Option<Kept>, Error> {
         let row = self.0.shelf.db.look(|w| w.rows(&format!("SELECT {COLUMNS} FROM traffic WHERE id = $1"), &[&id]))?.pop();
-        row.map(|r| self.0.shelf.read(&r)).transpose()
+        row.map(|r| self.0.shelf.read(&r, false)).transpose()
     }
 
     /// Keeps a request as evidence for a goal, until that is [let go](Self::release). Gives the SHA-256 of all that is known of it.
@@ -261,7 +263,7 @@ impl Store {
             // Whoever deletes it just now is done first, or waits for this.
             let row = w.rows(&format!("SELECT {COLUMNS} FROM traffic WHERE id = $1 FOR UPDATE"), &[&id])?.pop();
             let row = row.ok_or_else(|| text(format!("There is no recorded request {id}, or no more.")))?;
-            let sum = sum(&shelf.read(&row)?);
+            let sum = sum(&shelf.read(&row, true)?);
             let others = w.rows("SELECT 1 FROM traffic_evidence WHERE id = $1 AND sha256 <> $2", &[&id, &sum])?;
             if !others.is_empty() {
                 return Err(changed(id));
@@ -279,7 +281,7 @@ impl Store {
         let (Some(kept_sum), Some(row)) = (sums.first(), rows.first()) else {
             return Err(text(format!("The request {id} is no evidence for this goal.")));
         };
-        let kept = self.0.shelf.read(row).map_err(|e| text(format!("{} {e}", changed(id))))?;
+        let kept = self.0.shelf.read(row, true).map_err(|e| text(format!("{} {e}", changed(id))))?;
         if sum(&kept) == kept_sum.get::<_, String>(0) { Ok(kept) } else { Err(changed(id)) }
     }
 
@@ -377,7 +379,8 @@ impl Shelf {
         Ok(())
     }
 
-    fn read(&self, r: &Row) -> Result<Kept, Error> {
+    /// With `whole`, a body that is missing is an error. Else it only says so in its place.
+    fn read(&self, r: &Row, whole: bool) -> Result<Kept, Error> {
         let side = |from: usize| -> Result<Side, Error> {
             let headers = serde_json::from_str(r.get(from)).map_err(text)?;
             let (body, file): (Option<String>, Option<String>) = (r.get(from + 2), r.get(from + 3));
@@ -385,7 +388,11 @@ impl Shelf {
                 (Some(t), _) => Body::Text(t),
                 (None, Some(file)) => {
                     let t = std::fs::read_to_string(self.bodies().join(&file));
-                    Body::Text(t.map_err(|e| text(format!("The file {file} with a part of it can't be read: {e}.")))?)
+                    match t {
+                        Ok(t) => Body::Text(t),
+                        Err(_) if !whole => Body::Not("The file with it can't be read any more."),
+                        Err(e) => return Err(text(format!("The file {file} with a part of it can't be read: {e}."))),
+                    }
                 }
                 (None, None) => Body::Not(crate::clean::reason(r.get::<_, Option<&str>>(from + 4).unwrap_or_default())),
             };
@@ -420,8 +427,11 @@ impl Shelf {
     fn tidy_with(&self, goes_on: impl Fn() -> Result<bool, Error>) -> Result<Tidied, Error> {
         let (now, keep) = (ms((self.clock)()), i64::try_from(self.limits.keep.as_millis()).unwrap_or(i64::MAX));
         let mut done = Tidied::default();
-        // Also what a clock that was wrong put into the future, which else would stay for years.
-        let (oldest, newest) = (now.saturating_sub(keep), now.saturating_add(keep));
+        // Also what a clock that was wrong put into the future, which else would stay for years. But perhaps the clock is wrong now, so
+        // only if it still says so at the next look.
+        let (oldest, soonest) = (now.saturating_sub(keep), now.saturating_add(keep));
+        let is_ahead = !self.db.look(|w| w.rows("SELECT 1 FROM traffic WHERE at > $1 LIMIT 1", &[&soonest]))?.is_empty();
+        let newest = if self.ahead.swap(is_ahead, Ordering::Relaxed) { soonest } else { i64::MAX };
         let old = "SELECT id FROM traffic t WHERE (at < $1 OR at > $2) AND NOT EXISTS (SELECT 1 FROM traffic_evidence e WHERE e.id = t.id)
                    ORDER BY at LIMIT $3 FOR UPDATE SKIP LOCKED";
         // Looks again, since one of them can have become evidence before it was locked here.

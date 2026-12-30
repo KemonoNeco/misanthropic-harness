@@ -2571,6 +2571,7 @@ dependencies = [
 name = "misan-plugin-traffic"
 version = "0.1.0"
 dependencies = [
+ "aho-corasick",
  "base64 0.23.1",
  "bytes",
  "flate2",

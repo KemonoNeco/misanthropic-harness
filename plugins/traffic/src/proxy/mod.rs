@@ -17,6 +17,7 @@ pub use certificates::pem;
 pub use exchange::{Outcome, Passed};
 
 use certificates::Certificates;
+use base64::prelude::{Engine, BASE64_STANDARD};
 use bytes::Bytes;
 use futures::future::BoxFuture;
 use hyper::Response;
@@ -29,7 +30,7 @@ use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, Semaphore};
 
 /// What a program wants to send, before anything of it goes out.
 #[derive(Clone, Debug, PartialEq)]
@@ -86,6 +87,11 @@ pub trait Gate: Send + Sync {
 pub enum News {
     /// A program did not take our certificate, so this host and port pass unread from now on.
     PassesUnread(String),
+    /// The server wants something that only the program itself can do, such as another protocol or a certificate of the program. So this
+    /// host and port pass unread from now on, and why.
+    NeedsUnread(String, String),
+    /// A program sent something to this host that is no HTTP as we know it, so it was turned away.
+    NotUnderstood(String),
     /// Something for this host was ended, since the gate lets nothing pass unread, and what it was.
     Ended(String, &'static str),
     /// The certificate of this host was refused, and why.
@@ -118,6 +124,8 @@ pub struct Proxy {
 }
 
 const USER: &str = "misan";
+/// How many connections may wait for their first request with the password.
+const STRANGERS: usize = 64;
 
 /// A password that nobody can guess.
 fn password() -> io::Result<String> {
@@ -162,6 +170,11 @@ impl Proxy {
         self.address_by(&self.at.to_string())
     }
 
+    /// The password as programs send it, which some of them show.
+    pub fn key(&self) -> String {
+        BASE64_STANDARD.encode(format!("{USER}:{}", self.password))
+    }
+
     /// The same for programs that get here by another host and port, whose connections are then given to [`serve`](Self::serve).
     pub fn address_by(&self, at: &str) -> String {
         format!("http://{USER}:{}@{at}", self.password)
@@ -186,11 +199,14 @@ impl Drop for Proxy {
 
 async fn accept(listener: std::net::TcpListener, mut brought: mpsc::UnboundedReceiver<Box<dyn Stream>>, pass: Arc<Pass>) {
     let Ok(listener) = tokio::net::TcpListener::from_std(listener) else { return };
+    // Whoever has not shown the password yet takes a place, so that others on this computer can't use up all open files.
+    let places = Arc::new(Semaphore::new(STRANGERS));
     loop {
+        let Ok(place) = places.clone().acquire_owned().await else { return };
         let came = tokio::select! {
             came = listener.accept() => came,
             Some(stream) = brought.recv() => {
-                tokio::spawn(pass.clone().serve(TokioIo::new(stream)));
+                tokio::spawn(pass.clone().serve(TokioIo::new(stream), place));
                 continue;
             }
         };
@@ -200,6 +216,6 @@ async fn accept(listener: std::net::TcpListener, mut brought: mpsc::UnboundedRec
             continue;
         };
         let _ = stream.set_nodelay(true);
-        tokio::spawn(pass.clone().serve(TokioIo::new(stream)));
+        tokio::spawn(pass.clone().serve(TokioIo::new(stream), place));
     }
 }

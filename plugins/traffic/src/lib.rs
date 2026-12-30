@@ -41,6 +41,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 use store::Trusted;
 
 /// How many requests may wait to be saved, and how much memory they may take. What is more is dropped and told.
@@ -48,6 +49,10 @@ const WAITING: usize = 1024;
 const ROOM: usize = 128 << 20;
 /// After so many that were lost, the user hears of it again.
 const AGAIN: u64 = 100;
+/// How many notes the agent gets after a call.
+const NOTES: usize = 5;
+/// How long the end of a session waits until all is saved. What is left after that is told as lost.
+const ENDS: Duration = Duration::from_secs(10);
 /// The variables for the file with the authorities. `NODE_EXTRA_CA_CERTS` adds to those of the program, the others replace them.
 const AUTHORITIES: [&str; 5] = ["SSL_CERT_FILE", "CURL_CA_BUNDLE", "REQUESTS_CA_BUNDLE", "NODE_EXTRA_CA_CERTS", "GIT_SSL_CAINFO"];
 /// Curl only knows the first one in small letters.
@@ -77,6 +82,8 @@ struct Shared {
     settings: Mutex<Vec<Arc<Settings>>>,
     events: Mutex<Option<Events>>,
     waiting: AtomicUsize,
+    /// When to stop, once nobody records any more.
+    ends: Mutex<Option<Instant>>,
     lost: AtomicU64,
 }
 
@@ -123,6 +130,10 @@ fn works(store: &Store, jobs: &Receiver<Job>, shared: &Shared) {
             Job::Save(raw) => *raw,
         };
         let size = raw.size;
+        if lock(&shared.ends).is_some_and(|at| Instant::now() > at) {
+            shared.lost("The session ended before it was saved.");
+            continue;
+        }
         let settings = lock(&shared.settings).clone();
         let save = || {
             let hide = |text: String| settings.iter().fold(text, |t, s| s.without_keys(t));
@@ -160,8 +171,9 @@ impl Recorder {
 }
 
 impl Drop for Recorder {
-    /// Waits until everything is saved.
+    /// Waits until everything is saved, for a while.
     fn drop(&mut self) {
+        *lock(&self.shared.ends) = Some(Instant::now() + ENDS);
         self.to.take();
         if let Some(t) = self.thread.take() {
             let _ = t.join();
@@ -259,6 +271,24 @@ impl Ear for Commands {
                 self.recorder.shared.tell(&text, "unreadable");
                 lock(&self.notes).push(format!("{text} If a command failed because of that, run it again."));
             }
+            News::NeedsUnread(host, why) => {
+                let text = format!(
+                    "What goes to {host} can't be recorded: {why}. From now on, it passes unread, and only its size is recorded. The program checks \
+                     the server by itself then."
+                );
+                self.recorder.shared.tell(&text, "unreadable");
+                lock(&self.notes).push(format!("{text} If a command failed because of that, run it again."));
+            }
+            News::NotUnderstood(host) => {
+                let text = format!(
+                    "A request to {host} was turned away by the traffic recording, since it is no HTTP that can be read here. An address must have \
+                     signs such as \" and < escaped."
+                );
+                if lock(&self.refused).insert(text.clone()) {
+                    self.recorder.shared.tell(&text, "refused");
+                }
+                lock(&self.notes).push(text);
+            }
             News::Ended(host, what) => {
                 let text = format!("A connection to {host} was ended, since nothing may pass unread there. It was {what}.");
                 if lock(&self.refused).insert(text.clone()) {
@@ -291,6 +321,11 @@ impl Hooks for Runs {
         let mut notes = std::mem::take(&mut *lock(&self.commands.notes));
         notes.sort();
         notes.dedup();
+        if notes.len() > NOTES {
+            let more = notes.len() - NOTES;
+            notes.truncate(NOTES);
+            notes.push(format!("And {more} more like these."));
+        }
         Box::pin(async move { if notes.is_empty() { Then::GoOn } else { Then::Note(notes.join("\n")) } })
     }
 }
@@ -327,6 +362,8 @@ impl Plugin for Traffic {
         let (recorder, session) = (self.recorder.clone(), to.session().to_string());
         let commands = Arc::new(Commands { recorder, session, refused: Mutex::default(), notes: Mutex::default() });
         let proxy = Proxy::start(Options { ear: commands.clone(), gate: self.gate.clone(), roots: self.roots.clone() })?;
+        // Curl shows it in this form if it is asked to say much.
+        to.settings().hide_key("http_proxy", &proxy.key());
         let trusted = Trusted::new(store, &authorities(proxy.authority()))?;
         let file = trusted.path.to_str().ok_or_else(|| io::Error::other("The folder for recorded requests has a name that is no text."))?;
         PROXIES.iter().for_each(|n| to.command_env(n, &proxy.address()));
