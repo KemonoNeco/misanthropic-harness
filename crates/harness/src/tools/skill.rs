@@ -6,7 +6,6 @@ use crate::settings::{display, Decision, Settings, Subject};
 use serde::Deserialize;
 use serde_json::json;
 use std::collections::BTreeMap;
-use std::io::Read as _;
 
 const FILE: &str = "SKILL.md";
 const WORKFLOWS: &str = "workflow-authoring";
@@ -106,9 +105,7 @@ fn start_of(path: &str, settings: &Settings) -> Option<String> {
     if decision == Decision::Ask || settings.any_sensitive(&paths) {
         return Some(String::new());
     }
-    let mut bytes = Vec::new();
-    std::fs::File::open(real).ok()?.take(FRONT_BYTES).read_to_end(&mut bytes).ok()?;
-    Some(String::from_utf8_lossy(&bytes).into_owned())
+    Some(files::lossy(&files::start(real, FRONT_BYTES).ok()??))
 }
 
 /// The skills in these folders, and then in those of plugins. The first of several with the same name counts, also if it is
@@ -249,17 +246,16 @@ impl Tool for Skill {
             let (whole, place) = match job.paths().first() {
                 None => (include_str!("workflow/authoring.md").to_string(), String::new()),
                 Some(file) => {
-                    let mut bytes = Vec::new();
                     // Room for the front matter too, which the agent does not get.
                     let most = TEXT_BYTES as u64 + FRONT_BYTES + 1;
-                    let read = std::fs::File::open(file).and_then(|f| f.take(most).read_to_end(&mut bytes));
-                    if let Err(e) = read {
-                        return Output::error(format!("Can't read {}: {e}.", display(file)));
-                    }
+                    let bytes = match files::start(file, most) {
+                        Ok(b) => b.unwrap_or_default(),
+                        Err(e) => return Output::error(format!("Can't read {}: {e}.", display(file))),
+                    };
                     more = bytes.len() as u64 == most;
                     let folder = file.parent().map(display).unwrap_or_default();
                     let place = format!("The files of this skill are in {folder}\n\n");
-                    (String::from_utf8_lossy(&bytes).into_owned(), place)
+                    (files::lossy(&bytes), place)
                 }
             };
             let (front, body) = front(&whole);

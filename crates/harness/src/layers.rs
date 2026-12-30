@@ -10,8 +10,9 @@ use crate::model::end_mark;
 use crate::plugin::Section;
 use crate::settings::{display, Decision, Paths, Settings, Subject};
 use crate::tools::cut;
+use crate::tools::files::{lossy, start};
 use serde::{Deserialize, Serialize};
-use std::io::{self, Read as _};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -21,6 +22,8 @@ const USER: usize = 4_000;
 const ALL: usize = 60_000;
 /// The files with rules of a project, of which the first that is there counts.
 pub(crate) const PROJECT: [&str; 2] = ["AGENTS.md", "CLAUDE.md"];
+/// Bytes of a file in which a change is noticed. Only its start gets into the prompt.
+const WATCHED: u64 = 1_000_000;
 const SETTINGS: &str = "agent.toml";
 /// Names of variables that the prompt lists.
 const NAMES: usize = 20;
@@ -78,14 +81,8 @@ pub(crate) fn is_name(name: &str) -> bool {
 
 /// The text of a file, or nothing if there is none. Reads no more of it than could be used.
 fn text_of(path: &Path) -> io::Result<Option<String>> {
-    let mut bytes = vec![];
-    match std::fs::File::open(path) {
-        Ok(f) => f.take(4 * FILE as u64 + 4).read_to_end(&mut bytes)?,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(io::Error::new(e.kind(), format!("{}: {e}", display(path)))),
-    };
-    let text = String::from_utf8_lossy(&bytes);
-    Ok(Some(text.trim_start_matches('\u{feff}').trim().to_string()).filter(|t| !t.is_empty()))
+    let bytes = start(path, 4 * FILE as u64 + 4).map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", display(path))))?;
+    Ok(bytes.map(|b| lossy(&b).trim().to_string()).filter(|t| !t.is_empty()))
 }
 
 impl Agent {
@@ -134,7 +131,7 @@ pub(crate) struct Source {
 
 impl Source {
     fn of(path: PathBuf) -> Source {
-        let content = std::fs::read(&path).ok().map(|b| stamp(&b));
+        let content = start(&path, WATCHED).ok().flatten().map(|b| stamp(&b));
         Source { path, content }
     }
 }

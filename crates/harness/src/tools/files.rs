@@ -41,6 +41,29 @@ pub(super) fn special(path: &Path) -> Option<String> {
     is.then(|| format!("{} is a pipe, device or socket, not a file.", display(path)))
 }
 
+/// The first bytes of a file that is read without a call, or nothing if there is none. Anyone who can write to a project can put a link
+/// to a device there, which never ends, or a pipe, which waits for ever.
+pub(crate) fn start(path: &Path, most: u64) -> io::Result<Option<Vec<u8>>> {
+    match std::fs::metadata(path) {
+        Ok(m) if !m.is_file() => return Err(io::Error::new(io::ErrorKind::InvalidInput, "it is no file")),
+        Ok(_) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    }
+    let mut bytes = Vec::new();
+    File::open(path)?.take(most).read_to_end(&mut bytes)?;
+    Ok(Some(bytes))
+}
+
+/// The text of such a file, also in UTF-16 and if its end was cut off. What is no text becomes a sign for that.
+pub(crate) fn lossy(bytes: &[u8]) -> String {
+    let text = match utf16(bytes) {
+        None => String::from_utf8_lossy(bytes).into_owned(),
+        Some(big) => String::from_utf16_lossy(&units(bytes, big)),
+    };
+    text.strip_prefix(MARK).map(String::from).unwrap_or(text)
+}
+
 /// Why a change to a file must not be saved: another agent may have written it since this call was allowed.
 pub(super) fn changed(job: &Job, path: &Path) -> Option<Output> {
     let changed = path.is_file() && job.seen() != bytes(path).ok().flatten().map(|b| stamp(&b));
@@ -77,16 +100,17 @@ fn utf16(start: &[u8]) -> Option<bool> {
     }
 }
 
+/// What comes after the mark of UTF-16.
+fn units(bytes: &[u8], big: bool) -> Vec<u16> {
+    let unit = if big { u16::from_be_bytes } else { u16::from_le_bytes };
+    bytes[2..].as_chunks::<2>().0.iter().map(|p| unit(*p)).collect()
+}
+
 fn as_text(path: &Path, bytes: Vec<u8>) -> Result<String, String> {
     let text = match utf16(&bytes) {
         // The mark can't be seen, so the model gets the text without it. Saving puts it back.
         None => String::from_utf8(bytes).ok().map(|t| t.strip_prefix(MARK).map(String::from).unwrap_or(t)),
-        Some(big) => {
-            let unit = if big { u16::from_be_bytes } else { u16::from_le_bytes };
-            let (pairs, odd) = bytes[2..].as_chunks::<2>();
-            let units: Vec<u16> = pairs.iter().map(|p| unit(*p)).collect();
-            String::from_utf16(&units).ok().filter(|_| odd.is_empty())
-        }
+        Some(big) => String::from_utf16(&units(&bytes, big)).ok().filter(|_| bytes.len().is_multiple_of(2)),
     };
     text.ok_or_else(|| format!("{} is not text. {REPLACE}", display(path)))
 }
