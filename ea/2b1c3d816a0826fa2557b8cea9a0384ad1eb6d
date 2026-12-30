@@ -1,0 +1,84 @@
+crates/harness/tests/train.rs
+  s_970923dd766b34::t_029039adc0e3cc 1-309
+crates/harness/src/tools/train.rs
+  s_970923dd766b34::t_029039adc0e3cc 1-1056
+crates/harness/src/tools/train/lab.rs
+  s_970923dd766b34::t_029039adc0e3cc 1-366
+spec/COVERAGE.md
+  s_fd402642b5dabd::t_5410bc09f22ac0 12-13,205,215
+spec/NEXT_PHASE.md
+  s_fd402642b5dabd::t_bb7093a7358f21 289,293,297,302
+  s_fd402642b5dabd::t_5410bc09f22ac0 1-288,290-292,294-296,298-301,303-482
+crates/harness/src/tools/train/data.rs
+  s_970923dd766b34::t_029039adc0e3cc 1-386
+crates/harness/src/agent.rs
+  s_970923dd766b34::t_406518e71a8b92 8,10,158,160-161,200,316-320,446-450,485,532
+crates/harness/src/guard.rs
+  s_fd402642b5dabd::t_9475fb89dc972a 844
+crates/harness/src/model/mod.rs
+  s_970923dd766b34::t_97ec00c0b83202 136
+crates/harness/src/record.rs
+  s_970923dd766b34::t_3caf6e19f9c6d4 21-22,31-33,56,72,74,77,79,233
+crates/harness/src/session.rs
+  s_970923dd766b34::t_daac6626f14f34 8,27-29,46-48,75,83,143,151,212,214-216
+crates/harness/src/settings.rs
+  s_fd402642b5dabd::t_bcf3bc474f2255 55-59,158
+crates/harness/src/tools/files.rs
+  s_fd402642b5dabd::t_ef7c3444cd621b 2,5,15-17,151-153,158-297,302-305,310-313,332-339,342,344-347
+crates/harness/src/tools/jobs.rs
+  s_970923dd766b34::t_f48fbbb8ba99fe 26-30
+crates/harness/src/tools/mod.rs
+  s_970923dd766b34::t_e70088e3d37df8 20,143
+crates/harness/src/tools/search.rs
+  s_fd402642b5dabd::t_afd8c4ac849c35 2,24-25,29,37,44,59,87,113,118-123,139,147,164-175,235-237
+crates/harness/src/tools/talk.rs
+  s_fd402642b5dabd::t_f0a92e0d9521d5 5,143-144,161-162,207,209,216-281
+crates/harness/src/tools/train/supervise.py
+  s_970923dd766b34::t_acbd9dfd2a4f5b 1-285
+crates/harness/src/tools/train/worker.py
+  s_970923dd766b34::t_c414fa3a9e606d 1-379
+crates/harness/tests/computer.rs
+  s_fd402642b5dabd::t_22f402c07b34c5 612
+crates/harness/tests/core.rs
+  s_fd402642b5dabd::t_21071972640d52 244-268,270-326
+crates/harness/tests/guard.rs
+  s_fd402642b5dabd::t_95f1fce74059cc 88,175-199
+crates/harness/tests/lsp.rs
+  s_fd402642b5dabd::t_9f395a587aba6f 485-486
+crates/harness/tests/mcp.rs
+  s_fd402642b5dabd::t_ceea414030f21b 104-105,115
+crates/harness/tests/stand_in/server.py
+  s_970923dd766b34::t_c21e98dc328334 1-24
+crates/harness/tests/stand_in/unsloth.py
+  s_970923dd766b34::t_1e32fda01f7950 1-141
+crates/harness/tests/tools.rs
+  s_fd402642b5dabd::t_f00cdd4dc80ccf 29-95,155,160-183
+crates/harness/tests/workflow.rs
+  s_fd402642b5dabd::t_e0e794972c9747 369
+docs/training.md
+  s_970923dd766b34::t_73743eb7bd3886 1-91
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "ea2b1c3d816a0826fa2557b8cea9a0384ad1eb6d",
+  "prompts": {},
+  "sessions": {
+    "s_970923dd766b34": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "44f68798-9635-44c5-9420-8e71da0ba28f",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "KemonoNeco <71939623+KemonoNeco@users.noreply.github.com>"
+    },
+    "s_fd402642b5dabd": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "747d7584-38fc-4966-901b-637a18d3affe",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "KemonoNeco <71939623+KemonoNeco@users.noreply.github.com>"
+    }
+  }
+}
