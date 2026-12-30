@@ -681,7 +681,7 @@ impl Assistant {
 
     /// The tools and MCP servers of agents, for the user. Nothing if that is switched off.
     pub fn keep(&self) -> Option<&Keep> {
-        Some(&self.parts.keep).filter(|_| self.parts.choices.has(Part::Tools))
+        self.parts.choices.has(Part::Tools).then_some(&self.parts.keep)
     }
 
     /// What goes along with the conversation that was made last. A program that asks the user or changes the model itself puts

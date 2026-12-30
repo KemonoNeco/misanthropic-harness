@@ -363,9 +363,8 @@ async fn a_tool_that_was_loaded_never_changes_its_schema() {
     // Back to the first, which has its name and description again.
     let got = s.go([("ToolBack", json!({"name": "count", "version": 1})), ("own_count", json!({"word": "egg"}))], &[Answer::Yes]).await;
     assert!(got[1].text == "3 lines", "{got:?}");
-    let sent = s.model.sent.lock().unwrap();
-    assert!(sent.windows(2).all(|w| w[1].tools.starts_with(&w[0].tools)));
-    drop(sent);
+    let grows = s.model.sent.lock().unwrap().windows(2).all(|w| w[1].tools.starts_with(&w[0].tools));
+    assert!(grows);
     drop(s);
     // The next session begins with the newest version under its plain name.
     let mut s = set(dir.path()).await;

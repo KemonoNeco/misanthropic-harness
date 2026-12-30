@@ -960,6 +960,30 @@ async fn what_it_did_alone_is_told_in_direct_messages_only() {
     assert!(t.rooms.tasks("stop x").contains("no long task x"));
 }
 
+/// What runs with all rights of the owner, or where they are signed in, is only for the computer itself. So is a yes that lasts.
+#[tokio::test]
+async fn a_tool_of_its_own_needs_the_owners_yes_to_its_whole_text_and_there_is_no_browser() {
+    let t = work_in(tempfile::tempdir().unwrap(), |s, _| s.choices.browser = true);
+    assert!(t.rooms.has_tools() && t.rooms.tools().contains("no tool"));
+    let load = |what: &str| call("ToolSearch", json!({"query": format!("select:{what}")}));
+    let script = format!("return 'walnut' // {}", "long ".repeat(1_000));
+    let draft = call("ToolDraft", json!({"name": "it", "about": "Gives a word.", "script": script}));
+    t.replies([load("ToolDraft,ToolOffer,McpAdd"), draft, call("ToolOffer", json!({"draft": 1}))]);
+    let yes = async {
+        let (id, text) = t.question().await;
+        assert!(text.contains("ToolOffer") && text.contains("call.txt"), "{text}");
+        assert!(lock(&t.channel.sent).last().unwrap().contains(&script), "all of it is in the file");
+        assert!(t.rooms.tools().contains("no tool"));
+        t.desk.click(OWNER, &id, true);
+    };
+    tokio::join!(t.hear(OWNER, "Make a tool"), yes);
+    assert!(!t.result().1, "{:?}", t.result());
+    let list = t.rooms.tools();
+    assert!(list.contains("own_it, version 1, asks once in each session: Gives a word.") && !list.contains("/tools"), "{list}");
+    let found = format!("{:?}", t.sent());
+    assert!(found.contains("Not among the tools to load: McpAdd") && !lock(&t.model.last).1.iter().any(|n| n.starts_with("mcp__")), "{found}");
+}
+
 #[tokio::test]
 async fn a_file_for_one_conversation_is_not_there_in_others_and_goes_once_it_was_posted() {
     let t = at_work();
