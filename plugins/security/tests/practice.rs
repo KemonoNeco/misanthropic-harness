@@ -128,6 +128,7 @@ async fn a_whole_test_finds_all_that_is_planted_with_one_yes() {
     let goals = h.goals();
     let title = "Security test: look for weaknesses in my shop";
     let id = goals.add(&NewTask {
+        alone: false,
         by: "practice".into(), project: project.to_str().unwrap().into(), title: title.into(), criteria: vec![], frozen: vec![], reads: vec![],
         goals: vec![(title.into(), Proof::Judged)], budget: Budget { rounds: 200, tokens: 50_000_000, time: Duration::from_secs(600) },
     }).unwrap();
