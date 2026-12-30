@@ -2,6 +2,7 @@
 
 use misan_database::Error;
 use misan_harness::model::Model;
+use misan_harness::plugin::Plugin;
 use misan_harness::session::Config;
 use std::fmt::Display;
 use std::path::PathBuf;
@@ -305,9 +306,10 @@ impl Hand {
 /// The limit in money of one goal. It is the fourth part of the budget, and nothing passes it at all: a request goes out only if the most that
 /// it can cost is still left. Who keeps the prices and the sum is up to the program.
 pub trait Money: Send + Sync {
-    /// Puts the limit around a model that costs money.
-    fn around(&self, model: Arc<dyn Model>) -> Arc<dyn Model>;
-    /// Whether there is no room for a request any more.
+    /// Puts the limit around a model that costs money, for one session. The plugin, if there is one, goes into that session, such as to tell the
+    /// user what they should know of the costs.
+    fn around(&self, model: Arc<dyn Model>) -> (Arc<dyn Model>, Option<Arc<dyn Plugin>>);
+    /// Whether there is no room for a request any more. This and the next can wait for the database.
     fn is_used_up(&self) -> bool;
     /// How it stands, for the user, such as `1.20 of 5.00 EUR`.
     fn say(&self) -> String;
@@ -345,14 +347,18 @@ impl Crew {
         Crew { make, planner, workers, judge: None, at_once: 1, local_at_once: 1, quiet: Duration::from_secs(600), waits, money: None }
     }
 
+    /// The name of one that costs money, if there is one.
+    pub fn pays(&self) -> Option<&str> {
+        [&self.planner].into_iter().chain(&self.workers).chain(&self.judge).find(|h| h.paid).map(|h| h.name.as_str())
+    }
+
     /// Whether it can work at all. Without a limit in money, none that costs any may.
     pub(crate) fn is_allowed(&self) -> Result<(), crate::Error> {
         if self.workers.is_empty() || self.at_once == 0 || self.local_at_once == 0 {
             return crate::wrong("A task needs at least one worker, and room for it.");
         }
-        let paid = [&self.planner].into_iter().chain(&self.workers).chain(&self.judge).find(|h| h.paid);
-        if let (Some(h), None) = (paid, &self.money) {
-            return crate::wrong(format!("{} costs money, and this goal has no limit for that. Set one, or use other models.", h.name));
+        if let (Some(name), None) = (self.pays(), &self.money) {
+            return crate::wrong(format!("{name} costs money, and this goal has no limit for that. Set one, or use other models."));
         }
         Ok(())
     }
@@ -422,7 +428,8 @@ pub struct TaskInfo {
     pub project: String,
     pub title: String,
     pub state: TaskState,
-    /// Why it is in this state, if there is something to say. For the user only, see [`End`].
+    /// Why it is in this state, if there is something to say. For the user only, see [`End`]. Where it can come from says
+    /// [`View::origin`](crate::View::origin).
     pub why: String,
     pub frozen: Vec<PathBuf>,
     pub budget: Budget,
@@ -573,8 +580,11 @@ pub struct Call {
 pub struct Try {
     pub passed: bool,
     pub by: Looks,
-    /// What came of it. A part of it can be the output of a command.
+    /// What came of it. A part of it can be the output of a command, or the words of the agent that judged.
     pub said: String,
+    /// This and the next as in [`Words`].
+    pub from_others: bool,
+    pub folders: Vec<PathBuf>,
     /// The call of the harness, for a check.
     pub call: Option<i64>,
     pub at: SystemTime,

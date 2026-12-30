@@ -95,6 +95,9 @@ pub enum Answer {
 pub struct Choice {
     pub question: String,
     pub options: Vec<Pick>,
+    /// Who asks, as in [`Question::by`].
+    #[serde(skip)]
+    pub by: Option<String>,
     /// Claude Code calls it `multiSelect`, and so do models that know it.
     #[serde(default, alias = "multiSelect")]
     pub multi_select: bool,
@@ -2066,6 +2069,13 @@ async fn git_ai_is_set_up(known: &AtomicBool) -> bool {
     there
 }
 
+/// Whether this sign takes no room on a screen, or turns around what comes after it, so that a text looks like another one.
+pub fn hides(c: char) -> bool {
+    matches!(c,
+        '\u{ad}' | '\u{61c}' | '\u{115f}'..='\u{1160}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
+        | '\u{2060}'..='\u{2069}' | '\u{3164}' | '\u{feff}' | '\u{ffa0}' | '\u{e0000}'..='\u{e0fff}')
+}
+
 /// A question in plain text, for showing to the user: the whole call, where it leads, and its effects. Characters that
 /// could hide part of it are written out.
 impl std::fmt::Display for Question {
@@ -2104,10 +2114,7 @@ impl std::fmt::Display for Question {
             write!(f, " {:?}", self.effects)?;
         }
         for c in reason.chars().chain(what.chars()) {
-            let hides = matches!(c,
-                '\u{ad}' | '\u{61c}' | '\u{115f}'..='\u{1160}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
-                | '\u{2060}'..='\u{2069}' | '\u{3164}' | '\u{feff}' | '\u{ffa0}' | '\u{e0000}'..='\u{e0fff}');
-            if (c.is_control() && !matches!(c, '\n' | '\t')) || hides {
+            if (c.is_control() && !matches!(c, '\n' | '\t')) || hides(c) {
                 write!(f, "{}", c.escape_unicode())?;
             } else {
                 write!(f, "{c}")?;

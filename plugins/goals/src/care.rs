@@ -180,7 +180,11 @@ pub(crate) fn finish(run: &Running, said: &str, end: Option<&End>, more: &str, p
     }
     let done = match end {
         Some(end) => run.end_with(end, more),
-        None if pauses => task.pause(""),
+        // The user can have said to go on since.
+        None if pauses => task.once(|w| match crate::lock_graph(w, task.id())? {
+            TaskState::Running => task.become_(w, TaskState::Paused, ""),
+            _ => Ok(()),
+        }),
         None => Ok(()),
     };
     // The user can have ended it just now.
