@@ -240,6 +240,19 @@ fn an_old_step_that_can_not_be_removed_holds_up_nothing() {
     assert!(!r.3.folder().join("2").exists(), "others are still removed");
 }
 
+/// One whose files are in use at one start goes on at the next.
+#[test]
+fn a_step_that_is_only_gone_in_part_is_none_and_the_rest_goes_later() {
+    let r = rig();
+    std::fs::write(r.2.join("a"), "a").unwrap();
+    let step = r.script(|root| std::fs::write(root.join("a"), "b").unwrap());
+    let place = r.3.folder().join(step.id.to_string());
+    std::fs::rename(place.join("step.json"), place.join("dropped.json")).unwrap();
+    assert!(r.3.steps().unwrap().is_empty());
+    let left = Store::open(r.1.path()).unwrap();
+    assert!(!place.exists() && left.steps().unwrap().is_empty());
+}
+
 #[test]
 fn after_a_cut_the_work_of_the_user_does_not_count_as_that_of_the_script() {
     let r = rig();

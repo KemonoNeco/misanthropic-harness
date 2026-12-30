@@ -1055,6 +1055,11 @@ async fn a_page_that_keeps_copies_of_a_large_colour_space_ends() {
 
 /// A PDF of these objects, with their numbers, whose table of places is a stream with these rows: a kind and a place.
 fn pdf_by_stream(objects: &[(usize, String)], rows: impl Fn(&dyn Fn(usize) -> usize) -> Vec<(u8, usize)>) -> Vec<u8> {
+    pdf_by_rows(objects, "", rows)
+}
+
+/// The same with more in the dictionary of the table.
+fn pdf_by_rows(objects: &[(usize, String)], more: &str, rows: impl Fn(&dyn Fn(usize) -> usize) -> Vec<(u8, usize)>) -> Vec<u8> {
     let mut all = String::from("%PDF-1.5\n");
     let mut places = std::collections::HashMap::new();
     for (n, text) in objects {
@@ -1064,7 +1069,7 @@ fn pdf_by_stream(objects: &[(usize, String)], rows: impl Fn(&dyn Fn(usize) -> us
     let rows: Vec<u8> = rows(&|n| places[&n]).iter().flat_map(|(kind, at)| [&[*kind][..], &(*at as u32).to_be_bytes(), &[0]].concat()).collect();
     let (start, size, rows) = (all.len(), rows.len() / 6, packed(&rows));
     let mut all = all.into_bytes();
-    let says = format!("<</Type/XRef/Size {size}/W[1 4 1]/Root 1 0 R/Filter/FlateDecode/Length {}>>", rows.len());
+    let says = format!("<</Type/XRef/Size {size}/W[1 4 1]/Root 1 0 R{more}/Filter/FlateDecode/Length {}>>", rows.len());
     all.extend(format!("{} 0 obj\n{says}stream\n", size + 1).bytes());
     all.extend(rows);
     all.extend(format!("\nendstream\nendobj\nstartxref\n{start}\n%%EOF\n").bytes());
@@ -1142,10 +1147,10 @@ async fn a_pdf_with_many_entries_for_one_place_is_not_read() {
     };
     let (error, text) = read_pdf(build(1, &content)).await;
     assert!(!error && text.contains("Its words."), "{text}");
-    for (more, object) in [(5_000_000, content.clone()), (2_000, format!("({})", "a".repeat(1_000_000)))] {
+    for (more, object) in [(5_000_000, content.clone()), (4_000, format!("({})", "a".repeat(1_000_000)))] {
         let since = std::time::Instant::now();
         let (error, text) = read_pdf(build(more, &object)).await;
-        assert!(error && text.contains("too much") && since.elapsed().as_secs() < 60, "{more} {:?}: {text}", since.elapsed());
+        assert!(error && text.contains("is not read, since it would") && since.elapsed().as_secs() < 60, "{more} {:?}: {text}", since.elapsed());
     }
     // The same within a stream of objects.
     let index: String = (10..5_000).map(|n| format!("{n} 0 ")).collect();
@@ -1155,6 +1160,54 @@ async fn a_pdf_with_many_entries_for_one_place_is_not_read() {
     objects.push((6, format!("<</Type/ObjStm/N 4990/First {}/Length {}>>stream\n{inside}\nendstream", index.len(), inside.len())));
     let (error, text) = read_pdf(pdf_by_stream(&objects, |at| [vec![(0, 0)], (1..7).map(|n| (1, at(n))).collect()].concat())).await;
     assert!(error && text.contains("too much"), "{text}");
+}
+
+/// Where the look at a file could differ from what the library does.
+#[tokio::test]
+async fn the_look_at_a_pdf_sees_what_the_library_would_read() {
+    let refused = async |file: Vec<u8>, says: &str| {
+        let (error, text) = read_pdf(file).await;
+        assert!(error && text.contains(says), "{says}: {}", cut(&text));
+    };
+    let content = format!("<</Length {}>>stream\n{WORDS}\nendstream", WORDS.len());
+    let all = |to: usize| move |at: &dyn Fn(usize) -> usize| [vec![(0, 0)], (1..to).map(|n| (1, at(n))).collect()].concat();
+    // Of two entries for a number in one table, the last one counts.
+    let stream = |length: usize| format!("<</Length {length} 0 R>>stream\n{WORDS}\nendstream");
+    let n = 20_000;
+    let mut objects = page();
+    objects.extend((5..n).map(|n| (n, stream(n + 1))));
+    objects.push((n, "5".into()));
+    let twice = pdf_by_rows(&objects, &format!("/Index[0 {} 0 {}]", n + 1, n + 1), |at| {
+        (0..=n).map(|i| (1, at(if i < 5 { i.max(1) } else { 3 }))).chain((0..=n).map(|i| (1, at(i.max(1))))).collect()
+    });
+    refused(twice, "from one stream to another").await;
+    // Streams whose length stands elsewhere, in the table or only at the object itself, have a size too.
+    let body = format!("{WORDS}{}", " ".repeat(1_000_000));
+    for number in [6, 50_001] {
+        let mut objects = page();
+        objects.push((5, format!("<</Length {number} 0 R>>stream\n{body}\nendstream")));
+        objects.push((number, body.len().to_string()));
+        let file = pdf_by_stream(&objects, |at| [(0..7).map(|n| (1, at(if n == 6 { number } else { n.max(1) }))).collect(), vec![(1, at(5)); 4_000]].concat());
+        refused(file, "too much").await;
+    }
+    // Numbers take far more room than their bytes, and text in hex goes on behind a space.
+    let mut objects = page();
+    objects.push((5, content.clone()));
+    let pack = |inside: String, first: usize, count: usize| format!("<</Type/ObjStm/N {count}/First {first}/Length {}>>stream\n{inside}\nendstream", inside.len());
+    objects.push((6, pack(format!("10 0 [{}]", "0 ".repeat(16_000_000)), 5, 1)));
+    refused(pdf_by_stream(&objects, all(7)), "too much").await;
+    let index: String = (10..2_010).map(|n| format!("{n} 0 ")).collect();
+    objects[5] = (6, pack(format!("{index}<{}>", "4 1 ".repeat(500_000)), index.len(), 2_000));
+    refused(pdf_by_stream(&objects, all(7)), "too much").await;
+    // Each entry that names a place has it read again, also if nothing comes of it.
+    objects[5] = (6, format!("[{}}}", "0 ".repeat(1_000_000)));
+    let since = std::time::Instant::now();
+    refused(pdf_by_stream(&objects, |at| [all(6)(at), vec![(1, at(6)); 2_000_000]].concat()), "take too long").await;
+    assert!(since.elapsed().as_secs() < 60, "{:?}", since.elapsed());
+}
+
+fn cut(text: &str) -> String {
+    text.chars().take(200).collect()
 }
 
 #[tokio::test]

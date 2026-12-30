@@ -13,11 +13,13 @@ use std::time::{Duration, Instant};
 /// Entries in all tables of a file.
 const ENTRIES: usize = 3_000_000;
 /// Bytes that the objects of a file may take in memory, roughly.
-const ROOM: usize = 1_000_000_000;
+const ROOM: usize = 2_000_000_000;
 /// What a number or name takes, which can be two bytes in the file.
-const NODE: usize = 50;
-/// The library works at least as fast, so it takes no longer.
+const NODE: usize = size_of::<Object>();
+/// How long the library may take to read all entries one after another. It is measured here for each place, and counts for each entry.
 const TIME: Duration = Duration::from_secs(30);
+const TOO_LONG: &str = "This PDF is not read, since it would take too long.";
+const TANGLED: &str = "This PDF is not read, since the lengths in it lead from one stream to another.";
 const WRONG: &str = "This PDF can't be read: its table of places is wrong.";
 const HEAD: &[u8] = b"%PDF-1.4\n1\n";
 
@@ -41,18 +43,32 @@ impl Probe {
         Probe { file, entry }
     }
 
-    /// The object at this place of the file. The length of a stream is not looked up, so one with a length elsewhere has no content.
-    fn object(&mut self, at: usize) -> Option<Object> {
+    /// The object at this place of the file, with the number that stands there. The length of a stream is not looked up, so one with a length elsewhere has no content.
+    fn object(&mut self, at: usize) -> Option<(u32, Object)> {
         let place = format!("{:010}", at + HEAD.len());
         self.file[self.entry..self.entry + 10].copy_from_slice(place.as_bytes());
-        Document::load_mem(&self.file).ok()?.objects.into_values().next()
+        let ((id, _), mut object) = Document::load_mem(&self.file).ok()?.objects.into_iter().next()?;
+        if let Object::Stream(s) = &mut object {
+            // It can stand in packed bytes by chance, or so that these are read in another way here.
+            while let Some(i) = find(&s.content, HIDDEN) {
+                s.content[i + 6] = b'm';
+            }
+        }
+        Some((id, object))
     }
+}
+
+/// How the name `/ObjStm` stands in the copy, so that the library does not unpack such a stream at once.
+const HIDDEN: &[u8] = b"/ObjSt_";
+
+fn find(bytes: &[u8], what: &[u8]) -> Option<usize> {
+    bytes.windows(what.len()).position(|w| w == what)
 }
 
 /// The dictionary that begins here.
 fn dictionary(bytes: &[u8]) -> Option<Dictionary> {
     let start = [b"0 0 obj ", &bytes[..bytes.len().min(100_000)]].concat();
-    match Probe::new(&start).object(0)? {
+    match Probe::new(&start).object(0)?.1 {
         Object::Dictionary(d) => Some(d),
         Object::Stream(s) => Some(s.dict),
         _ => None,
@@ -83,20 +99,25 @@ fn skip_space(bytes: &[u8], i: usize) -> usize {
 
 struct Places {
     all: BTreeMap<u32, Place>,
+    /// Those of the table that is read now.
+    table: BTreeMap<u32, Place>,
     entries: usize,
     encrypted: bool,
 }
 
 impl Places {
     fn of(bytes: &[u8], probe: &mut Probe) -> Result<Places, &'static str> {
-        let mut p = Places { all: BTreeMap::new(), entries: 0, encrypted: false };
+        let mut p = Places { all: BTreeMap::new(), table: BTreeMap::new(), entries: 0, encrypted: false };
         let mut trailer = p.table(bytes, start(bytes).ok_or(WRONG)?, probe)?;
         p.encrypted = trailer.get(b"Encrypt").is_ok();
         let place = |d: &Dictionary, key: &[u8]| d.get(key).and_then(Object::as_i64).ok();
         // A second table can only come with the first of the earlier ones.
         let mut beside = place(&trailer, b"XRefStm");
-        let mut seen = HashSet::new();
+        let (mut seen, since) = (HashSet::new(), Instant::now());
         while let Some(before) = place(&trailer, b"Prev").filter(|b| seen.insert(*b)) {
+            if since.elapsed() > TIME {
+                return Err(TOO_LONG);
+            }
             trailer = p.table(bytes, usize::try_from(before).map_err(|_| WRONG)?, probe)?;
             if let Some(b) = beside.take() {
                 p.table(bytes, usize::try_from(b).map_err(|_| WRONG)?, probe)?;
@@ -105,22 +126,30 @@ impl Places {
         Ok(p)
     }
 
-    /// The newest table is read first, and counts.
+    /// Within one table, the last entry for a number counts.
     fn add(&mut self, id: usize, place: Option<Place>) -> Result<(), &'static str> {
         self.entries += 1;
         if self.entries > ENTRIES {
             return Err(TOO_MUCH);
         }
         if let Some(p) = place {
-            self.all.entry(id as u32).or_insert(p);
+            self.table.insert(id as u32, p);
         }
         Ok(())
     }
 
-    /// Reads the table here, and gives what stands behind it.
+    /// Reads the table here, and gives what stands behind it. The newest table is read first, and counts.
     fn table(&mut self, bytes: &[u8], at: usize, probe: &mut Probe) -> Result<Dictionary, &'static str> {
+        let trailer = self.read(bytes, at, probe)?;
+        for (id, place) in std::mem::take(&mut self.table) {
+            self.all.entry(id).or_insert(place);
+        }
+        Ok(trailer)
+    }
+
+    fn read(&mut self, bytes: &[u8], at: usize, probe: &mut Probe) -> Result<Dictionary, &'static str> {
         if !bytes.get(at..).ok_or(WRONG)?.starts_with(b"xref") {
-            return self.packed(probe.object(at).and_then(|o| o.as_stream().ok().cloned()).ok_or(WRONG)?);
+            return self.packed(probe.object(at).and_then(|(_, o)| o.as_stream().ok().cloned()).ok_or(WRONG)?);
         }
         let (mut i, mut id) = (at + 4, 0);
         loop {
@@ -181,7 +210,7 @@ impl Places {
 /// What is known of the object at a place.
 #[derive(Default)]
 struct Found {
-    number: Option<usize>,
+    is_number: bool,
     is_stream: bool,
     /// Holds other objects.
     is_packed: bool,
@@ -203,14 +232,15 @@ fn heft(object: &Object) -> usize {
     }
 }
 
-/// How many bytes the object takes that begins here, with all that is in it.
+/// Roughly the bytes that the object takes in memory which begins here, with all that is in it.
 fn extent(bytes: &[u8], at: usize) -> usize {
-    let (mut i, mut depth) = (at, 0usize);
+    let (mut i, mut depth, mut nodes) = (at, 0usize, 0);
     loop {
         i = skip(bytes, i);
+        nodes += 1;
         let two = bytes.get(i..i + 2).unwrap_or_default();
         i = match bytes.get(i) {
-            None => return bytes.len() - at.min(bytes.len()),
+            None => return bytes.len() - at.min(bytes.len()) + nodes * NODE,
             Some(b'[') => {
                 depth += 1;
                 i + 1
@@ -219,6 +249,8 @@ fn extent(bytes: &[u8], at: usize) -> usize {
                 depth += 1;
                 i + 2
             }
+            // Text in hex can have spaces in it.
+            Some(b'<') => i + 1 + bytes[i + 1..].iter().take_while(|b| **b != b'>').count() + 1,
             Some(b']') => {
                 depth = depth.saturating_sub(1);
                 i + 1
@@ -244,7 +276,7 @@ fn extent(bytes: &[u8], at: usize) -> usize {
             Some(_) => i + 1 + bytes[i + 1..].iter().take_while(|b| !b.is_ascii_whitespace() && !b"()<>[]{}/%".contains(b)).count(),
         };
         if depth == 0 {
-            return i.min(bytes.len()) - at;
+            return i.min(bytes.len()) - at + nodes * NODE;
         }
     }
 }
@@ -256,7 +288,12 @@ struct Sum<'a> {
     places: BTreeMap<u32, Place>,
     found: HashMap<usize, Found>,
     /// What it takes to unpack the objects of a stream.
-    unpacks: HashMap<usize, usize>,
+    unpacks: HashMap<usize, (usize, Duration)>,
+    /// The largest number that any object of this name holds. The library looks a length up by the table, and once more by what stands at
+    /// the objects themselves.
+    numbers: HashMap<u32, usize>,
+    /// Objects that only lead to another one.
+    leads: HashSet<u32>,
     took: Duration,
 }
 
@@ -266,8 +303,14 @@ impl Sum<'_> {
         if !self.found.contains_key(&at) {
             let since = Instant::now();
             let object = if at < self.bytes.len() { self.probe.object(at) } else { None };
-            let mut f = Found { number: object.as_ref().and_then(|o| usize::try_from(o.as_i64().ok()?).ok()), ..Found::default() };
-            if let Some(o) = &object {
+            let mut f = Found::default();
+            if let Some((id, o)) = &object {
+                if let Ok(n) = o.as_i64() {
+                    f.is_number = true;
+                    self.is_number(*id, usize::try_from(n).unwrap_or(0));
+                } else if o.as_reference().is_ok() {
+                    self.leads.insert(*id);
+                }
                 f.size = heft(o);
                 if let Ok(s) = o.as_stream() {
                     (f.is_stream, f.is_packed) = (true, s.dict.has_type(b"ObjSt_"));
@@ -275,27 +318,34 @@ impl Sum<'_> {
                 }
             }
             f.took = since.elapsed();
-            self.spend(f.took)?;
             self.found.insert(at, f);
         }
         Ok(&self.found[&at])
     }
 
+    /// One that leads behind the end of the file is not used.
+    fn is_number(&mut self, id: u32, n: usize) {
+        if n <= self.bytes.len() {
+            let known = self.numbers.entry(id).or_default();
+            *known = n.max(*known);
+        }
+    }
+
     fn spend(&mut self, took: Duration) -> Result<(), &'static str> {
         self.took += took;
-        if self.took > TIME { Err("This PDF is not read, since it would take too long.") } else { Ok(()) }
+        if self.took > TIME { Err(TOO_LONG) } else { Ok(()) }
     }
 
     /// The bytes that a stream with other objects unpacks to, and those objects one by one, which can overlap.
     fn unpacks(&mut self, at: usize) -> Result<usize, &'static str> {
-        if let Some(n) = self.unpacks.get(&at) {
-            return Ok(*n);
+        if let Some((n, took)) = self.unpacks.get(&at).copied() {
+            self.spend(took)?;
+            return Ok(n);
         }
         let since = Instant::now();
         let mut all = 0usize;
-        if let Some(Object::Stream(mut s)) = self.probe.object(at) {
-            let length = self.found.get(&at).and_then(|f| f.length).and_then(|l| self.places.get(&l.0));
-            let length = if let Some(Place::At(l)) = length { self.found.get(l).and_then(|f| f.number) } else { None };
+        if let Some((_, Object::Stream(mut s))) = self.probe.object(at) {
+            let length = self.found.get(&at).and_then(|f| f.length).and_then(|l| self.numbers.get(&l.0)).copied();
             if let Some((from, length)) = s.start_position.and_then(|p| p.checked_sub(HEAD.len())).zip(length) {
                 s.set_content(self.bytes.get(from..from.saturating_add(length)).unwrap_or_default().to_vec());
             }
@@ -303,26 +353,39 @@ impl Sum<'_> {
             let first = s.dict.get(b"First").and_then(Object::as_i64).ok().and_then(|f| usize::try_from(f).ok()).unwrap_or(0);
             let index = content.get(..first).and_then(|i| std::str::from_utf8(i).ok()).unwrap_or_default();
             all = content.len();
-            let mut odd = index.split_whitespace().skip(1).step_by(2).filter_map(|n| n.parse::<u32>().ok());
-            while let Some(place) = odd.next().map(|n| first.saturating_add(n as usize)).filter(|_| all <= ROOM) {
-                // Numbers and names take far more than their bytes.
-                all += if place < content.len() { NODE + 4 * extent(&content, place) } else { 0 };
+            let words: Vec<Option<u32>> = index.split_whitespace().map(|n| n.parse().ok()).collect();
+            for (id, place) in words.as_chunks::<2>().0.iter().filter_map(|[id, place]| Some(((*id)?, first.saturating_add((*place)? as usize)))) {
+                if place >= content.len() {
+                    continue;
+                }
+                let mut i = place + usize::from(content[place] == b'+');
+                if let Some(n) = number(&content, &mut i) {
+                    self.is_number(id, n);
+                    // Such as `7 0 R`.
+                    if number(&content, &mut i).is_some() && content.get(skip(&content, i)) == Some(&b'R') {
+                        self.leads.insert(id);
+                    }
+                }
+                all += extent(&content, place);
+                if all > ROOM || since.elapsed() > TIME {
+                    break;
+                }
             }
         }
+        self.unpacks.insert(at, (all, since.elapsed()));
         self.spend(since.elapsed())?;
-        self.unpacks.insert(at, all);
         Ok(all)
     }
 
     /// Whether the length of a stream is found without going on from stream to stream. Gives the bytes that have to be unpacked for it.
     fn length(&mut self, id: ObjectId, deeper: bool) -> Result<usize, &'static str> {
-        const TANGLED: &str = "This PDF is not read, since the lengths in it lead from one stream to another.";
         match self.places.get(&id.0) {
             None => Ok(0),
             Some(Place::At(at)) => {
                 let at = *at;
                 let f = self.look(at)?;
-                if f.is_stream {
+                // Nor may what is no number take its time.
+                if f.is_stream || !f.is_number && f.size > 10 * NODE {
                     return Err(TANGLED);
                 }
                 // The library reads it again for each stream.
@@ -345,6 +408,9 @@ impl Sum<'_> {
 
 /// Why the library must not load this file, if so.
 pub fn refuses(bytes: &[u8]) -> Result<(), &'static str> {
+    if find(bytes, HIDDEN).is_some() {
+        return Err(WRONG);
+    }
     // The library would unpack such a stream at once. Under another name it does not.
     let (mut plain, mut i) = (bytes.to_vec(), 0);
     while let Some(at) = bytes[i..].iter().position(|b| *b == b'/') {
@@ -361,22 +427,39 @@ pub fn refuses(bytes: &[u8]) -> Result<(), &'static str> {
     let mut probe = Probe::new(&plain);
     let Places { all, encrypted, .. } = Places::of(bytes, &mut probe)?;
     let used: Vec<usize> = all.values().filter_map(|p| if let Place::At(at) = p { Some(*at) } else { None }).collect();
-    let mut sum = Sum { bytes, probe, places: all, found: HashMap::new(), unpacks: HashMap::new(), took: Duration::ZERO };
+    let mut sum = Sum { bytes, probe, places: all, found: HashMap::new(), unpacks: HashMap::new(), numbers: HashMap::new(), leads: HashSet::new(), took: Duration::ZERO };
     // An encrypted file is first cut into pieces, each up to the next end of an object.
     let ends: Vec<usize> = if encrypted { bytes.windows(6).enumerate().filter(|(_, w)| *w == b"endobj").map(|(i, _)| i).collect() } else { vec![] };
     let (mut room, mut work) = (0usize, 0usize);
-    for at in used {
-        let &Found { size, length, is_packed, .. } = sum.look(at)?;
+    // All numbers first, since they say how long the streams are.
+    for at in &used {
+        let &Found { size, took, .. } = sum.look(*at)?;
         room = room.saturating_add(size + NODE);
+        if room > ROOM {
+            return Err(TOO_MUCH);
+        }
+        sum.spend(took)?;
+    }
+    for at in &used {
+        if sum.look(*at)?.is_packed {
+            room = room.saturating_add(sum.unpacks(*at)?);
+        }
+        if room > ROOM {
+            return Err(TOO_MUCH);
+        }
+    }
+    for at in used {
+        let length = sum.look(at)?.length;
         if encrypted {
             let end = ends.get(ends.partition_point(|e| *e < at)).copied().unwrap_or(bytes.len());
             room = room.saturating_add(end.saturating_sub(at));
         }
         if let Some(l) = length {
             work = work.saturating_add(sum.length(l, true)?);
-        }
-        if is_packed {
-            room = room.saturating_add(sum.unpacks(at)?);
+            if sum.leads.contains(&l.0) {
+                return Err(TANGLED);
+            }
+            room = room.saturating_add(sum.numbers.get(&l.0).copied().unwrap_or(0).min(bytes.len() - at.min(bytes.len())));
         }
         if room > ROOM || work > ALL {
             return Err(TOO_MUCH);

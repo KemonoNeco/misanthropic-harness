@@ -660,6 +660,11 @@ impl Agent {
         free(place)?.as_ref().map(|t| t.path().into())
     }
 
+    /// Whether a call that was stopped still makes or removes a worktree, so that nobody knows yet what will be there.
+    pub fn is_between_worktrees(&self) -> bool {
+        self.session.as_ref().is_some_and(|(_, place)| free(place).is_none())
+    }
+
     /// Waits until there is news from a background task, or a message that came through [`Agent::steer`]. Then `go_on` tells
     /// the model. Waits for ever if nothing runs. News from tasks also waits for the user's first message, since the model
     /// should not start on its own.

@@ -12,6 +12,8 @@ use std::time::{Duration, SystemTime};
 
 /// Where a step has what was taken away.
 const TAKEN: &str = "taken";
+/// Its list has this name once it is to be removed.
+const DROPPED: &str = "dropped.json";
 const DAYS: u64 = 7;
 /// The most that all kept files may hold. The oldest steps go first.
 const ROOM: u64 = 500_000_000;
@@ -129,15 +131,16 @@ impl Store {
 
     /// Removes a step, but not what was taken away in it: that is someone's only copy.
     fn drop_step(&self, place: &Path) -> io::Result<()> {
-        // The list first: if a file can't be removed, what is left is no step any more that could be put back in part.
-        remove(&place.join("step.json"))?;
-        if !place.join(TAKEN).exists() {
-            return std::fs::remove_dir_all(place);
+        // First it stops being a step, which could be put back in part. The mark goes last, so that the next start goes on with the rest.
+        match std::fs::rename(place.join("step.json"), place.join(DROPPED)) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+            _ => {}
         }
-        for e in std::fs::read_dir(place)?.flatten().filter(|e| e.file_name() != TAKEN) {
+        for e in std::fs::read_dir(place)?.flatten().filter(|e| e.file_name() != TAKEN && e.file_name() != DROPPED) {
             remove(&e.path())?;
         }
-        Ok(())
+        remove(&place.join(DROPPED))?;
+        if place.join(TAKEN).exists() { Ok(()) } else { std::fs::remove_dir(place) }
     }
 
     /// What can't be removed now, such as a file that another program has open, is tried again the next time. Nothing waits for that.
@@ -156,7 +159,7 @@ impl Store {
         // Also those that are not listed, such as one that only holds what was taken away.
         for e in std::fs::read_dir(&self.folder)? {
             let e = e?;
-            if e.file_name().to_string_lossy().parse().is_ok_and(|id: u64| id < oldest) {
+            if e.file_name().to_string_lossy().parse().is_ok_and(|id: u64| id < oldest || e.path().join(DROPPED).exists()) {
                 let _ = self.drop_step(&e.path());
             }
         }
@@ -551,7 +554,7 @@ impl Watched {
     }
 
     /// The same if nobody looked right after the script, which was over by `until`. Work that others began after that is left out. Where it
-    /// can't be told who changed a file, the step says that it is not known, so an undo leaves it as it is unless the user insists.
+    /// can't be told who wrote into a file, the step says that it is not known, so an undo leaves it as it is unless the user insists.
     pub fn done_by(mut self, until: Option<SystemTime>) -> io::Result<Option<Step>> {
         let place = self.store.place(self.step.id);
         let mut later: Vec<PathBuf> = vec![];

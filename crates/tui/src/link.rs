@@ -169,7 +169,17 @@ pub async fn work(mut agent: Agent, mut wishes: UnboundedReceiver<Wish>, side: S
             () = agent.notice() => Some(Wish::GoOn),
         };
         let news = match wish {
-            None => return agent.worktree(),
+            None => {
+                // Git may be done soon, and then the user can hear where it is.
+                for _ in 0..20 {
+                    if !agent.is_between_worktrees() {
+                        return agent.worktree();
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                }
+                crate::IS_UNSURE.store(true, std::sync::atomic::Ordering::SeqCst);
+                return None;
+            }
             Some(Wish::Compact(keep)) => {
                 let _ = to.send(News::Began);
                 let how = agent.compact(&keep).await;

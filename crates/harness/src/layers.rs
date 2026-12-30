@@ -23,7 +23,7 @@ const ALL: usize = 60_000;
 /// The files with rules of a project, of which the first that is there counts.
 pub(crate) const PROJECT: [&str; 2] = ["AGENTS.md", "CLAUDE.md"];
 /// Bytes of a file in which a change is noticed. Only its start gets into the prompt.
-const WATCHED: u64 = 1_000_000;
+const WATCHED: u64 = 64_000_000;
 const SETTINGS: &str = "agent.toml";
 /// Names of variables that the prompt lists.
 const NAMES: usize = 20;

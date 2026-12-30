@@ -379,7 +379,9 @@ Calls that were cut off with a reply that was too long are named too (`a_model_w
   whose lengths lead from stream to stream, or that names or packs the same place again and again, is not read either
   (`a_pdf_whose_lengths_lead_from_stream_to_stream_does_not_end_the_program`,
   `a_pdf_whose_lengths_go_round_through_packed_objects_does_not_end_the_program`,
-  `a_pdf_with_many_entries_for_one_place_is_not_read`).
+  `a_pdf_with_many_entries_for_one_place_is_not_read`, `the_look_at_a_pdf_sees_what_the_library_would_read`). The bounds are 2 GB of
+  memory and 30 seconds for that look, both estimated. **Not covered:** a file for which the library needs far more than the estimate, since it
+  runs in this program and not in one of its own.
 - A word of a command with `*`, `?` or `[` is looked up on disk before the command runs, from the project and the folders that it
   names after `cd` (`a_wildcard_does_not_hide_which_file_a_command_opens`). `**` stands for folders at any depth
   where the command names `globstar` or `zsh` (`globstar_does_not_hide_which_file_a_command_opens_or_changes`). Braces such as `.en{v,}` are not worked out, and a file

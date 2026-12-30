@@ -43,6 +43,7 @@ use ratatui::backend::Backend;
 use ratatui::Terminal;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use terminal::Pressed;
@@ -54,13 +55,18 @@ const FRAME: Duration = Duration::from_millis(16);
 /// How long an agent gets to end its turn when the window closes.
 const LAST_WORDS: Duration = Duration::from_secs(3);
 
+/// A session ended while git still made or removed a worktree.
+static IS_UNSURE: AtomicBool = AtomicBool::new(false);
+
 /// Ends the program's runtime. That waits for tools that were stopped but can't break off in the middle, such as git with a worktree, and
-/// says so if it takes a while.
+/// says so if it takes a while. Whether a worktree is left is always told.
 pub fn finish(runtime: tokio::runtime::Runtime) {
     let (done, is_done) = std::sync::mpsc::channel::<()>();
     let says = std::thread::spawn(move || {
-        if is_done.recv_timeout(LAST_WORDS) == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
-            eprintln!("A tool still ends its work. If git was making a worktree, it can stay in .claude/worktrees.");
+        if IS_UNSURE.load(Ordering::SeqCst) {
+            eprintln!("Git was still making or removing a worktree. If it is there, it stays in .claude/worktrees. This waits until git is done.");
+        } else if is_done.recv_timeout(LAST_WORDS) == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
+            eprintln!("A tool still ends its work.");
         }
     });
     drop(runtime);
