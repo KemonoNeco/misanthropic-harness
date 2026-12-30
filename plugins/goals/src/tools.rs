@@ -18,6 +18,7 @@ use futures::future::BoxFuture;
 use misan_harness::effects::changed_files;
 use misan_harness::guard::Job;
 use misan_harness::model::Model;
+use misan_harness::named::{folders, is_device, names_all};
 use misan_harness::plugin::{self, Hooks, Look, Plugin, Registry};
 use misan_harness::talk::What as Part;
 use misan_harness::tools::{args, blocking, cut, Access, Output, Plan, Spec, Tool};
@@ -311,8 +312,8 @@ pub(crate) fn named(command: &str, project: &Path) -> Vec<PathBuf> {
                 }
                 real
             };
-            // It is in many commands, and nothing comes from there.
-            if path == Path::new("/dev/null") {
+            // The first are in many commands, and nothing comes from there. A slash alone can also divide.
+            if is_device(part) || !part.is_empty() && part.trim_matches('/').is_empty() && !names_all(command) {
                 continue;
             }
             // What isn't there yet can't be read, but the folder that it will be in can.
@@ -325,7 +326,7 @@ pub(crate) fn named(command: &str, project: &Path) -> Vec<PathBuf> {
         }
     }
     // The words above are cut at each space, but a name can go on after it.
-    found.extend(misan_harness::named::folders(command, project));
+    found.extend(folders(command, project));
     found.sort();
     found.dedup();
     found
