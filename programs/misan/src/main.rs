@@ -303,7 +303,12 @@ impl Args {
         config.record = recorder.unwrap_or_else(Recorder::off);
         config.reach = self.reach.clone();
         config.requests = self.kept.clone();
+        // Then the project could bring along tools that count as the user's, or programs that npx starts for the browser.
+        let is_inside = own_folder().is_some_and(|own| real(&own).starts_with(real(config.settings.project())));
         match own_folder().map(|f| f.join("browser")) {
+            Some(_) if self.browser && is_inside => {
+                return Err("There can be no browser in this project, since your own folder .misan lies in it. Start in another folder.".into());
+            }
             Some(folder) if self.browser => {
                 if let Some(why) = browser::missing() {
                     return Err(why.into());
@@ -316,8 +321,6 @@ impl Args {
             None => {}
         }
         config.plugins.push(Arc::new(Scripts));
-        // Else the project could bring tools along that count as the user's.
-        let is_inside = own_folder().is_some_and(|own| real(&own).starts_with(real(config.settings.project())));
         if let Some(keep) = self.keep.as_ref().filter(|_| !is_inside) {
             config.plugins.push(Arc::new(keep.tools()));
             keep.serves(&mut config);

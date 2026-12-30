@@ -1016,3 +1016,58 @@ async fn what_a_server_says_as_it_fails_at_the_start_counts_as_text_by_others() 
         assert!(asked.len() == 1 && asked[0].heard_others == heard, "{asked:?} {}", s.notes());
     }
 }
+
+/// The schema of the tool `odd` as the model gets it.
+async fn repaired(schema: Value) -> Value {
+    let server = stand_in("s", "schemas").with("SCHEMA", &schema.to_string());
+    let dir = tempfile::tempdir().unwrap();
+    let (tools, notes) = misan_harness::tools::mcp::connect(&[server], dir.path()).await;
+    let odd = tools.iter().find(|t| t.spec().name == "mcp__s__odd");
+    odd.unwrap_or_else(|| panic!("{notes:?}")).spec().schema.clone()
+}
+
+/// What stands where a schema for an object has to be makes the whole list unreadable, and the tools beside it are lost too.
+#[tokio::test]
+async fn a_tool_whose_schema_is_no_object_does_not_take_the_other_tools_along() {
+    for schema in [json!(true), json!(null), json!([]), json!("object")] {
+        let mut server = stand_in("s", "schemas").with("SCHEMA", &schema.to_string());
+        server.connect_time = std::time::Duration::from_secs(3);
+        let dir = tempfile::tempdir().unwrap();
+        let (tools, notes) = misan_harness::tools::mcp::connect(&[server], dir.path()).await;
+        assert!(tools.iter().any(|t| t.spec().name == "mcp__s__echo"), "{schema}: {notes:?}");
+    }
+}
+
+/// Said in the new way, it is not valid any more by the draft that it names: 3 is no yes or no there.
+#[tokio::test]
+async fn a_schema_that_is_said_in_the_new_way_no_longer_names_the_old_one() {
+    let old = json!({"$schema": "http://json-schema.org/draft-04/schema#", "type": "object", "properties": {
+        "n": {"type": "number", "minimum": 3, "exclusiveMinimum": true}
+    }});
+    let new = repaired(old).await;
+    assert_eq!(new["properties"]["n"]["exclusiveMinimum"], 3);
+    assert!(new["$schema"].as_str().is_none_or(|s| s.contains("2020-12")), "{new}");
+}
+
+/// `items` counts as a look at all that is left, so then nothing is left for `unevaluatedItems` to forbid.
+#[tokio::test]
+async fn a_list_that_is_closed_stays_closed() {
+    let pair = json!({"type": "array", "prefixItems": [{"type": "string"}], "unevaluatedItems": false});
+    let new = repaired(json!({"type": "object", "properties": {"pair": pair}})).await;
+    assert!(new["properties"]["pair"].get("items").is_none_or(|i| *i == json!(false)), "{new}");
+}
+
+#[tokio::test]
+async fn a_ref_by_the_own_address_of_the_schema_stays() {
+    let fine = json!({"$id": "https://a.example/t", "type": "object", "properties": {"a": {"$ref": "https://a.example/t#/$defs/x"}}, "$defs": {"x": {"type": "string"}}});
+    assert_eq!(repaired(fine.clone()).await, fine);
+}
+
+/// No kind of patterns has these.
+#[tokio::test]
+async fn patterns_that_are_wrong_everywhere_are_told_in_words() {
+    for wrong in ["^*.txt", "a**", "[z-a]", "a{2,1}"] {
+        let new = repaired(json!({"type": "object", "properties": {"a": {"type": "string", "pattern": wrong}}})).await;
+        assert!(new["properties"]["a"].get("pattern").is_none(), "{new}");
+    }
+}

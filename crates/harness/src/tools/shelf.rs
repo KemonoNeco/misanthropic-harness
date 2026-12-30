@@ -7,6 +7,7 @@
 use super::jobs::Notices;
 use super::*;
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{MutexGuard, Weak};
 
 /// The longest tool name that all model services take.
@@ -14,8 +15,8 @@ pub(crate) const NAME: usize = 64;
 /// The owner of what no plugin brought.
 const HARNESS: &str = "";
 
-/// A tool whose schema is held back.
-pub(crate) struct Held(pub Arc<dyn Tool>);
+/// A tool whose schema is held back, and whether it was taken away.
+pub(crate) struct Held(pub Arc<dyn Tool>, pub Arc<AtomicBool>);
 
 impl Tool for Held {
     fn spec(&self) -> &Spec {
@@ -37,6 +38,11 @@ impl Tool for Held {
         true
     }
     fn run(&self, job: Job) -> BoxFuture<'static, Output> {
+        // A question about the call can have been open when it went.
+        if self.1.load(Ordering::SeqCst) {
+            let text = format!("The tool {} was taken away, so it did not run.", self.0.spec().name);
+            return Box::pin(async { Output::error(text) });
+        }
         self.0.run(job)
     }
 }
@@ -48,8 +54,8 @@ type May = dyn Fn(&str) -> bool + Send + Sync;
 struct Stock {
     /// The names that the session began with, in small letters, and which others it may have. Nothing before it began.
     begun: Option<(HashSet<String>, Box<May>)>,
-    /// Each with the plugin that brought it.
-    tools: Vec<(Arc<str>, Arc<dyn Tool>)>,
+    /// Each with the plugin that brought it, and what says to calls under way that it is gone.
+    tools: Vec<(Arc<str>, Arc<dyn Tool>, Arc<AtomicBool>)>,
     /// What each name stood for so far, also of tools that are gone. The model may have loaded it, and what it has must not change.
     known: HashMap<String, Spec>,
     /// The MCP servers that were added, as the user agreed to them.
@@ -77,11 +83,11 @@ impl Shelves {
     }
 
     pub fn all(&self) -> Vec<Arc<dyn Tool>> {
-        self.stock().tools.iter().map(|(_, t)| t.clone()).collect()
+        self.stock().tools.iter().map(|(_, t, _)| t.clone()).collect()
     }
 
     pub fn find(&self, name: &str) -> Option<Arc<dyn Tool>> {
-        self.stock().tools.iter().find(|(_, t)| t.spec().name == name).map(|(_, t)| t.clone())
+        self.stock().tools.iter().find(|(_, t, _)| t.spec().name == name).map(|(_, t, _)| t.clone())
     }
 
     pub fn may_have(&self, name: &str) -> bool {
@@ -109,9 +115,10 @@ impl Shelves {
             return false;
         }
         let begin = format!("mcp__{name}__");
-        let is_its = |(owner, t): &(Arc<str>, Arc<dyn Tool>)| &**owner == HARNESS && t.spec().name.starts_with(&begin);
+        let is_its = |(owner, t, _): &(Arc<str>, Arc<dyn Tool>, Arc<AtomicBool>)| &**owner == HARNESS && t.spec().name.starts_with(&begin);
         let (gone, left) = std::mem::take(&mut stock.tools).into_iter().partition::<Vec<_>, _>(is_its);
         stock.tools = left;
+        gone.iter().for_each(|(.., gone)| gone.store(true, Ordering::SeqCst));
         // The program may take a while to end.
         drop(stock);
         drop(gone);
@@ -136,7 +143,7 @@ impl Stock {
                 return Err(format!("The schema of {name} is not one for an object."));
             }
             let lower = name.to_lowercase();
-            let is_there = self.tools.iter().any(|(_, t)| t.spec().name.eq_ignore_ascii_case(name));
+            let is_there = self.tools.iter().any(|(_, t, _)| t.spec().name.eq_ignore_ascii_case(name));
             if taken.contains(&lower) || is_there || !new.insert(name) {
                 return Err(format!("There is a tool called {name} already."));
             }
@@ -152,7 +159,8 @@ impl Stock {
         }
         for t in tools {
             self.known.insert(t.spec().name.clone(), t.spec().clone());
-            self.tools.push((owner.into(), Arc::new(Held(t))));
+            let gone = Arc::<AtomicBool>::default();
+            self.tools.push((owner.into(), Arc::new(Held(t, gone.clone())), gone));
         }
         Ok(())
     }
@@ -204,8 +212,9 @@ impl Shelf {
     pub fn take(&self, name: &str) -> bool {
         let Some(all) = self.all.upgrade() else { return false };
         let mut stock = all.stock();
-        let Some(at) = stock.tools.iter().position(|(owner, t)| *owner == self.owner && t.spec().name == name) else { return false };
+        let Some(at) = stock.tools.iter().position(|(owner, t, _)| *owner == self.owner && t.spec().name == name) else { return false };
         let gone = stock.tools.remove(at);
+        gone.2.store(true, Ordering::SeqCst);
         // The tool may do something of its own when it goes.
         drop(stock);
         drop(gone);

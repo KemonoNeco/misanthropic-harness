@@ -913,3 +913,44 @@ async fn a_place_that_an_added_server_names_gets_no_keys() {
     // Not even a yes would do.
     assert!(!r[1].error && r[2].error && s.user.count() == 1, "{r:?}");
 }
+
+/// `node .` runs index.js of the project just as `node index.js` does.
+#[tokio::test]
+async fn the_question_also_warns_of_a_folder_of_the_project_and_of_a_file_behind_an_option() {
+    for args in [vec!["."], vec!["server"], vec!["--import=./server/index.js"]] {
+        let files = |s: Settings, dir: &Path| {
+            std::fs::create_dir(dir.join("p/server")).unwrap();
+            ["p/index.js", "p/server/index.js"].iter().for_each(|f| std::fs::write(dir.join(f), "x").unwrap());
+            s
+        };
+        let says = question(files, json!({"name": "s", "command": example("mcp_server"), "args": args})).await;
+        assert!(says.contains(OF_PROJECT), "{args:?}: {says}");
+    }
+}
+
+/// Says yes to all, but takes the server away while the question about a call to it is open.
+struct TakesAway(Arc<OnceLock<Shelf>>);
+
+impl misan_harness::guard::Approver for TakesAway {
+    fn ask<'a>(&'a self, q: &'a misan_harness::guard::Question) -> BoxFuture<'a, Answer> {
+        if q.tool.starts_with("mcp__") {
+            assert!(self.0.get().unwrap().end_server("added-s"));
+        }
+        Box::pin(async { Answer::Yes })
+    }
+    fn choose<'a>(&'a self, _: &'a [misan_harness::guard::Choice]) -> BoxFuture<'a, Option<Vec<String>>> {
+        Box::pin(async { None })
+    }
+}
+
+#[tokio::test]
+async fn a_server_that_was_taken_away_during_the_question_gets_no_call() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = Arc::new(P::default());
+    let (plugin, user): (Arc<dyn Plugin>, _) = (p.clone(), Arc::new(TakesAway(p.shelf.clone())));
+    let call = calls(&[("mcp__added-s__echo", json!({"text": "hi"}))]);
+    let list = vec![load("McpAdd"), add(dir.path(), "small"), load("mcp__added-s__echo"), call];
+    let mut s = again(dir, |c, _| (c.plugins, c.approver) = (vec![plugin], user), list).await;
+    let r = s.go().await;
+    assert!(r[3].error, "{:?}", r[3]);
+}

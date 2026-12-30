@@ -54,15 +54,31 @@ fn is_names(v: &Value) -> bool {
 /// one for the names of files, such as `*.txt`.
 fn is_pattern(text: &str) -> bool {
     // What a `*` or `+` repeats is still missing at the start, and after these.
-    let (mut open, mut in_class, mut nothing) = (0, false, true);
+    let (mut open, mut in_class, mut nothing, mut again) = (0, false, true, false);
+    // The last sign in a class, if it can begin a range.
+    let mut before = None;
     let mut all = text.chars();
     while let Some(c) = all.next() {
         match c {
             '\\' if all.next().is_none() => return false,
             ']' if in_class => in_class = false,
+            '-' if in_class => {
+                let next = all.clone().next().filter(char::is_ascii_alphanumeric);
+                if before.zip(next).is_some_and(|(a, b)| a > b) {
+                    return false;
+                }
+            }
             _ if in_class => {}
             '[' => in_class = true,
             '*' | '+' | '?' if nothing => return false,
+            '*' if again => return false,
+            '{' => {
+                let sizes = all.as_str().split('}').next().and_then(|s| s.split_once(','));
+                let sizes = sizes.and_then(|(a, b)| Some((a.parse::<u64>().ok()?, b.parse::<u64>().ok()?)));
+                if sizes.is_some_and(|(least, most)| least > most) {
+                    return false;
+                }
+            }
             '(' => {
                 open += 1;
                 // Such as `(?:a)` and `(?=a)`.
@@ -74,7 +90,9 @@ fn is_pattern(text: &str) -> bool {
             ')' => open -= 1,
             _ => {}
         }
-        nothing = matches!(c, '(' | '|') && !in_class;
+        nothing = matches!(c, '(' | '|' | '^') && !in_class;
+        again = matches!(c, '*' | '+' | '?') && !in_class;
+        before = Some(c).filter(|c| in_class && c.is_ascii_alphanumeric());
     }
     open == 0 && !in_class
 }
@@ -129,8 +147,9 @@ fn tell_odd(all: &mut Map<String, Value>, odd: Map<String, Value>) {
     }
 }
 
-/// What older drafts say in another way.
-fn renew(all: &mut Map<String, Value>) {
+/// What older drafts say in another way. Says whether there was anything.
+fn renew(all: &mut Map<String, Value>) -> bool {
+    let before = all.clone();
     // Up to draft 4, these said whether the limit itself is left out.
     for (key, limit) in [("exclusiveMinimum", "minimum"), ("exclusiveMaximum", "maximum")] {
         match all.get(key).and_then(Value::as_bool) {
@@ -169,9 +188,11 @@ fn renew(all: &mut Map<String, Value>) {
             tell_odd(all, Map::from_iter([("required".into(), was)]));
         }
     }
+    *all != before
 }
 
-fn repair(schema: &mut Value, at: &str) {
+/// Says whether something was said in a newer way.
+fn repair(schema: &mut Value, at: &str) -> bool {
     let Some(all) = schema.as_object_mut() else {
         // Yes and no are schemas too. But some services only know the empty one, which means the same as a yes.
         let may_be_yes = ["additionalProperties", "unevaluatedProperties", "additionalItems", "unevaluatedItems"];
@@ -181,12 +202,12 @@ fn repair(schema: &mut Value, at: &str) {
         } else if !schema.is_boolean() {
             *schema = json!({"description": format!("The server says of this: {}", json_text(schema))});
         }
-        return;
+        return false;
     };
     // Written by programs that have no value for them. For a default it can be one.
     let is_known = |k: &str| below(k).is_some() || (!["default", "const"].contains(&k) && !fits(k, &Value::Null));
     all.retain(|k, v| !v.is_null() || !is_known(k));
-    renew(all);
+    let is_new = renew(all);
     let mut odd = Map::new();
     if let Some(Value::Array(list)) = all.get_mut("required") {
         let mut seen = HashSet::new();
@@ -200,15 +221,21 @@ fn repair(schema: &mut Value, at: &str) {
     odd.extend(wrong.iter().filter_map(|k| all.shift_remove_entry(k)));
     tell_odd(all, odd);
     let is_list = all.get("type").is_some_and(|t| t == "array" || t.as_array().is_some_and(|t| t.iter().any(|t| t == "array")));
-    if is_list && !all.contains_key("items") {
+    if is_list && !all.contains_key("items") && !all.contains_key("unevaluatedItems") {
         // It means the same without, but some services want it said.
         all.insert("items".into(), json!({}));
     }
+    is_new
 }
 
 /// Makes a schema valid, and all that are in it.
 pub(super) fn make_valid(schema: &mut Value) {
-    each(schema, "", &mut repair);
+    let mut is_new = false;
+    each(schema, "", &mut |s, at| is_new |= repair(s, at));
+    if is_new {
+        // It is not valid any more by the older draft that it may name.
+        each(schema, "", &mut |s, _| _ = s.as_object_mut().and_then(|s| s.shift_remove("$schema")));
+    }
 }
 
 /// Tells in words of each `$ref` that leads to no schema in here, or only to itself. Services look for them, and nobody loads one from
@@ -222,7 +249,11 @@ pub(super) fn drop_loose_ends(schema: &mut Value) {
         let own = ["$anchor", "$dynamicAnchor"].into_iter().filter_map(|k| s.get(k)?.as_str());
         names.extend(own.map(|n| (n.to_string(), at.to_string())));
     });
+    let own = schema.get("$id").and_then(Value::as_str).map(|id| id.trim_end_matches('#').to_string()).filter(|id| !id.is_empty());
     let place = |to: &str| -> Option<String> {
+        // With the address of the schema itself, it leads to the same place.
+        let here = own.as_deref().and_then(|own| to.strip_prefix(own)).filter(|rest| rest.is_empty() || rest.starts_with('#'));
+        let to = here.map_or(to, |rest| if rest.is_empty() { "#" } else { rest });
         let to = percent_encoding::percent_decode_str(to.strip_prefix('#')?).decode_utf8().ok()?;
         let at = if to.is_empty() || to.starts_with('/') { to.into_owned() } else { names.get(to.as_ref())?.clone() };
         places.contains_key(&at).then_some(at)

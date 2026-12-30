@@ -256,7 +256,7 @@ impl Reviewer for Ready {
 fn hold_back(tools: Vec<Arc<dyn Tool>>, names: &[String], shelves: Option<Arc<Shelves>>) -> Vec<Arc<dyn Tool>> {
     let held = |t: &Arc<dyn Tool>| t.deferred() || names.contains(&t.spec().name);
     let list: Vec<_> = tools.iter().filter(|t| held(t)).map(|t| (t.spec().clone(), t.kind())).collect();
-    let hide = |t: Arc<dyn Tool>| if held(&t) { Arc::new(Held(t)) as Arc<dyn Tool> } else { t };
+    let hide = |t: Arc<dyn Tool>| if held(&t) { Arc::new(Held(t, Arc::default())) as Arc<dyn Tool> } else { t };
     let mut tools: Vec<_> = tools.into_iter().map(hide).collect();
     if !list.is_empty() || shelves.is_some() {
         tools.push(Arc::new(talk::ToolSearch::new(list, shelves)));

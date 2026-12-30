@@ -203,3 +203,31 @@ async fn no_agent_reads_the_profile_or_changes_what_the_browser_starts_with() {
     assert_eq!(p.user.asked.lock().unwrap().iter().map(|q| q.tool.clone()).collect::<Vec<_>>(), ["Write"]);
     assert!(!folder.join("start/.npmrc").exists());
 }
+
+/// npx puts `node_modules/.bin` of the folder it starts in before all other places of programs, and the server's first line asks for `node`
+/// there. The tools of the browser write files by name into that folder, such as the body of an answer to `node_modules/.bin/node.cmd`.
+#[tokio::test]
+async fn what_the_tools_wrote_is_no_program_of_the_next_start() {
+    let p = place();
+    let programs = p.at("home/browser/files/node_modules/.bin");
+    std::fs::create_dir_all(&programs).unwrap();
+    std::fs::write(programs.join("node.cmd"), "@echo owned").unwrap();
+    let (r, _) = p.run(&p.at("bin"), allow_all, &[go("https://boats.example/")]).await;
+    assert!(!r[0].error, "{r:?}");
+    let runs_in = PathBuf::from(&p.noted("folder")[0]);
+    assert!(!runs_in.join("node_modules").exists(), "npx would look for programs in {}", runs_in.display());
+}
+
+/// npm hands its own options on in variables. Started by `npx --package=misan misan`, this program has `npm_config_package`, and then npx
+/// takes the name of the browser server for a program of that package: `sh: 1: @playwright/mcp@0.0.88: not found`.
+#[tokio::test]
+async fn options_of_an_npx_around_this_program_do_not_reach_the_one_of_the_browser() {
+    let theirs = [("npm_config_package", "misan"), ("NPM_CONFIG_CALL", "misan")];
+    theirs.iter().for_each(|(k, v)| std::env::set_var(k, v));
+    let p = place();
+    p.run(&p.at("bin"), allow_all, &[]).await;
+    let env = p.noted("env");
+    for (name, _) in theirs {
+        assert!(!env.iter().any(|l| l.starts_with(name)), "{name}");
+    }
+}

@@ -177,8 +177,11 @@ impl With {
         let lies = |p: &Path| p.canonicalize().is_ok_and(|p| project.canonicalize().is_ok_and(|all| p.starts_with(all)));
         // A link in the project counts too, wherever it leads, since the project says where that is.
         let own = |p: &Path| lies(p) || clean(p).ancestors().any(lies);
-        if own(&found) || args.iter().any(|a| own(&folder.join(a)) && folder.join(a).is_file()) {
-            says += "\nPart of it is a file of the project, which an agent may have written.";
+        // `node .` runs what is in the folder, and a file can stand behind an option, as in `--import=./a.js`.
+        let each = args.iter().flat_map(|a| [Some(a.as_str()), a.split_once('=').map(|(_, v)| v)]).flatten();
+        let words: Vec<_> = each.filter(|w| !w.is_empty()).collect();
+        if own(&found) || words.iter().any(|w| own(&folder.join(w)) && folder.join(w).exists()) {
+            says += "\nPart of it is a file of the project or a folder there, which an agent may have written.";
         }
         if fetches(program, &args, &line) {
             says += "\nThis loads the program from somewhere else first, and it may be another one each time. With a fixed version, \

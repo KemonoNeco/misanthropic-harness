@@ -35,6 +35,10 @@ const LEFT_OUT: &str = "browser_run_code";
 /// is already open, to another profile or to files.
 const KEPT: [&str; 6] = ["BROWSER", "EXECUTABLE_PATH", "HEADLESS", "SANDBOX", "PROXY_SERVER", "PROXY_BYPASS"];
 
+/// Options of npm that it hands on in variables. If this program was started by npx, they say what that one runs, and not the one here.
+const OUTER: [&str; 7] =
+    ["PACKAGE", "CALL", "WORKSPACE", "WORKSPACES", "INCLUDE_WORKSPACE_ROOT", "NODE_OPTIONS", "SCRIPT_SHELL"];
+
 /// The folders for the browser. All lie in one that is the harness's own.
 struct Folders {
     /// With the cookies of the sites where the user signed in there.
@@ -100,6 +104,15 @@ pub(super) fn prepare(folder: &Path) -> Result<PathBuf, String> {
     for at in [&f.profile, &f.files, &f.start] {
         make(at).map_err(|e| format!("its folder {} can't be made: {e}", at.display()))?;
     }
+    // npx looks here for programs before all other places, and the tools of the browser write files here, such as the answer of a page.
+    let programs = f.files.join("node_modules");
+    let gone = match programs.symlink_metadata() {
+        Ok(m) if m.is_dir() => std::fs::remove_dir_all(&programs),
+        Ok(_) => std::fs::remove_file(&programs),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    };
+    gone.map_err(|e| format!("{} is in the way and can't be removed: {e}", programs.display()))?;
     Ok(f.files)
 }
 
@@ -117,6 +130,7 @@ pub(super) fn left_behind() -> Vec<std::ffi::OsString> {
     let is_one = |name: &std::ffi::OsString| {
         let name = name.to_string_lossy().to_uppercase();
         name.strip_prefix("PLAYWRIGHT_MCP_").is_some_and(|n| !KEPT.contains(&n))
+            || name.strip_prefix("NPM_CONFIG_").is_some_and(|n| OUTER.contains(&n))
     };
     std::env::vars_os().map(|(name, _)| name).filter(is_one).collect()
 }

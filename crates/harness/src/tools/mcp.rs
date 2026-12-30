@@ -45,7 +45,7 @@ use tokio::time::timeout;
 const DESCRIPTION: usize = 2000;
 /// Bytes of a tool's schema.
 const SCHEMA: usize = 50_000;
-/// Pages of a list of what is in a folder.
+/// Pages of a list of what is in a folder, or of tools that have to be read one by one.
 const PAGES: usize = 50;
 /// Tools of one server.
 const TOOLS: usize = 500;
@@ -517,10 +517,38 @@ impl Connection {
         let c = Connection { name: s.name.clone(), call_time: s.call_time, private: s.private(), service, process, browser, exactly };
         let has_tools = c.service.peer_info().is_some_and(|i| i.capabilities.tools.is_some());
         let tools = if has_tools { c.service.list_all_tools().await } else { Ok(vec![]) };
+        let tools = match tools {
+            Err(e @ ServiceError::ResponseDecode { .. }) => c.each_tool().await.ok_or(e),
+            other => other,
+        };
         match tools {
             Ok(tools) => Ok((c, tools)),
             Err(e) => Err(format!("it did not list its tools: {}", c.why(e).await)),
         }
+    }
+
+    /// The tools of a list that can't be read as a whole, each read by itself, so that one odd tool does not take the others along. Nothing
+    /// if there is no list at all.
+    async fn each_tool(&self) -> Option<Vec<wire::Tool>> {
+        let (mut all, mut cursor) = (vec![], None::<String>);
+        for _ in 0..PAGES {
+            let params = cursor.as_ref().map(|c| json!({"cursor": c}));
+            let ask = wire::ClientRequest::CustomRequest(wire::CustomRequest::new("tools/list", params));
+            let (page, next) = match self.service.send_request(ask).await.ok()? {
+                wire::ServerResult::ListToolsResult(r) => (r.tools, r.next_cursor),
+                wire::ServerResult::CustomResult(r) => {
+                    let next = r.0["nextCursor"].as_str().map(String::from);
+                    (r.0["tools"].as_array()?.iter().filter_map(tool).collect(), next)
+                }
+                _ => return None,
+            };
+            all.extend(page);
+            cursor = next;
+            if cursor.is_none() {
+                break;
+            }
+        }
+        Some(all)
     }
 
     fn has_resources(&self) -> bool {
@@ -688,6 +716,26 @@ pub(crate) async fn connect_with(
         }
     }
     (tools, notes)
+}
+
+/// A tool of a list. What has no name is none. Whatever else can't be read is told in its description.
+fn tool(t: &Value) -> Option<wire::Tool> {
+    let name = t["name"].as_str()?;
+    let mut fine = json!({"name": name, "inputSchema": {"type": "object"}});
+    let mut odd = serde_json::Map::new();
+    for (key, v) in t.as_object()? {
+        let mut with = fine.clone();
+        with[key] = v.clone();
+        match serde_json::from_value::<wire::Tool>(with.clone()) {
+            Ok(_) => fine = with,
+            Err(_) => _ = odd.insert(key.clone(), v.clone()),
+        }
+    }
+    if !odd.is_empty() {
+        let own = fine["description"].as_str().map(|d| format!("{d}\n")).unwrap_or_default();
+        fine["description"] = format!("{own}The server also says of this tool: {}", json_text(&odd.into())).into();
+    }
+    serde_json::from_value(fine).ok()
 }
 
 /// What a tool says about itself, for the guard to know which places it names.
