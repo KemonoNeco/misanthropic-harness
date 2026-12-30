@@ -168,7 +168,8 @@ These are plugins too, on top of the guard, which stays the one that decides:
 - **`fence`** runs a script in an AppContainer of Windows that reaches one folder and nothing else, so it needs no question
   (`Access::Within`). It gives each file the right that it needs, writes that down first, and takes it back after.
 - **`clearance`** goes around every model of a session. It notes from which folders the session read, and lets no request out to a service
-  that may not see one of them.
+  that may not see one of them. What a command names is looked up on the disk. That only spares a question if the command is so plain that nothing
+  in it can mean something else (`named::plain`). Any other one is asked about for all that it could mean.
 - **`budget`** goes around a model that costs money. It takes the highest price of a request from the month's limit before anything is
   sent, and puts it right after.
 
