@@ -1175,9 +1175,10 @@ async fn what_is_due_happens_by_itself_and_waits_while_the_model_is_off() {
     let _ = tokio::time::timeout(Duration::from_secs(130), t.host.clone().run(|| true)).await;
     assert_eq!(*lock(&t.front.reminded), [format!("{THREAD} {OWNER} Tea!")]);
     assert!(lock(&t.front.posted).is_empty());
-    run_until(&t, false, || lock(&t.front.posted).len() == 2).await;
+    // Each is ticked off right after it was posted, so the program must not end between the two.
+    let is_done = || t.host.reminders.due(later()).is_empty() && t.host.heartbeat().unwrap().reports().unwrap().is_empty();
+    run_until(&t, false, || lock(&t.front.posted).len() == 2 && is_done()).await;
     assert_eq!(*lock(&t.front.posted), ["Tidied.", "Notes sorted."]);
-    assert!(t.host.reminders.due(later()).is_empty() && t.host.heartbeat().unwrap().reports().unwrap().is_empty());
 }
 
 /// For someone who talks with it elsewhere, whose program has no other way to ask.
