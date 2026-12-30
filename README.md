@@ -146,6 +146,7 @@ In the window, `/` shows the commands and Tab completes them:
 | `/model [name]`, `/effort [level]` | another model, or how much it thinks. Without a name, there is a list to choose from |
 | `/resume [id]`, `/branch`, `/rename name` | go on with a saved session, go on in a copy, name this one |
 | `/folders [folder]` | in an app that tells which folders were granted: shows them, and takes one back, also while the agent works |
+| `/decisions` | in `misan` and the assistant: [who decided about each call](#who-decided), to search and to export |
 | `/status`, `/copy` | the state of the session, and the last answer to the clipboard |
 | `/continue`, `/undo`, `/help`, `/quit` | go on after an error, take a message back, all commands and keys, the end |
 
@@ -233,6 +234,21 @@ In a session with a `store`, the agent can search what was said and what tools g
 same project, and in this one before it was summed up. Archived sessions are left out, and so are lines that hold a key. What it
 finds approves nothing. Output of tools is only found in sessions that were saved since this was added. To do without it:
 `off = ["history"]`.
+
+### Who decided
+
+In a session with a `store`, each decision about a call is kept: whether you, a rule, a model or a time limit decided, why, and how long it took. `misan` and the
+window of the assistant show it with `/decisions`, and the Discord bot shows it to its owner with `!decisions`, in direct messages only.
+
+| Typed | What it gives |
+|---|---|
+| `/decisions` | the newest 20, and how to see earlier ones |
+| `/decisions NUMBER` | all of one: the call, what the question said, whose call it was, the reason |
+| `/decisions by:person was:refused tool:Bash days:7 words` | only those that fit. There are also `by:rule`, `by:model`, `by:time`, `by:nobody`, `was:allowed`, `session:ID` and `goal:NUMBER` |
+| `/decisions export FILE` | a new file with all of them, or with those that fit what you add. With `.csv` at its end it is a table, else each line is a JSON object |
+
+It is a record: nothing in it allows a call again, and no agent can read it. Known keys are left out. It goes with its session. If the database is away, a call waits
+for it. If the database can't save a decision, the session goes on, you are told, and each list and export says that the history has a gap there.
 
 ## An assistant that learns
 

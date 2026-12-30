@@ -143,18 +143,8 @@ and agreed tools, and `asked_by`, which `PartOf::new(work, name)` fills. `Questi
 - Lines go with their session, and there is no other age at which they go.
 - In Discord, a file goes to the computer of the owner and is not sent.
 
-## Text for docs/architecture.md, after "What is deleted"
-"**Who decided.** Each step of deciding about a call has a line in the table `decisions`: whether a person, a rule, a model or a time limit decided, which one, why, and how
-long it took. It is saved in the same step as the call, before that starts. While the database is away, the call waits. If it refuses the line, the session goes on, the user is told, and list and export say that there is a gap. It is a record: the guard never reads it, so nothing
-in it allows a call. Agents have no tool for it. It goes with its session. A copy of a session has none of the original's lines."
-And in the table of modules: "`decisions` | Who decided about each call, to search and to export".
-
-## Text for spec/NEXT_PHASE.md, N63
-"Built in the base as `decisions`, and shown and exported with `/decisions` in misan, the assistant and Discord. Checked on Linux."
-
-## Line for spec/COVERAGE.md
-"N63, 6.2: crates/harness/tests/decisions.rs `who_decided_is_always_known`, `the_history_allows_nothing`, `a_deleted_session_takes_its_decisions_along`; decisions_attacks.rs; decisions_second.rs; programs/misan/tests/window.rs `the_user_sees_who_decided_in_the_window_and_exports_it`;
-programs/assistant/src/main.rs `the_window_shows_and_exports_who_decided`; programs/discord/src/front/tests.rs `the_owner_sees_in_private_who_decided_and_exports_it`."
+## Documents
+The texts are in README, `docs/architecture.md`, the README of Discord and `spec/COVERAGE.md`. Not changed: `spec/NEXT_PHASE.md`, whose table could say for N63: "Built, checked on Linux".
 
 ## Beside ScopeWeaver
 Compared with `db/schema.sql`, `db/intercept.go`, `db/intercept_filter.go` and `server/intercept_export.go` at 83a1303, by reading. Against the words of the plan (each

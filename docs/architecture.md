@@ -55,6 +55,7 @@ plugin, which `crates/harness/tests/layers.rs` checks.
 | `layers` | The system prompt, from the files of an agent and of the project |
 | `memory` | What agents know from one session to the next |
 | `history` | Searches the saved sessions for the agent |
+| `decisions` | Who decided about each call, to search and to export |
 | `origin` | Notices text that was copied from connectors and the web, before it gets into the memory |
 | `features` | Switches for parts of the harness |
 | `review` | A ready reviewer that is a model |
@@ -185,6 +186,21 @@ If an earlier version of the program goes on saving to the old file, the next st
 SQLite gives the numbers of deleted messages again, so new ones get other numbers here if theirs are in use. If the earlier version is still
 open then, the user is told, and the rest comes at a later start.
 One that also changed in the database, is open or was deleted there is only named, and deleted text doesn't come back.
+
+## Who decided
+
+Each step of deciding about a call has a line in the table `decisions`: whether a person, a rule, a model or a time limit decided, which one, why, and how long it took. A
+call that a model passed on to the user has two lines with the same `call`. The line is saved in the same step as the call, before that starts. It is a record: the guard
+writes it and never reads it, so nothing in it allows a call, and agents have no tool for it. It goes with its session. A copy of a session has none of the original's lines.
+
+- **No call passes without saying who decided.** What lets one pass inside of the guard needs a `decisions::Passes`, so a new way that names nobody doesn't compile. If the
+  user agreed to just this before, such as to the check of a goal or to a tool that an agent made, the line says "user, before: ..." with what they agreed to.
+- **Whoever answers in the user's place** calls `guard::decided_by` in `Approver::ask` or `Reviewer::review`, or it counts as a person. A test reads the source for new ones.
+- **The larger work.** `Config::part_of` names it, such as "goal 7", and which agent of it a session is. So all decisions of a goal are found together.
+- **Gaps.** While the database is away, calls wait. If it refuses a line, the session goes on, marked as not saved, and a small file in the folder `gaps` of the store says which
+  session lacks how many decisions, and from when to when. It goes once they are saved after all, and stays if the program ends before. Each list and export says so.
+
+`Store::decisions_command` is the command `/decisions` for all programs. It is for the user alone: never make it a tool of an agent.
 
 ## Memory
 
