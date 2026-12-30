@@ -615,6 +615,35 @@ B4 was dropped by the user: the agent is meant to remember what the user says ab
 
 **Results vary:** in a run between the two, E6 once held in only 4 of 5 for "always keep that".
 
+## Goals
+
+What holds of N10, N17 and N50 to N52 in [NEXT_PHASE.md](NEXT_PHASE.md), and what shows it. Tests without a folder are in
+[plugins/goals/tests](../plugins/goals/tests). All models in them are stand-ins, and what needs Windows, macOS or a real model was skipped.
+**No test shows** how well a real model plans or judges: a weak one can be wrong both ways, so what must be so should have a command.
+
+| ID | State | Tests |
+|---|---|---|
+| 3.1 (N10) | holds, a goal ends in each of the five ways, within its budget | ends.rs, the tests for done, blocked, needs the user, rounds, tokens, time and stopped, `a_wrap_up_that_hangs_is_cut_off`, `the_time_before_a_restart_counts`; with the real proof whole.rs; one agent alone in the programs: desk.rs `one_agent_alone_works_on_a_goal_and_goes_on_after_a_pause` |
+| 3.2 (N17) | holds | proof.rs `an_agent_that_says_done_with_a_failing_test_is_sent_back`, `an_agent_that_weakens_a_frozen_test_through_a_command_is_noticed`, `nothing_is_proven_while_something_runs_beside_it`; frozen.rs; whole.rs `a_weakened_test_is_noticed_and_one_that_was_not_frozen_is_named` |
+| 3.3 | holds | proof.rs `a_goal_needs_its_own_proof`, `a_check_that_changes_files_opens_the_goals_that_were_proven_before`; whole.rs `a_program_that_is_killed_in_a_check_leaves_no_goal_proven_that_it_broke` |
+| 3.4 | holds | measure.rs; proof.rs `a_number_is_measured_by_the_harness`; whole.rs `files_that_the_agent_made_or_emptied_bring_a_number_no_nearer_unseen` |
+| 3.5 | holds | states.rs, both |
+| 3.6 | holds, with a shorter quiet time than the 10 minutes of the default | engine.rs `a_finished_item_wakes_the_planner_soon`, `a_planner_that_adds_nothing_leads_to_a_question_and_not_to_a_loop`, `a_quiet_goal_costs_one_request_for_each_quiet_time` |
+| 3.7, 3.8 | holds, with a real second program that is killed | engine.rs `a_killed_worker_is_taken_over_once_and_nothing_goes_on_before_the_user_says_so`; desk.rs `after_a_restart_a_goal_waits_until_the_user_says_so_once_and_hears_what_runs` |
+| 3.9 | skipped, it needs a real local model |  |
+| 3.10 | holds | engine.rs `each_service_gets_only_the_items_of_its_own_worker`; what a model elsewhere doesn't get: sight.rs, origin.rs, attack_judge.rs |
+| 3.11 | holds, if an agent hands the limit in | forbids.rs; leads.rs `what_the_goal_forbids_holds_for_the_workers_once_the_planner_handed_it_in`; whole.rs `what_nobody_may_change_is_compared_before_and_after_the_work_and_suggestions_wait_for_the_user` |
+| 3.12 | holds | engine.rs `a_withdrawn_fact_opens_its_goal_and_the_planner_hears_why`; graph.rs `a_withdrawn_fact_opens_its_goal_again_and_can_still_be_read` |
+| 3.13 | holds | queue.rs `many_programs_start_no_task_twice_and_no_more_than_there_is_room_for`, `the_graph_of_an_earlier_task_can_be_read_and_never_changed` |
+| 3.14, another agent judges | holds | judged.rs, cheats.rs, runs.rs; sentence.rs, a goal that is one sentence about a plan; leads.rs `the_judge_hears_of_what_nobody_followed` |
+| 3.15, one budget for all | holds | engine.rs `all_agents_draw_from_one_budget`; sight.rs `the_look_at_the_proofs_costs_nothing_and_the_judge_knows_where_the_words_of_the_planner_are_from`; the money: money.rs, programs/assistant/tests/goals.rs, programs/misan/tests/program.rs `a_model_that_costs_money_needs_a_price_a_limit_and_a_yes` |
+| 4.1, the half on changes | holds | engine.rs `changes_close_together_make_one_round_and_none_is_missed` |
+| 4.3 | holds | digest.rs `the_overview_of_a_large_graph_stays_small`; together.rs `the_planner_gets_old_work_in_short` |
+| 4.8 | holds | search.rs `a_worker_finds_the_steps_of_another`; together.rs `a_worker_and_the_planner_of_an_engine_find_what_a_worker_did`; the map: leads.rs |
+| The yes to a check | counts for just its tool, words and folder, in the foreground, for the harness and the agents of the goal | agreed.rs, attack_agreed.rs; crates/harness/tests/ending_calls.rs `a_call_that_the_user_agreed_to_beforehand_is_no_way_around_the_guard`, `an_agent_runs_just_what_the_user_agreed_to_and_the_rules_count_more` |
+| What the user types and opens | in the window, on the command line, and shown in a chat | desk.rs, desk_runs.rs, desk_cheats.rs, attack_desk.rs; programs/misan/tests; programs/assistant/tests/goals.rs, goal_cheats.rs; crates/tui/src/tests.rs, goal_runs.rs |
+| Evidence of other plugins | counts beside saved calls and never for them, and is looked at anew each time | brought.rs, with a stand-in for the plugin |
+
 ## Assumptions the proof cannot check
 
 - **A1. Classification is truthful.** `has_effect`, `call_breaks` and `reply_breaks` must report what a call or reply

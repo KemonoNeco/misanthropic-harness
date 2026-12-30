@@ -14,6 +14,7 @@ use misan_harness::session::Config;
 use misan_harness::store::Which;
 use misan_import::{option_name, Wanted as WantedDatabase};
 use misan_plugin_traffic::setting;
+use misan_plugin_crew::Setup;
 use misan_plugin_goals::{Desk, Order, Wanted};
 use misan_plugin_growth::Reviews;
 use misan_plugin_habits::Habits;
@@ -51,7 +52,8 @@ misan-assistant traffic            whether web requests are recorded: those of t
                                    off, both from the next start. Keys, cookies and passwords are taken out. It is off at first
 misan-assistant costs              what goals cost this month, and the model at a service that the assistant can send tasks to. That is set in
                                    cloud.json in its home: see programs/assistant/src/cloud.rs. In the same way, search.json sets a
-                                   service to search the web with: see plugins/search/src/settings.rs
+                                   service to search the web with: see plugins/search/src/settings.rs. And crew.json sets who works on
+                                   goals, such as several models and a manager: see plugins/crew/src/lib.rs
 misan-assistant clear [SERVICE DIR]
                                    lets a service see what is in a folder, or shows all that may be seen.
                                    unclear SERVICE DIR takes that back
@@ -894,6 +896,7 @@ struct Keys {
     cloud: Option<Cloud>,
     reviewers: Option<Reviewers>,
     search: Option<misan_plugin_search::Service>,
+    crew: Option<Setup>,
 }
 
 impl Keys {
@@ -903,6 +906,8 @@ impl Keys {
         let cloud = Cloud::read(home, variable("cloud.json"))?;
         let reviewers = Reviewers::beside(home, choices, variable("reviewers.json"))?;
         // Without the key it only can't search, which is no reason not to start.
+        let file = home.join(misan_plugin_crew::FILE);
+        let crew = file.exists().then(|| Setup::read(&file, &mut |name| std::env::var(name).map_err(|_| "a variable that key_env names is not set".into()))).transpose()?;
         let (search, key_of_search) = search::read(home, |name| std::env::var(name).ok())?.unzip();
         // Before there are other threads. The commands of the agent must not get the keys.
         let key = match &choices.key_env {
@@ -918,9 +923,9 @@ impl Keys {
         let model = choices.model(None, key.as_deref())?;
         // Claude without a named variable reads its own ones again for each /model. Its commands don't get them anyway.
         let of_claude = |n: &str| choices.url.is_none() && choices.key_env.is_none() && ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"].iter().any(|v| n.eq_ignore_ascii_case(v));
-        let others = cloud.iter().filter_map(|c| c.key_env()).chain(reviewers.iter().flat_map(|r| r.names())).chain(key_of_search.iter().flatten().map(String::as_str));
+        let others = cloud.iter().filter_map(|c| c.key_env()).chain(reviewers.iter().flat_map(|r| r.names())).chain(crew.iter().flat_map(|c| c.keys().keys().map(String::as_str))).chain(key_of_search.iter().flatten().map(String::as_str));
         others.filter(|n| !of_claude(n)).for_each(|name| std::env::remove_var(name));
-        Ok(Keys { key, model, cloud, reviewers, search })
+        Ok(Keys { key, model, cloud, reviewers, search, crew })
     }
 }
 
@@ -969,7 +974,7 @@ fn with_model(args: Args, base: &Base, choices: Choices, keys: Keys, is_new: boo
     if let What::Try(proof) = &args.what {
         return try_proof(proof, args.commands.clone(), &choices, keys, base.home(), Some(base));
     }
-    let Keys { key, model, cloud, reviewers, search } = keys;
+    let Keys { key, model, cloud, reviewers, search, crew } = keys;
     if search.as_ref().is_some_and(|s| s.lacks_key()) && args.what == What::Talk {
         println!("The assistant can't search the web, since the variable that search.json names has no key in it.");
     }
@@ -985,6 +990,10 @@ fn with_model(args: Args, base: &Base, choices: Choices, keys: Keys, is_new: boo
     };
     let assistant = match search {
         Some(s) => assistant.with_search(s),
+        None => assistant,
+    };
+    let assistant = match crew {
+        Some(c) => assistant.with_crew(c),
         None => assistant,
     };
     let assistant = match reviewers {

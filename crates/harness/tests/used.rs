@@ -268,3 +268,35 @@ async fn a_real_connection_says_whether_a_request_was_read() {
     s.agent.say("words", &mut |_| {}).await.unwrap_err();
     assert_eq!((s.meter.used().total(), far.count()), (0, 0));
 }
+
+/// Keeps each request back, and lets it go after so many milliseconds. Then the service never answers.
+struct KeepsBack(Option<u64>);
+
+impl Model for KeepsBack {
+    fn name(&self) -> &str {
+        "keeps back"
+    }
+    fn reply<'a>(&'a self, _: Request<'a>, _: &'a mut Heard<'a>) -> BoxFuture<'a, Result<Reply, ModelError>> {
+        Box::pin(async move {
+            misan_harness::used::waits();
+            if let Some(after) = self.0 {
+                tokio::time::sleep(Duration::from_millis(after)).await;
+                misan_harness::used::goes_out();
+                // One behind another that waits too takes nothing of that back.
+                misan_harness::used::waits();
+            }
+            std::future::pending().await
+        })
+    }
+}
+
+/// Else a goal pays for requests that were only waiting for their turn when it was stopped.
+#[tokio::test]
+async fn a_request_that_never_went_out_does_not_count() {
+    for (after, counts) in [(None, false), (Some(0), true)] {
+        let mut s = start(Arc::new(KeepsBack(after)), |_| ()).await;
+        let used = s.meter.used();
+        assert!(tokio::time::timeout(Duration::from_millis(500), s.agent.say("do the work", &mut |_| {})).await.is_err());
+        assert_eq!(used.total() > 0, counts, "{after:?}");
+    }
+}

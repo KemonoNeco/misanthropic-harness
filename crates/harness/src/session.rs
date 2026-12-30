@@ -2,7 +2,7 @@
 
 use crate::agent::{Agent, Event, Keep, Options, Renew, Slot, Summaries};
 use crate::features::Feature;
-use crate::guard::{Approver, Case, Guard, Offers, OneAtATime, Refusals, Reviewer, Shared, Verdict};
+use crate::guard::{self, Approver, Case, Guard, Job, Offers, OneAtATime, Refusals, Reviewer, Shared, Verdict};
 use crate::model::{Asker, Heard, Model, ModelError, Part, Reply, Request};
 use crate::history::History;
 use crate::layers::{self, Around, Piece, Prompt, Role};

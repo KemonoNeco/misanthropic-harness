@@ -2,8 +2,8 @@
 //!
 //! A plugin is a crate of its own, in `plugins/`, that the program puts into [`Config::plugins`]. When the session
 //! starts, the plugin registers what it adds. Everything it adds still takes the one path of every call: the guard
-//! checks its tools like any other, and its rules and hooks can refuse a call but never allow one. The one exception is
-//! the yes that the user gave in person to one exact command ([`Registry::agreed`]). See docs/plugins.md.
+//! checks its tools like any other, and its rules and hooks can refuse a call but never allow one. It can only
+//! pass on the yes that the user gave in person to one exact command ([`Registry::agreed`]). See docs/plugins.md.
 //!
 //! Plugins are code that the program was built with. Nothing loads them from a project.
 //!

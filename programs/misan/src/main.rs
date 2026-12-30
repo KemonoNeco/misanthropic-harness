@@ -16,6 +16,8 @@ use misan_harness::requests::Requests;
 use misan_harness::settings::{display, Settings};
 use misan_harness::store::{Store, Which};
 use misan_harness::tools::browser;
+use misan_plugin_clearance::Clearance;
+use misan_plugin_crew::Setup;
 use misan_import::{has_home, option_name, Opened, Wanted};
 use misan_plugin_keep::Keep;
 use misan_plugin_scripts::Scripts;
@@ -37,6 +39,7 @@ const HELP: &str = "\
 misan --model NAME [options]              a session in a window
 misan goal WHAT --model NAME [options]    a goal that agents work on until it is reached, without a window. In the window,
                                           /goal does the same. misan goal help shows what there is
+misan clear SERVICE DIR --sessions DIR    the models of --crew at this service may see what is in this folder. unclear takes that back
 
   --model NAME      the model to use
   --url URL         an OpenAI-style service (default: http://127.0.0.1:11434/v1)
@@ -55,6 +58,8 @@ misan goal WHAT --model NAME [options]    a goal that agents work on until it is
   --dollars-a-month N
                     what all goals in the same database can cost together in a month (default: 50). Another folder for
                     --sessions has a database of its own, unless --database names the same, and so a count of its own
+  --crew FILE       who works on goals: several models, how many at once, a manager, and containers for their commands. Without
+                    this, the one model does all. The docs of plugins/crew show the file
   --project DIR     the folder to work in (default: this one)
   --allow RULE      calls to allow without asking, such as \"Bash(cargo test *)\". Can be repeated
   --sessions DIR    save sessions in this folder, which must lie outside the project. Their database is a PostgreSQL server
@@ -89,18 +94,14 @@ misan goal WHAT --model NAME [options]    a goal that agents work on until it is
                     needs a yes does not run
   -h, --help        this text
 
-To let the agent search the web, set a service in .misan/search.json in your own folder: {\"service\": \"searxng\", \"url\":
-\"http://127.0.0.1:8888\"} for a server of your own, or {\"service\": \"brave\", \"key_env\": \"NAME OF THE VARIABLE WITH THE KEY\"}.
-You are asked before each search.
-
-The agent can write tools for itself and propose MCP servers. You are asked about each. In the window, /tools and /mcp show
-them, remove them, and keep a yes of yours for later sessions. They lie in .misan in your own folder.
-It can also open terminals, for programs that ask questions. You are asked about each line, and only you type passwords.
-
 Goals need --sessions, which also holds them. With another computer in --url, name it in --local-only too if asking it costs
 nothing. Else it counts as one that costs money: then give --price, and each goal a limit, such as --money 5.
 For goal set and goal suggest, each of these can be an option, or a line below the goal, such as check: cargo test
 ";
+
+To let the agent search the web, set a service in .misan/search.json in your own folder: {\"service\": \"searxng\", \"url\":
+\"http://127.0.0.1:8888\"} for a server of your own, or {\"service\": \"brave\", \"key_env\": \"NAME OF THE VARIABLE WITH THE KEY\"}.
+You are asked before each search.";
 
 /// How many minutes the user's clock is ahead of UTC. A month of costs begins with theirs.
 fn utc_offset() -> i32 {
@@ -157,6 +158,11 @@ struct Args {
     goal: Option<(String, Vec<(String, String)>)>,
     /// The tools and MCP servers of agents, once for the whole program. Nothing if the user's own folder is not known.
     keep: Option<Keep>,
+    /// The file that says who works on goals, and what stands in it.
+    crew: Option<PathBuf>,
+    setup: Setup,
+    /// A service and a folder that it may see, or may not any more.
+    clear: Option<(String, PathBuf, bool)>,
 }
 
 impl Args {
@@ -166,6 +172,10 @@ impl Args {
         if from.next_if(|w| w == "goal").is_some() {
             let words: Vec<_> = std::iter::from_fn(|| from.next_if(|w| !w.starts_with("--") && w != "-h")).collect();
             a.goal = Some((words.join(" "), vec![]));
+        }
+        if let Some(which) = from.next_if(|w| w == "clear" || w == "unclear") {
+            let mut word = || from.next_if(|w| !w.starts_with('-')).ok_or(format!("After {which} come a service and a folder."));
+            a.clear = Some((word()?, word()?.into(), which == "clear"));
         }
         while let Some(name) = from.next() {
             let mut value = || from.next().ok_or(format!("{name} needs a value."));
@@ -184,6 +194,7 @@ impl Args {
                 "--dollars-a-month" => a.month = Some(value()?.parse().map_err(|_| "--dollars-a-month needs a whole number.")?),
                 "--claude" => a.claude = true,
                 "--check" => a.check = true,
+                "--crew" => a.crew = Some(value()?.into()),
                 "--project" => a.project = Some(value()?.into()),
                 "--allow" => a.allow.push(value()?),
                 "--sessions" => a.sessions = Some(value()?.into()),
@@ -216,6 +227,9 @@ impl Args {
         if a.goal.is_some() && !helps && a.sessions.is_none() {
             return Err("Goals are kept with the sessions, so say with --sessions where they are.".into());
         }
+        if a.clear.is_some() && a.sessions.is_none() {
+            return Err("What a service may see is kept with the sessions, so say with --sessions where they are.".into());
+        }
         if a.goal.is_some() && (a.print.is_some() || a.newest || a.resume.is_some()) {
             return Err("A goal has sessions of its own, so it goes with neither -p, --continue nor --resume.".into());
         }
@@ -235,16 +249,23 @@ impl Args {
         if self.claude { &["low", "medium", "high", "xhigh", "max"] } else { &["none", "minimal", "low", "medium", "high", "xhigh"] }
     }
 
-    /// Takes the keys out of the variables of this program, since the commands of the agent get those. Only the name of the
-    /// variable that the user gave says that it is a key. The same with the password of the database.
+    /// Takes the keys out of the variables of this program, since the commands of the agent get those. Only the names of the
+    /// variables that the user gave say that they are keys. The same with the password of the database.
     fn take_key(&mut self) -> Result<(), String> {
         let found = own_folder().map(|f| settings::read(&f, |name| std::env::var(name).ok())).transpose()?.flatten();
         if let Some(folder) = &self.sessions {
             let taken = Wanted::take(folder, self.database.as_deref(), self.password_env.as_deref());
             self.wanted = taken.map_err(|e| e.to_string())?;
         }
-        if let Some(var) = &self.key_env {
-            self.key = Some(std::env::var(var).map_err(|_| format!("The variable {var} is not set."))?);
+        let value = |var: &str| std::env::var(var).map_err(|_| format!("The variable {var} is not set."));
+        if let Some(file) = &self.crew {
+            // Without the name, since somebody may have put the key itself there.
+            self.setup = Setup::read(file, &mut |var| std::env::var(var).map_err(|_| "a variable that key_env names is not set".into()))?;
+        }
+        self.key = self.key_env.as_deref().map(value).transpose()?;
+        // Claude reads its own ones again for each model. Its commands don't get them anyway.
+        let of_claude = |var: &str| self.claude && ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"].iter().any(|v| var.eq_ignore_ascii_case(v));
+        for var in self.key_env.iter().chain(self.setup.keys().keys()).filter(|v| !of_claude(v)) {
             std::env::remove_var(var);
         }
         // Only now, since it can be the same one.
@@ -253,6 +274,20 @@ impl Args {
             self.search = Some(service);
         }
         Ok(())
+    }
+
+    /// Which service may see what, for the models of --crew.
+    fn clearance(&self, db: &misan_database::Database) -> Result<Clearance, Failed> {
+        let own = self.sessions.iter().cloned().collect::<Vec<_>>();
+        Ok(Clearance::open(db, "clearance", None, &own)?)
+    }
+
+    /// What the user types to clear this folder for this service.
+    fn clears(&self, service: &str, clear: &Path) -> String {
+        let at = |option: &str, value: Option<String>| value.map(|v| format!(" {option} \"{v}\"")).unwrap_or_default();
+        let sessions = at("--sessions", self.sessions.as_deref().map(display));
+        let database = at("--database", self.database.clone()) + &at("--database-password-env", self.password_env.clone());
+        format!("misan clear {service} \"{}\"{sessions}{database}", display(clear))
     }
 
     fn is_ollama(&self) -> bool {
@@ -291,7 +326,7 @@ impl Args {
 
     fn model(&self, name: &str, effort: Option<&str>) -> Result<Arc<dyn Model>, Failed> {
         if self.claude {
-            return claude(name, self.window, effort);
+            return claude(name, self.window, effort, None);
         }
         if self.is_ollama() {
             return Ok(Arc::new(self.ollama(name, effort)));
@@ -421,6 +456,11 @@ impl Args {
         if let (Some(var), Some(key)) = (&self.key_env, &self.key) {
             settings.hide_key(var, key);
         }
+        self.setup.keys().iter().for_each(|(var, key)| settings.hide_key(var, key));
+        if let Some(file) = &self.crew {
+            // It says who gets the project, and at what price.
+            settings.guard(file);
+        }
         if let Some((var, password)) = self.wanted.secret() {
             settings.hide_key(var, password);
         }
@@ -527,8 +567,9 @@ fn recorder(folder: &Path, settings: &mut Settings) -> Result<Recorder, Failed> 
 }
 
 #[cfg(feature = "claude")]
-fn claude(name: &str, window: Option<u64>, effort: Option<&str>) -> Result<Arc<dyn Model>, Failed> {
-    let mut model = misan_harness::model::claude::Claude::new(anthropic::Client::from_env()?, name);
+fn claude(name: &str, window: Option<u64>, effort: Option<&str>, key: Option<&str>) -> Result<Arc<dyn Model>, Failed> {
+    let client = key.map_or_else(anthropic::Client::from_env, anthropic::Client::new)?;
+    let mut model = misan_harness::model::claude::Claude::new(client, name);
     if let Some(tokens) = window {
         model = model.window(tokens);
     }
@@ -544,7 +585,7 @@ async fn claude_models() -> Result<Vec<String>, Failed> {
 }
 
 #[cfg(not(feature = "claude"))]
-fn claude(_: &str, _: Option<u64>, _: Option<&str>) -> Result<Arc<dyn Model>, Failed> {
+fn claude(_: &str, _: Option<u64>, _: Option<&str>, _: Option<&str>) -> Result<Arc<dyn Model>, Failed> {
     Err("This program was built without the feature `claude`.".into())
 }
 
@@ -632,7 +673,31 @@ async fn run(mut args: Args) -> Result<ExitCode, Failed> {
     done
 }
 
+/// Lets a service see what is in a folder, or takes that back.
+fn clears(args: &Args) -> Result<String, Failed> {
+    let (service, folder, may) = args.clear.as_ref().ok_or("There is nothing to clear.")?;
+    let sessions = args.sessions.as_deref().ok_or("Say with --sessions where the sessions are.")?;
+    args.store(sessions, args.project())?;
+    let place = args.opened.get().ok_or("The sessions are not open.")?.place.clone();
+    let (lists, service, folder) = (args.clearance(&misan_database::Database::open(place)?)?, service.to_lowercase(), std::path::absolute(folder)?);
+    // As the services are called everywhere.
+    let service = if service == "anthropic" { "Anthropic".into() } else { service };
+    if *may {
+        lists.allow(&service, &folder)?;
+        return Ok(format!("{service} may see what is in {}.", display(&folder)));
+    }
+    match lists.take_back(&service, &folder)? {
+        true => Ok(format!("{service} may not see {} any more.", display(&folder))),
+        false => Err(format!("{} is not cleared for {service} by itself.", display(&folder)).into()),
+    }
+}
+
 async fn work(args: Args) -> Result<ExitCode, Failed> {
+    if args.clear.is_some() {
+        let said = tokio::task::spawn_blocking(move || clears(&args)).await??;
+        println!("{}", shown(said, std::io::stdout()));
+        return Ok(ExitCode::SUCCESS);
+    }
     if args.check {
         let name = args.model.as_deref().ok_or("Say with --model which model to check.")?;
         let model = args.ollama(name, args.effort.as_deref());

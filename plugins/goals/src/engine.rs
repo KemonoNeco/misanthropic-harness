@@ -39,7 +39,8 @@ use misan_harness::steer::{Address, Steer};
 use misan_harness::tools::jobs::Notices;
 use misan_harness::tools::Access;
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::future::Future;
 use std::io;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
@@ -119,6 +120,9 @@ pub(crate) struct Hall {
     /// The planner was told of all changes up to this one. What it did not come to the end of is told again.
     pub given: AtomicI64,
     steers: Mutex<BTreeMap<u64, Steer>>,
+    /// The sessions that run, and the files that any of them wrote. Each has to know what another one put into a script.
+    addresses: Mutex<BTreeMap<u64, Address>>,
+    wrote: Mutex<BTreeSet<PathBuf>>,
     next: AtomicU64,
     wish: Mutex<Option<Wish>>,
     wished: Notify,
@@ -149,6 +153,7 @@ impl Drop for Seat {
     fn drop(&mut self) {
         locked(&self.hall.steers).remove(&self.id);
         self.slot.ends(&self.hall.meter.clock);
+        locked(&self.hall.addresses).remove(&self.id);
     }
 }
 
@@ -263,6 +268,9 @@ impl Hall {
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         let _ = slot.steer.set(agent.steer());
         locked(&self.steers).insert(id, agent.steer());
+        // First that it hears of new ones, then those from before.
+        locked(&self.addresses).insert(id, agent.address());
+        agent.address().knows_written(&locked(&self.wrote).iter().cloned().collect::<Vec<_>>());
         // It can have ended while this started.
         if self.is_over() {
             agent.steer().stop();
@@ -464,6 +472,12 @@ struct Watch {
 
 impl Hooks for Watch {
     fn before_run<'a>(&'a self, call: &'a Look<'a>) -> BoxFuture<'a, Result<(), String>> {
+        // Before it is written, so that nobody runs it unasked in between.
+        if let Access::Change(files) = call.access {
+            let files = files.real().to_vec();
+            locked(&self.hall.wrote).extend(files.iter().cloned());
+            locked(&self.hall.addresses).values().for_each(|a| a.knows_written(&files));
+        }
         let (is_work, agent) = (!matches!(call.access, Access::Own), call.agent.id);
         Box::pin(async move {
             self.slot.passes(&self.hall.meter.clock).await;
@@ -581,6 +595,8 @@ impl Goals {
             missed: Arc::default(),
             turn: Arc::default(),
             steers: Mutex::default(),
+            addresses: Mutex::default(),
+            wrote: Mutex::default(),
             next: AtomicU64::new(0),
             wish: Mutex::default(),
             wished: Notify::new(),
@@ -703,8 +719,8 @@ impl Engine {
         self.0.pool.all()
     }
 
-    /// The user wants this worker to take a break. It ends the call or the reply that is under way, keeps its item, and begins nothing more until
-    /// they let it [go on](Self::resume_worker). The others work on.
+    /// The user wants this worker to take a break. A reply that is under way is broken off, and a call that runs already comes to its end. It keeps its
+    /// item, and begins nothing more until they let it [go on](Self::resume_worker). The others work on.
     pub fn pause_worker(&self, number: usize) -> Result<WorkerInfo, String> {
         self.0.pool.hold(number, Some(Held::Paused))
     }

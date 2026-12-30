@@ -43,14 +43,14 @@ plugins for it, are under [Base and plugins](#base-and-plugins).
 | N07 | Slow commands move to the background | N05 | small | base | yes |
 | N08 | Keys stay out of command environments | | small | base | yes |
 | N09 | Hooks | | medium | split | base half |
-| N10 | Goal mode | N12 | medium | plugin | |
+| N10 | Goal mode | N12 | medium | plugin | yes |
 | N11 | More dangerous commands recognised | | small | base | yes |
 | N12 | Loop guard | | small | base | yes |
 | N13 | Undo | | medium | plugin, normally on | |
 | N14 | Scripts that call tools | | medium to large | plugin | yes |
 | N15 | Searchable history | N01, N03 | medium | base | yes |
 | N16 | Messages between sessions and agents | N01, N04, N06 | medium | split | base half |
-| N17 | Goal checks | N10 | small | plugin, with N10 | |
+| N17 | Goal checks | N10 | small | plugin, with N10 | yes |
 | N18 | Errors shown after an edit | | small to medium | plugin | |
 | N19 | Trap tests | | medium, outside the core | a program of its own | |
 | N20 | Helper models for side tasks | | small | base | yes |
@@ -89,9 +89,9 @@ come after [Order of work](#order-of-work), with an order of their own. Size and
 | N47 | "Local models only" | N46 | small | base and programs | yes |
 | N48 | Token use by role, counts of tool use and failures | N20 | small | base | yes |
 | N49 | Recording exact model requests | | small | base | yes |
-| N50 | Goal graph with evidence | N10, N17, N65 | large | plugin `goals` | |
-| N51 | Goal and event loop, with workers | N43, N50 | large | plugin `goals` | |
-| N52 | Queue, and tasks that read earlier results | N51 | small | plugin `goals` | |
+| N50 | Goal graph with evidence | N10, N17, N65 | large | plugin `goals` | yes |
+| N51 | Goal and event loop, with workers | N43, N50 | large | plugin `goals` | yes |
+| N52 | Queue, and tasks that read earlier results | N51 | small | plugin `goals` | yes |
 | N53 | Several workers and events | N51 | large | plugin `goals` | |
 | N54 | Cloud manager | N39, N40, N53 | medium | plugin `goals` | |
 | N55 | A container for each worker | N36, N53 | large | plugin | |

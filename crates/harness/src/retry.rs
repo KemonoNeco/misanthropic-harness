@@ -4,6 +4,7 @@ use crate::local;
 use crate::model::{Heard, Model, ModelError, Reply, Request};
 use crate::record::Open;
 use crate::store::Saver;
+use crate::used::Way;
 use futures::future::BoxFuture;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -94,8 +95,12 @@ pub(crate) async fn ask(
         let mut tell = |result: &Result<Reply, ModelError>, wait| {
             each(Try { result, took: start.elapsed(), heard: bytes.load(Ordering::Relaxed), wait });
         };
-        let mut open = Open(Some(|r: &Result<Reply, ModelError>| tell(r, None)));
-        let result = local::ask(model, r, &mut hear).await;
+        let way = Way::default();
+        let mut open = Open(Some(|r: &Result<Reply, ModelError>| match r {
+            Err(e) if way.still_waits() => tell(&Err(ModelError { unread: true, ..e.clone() }), None),
+            r => tell(r, None),
+        }));
+        let result = way.follows(local::ask(model, r, &mut hear)).await;
         // From here on it is told below.
         open.0 = None;
         drop(open);

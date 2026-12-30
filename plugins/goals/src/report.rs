@@ -27,6 +27,8 @@ const TRIES: usize = 5;
 /// Work items that are listed.
 const ITEMS: usize = 40;
 const LINE: usize = 200;
+/// Test runs that are named.
+const RUNS: usize = 3;
 
 /// How a task stands, for the user. No model gets it, since nothing says where its texts come from.
 #[derive(Clone, Debug, PartialEq)]
@@ -43,6 +45,8 @@ pub struct Report {
     pub items: (usize, usize),
     /// Each of them with its state and the beginning of its text, the oldest first.
     pub work: Vec<(NodeId, State, String)>,
+    /// The last tests that agents ran, if another agent's judgement closes a goal or a criterion. One line each.
+    pub ran: Vec<String>,
     /// How far the map was gone through, and how many finds wait outside of what the user allowed.
     pub covered: Vec<Covered>,
     pub outside: usize,
@@ -99,6 +103,19 @@ impl View {
         Ok(all.into_iter().map(of_one).collect())
     }
 
+    fn ran(&self) -> Result<Vec<String>, Error> {
+        let one = |run: crate::ran::TestRun| {
+            let how = match run.ended {
+                Some(true) => "ended without an error",
+                Some(false) => "FAILED",
+                None => "went on in the background, so nobody saw how it ended",
+            };
+            let after = run.after(|c| short(&in_one_line(&c.command), LINE));
+            format!("call {} {how}: {}. {after}", run.call, short(&in_one_line(&run.command), LINE))
+        };
+        Ok(self.test_runs(RUNS)?.into_iter().map(one).collect())
+    }
+
     /// What was withdrawn rests on nothing.
     fn brought(&self, graph: &Graph) -> Vec<String> {
         let counts = |id: &NodeId| graph.nodes.iter().any(|n| n.id == *id && matches!(n.state, State::Reported | State::Counts));
@@ -127,6 +144,7 @@ impl View {
             stuck: of(Kind::Item).filter(|n| n.state == State::Blocked && !n.why.trim().is_empty()).map(|n| (n.id, n.why.trim().into())).collect(),
             items: (of(Kind::Item).filter(|n| n.state == State::Done).count(), all),
             work: of(Kind::Item).filter(|n| n.state != State::Dropped).map(|n| (n.id, n.state, short(&in_one_line(n.text.trim()), LINE))).collect(),
+            ran: if graph.nodes.iter().any(|n| n.kind.is_aim() && n.state != State::Dropped && matches!(n.proof, Some(Proof::Judged))) { self.ran()? } else { vec![] },
             covered: graph.coverage(),
             outside: graph.things.iter().filter(|t| t.outside).count(),
             said: last.remove("said").unwrap_or_default(),
@@ -153,7 +171,7 @@ fn proof(p: &Proof) -> String {
 
 /// In lines, without signs that would do something in a terminal.
 fn plain(text: &str, before: &str) -> String {
-    text.trim_end().lines().map(|l| format!("\n{before}{}", in_one_line(l))).collect()
+    text.trim_end().lines().map(|l| format!("\n{before}{}", crate::desk::plain(l))).collect()
 }
 
 /// What came of one look at a goal.
@@ -312,7 +330,12 @@ impl fmt::Display for Report {
             if skip > 0 {
                 writeln!(f, "- and {skip} more that are done")?;
             }
+            let more = (self.work.len() - skip).saturating_sub(2 * ITEMS);
+            if more > 0 {
+                writeln!(f, "- and {more} more")?;
+            }
         }
+        listed(f, "The last tests that agents ran, as the harness saw them:", &self.ran)?;
         if !self.covered.is_empty() {
             writeln!(f, "What was found: {}.", self.covered.iter().map(Covered::to_string).collect::<Vec<_>>().join("; "))?;
         }

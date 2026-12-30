@@ -34,6 +34,11 @@ fn service_that(says: impl Fn(&str) -> String + Send + 'static) -> (String, Rece
                     break text;
                 }
             };
+            // The program asks first whether this is Ollama, which can hand on some of its models.
+            if text.starts_with("POST /api/show ") {
+                let _ = write!(s, "HTTP/1.1 404 Not Found\r\nconnection: close\r\ncontent-length: 0\r\n\r\n");
+                continue;
+            }
             let body = if text.starts_with("POST") {
                 let body = says(text.split_once("\r\n\r\n").map_or("", |(_, b)| b));
                 let _ = to.send(text);

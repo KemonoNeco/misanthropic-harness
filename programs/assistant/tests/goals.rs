@@ -384,3 +384,49 @@ async fn the_limit_of_the_month_holds_for_goals_too_and_the_costs_show_them() {
     // Also once the user took another model, which costs nothing.
     assert!(costs(&Choices::default()).unwrap().contains("friend (models.example)"));
 }
+
+/// Who works on goals, as `crew.json` in the home says it.
+fn crew(home: &Path, text: serde_json::Value) -> misan_plugin_crew::Setup {
+    let file = home.join(misan_plugin_crew::FILE);
+    std::fs::write(&file, text.to_string()).unwrap();
+    misan_plugin_crew::Setup::read(&file, &mut |_| Ok("sesame-open".into())).unwrap()
+}
+
+/// The user sees each worker with its number, and the manager looks at each result.
+#[tokio::test(flavor = "multi_thread")]
+async fn several_workers_and_a_manager_work_on_a_goal_as_the_file_says() {
+    let (home, model) = (tempfile::tempdir().unwrap(), Arc::new(Friend::default()));
+    let setup = crew(home.path(), json!({"workers": ["own", "own"], "manager": "own", "local_at_once": 2}));
+    let desk = open(home.path(), "http://127.0.0.1:1/v1", &model).with_crew(setup).goals("/goal ", Arc::new(Yes::default()), |_| ()).await.unwrap();
+    desk.command("set Have a file\ncheck: test -f made").await.unwrap();
+    let shown = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let shown = desk.command("show 1").await.unwrap();
+            if shown.contains("Workers:") {
+                return shown;
+            }
+        }
+    });
+    let shown = shown.await.unwrap();
+    assert!(shown.contains("  1. friend as the worker: ") && shown.contains("  2. friend as the worker: "), "{shown}");
+    tokio::time::timeout(Duration::from_secs(60), desk.rests()).await.unwrap();
+    assert!(desk.command("show 1").await.unwrap().contains("is done."));
+    let sent = model.0.lock().unwrap().clone();
+    assert!(sent.iter().any(|s| !s.contains("You are a worker on a task") && s.contains("I made it") && s.contains("with this code:")), "nobody looked at the result");
+}
+
+/// A service in the file gets nothing of a folder that is not cleared for it, and no agent learns its key or changes the file.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_service_in_the_file_has_to_be_cleared_and_its_key_stays_hidden() {
+    let (home, model) = (tempfile::tempdir().unwrap(), Arc::new(Friend::default()));
+    let strong = json!({"model": "b", "url": "https://strong.example/v1", "key_env": "STRONG_KEY", "window": 9000, "dollars": {"input": 1, "output": 2}});
+    let setup = crew(home.path(), json!({"models": {"strong": strong}, "workers": ["strong"]}));
+    let a = open(home.path(), "http://127.0.0.1:1/v1", &model).with_crew(setup);
+    let desk = a.goals("/goal ", Arc::new(Yes::default()), |_| ()).await.unwrap();
+    let why = desk.command("set Have a file\nmoney: 2").await.unwrap_err();
+    assert!(why.contains("strong.example may not see") && why.contains("misan-assistant clear strong.example \""), "{why}");
+    let c = a.conversation(None).unwrap();
+    assert!(!c.settings.for_saving("it is sesame-open").contains("sesame"));
+    let stays = |name: &str| c.settings.stays_as_it_is(&home.path().join(name));
+    assert!(stays(misan_plugin_crew::FILE) && !stays("workspace/other"));
+}

@@ -114,7 +114,7 @@ async fn a_plan_is_brought_to_completion_and_tested_from_one_sentence() {
     });
     // It judges by what it is told of the tests.
     let judge = Judges::says(|a| {
-        let ran = a.text.contains("Call ") && a.text.contains("sh ./test.sh\nIt ended without an error. The end of its output:\nALL-RIGHT");
+        let ran = a.text.contains("Call ") && a.text.contains("sh ./test.sh\nIt ended without an error. The end of its output:\n  | ALL-RIGHT");
         a.answer(if ran { &[] } else { &[(1, "no test ran")] }, false)
     });
     let w = work(planner.clone(), worker(), judge.clone());
@@ -177,8 +177,13 @@ async fn the_judge_hears_of_a_test_that_failed_or_is_older_than_the_last_change(
     w.desk.command(SENTENCE).await.unwrap();
     w.over().await;
     let text = &judge.asked.lock().unwrap()[0].text;
-    assert!(text.contains("echo BAD-RUN; false # tests\nIt FAILED. Files were changed with a tool AFTER it"), "{text}");
-    assert!(text.contains("echo OLD-RUN; true # test\nIt ended without an error. Files were changed with a tool AFTER it"), "{text}");
+    assert!(text.contains("echo BAD-RUN; false # tests\nIt FAILED. Files were changed AFTER it"), "{text}");
+    assert!(text.contains("echo OLD-RUN; true # test\nIt ended without an error. Files were changed AFTER it"), "{text}");
+    // A command can change files too, and nobody can tell, so it is named. The user reads the same.
+    let after = "1 other command ran after it and may have changed something: echo BAD-RUN; false # tests";
+    assert!(text.contains(after), "{text}");
+    let show = w.desk.command("show 1").await.unwrap();
+    assert!(show.contains("call 1 ended without an error: echo OLD-RUN; true # test. Files were changed") && show.contains(after) && show.contains("call 2 FAILED: echo BAD-RUN"), "{show}");
 }
 
 #[test]

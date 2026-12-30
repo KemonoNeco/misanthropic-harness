@@ -407,6 +407,13 @@ impl View {
         Ok(self.db.look(|w| w.rows(sql, &[&self.id.0]))?.iter().map(|r| NodeId(r.get(0))).collect())
     }
 
+    /// The hints that the user gave and that still hold, with those after this one, the oldest first.
+    pub(crate) fn words_of_user(&self, after: i64) -> Result<Vec<(i64, String)>, Error> {
+        let sql = "SELECT n.id, n.text FROM goal_nodes n JOIN goal_events e ON e.task = n.task AND e.node = n.id AND e.what = 'added'
+                   WHERE n.task = $1 AND n.kind = 'hint' AND n.state = 'open' AND e.who = 'user' AND n.id > $2 ORDER BY n.id";
+        Ok(self.db.look(|w| w.rows(sql, &[&self.id.0, &after]))?.iter().map(|r| (r.get(0), r.get(1))).collect())
+    }
+
     /// What was changed below the limits of the user, as [`Task::look_over`] found it, a line for each.
     pub(crate) fn broken_limits(&self) -> Result<Vec<String>, Error> {
         let sql = "SELECT words FROM goal_events WHERE task = $1 AND what = 'changed' ORDER BY id";

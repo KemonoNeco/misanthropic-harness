@@ -39,6 +39,7 @@ project.
 | `asks_more` | Like `asks`, for a question whose yes can hold beyond the one call. `Asked::lasts` says so, and then only the user can give it, no model |
 | `settings().folders()` | Folders besides the project in which files are changed without a question. Take them only from the user, and check them with `may_grant`. `settings().keys_below` looks for files with keys further down |
 | `settings().allow_now(rule)` | A rule that allows calls from now on, until the session ends. Only for one that the user agreed to in person, never for what an agent or a text says. What always asks still does |
+| `agreed` | A look whether the user agreed in person to just this command, before an agent runs it. The yes counts for the tool, the words and the folder in it, as an allow rule would. Ask and deny rules, closed files, what always asks and a later no count more |
 | `screen` | A look at text by others, such as web pages and results of MCP servers. The user decides whether the agent gets a text that it has something against |
 | `hooks` | Work before a call runs, after it, and when a turn ends |
 | `instructions` | Text at the end of the system prompt |
@@ -70,6 +71,9 @@ something else had to ask first. An answer can also be `Answer::YesBy`: a model 
 and does not stop the turn.
 
 A tool can also call other tools while it runs, with `Job::caller`.
+
+A plugin that records something, such as web requests, can let goals rest on it: implement `Evidence` (`misan_harness::evidence`), and the program
+hands it to [the goals](goals.md) with `Goals::brings`.
 
 A tool that most conversations never need should return true from `Tool::deferred`. The model then gets its schema only
 through ToolSearch, which keeps requests small. But with most models, loading it costs the service's cache of the conversation
@@ -217,7 +221,7 @@ the plugin to ask and to limit.
 
 ## What holds for every plugin
 
-- **It can't allow anything.** Its tools are checked and asked about like any other. Its rules and hooks only refuse. This is the
+- **A plugin can't allow a call.** It can only pass on the yes that the user gave in person to one exact command (`agreed`). Its tools are checked and asked about like any other. Its rules and hooks only refuse. This is the
   `extra` part of the spec, for which `extension_only_restricts` proves that an added rule never permits a new call.
 - **Its tools must tell the truth.** The guard only knows what `Tool::plan` reports. Report every file, command and
   address, and take paths from `Job::paths`, not from the arguments. A plugin is trusted code: nothing stops one that

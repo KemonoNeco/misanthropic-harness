@@ -454,6 +454,13 @@ out. A text of unknown origin is held back. Which service it is says the command
 others, from the folder `bridge/from-claude` or `bridge/from-codex` in the home, so no other service gets it unless you clear that folder. It lets
 go of the database two seconds after a call, since Claude Code kills its servers half a second after it asks them to end.
 
+## Goals
+
+The plugin `goals` keeps what the user wants to have reached, and the graph of the work for it, in the shared database. A planner makes work items,
+workers do them, each in a session of its own, and the harness looks for the proof: it runs the commands that the user set, and another agent judges
+the whole. No agent can close a goal, change its proof or its budget. All calls go through the guard as ever. `misan` and the assistant work on
+goals, and a chat can show, pause and stop them. How it works, and what it can't do, is in [goals.md](goals.md).
+
 ## What keeps the work in bounds
 
 These are plugins too, on top of the guard, which stays the one that decides:
