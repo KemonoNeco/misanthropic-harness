@@ -95,7 +95,7 @@ impl Containers {
     /// The container of one worker. It is made when the first tool runs, for the project folder of the session, and removed with the
     /// session. `network` is for the user to turn on in the settings of the task, never for a model.
     pub fn room(&self, task: &str, network: bool) -> Room {
-        let way = Way { task: task.into(), network, limits: Limits::default(), shown: vec![], env: vec![] };
+        let way = Way { task: task.into(), network, root: false, limits: Limits::default(), shown: vec![], env: vec![] };
         Room { engine: self.0.clone(), way }
     }
 }
@@ -135,13 +135,14 @@ impl Room {
         Ok(())
     }
 
-    /// A container for a plugin that has a tool of its own for commands, and brings what they may talk to. The caller chooses with
-    /// `network` whether it reaches a network at all; with it on, the container also gets CAP NET_RAW for raw-socket scans. `shown` are
-    /// files of this computer that can be read inside, with their place there, and `env` variables for all in it. Such a plugin calls
-    /// this in its `register`, for the session that is about to start.
-    pub fn runner(&self, to: &mut Registry, shown: Vec<(PathBuf, String)>, env: Vec<(String, String)>, network: bool) -> io::Result<Runner> {
+    /// A container for a plugin that has a tool of its own for commands, and brings what they may talk to. It has no
+    /// network, whatever this room says, unless it is `open`: then it has one, and commands are root in there, so that they can install programs
+    /// and make their own packets. An open one can only read the task folder, which is in `/project`, and `/work` is its own. `shown` are files of
+    /// this computer that can be read inside, with their place there, and `env` variables for all in it. Such a plugin calls this in its
+    /// `register`, for the session that is about to start.
+    pub fn runner(&self, to: &mut Registry, shown: Vec<(PathBuf, String)>, env: Vec<(String, String)>, open: bool) -> io::Result<Runner> {
         self.joins(to)?;
-        let way = Way { network, shown, env, ..self.way.clone() };
+        let way = Way { network: open, root: open, shown, env, ..self.way.clone() };
         Ok(Runner(room::Inner::new(self.engine.clone(), way)))
     }
 }

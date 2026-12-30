@@ -290,12 +290,12 @@ impl TestTool {
             Which::Run => {
                 let secs = format!("How long it may take, {} at most. {} if not given", Way::SECONDS.1, Way::SECONDS.0);
                 if shared.open {
-                    // Open mode: the container has a real network, so tools reach hosts directly; raw has no meaning and is dropped.
+                    // Raw means nothing where all can be reached.
                     Spec::new(
                         RUN,
-                        "Runs a command with the shell in a container that has the project folder as /work and a network, so tools reach hosts directly \
-                         (curl, nmap, and anything you install). pip can add tools, whose programs are then in /tmp/.local/bin until the session \
-                         ends. Set changes for anything that can change something on a host; the user is then asked. Record what you find with \
+                        "Runs a command as root with the shell in a container with a network, so tools reach hosts directly. apt-get and pip can add what is \
+                         missing (apt-get update first). It starts in /work, which is its own and goes with the session, as all that was installed. The \
+                         project folder is in /project and can only be read: print what is to be kept, and save it with Write. Set changes for anything that can change something on a host; the user is then asked. Record what you find with \
                          AssetAdd. Go only where the user's permission for this test reaches. Nothing runs if there is no container.",
                         schema(json!({"command": {"type": "string"}, "changes": changes, "seconds": {"type": "integer", "description": secs}}), &["command"]),
                     )

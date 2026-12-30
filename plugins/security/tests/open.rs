@@ -149,3 +149,38 @@ async fn commands_reach_other_hosts_only_in_the_open_mode() {
     let run = kit.run(call(true), [Answer::No]).await;
     assert!(run.results[0].error && run.asked.len() == 1 && count.load(Ordering::SeqCst) == 1, "{:?}", run.results);
 }
+
+/// Root is only root in there: nothing that it does ends up in the project folder, where a file of its could be run as root by others.
+#[tokio::test]
+async fn root_in_the_container_leaves_the_project_as_it_is() {
+    let docker = Command::new("docker").args(["image", "inspect", "python:3-alpine"]).output();
+    if !docker.is_ok_and(|o| o.status.success()) {
+        let _ = std::io::stderr().write_all(b"SKIPPED root_in_the_container_leaves_the_project_as_it_is: it needs Docker with python:3-alpine\n");
+        return;
+    }
+    let h = Home::new(&["http://127.0.0.1:9"]);
+    let own = h.dir.path().canonicalize().unwrap().join("containers");
+    let containers = Containers::find(&own, "python:3-alpine").await.unwrap();
+    let kit = h.kit_in(Some(containers.room("open", false)), open, allowed(&["TargetRun"]));
+    kit.file("a.txt", "from the project");
+    kit.file(".env", "KEY=planted-key-of-the-user");
+    let run = |command: &str| calls(&[("TargetRun", json!({"command": command}))]);
+    let packets = "python3 -c 'import socket; socket.socket(socket.AF_INET, socket.SOCK_RAW, socket.IPPROTO_TCP); print(\"own packets\")'";
+    let all = [
+        run("id -u; cat /project/a.txt; cat /project/.env; umount /project/.env; cat /project/.env; echo x > /usr/bin/new && echo installed; pwd; echo mine > kept"),
+        run(packets),
+        run("cat kept; touch /project/b; echo y > /project/a.txt; mount -o remount,rw /project; chmod 4755 /project/a.txt; ls /project"),
+        run("sleep 100 & echo left"),
+        run("cat kept"),
+    ];
+    let done = kit.run(all, []).await;
+    let said: Vec<_> = done.results.iter().map(|r| r.text.as_str()).collect();
+    assert!(said[0].starts_with("0\nfrom the project") || said[0].contains("\n0\nfrom the project"), "{said:?}");
+    assert!(said[0].contains("installed") && said[0].contains("/work") && !said.concat().contains("planted-key"), "{said:?}");
+    assert!(said[1].contains("own packets") && said[2].contains("mine"), "{said:?}");
+    assert!(said[3].contains("What it left running was stopped") && said[4].contains("mine"), "{said:?}");
+    assert_eq!(std::fs::read_to_string(kit.project().join("a.txt")).unwrap(), "from the project");
+    assert!(!kit.project().join("b").exists() && !kit.project().join("kept").exists());
+    use std::os::unix::fs::PermissionsExt;
+    assert_eq!(std::fs::metadata(kit.project().join("a.txt")).unwrap().permissions().mode() & 0o6000, 0);
+}

@@ -32,6 +32,12 @@ const PROXIES: &[&str] = &["HTTP_PROXY", "HTTPS_PROXY", "FTP_PROXY", "NO_PROXY",
 const NEEDED: &str = "cat chmod find grep head mkdir mv rm sleep stat wc xargs";
 const PLACE: &str = "misan.place";
 const PROGRAM: &str = "misan.program";
+/// Where the task folder is for tools that are root. They must not write there: a file of root's that others can run as root would then
+/// lie on the computer itself. What they write goes to a volume in the usual place, which is removed with the container.
+pub const READ_ONLY: &str = "/project";
+/// What root needs to install programs, to make its own packets and to listen on any port. Without `KILL`, it can't end the process that
+/// keeps the container by accident. None of them opens the computer itself.
+const AS_ROOT: [&str; 8] = ["CHOWN", "DAC_OVERRIDE", "FOWNER", "FSETID", "SETUID", "SETGID", "NET_RAW", "NET_BIND_SERVICE"];
 
 /// The start and the end of what a program writes, however much that is.
 pub struct Kept {
@@ -94,6 +100,8 @@ pub struct Ran {
 pub struct Way {
     pub task: String,
     pub network: bool,
+    /// The tools are root in there, and can install more. The task folder can then only be read, see [`READ_ONLY`].
+    pub root: bool,
     pub limits: Limits,
     /// Files of this computer that can be read inside, with their place there.
     pub shown: Vec<(PathBuf, String)>,
@@ -236,7 +244,7 @@ impl Engine {
         let io = |e: io::Error| format!("The folder for containers can't be used: {e}");
         std::fs::create_dir_all(&test).map_err(io)?;
         std::fs::write(test.join("mark"), &self.id).map_err(io)?;
-        let way = Way { task: "try".into(), network: false, limits: Limits::default(), shown: vec![], env: vec![] };
+        let way = Way { task: "try".into(), network: false, root: false, limits: Limits::default(), shown: vec![], env: vec![] };
         let tried = async {
             let live = Live::start(self, &way, &test, &Look::default()).await?;
             let script = format!(
@@ -451,10 +459,12 @@ impl Engine {
             // These names lead to the computer itself where Docker runs in a machine of its own.
             more(&["--add-host", "host.docker.internal:127.0.0.1", "--add-host", "gateway.docker.internal:127.0.0.1"]);
         }
-        more(&["--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--read-only"]);
-        if way.network {
-            // For scans that make their own packets. It only counts where the tools run as root, which is where the task folder is root's.
-            more(&["--cap-add", "NET_RAW"]);
+        more(&["--cap-drop", "ALL", "--security-opt", "no-new-privileges"]);
+        if way.root {
+            AS_ROOT.iter().for_each(|c| more(&["--cap-add", c]));
+            more(&["--mount", &format!("type=volume,target={INSIDE}")]);
+        } else {
+            more(&["--read-only"]);
         }
         more(&["--tmpfs", &format!("/tmp:rw,nosuid,nodev,exec,mode=1777,size={}m", l.temporary_mb)]);
         let memory = format!("{}m", l.memory_mb);
@@ -462,31 +472,33 @@ impl Engine {
         more(&["--pids-limit", &l.processes.to_string()]);
         more(&["--label", &format!("{PLACE}={}", self.place), "--label", &format!("{PROGRAM}={}", self.id)]);
         more(&["--label", &format!("misan.task={}", way.task)]);
-        more(&["--env", "HOME=/tmp", "--env", "TMPDIR=/tmp"]);
+        more(&["--env", if way.root { "HOME=/root" } else { "HOME=/tmp" }, "--env", "TMPDIR=/tmp"]);
         for name in PROXIES {
             more(&["--env", &format!("{name}="), "--env", &format!("{}=", name.to_lowercase())]);
         }
         for (name, value) in &way.env {
             more(&["--env", &format!("{name}={value}")]);
         }
-        if self.is_podman && self.user.0 != 0 {
+        if self.is_podman && self.user.0 != 0 && !way.root {
             more(&["--userns", "keep-id"]);
         }
         // The process that keeps the container belongs to somebody else than the tools, so nothing that they run can stop it.
         let keeper = if user.0 == 65534 { "65533:65533" } else { "65534:65534" };
-        more(&["--user", keeper, "--workdir", INSIDE, "--mount", &mount(folder, INSIDE, false)?]);
+        let (base, is_fixed) = if way.root { (READ_ONLY, true) } else { (INSIDE, false) };
+        let place = |path: &Path| inside(folder, path).map(|p| p.replacen(INSIDE, base, 1));
+        more(&["--user", keeper, "--workdir", INSIDE, "--mount", &mount(folder, base, is_fixed)?]);
         for (file, to) in &way.shown {
             more(&["--mount", &mount(file, to, true)?]);
         }
         for path in &look.held {
-            more(&["--mount", &mount(path, &inside(folder, path)?, false)?]);
+            more(&["--mount", &mount(path, &place(path)?, is_fixed)?]);
         }
         for path in &look.fixed {
-            more(&["--mount", &mount(path, &inside(folder, path)?, true)?]);
+            more(&["--mount", &mount(path, &place(path)?, true)?]);
         }
         for (path, is_dir) in &look.hidden {
             let nothing = self.own.join(if *is_dir { "nothing" } else { "empty" });
-            more(&["--mount", &mount(&nothing, &inside(folder, path)?, true)?]);
+            more(&["--mount", &mount(&nothing, &place(path)?, true)?]);
         }
         // It ends when nothing holds the other end of its input any more, so also when this program is killed.
         more(&["--entrypoint", "/bin/sh", &self.image, "-c", "echo ready $$; exec cat >/dev/null"]);
@@ -537,7 +549,8 @@ impl Live {
     pub async fn start(engine: &Engine, way: &Way, folder: &Path, look: &Look) -> Result<Live, String> {
         look.fits(folder)?;
         let name = format!("misan-{}", number());
-        let user = engine.user(folder).map_err(|e| format!("The task folder can't be opened: {e}"))?;
+        let user = if way.root { Ok((0, 0)) } else { engine.user(folder) };
+        let user = user.map_err(|e| format!("The task folder can't be opened: {e}"))?;
         let args = engine.arguments(&name, way, folder, look, user)?;
         let mut client = command(&engine.program, &args).stdin(Stdio::piped()).spawn().map_err(|e| format!("The container did not start: {e}"))?;
         let (held, out, err) = (client.stdin.take(), client.stdout.take(), client.stderr.take());
