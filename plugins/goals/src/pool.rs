@@ -7,7 +7,7 @@
 //!   gives its place to others and takes one again before its next request.
 //! - **A model that can't be asked** rests alone, and its item goes to others. Only when none is left does the work wait or end for that.
 
-use crate::meter::{locked, Clock, Meter, Waits};
+use crate::meter::{locked, Clock, Waits};
 use crate::types::*;
 use futures::future::BoxFuture;
 use misan_harness::model::{Heard, Model, ModelError, Reply, Request};
@@ -15,6 +15,7 @@ use misan_harness::steer::Steer;
 use std::collections::{BTreeSet, HashMap};
 use std::future::Future;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
 use tokio::sync::Notify;
@@ -159,8 +160,10 @@ struct Now {
     held: Option<Held>,
     /// Questions that wait for the user.
     asks: usize,
-    /// It gave its place on this computer to others.
+    /// It waits for the user for so long that others got its place.
     is_aside: bool,
+    /// The work on the goal is over.
+    is_over: bool,
 }
 
 /// One worker.
@@ -205,9 +208,9 @@ impl Post {
         });
     }
 
-    /// Returns if the user stops it while it has no session yet, such as while it waits for its place.
+    /// Returns if the user stops it, or the work is over, while it has no session yet, such as while it waits for its place.
     pub async fn is_stopped_early(&self) {
-        self.once(|n| n.held == Some(Held::Stopped) && n.steer.is_none()).await;
+        self.once(|n| (n.held == Some(Held::Stopped) || n.is_over) && n.steer.is_none()).await;
     }
 }
 
@@ -244,6 +247,8 @@ pub(crate) struct Pool {
     remembers: HeldWorkers,
     /// Something changed that the engine should look at.
     pub changed: Notify,
+    /// No session of the goal may begin anything.
+    is_over: AtomicBool,
 }
 
 impl Pool {
@@ -254,11 +259,17 @@ impl Pool {
         let post = |i: usize| {
             let (number, hand) = (i + 1, i % hands.len());
             let held = before.get(&(number, hands[hand].0.clone())).copied();
-            Arc::new(Post { number, hand, now: Mutex::new(Now { item: None, steer: None, held, asks: 0, is_aside: false }), changed: Notify::new() })
+            Arc::new(Post { number, hand, now: Mutex::new(Now { item: None, steer: None, held, asks: 0, is_aside: false, is_over: false }), changed: Notify::new() })
         };
         let posts = (0..hands.len().max(crew.at_once)).map(post).collect();
         let (rests, local) = (Mutex::new(vec![Rest::default(); hands.len()]), Local::new(crew.local_at_once));
-        Arc::new(Pool { posts, hands, rests, local, at_once: crew.at_once, given: Mutex::new(0), task, remembers, changed: Notify::new() })
+        Arc::new(Pool { posts, hands, rests, local, at_once: crew.at_once, given: Mutex::new(0), task, remembers, changed: Notify::new(), is_over: AtomicBool::new(false) })
+    }
+
+    /// The work on the goal ends, or its wrap-up begins after that.
+    pub fn is_over(&self, is: bool) {
+        self.is_over.store(is, Ordering::SeqCst);
+        self.posts.iter().for_each(|p| p.change(|n| n.is_over = is));
     }
 
     pub fn all(&self) -> Vec<WorkerInfo> {
@@ -311,8 +322,8 @@ impl Pool {
     /// has a place too: whoever is elsewhere can do it meanwhile.
     pub fn free(&self) -> Vec<Arc<Post>> {
         let (all, given) = (self.all(), *locked(&self.given));
-        let at_work = |w: &&WorkerInfo| w.item.is_some() && w.state != WorkerState::Paused;
-        if all.iter().filter(at_work).count() >= self.at_once {
+        let at_work = |p: &&Arc<Post>| matches!(&*locked(&p.now), Now { item: Some(_), is_aside: false, held, .. } if *held != Some(Held::Paused));
+        if self.posts.iter().filter(at_work).count() >= self.at_once {
             return vec![];
         }
         let takes_place = |p: &&Arc<Post>| self.hands[p.hand].1 && matches!(&*locked(&p.now), Now { item: Some(_), is_aside: false, .. });
@@ -324,10 +335,15 @@ impl Pool {
         (0..n).map(|i| (given + i) % n).filter(is_free).map(|i| self.posts[i].clone()).collect()
     }
 
-    /// Whether anyone could take an item now or later, without the user.
-    pub fn is_any_left(&self) -> bool {
+    /// Whether somebody who may do this could take it now or later, without the user.
+    pub fn is_any_left(&self, may: impl Fn(usize) -> bool) -> bool {
         let is_left = |w: &WorkerInfo| !matches!(w.state, WorkerState::Rests(_, None) | WorkerState::Paused | WorkerState::Stopped);
-        self.all().iter().any(is_left)
+        self.all().iter().zip(&self.posts).any(|(w, p)| is_left(w) && may(p.hand))
+    }
+
+    /// Whether somebody is at an item and does not wait for the user.
+    pub fn is_any_at_work(&self) -> bool {
+        self.all().iter().any(|w| w.state == WorkerState::Works)
     }
 
     /// Whether this model can still be asked, now or later.
@@ -387,27 +403,44 @@ impl Pool {
         !was
     }
 
-    /// The program kept an item from it. If that goes on, it gets no more.
-    pub fn is_kept(&self, hand: usize, why: &str) {
+    /// The program kept an item from it. If that goes on, it gets no more. Then this is true, once.
+    pub fn is_kept(&self, hand: usize, why: &str) -> bool {
         let mut all = locked(&self.rests);
         let rest = &mut all[hand];
         rest.kept += 1;
-        if rest.kept >= KEPT {
+        let is_new = rest.kept >= KEPT && !rest.is_out;
+        if is_new {
             (rest.is_out, rest.why) = (true, why.into());
         }
+        is_new
     }
 }
 
 /// The folders that a session had to do with so far.
 pub(crate) type Reads = Box<dyn Fn() -> Vec<PathBuf> + Send + Sync>;
 
+/// The place of a session on this computer.
+#[derive(Default)]
+struct Own {
+    place: Option<Taken>,
+    /// A request of the session runs in it.
+    is_used: bool,
+    /// The model of the session runs here, so that it keeps the place between two requests.
+    keeps: bool,
+    /// A question that takes long, or a break: how many of them wait. Meanwhile nothing is kept.
+    aside: usize,
+}
+
 /// What a session has of this: its place on this computer, and whether the user holds it.
 pub(crate) struct Slot {
     pool: Arc<Pool>,
     /// The planner goes before workers.
     is_first: bool,
-    place: tokio::sync::Mutex<Option<Taken>>,
+    own: Mutex<Own>,
+    freed: Notify,
     post: Option<Arc<Post>>,
+    /// The way to stop the session, once it began.
+    pub steer: OnceLock<Steer>,
     /// Where the session read, once it has its tools.
     pub reads: OnceLock<Reads>,
     /// The agents of the session of which a call runs.
@@ -423,9 +456,47 @@ impl Drop for Asking<'_> {
     }
 }
 
+/// While a session needs no place, since it waits for the user.
+struct Aside<'a>(&'a Slot);
+
+impl Drop for Aside<'_> {
+    fn drop(&mut self) {
+        self.0.steps_aside(-1);
+    }
+}
+
+/// While one request runs on this computer. Several of one session at once, such as those of its helpers, need a place each.
+pub(crate) struct Using {
+    slot: Arc<Slot>,
+    /// One beside that of the session.
+    extra: Option<Taken>,
+}
+
+impl Drop for Using {
+    fn drop(&mut self) {
+        if self.extra.is_none() {
+            let mut own = locked(&self.slot.own);
+            own.is_used = false;
+            own.lets_go();
+            drop(own);
+            self.slot.freed.notify_waiters();
+        }
+    }
+}
+
+impl Own {
+    /// Nothing is kept that nobody needs.
+    fn lets_go(&mut self) {
+        if !self.is_used && (!self.keeps || self.aside > 0) {
+            self.place = None;
+        }
+    }
+}
+
 impl Slot {
     pub fn new(pool: &Arc<Pool>, post: Option<Arc<Post>>) -> Arc<Slot> {
-        Arc::new(Slot { pool: pool.clone(), is_first: post.is_none(), place: tokio::sync::Mutex::default(), post, reads: OnceLock::new(), busy: Mutex::default() })
+        let (own, freed, steer, reads, busy) = (Mutex::default(), Notify::new(), OnceLock::new(), OnceLock::new(), Mutex::default());
+        Arc::new(Slot { pool: pool.clone(), is_first: post.is_none(), own, freed, post, steer, reads, busy })
     }
 
     /// A call of this agent runs, or none any more.
@@ -440,28 +511,61 @@ impl Slot {
         std::mem::take(&mut *locked(&self.busy)).into_iter().for_each(|agent| clock.is_busy(agent, false));
     }
 
-    /// Waits for a place on this computer, unless the session has one.
-    pub async fn has_place(&self) {
-        let mut place = self.place.lock().await;
-        if place.is_none() {
-            *place = Some(self.pool.local.take(self.is_first).await);
-            self.is_aside(false);
+    /// Whether the model of the session runs here. Else each request here takes a place for itself, such as that of a reviewer.
+    fn keeps(&self, is_here: bool) {
+        let mut own = locked(&self.own);
+        own.keeps = is_here;
+        own.lets_go();
+    }
+
+    /// Waits for a place that the session then keeps. For its beginning.
+    pub async fn has_place(self: &Arc<Self>) {
+        self.keeps(true);
+        drop(self.uses().await);
+    }
+
+    /// Waits for a place for one request: that of the session if no other request runs in it, or one more.
+    pub async fn uses(self: &Arc<Self>) -> Using {
+        loop {
+            let freed = self.freed.notified();
+            tokio::pin!(freed);
+            freed.as_mut().enable();
+            {
+                let mut own = locked(&self.own);
+                if own.place.is_some() && !own.is_used {
+                    own.is_used = true;
+                    return Using { slot: self.clone(), extra: None };
+                }
+            }
+            let taken = tokio::select! {
+                taken = self.pool.local.take(self.is_first) => taken,
+                () = freed => continue,
+            };
+            let mut own = locked(&self.own);
+            if own.place.is_some() {
+                return Using { slot: self.clone(), extra: Some(taken) };
+            }
+            (own.place, own.is_used) = (Some(taken), true);
+            return Using { slot: self.clone(), extra: None };
         }
     }
 
-    fn gives_place(&self) {
-        // If somebody holds this, such as a helper of the same session, they still wait for a place, so there is none to give.
-        if let Ok(mut place) = self.place.try_lock() {
-            *place = None;
-        }
-        self.is_aside(true);
-    }
-
-    fn is_aside(&self, is: bool) {
+    fn steps_aside(&self, by: isize) {
+        let is_aside = {
+            let mut own = locked(&self.own);
+            own.aside = own.aside.saturating_add_signed(by);
+            own.lets_go();
+            own.aside > 0
+        };
         if let Some(post) = &self.post {
-            post.change(|n| n.is_aside = is);
+            post.change(|n| n.is_aside = is_aside);
             self.pool.changed.notify_one();
         }
+    }
+
+    fn aside(&self) -> Aside<'_> {
+        self.steps_aside(1);
+        Aside(self)
     }
 
     fn asks(&self, by: isize) {
@@ -480,7 +584,7 @@ impl Slot {
             answer = &mut answer => return answer,
             () = tokio::time::sleep(PATIENCE) => {}
         }
-        self.gives_place();
+        let _aside = self.aside();
         answer.await
     }
 
@@ -488,13 +592,58 @@ impl Slot {
         self.post.as_ref().is_some_and(|p| p.held() == Some(Held::Paused))
     }
 
-    /// Waits as long as the user has this worker paused. No time of the budget goes by for it meanwhile.
-    pub async fn passes(&self, clock: &Clock) {
-        let Some(post) = self.post.as_ref().filter(|_| self.is_paused()) else { return };
-        let _waits = Waits::new(clock, false);
-        self.gives_place();
-        post.once(|n| n.held != Some(Held::Paused)).await;
+    pub fn is_stopped(&self) -> bool {
+        self.post.as_ref().is_some_and(|p| p.held() == Some(Held::Stopped))
     }
+
+    /// Whether nothing of this session may begin now.
+    pub fn is_held(&self) -> bool {
+        self.pool.is_over.load(Ordering::SeqCst) || self.post.as_ref().is_some_and(|p| p.held().is_some())
+    }
+
+    /// Returns once the user holds this worker.
+    pub async fn is_held_now(&self) {
+        match &self.post {
+            Some(post) => post.once(|n| n.held.is_some()).await,
+            None => std::future::pending().await,
+        }
+    }
+
+    /// Waits as long as the user has this worker paused. No time of the budget goes by for it meanwhile. After a stop it never returns: a session
+    /// forgets one that comes between two of its turns, so it is told again here, and whoever waits is dropped with the turn.
+    pub async fn passes(&self, clock: &Clock) {
+        loop {
+            if self.pool.is_over.load(Ordering::SeqCst) || self.is_stopped() {
+                // One that waits before its session is dropped by whoever began it.
+                let Some(steer) = self.steer.get() else { return };
+                steer.stop();
+                return std::future::pending().await;
+            }
+            let Some(post) = self.post.as_ref().filter(|_| self.is_paused()) else { return };
+            let (_waits, _aside) = (Waits::new(clock, false), self.aside());
+            post.once(|n| n.held != Some(Held::Paused) || n.is_over).await;
+        }
+    }
+}
+
+tokio::task_local! {
+    /// Whoever asks has a place for this request already. A second one for the same could never come.
+    static HAS_PLACE: ();
+}
+
+/// Runs a request that has its place.
+pub(crate) async fn placed<T>(request: impl Future<Output = T>) -> T {
+    HAS_PLACE.scope((), request).await
+}
+
+/// Which model needs a place on this computer.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Here {
+    /// The program says that it runs here, whatever the model says of itself.
+    Yes,
+    AsItSays,
+    /// An order, whose models each look after that ([`Taking`]).
+    Each,
 }
 
 /// A model of an order, of which only those that are here need a place. While another one is asked, the place is free. What the session has holds the
@@ -519,55 +668,15 @@ impl Model for Taking {
     }
     fn reply<'a>(&'a self, r: Request<'a>, heard: &'a mut Heard<'a>) -> BoxFuture<'a, Result<Reply, ModelError>> {
         Box::pin(async move {
-            match self.2.upgrade() {
-                Some(slot) if self.1 => slot.has_place().await,
-                Some(slot) => slot.gives_place(),
-                None => {}
+            let slot = self.2.upgrade();
+            if let Some(slot) = &slot {
+                slot.keeps(self.1);
             }
+            let _place = match slot.filter(|_| self.1 && HAS_PLACE.try_with(|_| ()).is_err()) {
+                Some(slot) => Some(slot.uses().await),
+                None => None,
+            };
             self.0.reply(r, heard).await
-        })
-    }
-}
-
-/// A model as a session of this task asks it: not while the worker is paused, and only with a place if it runs on this computer.
-pub(crate) struct Placed {
-    pub model: Arc<dyn Model>,
-    /// The program says that it runs here, whatever the model says of itself.
-    pub is_here: bool,
-    pub slot: Arc<Slot>,
-    pub meter: Arc<Meter>,
-}
-
-impl Model for Placed {
-    fn name(&self) -> &str {
-        self.model.name()
-    }
-    fn behind(&self) -> String {
-        self.model.behind()
-    }
-    fn window(&self) -> Option<u64> {
-        self.model.window()
-    }
-    fn is_local(&self) -> bool {
-        self.model.is_local()
-    }
-    fn address(&self) -> Option<String> {
-        self.model.address()
-    }
-    fn reply<'a>(&'a self, r: Request<'a>, heard: &'a mut Heard<'a>) -> BoxFuture<'a, Result<Reply, ModelError>> {
-        Box::pin(async move {
-            loop {
-                self.slot.passes(&self.meter.clock).await;
-                if !self.is_here && !self.model.is_local() {
-                    break;
-                }
-                self.slot.has_place().await;
-                // The user can have paused it while it waited for that.
-                if !self.slot.is_paused() {
-                    break;
-                }
-            }
-            self.model.reply(r, heard).await
         })
     }
 }

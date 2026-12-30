@@ -17,7 +17,7 @@ use crate::meter::{is_no_room, locked, questions, short, wrap_up_most, Asks, Met
 use crate::assess::No;
 use crate::manager::{HandedIn, Verdict};
 use crate::planner::{Planned, Round};
-use crate::pool::{Held, Taking, Placed, Pool, Post, Slot, WorkerInfo};
+use crate::pool::{Held, Here, Taking, Pool, Post, Slot, WorkerInfo};
 use crate::proof::Wanted;
 use crate::types::*;
 use crate::worker::Worked;
@@ -158,6 +158,7 @@ pub(crate) struct Ready {
     pub model: Arc<dyn Model>,
     /// Whether it runs on this computer, as far as that can be told now.
     pub is_here: bool,
+    pub here: Here,
     pub slot: Arc<Slot>,
 }
 
@@ -193,7 +194,7 @@ impl Hall {
         if hand.then.is_empty() {
             let mut prepared = (hand.prepare)((self.crew.make)(limited(hand))?, folders)?;
             prepared.config.plugins.extend(plugins);
-            return Ok(Ready { prepared, model: hand.model.clone(), is_here: hand.local, slot });
+            return Ok(Ready { prepared, model: hand.model.clone(), is_here: hand.local, here: if hand.local { Here::Yes } else { Here::AsItSays }, slot });
         }
         // What goes around each model belongs inside of the order, so that it has the last word about that one.
         let mut placed = |h: &Hand| Arc::new(Taking(limited(h), h.local, Arc::downgrade(&slot))) as Arc<dyn Model>;
@@ -220,7 +221,7 @@ impl Hall {
         let order: Arc<dyn Model> = Arc::new(Order::new(all, may)?.shares(&known).tells(tells));
         prepared.config.model = order.clone();
         prepared.config.plugins.extend(plugins);
-        Ok(Ready { prepared, is_here: order.is_local(), model: order, slot })
+        Ok(Ready { prepared, is_here: order.is_local(), here: Here::Each, model: order, slot })
     }
 
     fn tells_once(&self, text: &str, data: Value) {
@@ -241,7 +242,7 @@ impl Hall {
         if self.is_over() {
             return Err(Fault::Stopped);
         }
-        let Ready { prepared, is_here, slot, .. } = p.ready;
+        let Ready { prepared, here, slot, .. } = p.ready;
         let mut c = prepared.config;
         c.refused = both(&c.refused, &locked(&self.refused));
         // The next one can run what another wrote, such as the check.
@@ -251,12 +252,13 @@ impl Hall {
         c.approver = Arc::new(Named { user: c.approver, who: p.who.clone(), turn: self.turn.clone(), slot: slot.clone() });
         (p.change)(&mut c);
         c.resume = p.resume;
-        let mut c = metered(c, &self.meter, &self.missed, &slot, is_here);
+        let mut c = metered(c, &self.meter, &self.missed, &slot, here);
         let given = Arc::new(Mutex::new(None));
         c.plugins.push(Arc::new(Sits { hall: self.clone(), tools: p.tools.clone(), looks: p.looks, given: given.clone(), slot: slot.clone() }));
         let agent = session::start(c).await.map_err(|e| Fault::Kept(format!("The session could not start: {e}")))?;
         let (notices, settings) = locked(&given).take().ok_or_else(|| Fault::Kept("The session began without its part.".into()))?;
         let id = self.next.fetch_add(1, Ordering::Relaxed);
+        let _ = slot.steer.set(agent.steer());
         locked(&self.steers).insert(id, agent.steer());
         // It can have ended while this started.
         if self.is_over() {
@@ -267,6 +269,10 @@ impl Hall {
 
     /// One turn of a session. The answer, or what the user should know if it has none.
     pub async fn turn(&self, seat: &mut Seat) -> Result<Ended, Fault> {
+        // A stop between two turns is forgotten by the next.
+        if self.is_over() || seat.slot.is_stopped() {
+            return Err(Fault::Stopped);
+        }
         match seat.agent.go_on(&mut |_| {}).await {
             Ok(Ended::Stopped) => Err(Fault::Stopped),
             Ok(ended) => Ok(ended),
@@ -310,11 +316,10 @@ impl Hall {
 }
 
 /// The configuration with all its models counted for the budget, and the time of the user's answers left out.
-fn metered(mut c: Config, meter: &Arc<Meter>, missed: &Arc<Missed>, slot: &Arc<Slot>, is_here: bool) -> Config {
-    // The place first, so that nothing of the budget is taken for a request that waits for one.
-    let placed = |m, is_here| Arc::new(Placed { model: Arc::new(Metered(m, meter.clone())), is_here, slot: slot.clone(), meter: meter.clone() }) as Arc<dyn Model>;
-    let counts = |m| placed(m, false);
-    c.model = placed(c.model, is_here);
+fn metered(mut c: Config, meter: &Arc<Meter>, missed: &Arc<Missed>, slot: &Arc<Slot>, here: Here) -> Config {
+    let placed = |m, here| Arc::new(Metered(m, meter.clone(), Some((slot.clone(), here)))) as Arc<dyn Model>;
+    let counts = |m| placed(m, Here::AsItSays);
+    c.model = placed(c.model, here);
     c.models = c.models.into_iter().map(|(name, m)| (name, counts(m))).collect();
     c.page_reader = c.page_reader.map(counts);
     c.judge = c.judge.map(counts);
@@ -385,10 +390,11 @@ impl Plugin for Sits {
         if let Some(looks) = &self.looks {
             proofs = looks.shows.clone().into_iter().fold(proofs, Proofs::shows);
         }
-        let prover = proofs.watch(to)?;
+        let prover = Arc::new(proofs.watch(to)?);
         if self.looks.is_some() {
-            let prover = prover.clone();
-            let _ = self.slot.reads.set(Box::new(move || prover.read()));
+            // What the prover has leads to the slot again, so this must not keep it.
+            let prover = Arc::downgrade(&prover);
+            let _ = self.slot.reads.set(Box::new(move || prover.upgrade().map_or(vec![crate::graph::ANYWHERE.into()], |p| p.read())));
         }
         if let Some(tools) = &self.tools {
             tools.register(to)?;
@@ -425,7 +431,7 @@ struct Watch {
     hall: Arc<Hall>,
     address: Address,
     slot: Arc<Slot>,
-    looks: Option<(Arc<AtLook>, crate::Prover)>,
+    looks: Option<(Arc<AtLook>, Arc<crate::Prover>)>,
 }
 
 impl Hooks for Watch {
@@ -698,6 +704,7 @@ impl Engine {
                 *now = Some(wish);
             }
         }
+        self.0.pool.is_over(true);
         self.0.stop_all();
         self.0.wished.notify_waiters();
     }
@@ -734,6 +741,7 @@ impl Engine {
             let end = self.runs(&mut now, &mut work, &mut ears).await;
             // What still runs is stopped in order, and what it has is saved.
             hall.is_over.store(true, Ordering::SeqCst);
+            hall.pool.is_over(true);
             hall.stop_all();
             while work.next().await.is_some() {}
             let end = end?;
@@ -741,6 +749,7 @@ impl Engine {
                 break end;
             }
             hall.is_over.store(false, Ordering::SeqCst);
+            hall.pool.is_over(false);
             let end = self.wraps_up(&mut now).await?;
             // The user can have looked at the goals meanwhile, or allowed more.
             if let Some(end) = self.at().await?.and_then(|at| at.end) {
@@ -760,7 +769,6 @@ impl Engine {
         let hall = &self.0;
         // Who is at work: the planner or a look, of which there is one at a time, and the items.
         let (mut plans, mut items, mut checks) = (false, Vec::<NodeId>::new(), Vec::<NodeId>::new());
-        // No time goes by while all wait for the user.
         let mut rests = None;
         loop {
             match hall.meter.save().await {
@@ -807,7 +815,7 @@ impl Engine {
                     _ if waits_for_place => None,
                     _ if settled => Some(Round::News),
                     _ if is_idle && now.changed.is_none() && now.missing.is_some() && !now.is_told => Some(Round::Missing),
-                    _ if is_quiet && now.changed.is_none() && !is_idle && hall.pool.is_any_left() => Some(Round::Quiet),
+                    _ if is_quiet && now.changed.is_none() && !is_idle && hall.pool.is_any_at_work() => Some(Round::Quiet),
                     _ => None,
                 };
                 if let Some(round) = round {
@@ -869,14 +877,16 @@ impl Engine {
                     }
                 }
                 self.blocks_what_nobody_may_do(at, now).await?;
-                let is_stuck = work.is_empty() && !at.open.is_empty() && !hall.pool.is_any_left();
+                let may = |i: &NodeId| hall.pool.is_any_left(|hand| !now.kept.get(i).is_some_and(|k| k.contains_key(&hand)));
+                let is_stuck = work.is_empty() && !at.open.is_empty() && !at.open.iter().any(may);
                 if is_stuck && !std::mem::replace(&mut now.is_nobody_told, true) {
                     let all: Vec<_> = hall.pool.all().iter().map(|w| w.to_string()).collect();
                     hall.care.tell(&format!("There is work, but no worker goes on without you:\n{}", all.join("\n")), json!({"offers": ["resume_worker"]}));
                 }
                 now.is_nobody_told &= is_stuck;
-                rests = is_stuck.then(|| rests.take().unwrap_or_else(|| Waits::new(&hall.meter.clock, false)));
             }
+            // While nobody works, such as when all models rest, no time goes by.
+            rests = work.is_empty().then(|| rests.take().unwrap_or_else(|| Waits::new(&hall.meter.clock, false)));
             let next = self.next_time(now, looked);
             tokio::select! {
                 Some(came) = work.next(), if !work.is_empty() => {
@@ -975,7 +985,9 @@ impl Engine {
                 return Ok(self.fails(now, fault));
             }
             Came::Worked(post, item, Ok(worked)) => {
-                hall.pool.is_well(post.hand);
+                if worked != (Worked::Over { is_well: false }) {
+                    hall.pool.is_well(post.hand);
+                }
                 now.brake.without_change = 0;
                 now.is_unlooked = true;
                 // There is something new to look at.
@@ -1071,9 +1083,11 @@ impl Engine {
             Fault::NoRoom | Fault::Stopped | Fault::Taken => return None,
             Fault::NotForIt(why) => {
                 hall.care.tell(&format!("A worker can't go on with item {item}, so it is for others. {}", hall.reason(&why)), json!({"item": item.0}));
-                hall.pool.is_kept(hand, &why);
-                now.kept.entry(item).or_default().insert(hand, why);
-                return None;
+                now.kept.entry(item).or_default().insert(hand, why.clone());
+                if !hall.pool.is_kept(hand, &why) {
+                    return None;
+                }
+                (why.clone(), true, End::Blocked(format!("No worker may go on. {why}")))
             }
             Fault::Broken(why) => (why.clone(), hall.pool.is_out(hand, &why), End::Blocked(format!("The model can't be asked. {why}"))),
             Fault::Kept(why) => (why.clone(), hall.pool.is_out(hand, &why), End::NeedsUser(why)),
@@ -1287,7 +1301,7 @@ async fn sits(hall: &Arc<Hall>, ready: Ready, who: String, said: &str, looks: &A
             c.off.push(Feature::Memory);
         }),
         // It only repeats what was said. The place is for the model that judges.
-        ready: Ready { is_here: false, ..ready },
+        ready: Ready { here: Here::AsItSays, ..ready },
     };
     let mut seat = hall.seat(place).await?;
     seat.notices.send("Say what was said.");

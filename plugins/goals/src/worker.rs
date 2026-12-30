@@ -44,7 +44,8 @@ pub(crate) enum Took {
 /// How an item went, for the engine. What came out is in the graph.
 #[derive(Debug, PartialEq)]
 pub(crate) enum Worked {
-    Over,
+    /// Whether its model could be asked to the end.
+    Over { is_well: bool },
     /// Somebody else has it now.
     Lost,
 }
@@ -170,7 +171,7 @@ pub(crate) async fn works(hall: &Arc<Hall>, post: &Arc<Post>, hand: &Hand, claim
     // Dropping the work stopped it, before any call that had not begun.
     let Some(done) = done else {
         // One that is handed in is nobody's any more, though its worker went on. What it handed in counts.
-        return if counts(hall, claim.item()).await? { Ok(Worked::Over) } else { gone(hall, claim.item()).await };
+        return if counts(hall, claim.item()).await? { Ok(Worked::Over { is_well: true }) } else { gone(hall, claim.item()).await };
     };
     if done == Err(Fault::Taken) {
         return gone(hall, claim.item()).await;
@@ -188,7 +189,7 @@ pub(crate) async fn works(hall: &Arc<Hall>, post: &Arc<Post>, hand: &Hand, claim
 async fn gone(hall: &Arc<Hall>, item: NodeId) -> Result<Worked, Fault> {
     let h = hall.clone();
     let state = aside(move || h.task().view().node(item)).await.map_err(fault)?.map(|n| n.state);
-    Ok(if matches!(state, Some(State::Open | State::Claimed)) { Worked::Lost } else { Worked::Over })
+    Ok(if matches!(state, Some(State::Open | State::Claimed)) { Worked::Lost } else { Worked::Over { is_well: true } })
 }
 
 /// Takes an item as done that was handed in, with what the worker said, unless a manager looks at it first. False if it wasn't handed in.
@@ -269,11 +270,11 @@ async fn does(hall: &Arc<Hall>, post: &Post, hand: &Hand, claim: &Arc<Claim>, re
         let h = hall.clone();
         let state = aside(move || h.task().view().node(item)).await.map_err(fault)?.map(|n| n.state);
         if counts(hall, item).await? {
-            return Ok(Worked::Over);
+            return Ok(Worked::Over { is_well: ended.is_ok() });
         }
         if state != Some(State::Claimed) {
             // The planner or the user took it away meanwhile.
-            return Ok(Worked::Over);
+            return Ok(Worked::Over { is_well: true });
         }
         break match ended? {
             Ended::Answer(text) if !is_reminded => {
@@ -298,5 +299,5 @@ async fn does(hall: &Arc<Hall>, post: &Post, hand: &Hand, claim: &Arc<Claim>, re
     // Its last words can hold what it read anywhere, so they are marked like all that it wrote.
     let words = seat.words(text);
     aside(move || c.end(how, words)).await.map_err(fault)?;
-    Ok(Worked::Over)
+    Ok(Worked::Over { is_well: true })
 }

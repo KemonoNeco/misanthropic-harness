@@ -10,6 +10,7 @@
 //! - **Time** runs while the agents work. It stands still while a question waits for the user and no agent does anything else.
 
 use crate::graph::seconds;
+use crate::pool::{placed, Here, Slot};
 use crate::types::*;
 use crate::{lock, mark, Error, Task};
 use misan_database::Work;
@@ -679,8 +680,9 @@ fn of(r: &Request) -> u64 {
     tokens(bytes) + pictures * PICTURE
 }
 
-/// A model whose requests count for a task.
-pub(crate) struct Metered(pub Arc<dyn Model>, pub Arc<Meter>);
+/// A model whose requests count for a task. A session of the engine has a slot too: none goes out while the user holds it, and one to a model on this
+/// computer needs a place there.
+pub(crate) struct Metered(pub Arc<dyn Model>, pub Arc<Meter>, pub Option<(Arc<Slot>, Here)>);
 
 impl Model for Metered {
     fn name(&self) -> &str {
@@ -700,7 +702,29 @@ impl Model for Metered {
     }
     fn reply<'a>(&'a self, r: Request<'a>, heard: &'a mut Heard<'a>) -> BoxFuture<'a, Result<Reply, ModelError>> {
         Box::pin(async move {
-            let (mut place, max_output) = self.1.take(&r).await?;
+            let (here, mut place, max_output) = loop {
+                let Some((slot, is_here)) = &self.2 else {
+                    let (place, max_output) = self.1.take(&r).await?;
+                    break (None, place, max_output);
+                };
+                slot.passes(&self.1.clock).await;
+                // The place on the computer first, so that nothing of the budget is taken for a request that waits for one.
+                let is_here = *is_here == Here::Yes || (*is_here == Here::AsItSays && self.0.is_local());
+                let here = if is_here { Some(slot.uses().await) } else { None };
+                if slot.is_held() {
+                    continue;
+                }
+                tokio::select! {
+                    taken = self.1.take(&r) => {
+                        let (place, max_output) = taken?;
+                        // What was not sent takes nothing.
+                        if !slot.is_held() {
+                            break (here, place, max_output);
+                        }
+                    }
+                    () = slot.is_held_now() => {}
+                }
+            };
             // It goes out now.
             place.took = None;
             let bytes = &place.heard;
@@ -709,7 +733,8 @@ impl Model for Metered {
                 heard(t);
             };
             let _works = Requests::new(&self.1.clock);
-            let reply = self.0.reply(Request { max_output, ..r }, &mut hear).await;
+            let ask = self.0.reply(Request { max_output, ..r }, &mut hear);
+            let reply = if here.is_some() { placed(ask).await } else { ask.await };
             place.ends(&reply);
             reply
         })
@@ -857,7 +882,7 @@ mod tests {
     async fn asks(meter: &Arc<Meter>, takes: u64) -> Result<Reply, ModelError> {
         let messages = [Message::User("x".repeat(300))];
         let request = Request { system: "", tools: &[], messages: &messages, max_output: Some(9_000) };
-        Metered(Arc::new(Takes(takes)), meter.clone()).reply(request, &mut |_| {}).await
+        Metered(Arc::new(Takes(takes)), meter.clone(), None).reply(request, &mut |_| {}).await
     }
 
     fn used(goals: &crate::Goals, id: TaskId) -> Budget {
