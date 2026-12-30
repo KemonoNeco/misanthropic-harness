@@ -9,7 +9,8 @@
 use crate::Choices;
 use misan_database::{real, Database, Error, Place};
 use misan_harness::settings::display;
-use misan_harness::store::Store;
+use misan_harness::store::{Store, Which};
+use misan_import::{At, Wanted};
 use serde::{Deserialize, Serialize};
 use std::fs::{File, TryLockError};
 use std::hash::{BuildHasher, RandomState};
@@ -39,6 +40,8 @@ pub struct Base {
     pub(crate) shared: Database,
     /// None in tests.
     pub(crate) used: Option<Arc<File>>,
+    /// The variable with the password of a server that the user named, and the password, to hide it.
+    pub(crate) secret: Option<(String, String)>,
 }
 
 fn sessions(home: &Path) -> PathBuf {
@@ -51,49 +54,63 @@ impl Base {
     /// nor the sessions can lie in one of the `projects`, which the agent works in. If the home had another database so far, that is an
     /// error, and nothing changes.
     pub fn start(home: &Path, database: Option<&Path>, projects: &[&Path], tell: &dyn Fn(&str)) -> io::Result<Base> {
-        Base::begin(home, database, projects, false, tell)
+        Base::begin(home, &database.into(), projects, false, tell)
     }
 
     /// The same if the user said that the home goes on with this database, whatever it had so far. Then no folder counts as cleared for
     /// a service any more, and what is in the home goes to none until the user clears that. `tell` says so.
     pub fn accept(home: &Path, database: Option<&Path>, projects: &[&Path], tell: &dyn Fn(&str)) -> io::Result<Base> {
-        Base::begin(home, database, projects, true, tell)
+        Base::begin(home, &database.into(), projects, true, tell)
     }
 
-    fn begin(home: &Path, database: Option<&Path>, projects: &[&Path], accept: bool, tell: &dyn Fn(&str)) -> io::Result<Base> {
-        let (saved, server) = misan_import::folders(&sessions(home), database)?;
+    /// What the options say of the database of this home, and with which variable for its password. It takes that one out of the
+    /// environment, see [`Wanted::take`].
+    pub fn wanted(home: &Path, database: Option<&str>, variable: Option<&str>) -> io::Result<Wanted> {
+        Wanted::take(&sessions(home), database, variable)
+    }
+
+    /// [`Base::start`], or [`Base::accept`] if the user said that, wherever the user wants the database. It can also be on a server of
+    /// their own.
+    pub fn begin(home: &Path, database: &Wanted, projects: &[&Path], accept: bool, tell: &dyn Fn(&str)) -> io::Result<Base> {
+        let (saved, server) = misan_import::locate(&sessions(home), database)?;
         // A session refuses that too, but only once all is set up there.
         for project in projects {
             let project = real(project)?;
-            if let Some(f) = [&saved, &server].into_iter().find(|f| f.starts_with(&project)) {
+            if let Some(f) = [Some(&*saved), server.folder()].into_iter().flatten().find(|f| f.starts_with(&project)) {
                 let why = format!("What the assistant saves must not lie in the folder that it works in, but {} does.", display(f));
                 return Err(io::Error::new(io::ErrorKind::InvalidInput, why));
             }
         }
         // Before a new one is made there.
-        if !accept && !misan_import::has_data(&server) && id(home)?.is_some() {
-            return Err(another(home, &server));
+        if !accept && id(home)?.is_some() && !server.is_set_up()? {
+            return Err(another(home, &server, false));
         }
         let (mut shared, mut used) = (None, None);
-        let opened = misan_import::open_if(&sessions(home), database, tell, |opened| {
+        let opened = misan_import::open_wanted(&sessions(home), database, tell, |opened| {
             let db = Database::open(opened.place.clone())?;
-            used = Some(Arc::new(meet(home, &db, &server, accept, tell)?));
+            used = Some(Arc::new(meet(home, &db, &opened.store, &server, accept, tell)?));
             shared = Some(db);
             Ok(())
         })?;
         let shared = shared.ok_or_else(|| io::Error::other("The database was not opened."))?;
-        Ok(Base { home: home.into(), store: opened.store, shared, used })
+        let secret = database.secret().map(|(name, password)| (name.into(), password.into()));
+        Ok(Base { home: home.into(), store: opened.store, shared, used, secret })
     }
 
     /// With a database that runs already. For tests.
     #[doc(hidden)]
     pub fn at(home: &Path, place: Place) -> io::Result<Base> {
-        Ok(Base { home: home.into(), store: Store::in_database(&sessions(home), place.clone())?, shared: Database::open(place)?, used: None })
+        Ok(Base { home: home.into(), store: Store::in_database(&sessions(home), place.clone())?, shared: Database::open(place)?, used: None, secret: None })
     }
 
     /// Whether the database of this home was set up already, also if it is gone. Makes nothing.
-    pub fn is_there(home: &Path, database: Option<&Path>) -> io::Result<bool> {
-        Ok(misan_import::has_data(&misan_import::folders(&sessions(home), database)?.1) || id(home)?.is_some())
+    pub fn is_there(home: &Path, database: &Wanted) -> io::Result<bool> {
+        // A server is only asked if it has to be, since it can be away.
+        let is_known = id(home)?.is_some();
+        if is_known && matches!(database, Wanted::Named(_)) {
+            return Ok(true);
+        }
+        Ok(misan_import::locate(&sessions(home), database)?.1.is_set_up()? || is_known)
     }
 
     /// Whether an earlier version saved conversations here, whether they were taken over or not.
@@ -115,6 +132,12 @@ impl Base {
     }
 }
 
+/// Whether any conversation was saved there.
+fn is_used(store: &Store) -> io::Result<bool> {
+    let has = |archived| Ok::<_, io::Error>(!store.list(&Which { archived, most: 1, ..Which::default() })?.is_empty());
+    Ok(has(false)? || has(true)?)
+}
+
 /// The id of the home, or nothing if it never had a database.
 fn id(home: &Path) -> io::Result<Option<String>> {
     match std::fs::read_to_string(home.join(ID)) {
@@ -127,7 +150,7 @@ fn id(home: &Path) -> io::Result<Option<String>> {
 
 /// Makes sure that the two belong together, and gives both a new id if no other program uses the home. So an old copy of the database
 /// has an old one. The result says that the home is in use.
-fn meet(home: &Path, db: &Database, server: &Path, accept: bool, tell: &dyn Fn(&str)) -> io::Result<File> {
+fn meet(home: &Path, db: &Database, store: &Store, server: &At, accept: bool, tell: &dyn Fn(&str)) -> io::Result<File> {
     let _one_by_one = Choices::alone(home)?;
     let used = File::options().create(true).truncate(false).write(true).open(home.join(USED))?;
     let is_alone = match used.try_lock() {
@@ -140,11 +163,13 @@ fn meet(home: &Path, db: &Database, server: &Path, accept: bool, tell: &dyn Fn(&
     let its: Id = serde_json::from_str(&shared.read()?)?;
     let belongs = match &ours {
         Some(ours) => *ours == its.now || its.before.as_ref() == Some(ours),
-        None => its.before.is_none(),
+        // A folder is for one home. But the same address is soon given to two programs, and then this one would go over what was said
+        // in another one that has no ids, such as misan.
+        None => its.before.is_none() && (server.folder().is_some() || !is_used(store)?),
     };
     if !belongs {
         if !accept {
-            return Err(another(home, server));
+            return Err(another(home, server, true));
         }
         if !is_alone {
             let why = "Another program still uses this home with the database that it had so far. Close it first.";
@@ -155,12 +180,12 @@ fn meet(home: &Path, db: &Database, server: &Path, accept: bool, tell: &dyn Fn(&
     }
     if accept {
         tell(&match belongs {
-            true => format!("The database in {} is the one of this home already, so nothing changed.", display(server)),
+            true => format!("The database in {} is the one of this home already, so nothing changed.", server),
             false => format!(
                 "From now on, {} is the database of this home. No folder is cleared for a service any more. What the assistant learned so \
                  far goes to none until you clear {} for it, since nothing says where that came from. What models cost this month is \
                  counted on from what this database has, which is $0.00 in a new one.",
-                display(server), display(home)
+                server, display(home)
             ),
         });
     }
@@ -196,16 +221,16 @@ fn write(home: &Path, id: &str) -> io::Result<()> {
     std::fs::rename(new, home.join(ID))
 }
 
-fn another(home: &Path, server: &Path) -> io::Error {
-    let what = if misan_import::has_data(server) { "is not the one that this home had so far, or it is an old copy of it" } else { "isn't there" };
-    let before = misan_import::folders(&sessions(home), None).ok().map(|(_, b)| b).filter(|b| b != server && misan_import::has_data(b));
-    let was = before.map(|b| format!(" That one is in {}.", display(&b))).unwrap_or_default();
+fn another(home: &Path, server: &At, is_there: bool) -> io::Error {
+    let what = if is_there { "is not the one that this home had so far, or it is an old copy of it" } else { "isn't there" };
+    let before = misan_import::last(&sessions(home)).ok().flatten().filter(|b| b != server && b.folder().is_none_or(misan_import::has_data));
+    let was = before.map(|b| format!(" That one is in {b}.")).unwrap_or_default();
     let why = format!(
         "The database in {} {what}.{was} Only the right one knows from which folders the assistant learned what it knows, which ones you \
          cleared for which service, and what was spent this month. So nothing starts, and nothing was changed. If you still have the \
-         right one, bring it back, or name its folder with --database. If you want to go on with this one all the same, start once with \
+         right one, bring it back, or name its folder or address with --database. If you want to go on with this one all the same, start once with \
          --accept-database, which says what that means and ends.",
-        display(server)
+        server
     );
     io::Error::new(io::ErrorKind::InvalidData, why)
 }

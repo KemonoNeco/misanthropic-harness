@@ -412,9 +412,25 @@ impl Model for Ollama {
     }
 }
 
+/// The server that an address leads to, so that two of them can be compared: this computer has several names, and each interface has an
+/// address of its own.
+pub fn place(base: &str) -> String {
+    let base = root(base);
+    let place = |u: Url| {
+        let host = match u.host_str()? {
+            // By whatever name, this computer has one server at a port.
+            "localhost" | "[::1]" => "127.0.0.1",
+            host => host,
+        };
+        Some(format!("{host}:{}{}", u.port_or_known_default()?, u.path()))
+    };
+    Url::parse(base).ok().and_then(place).unwrap_or_else(|| base.into())
+}
+
 /// The line in which the requests of this program wait for one server. Urgent ones go first, each kind in its order.
+/// A program with a limit of its own for requests can use one too.
 #[derive(Default)]
-struct Line(Mutex<Waits>);
+pub struct Line(Mutex<Waits>);
 
 #[derive(Default)]
 struct Waits {
@@ -432,8 +448,8 @@ struct Waiting {
     go: oneshot::Sender<()>,
 }
 
-/// A place in the line and then at the server. It is given back when this is dropped, also while it waits.
-struct Place<'a> {
+/// A place in the [`Line`] and then at the server. It is given back when this is dropped, also while it waits.
+pub struct Place<'a> {
     line: &'a Line,
     number: u64,
 }
@@ -442,15 +458,7 @@ impl Line {
     /// The one for this address, whichever connection asks.
     fn to(base: &str) -> Arc<Line> {
         static ALL: Mutex<Vec<(String, Weak<Line>)>> = Mutex::new(vec![]);
-        let place = |u: Url| {
-            let host = match u.host_str()? {
-                // By whatever name, this computer has one server at a port.
-                "localhost" | "[::1]" => "127.0.0.1",
-                host => host,
-            };
-            Some(format!("{host}:{}{}", u.port_or_known_default()?, u.path()))
-        };
-        let place = Url::parse(base).ok().and_then(place).unwrap_or_else(|| base.into());
+        let place = place(base);
         let mut all = ALL.lock().unwrap_or_else(PoisonError::into_inner);
         all.retain(|(_, line)| line.strong_count() > 0);
         if let Some(line) = all.iter().find(|(p, _)| *p == place).and_then(|(_, line)| line.upgrade()) {
@@ -465,7 +473,8 @@ impl Line {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    async fn wait(&self, parallel: usize, urgent: bool) -> Place<'_> {
+    /// Waits for a turn, with at most this many at the same time. The next one has it once the result is dropped.
+    pub async fn wait(&self, parallel: usize, urgent: bool) -> Place<'_> {
         let (go, turn) = oneshot::channel();
         let place = {
             let mut waits = self.waits();

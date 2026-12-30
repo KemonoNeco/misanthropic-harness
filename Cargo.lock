@@ -2155,9 +2155,9 @@ dependencies = [
  "misan-plugin-handover",
  "misan-plugin-heartbeat",
  "misan-plugin-outcomes",
- "misan-plugin-search",
  "misan-plugin-undo",
  "misan-plugin-upkeep",
+ "misan-search",
  "misan-testkit",
  "misan-tui",
  "serde",
@@ -2192,10 +2192,12 @@ dependencies = [
  "misan-assistant",
  "misan-database",
  "misan-harness",
+ "misan-import",
  "misan-plugin-discord-server",
  "misan-plugin-gpu-pause",
  "misan-plugin-growth",
  "misan-plugin-heartbeat",
+ "misan-search",
  "misan-testkit",
  "reqwest 0.13.5",
  "serde",
@@ -2484,20 +2486,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "misan-plugin-search"
-version = "0.1.0"
-dependencies = [
- "futures",
- "misan-harness",
- "misan-testkit",
- "reqwest 0.13.5",
- "serde_json",
- "tempfile",
- "tokio",
- "url",
-]
-
-[[package]]
 name = "misan-plugin-undo"
 version = "0.1.0"
 dependencies = [
@@ -2526,6 +2514,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "misan-search"
+version = "0.1.0"
+dependencies = [
+ "futures",
+ "misan-harness",
+ "misan-testkit",
+ "reqwest 0.13.5",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "url",
+]
+
+[[package]]
 name = "misan-testkit"
 version = "0.1.0"
 dependencies = [
@@ -2547,6 +2550,7 @@ dependencies = [
  "misan-database",
  "misan-harness",
  "misan-import",
+ "misan-search",
  "misan-testkit",
  "ratatui",
  "ratatui-textarea",

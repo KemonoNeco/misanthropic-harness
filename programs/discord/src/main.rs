@@ -1,7 +1,8 @@
 //! `misan-discord`: the bot as a program.
 
 use misan_assistant::host::{Setup, Thinks};
-use misan_assistant::{Choices, Part};
+use misan_assistant::connect::{Connection, Kind, OLLAMA};
+use misan_assistant::{search, Choices, Part};
 use misan_discord::ask::{Channel, Desk};
 use misan_discord::bot::{intents, Bot, Posts};
 use misan_discord::front::{Discord, Rooms};
@@ -10,11 +11,13 @@ use misan_discord::media::Loader;
 use misan_discord::reach;
 use misan_discord::switch::Switch;
 use misan_harness::local::Reach;
-use misan_harness::model::http::{Api, Http, Sizes};
+use misan_harness::model::http::Sizes;
 use misan_harness::model::Model;
 use misan_harness::tools::mcp::Server;
 use misan_plugin_discord_server::Rest;
+use misan_import::Wanted;
 use misan_plugin_gpu_pause::Pause;
+use misan_search::Service;
 use serenity::all::{Client, GatewayError, HttpBuilder};
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -30,7 +33,11 @@ misan-discord --owner ID --model NAME [options]
 
   --model NAME      the model to use
   --url URL         an OpenAI-style service (default: http://127.0.0.1:11434/v1)
-  --api KIND        responses or chat, whichever the service has (default: responses)
+  --api KIND        responses or chat, whichever the service has, or ollama for Ollama's own (default: responses).
+                    Only with ollama does --window set how much the model holds there, and whoever waits for an answer goes before
+                    what the bot does by itself
+  --check           with --api ollama: load the model, try a tool call, show the real context, the speed and how much of
+                    the model is on the graphics card, and end. Needs neither an owner nor a token
   --key-env NAME    the environment variable that holds the key for the service
   --window TOKENS   how much the model can hold (default: what the service says, which llama.cpp does.
                     With --picked it is not asked, since the models can differ)
@@ -51,7 +58,10 @@ misan-discord --owner ID --model NAME [options]
                     --off tasks or --off initiative ends either
   --allow RULE      what may run there without asking, such as \"Bash(git status)\". Can be repeated
   --media DIR       a folder with pictures, GIFs, videos and other files that the agent can post
-  --web             lets the agent load web pages. You are asked each time
+  --web             lets the agent load web pages. You are asked each time.
+                    To let it search the web too, with --work or --web, set a service in search.json in the folder for the data:
+                    {\"service\": \"searxng\", \"url\": \"http://127.0.0.1:8888\"} for a server of your own, or
+                    {\"service\": \"brave\", \"key_env\": \"NAME OF THE VARIABLE WITH THE KEY\"}. You are asked here too
   --about FILE      your own instructions for the agent, such as what the channel is for
   --per-hour N      messages of one person in an hour, but for you (default: 20)
   --per-day N       messages of all others together in a day (default: 500)
@@ -64,12 +74,16 @@ misan-discord --owner ID --model NAME [options]
                     models has to follow it. All of them have to answer to the name in --model
   --choice NAME     a model for !model. Can be repeated
   --effort LEVEL    how much the model can be told to think with !effort, the least first. Can be repeated
-  --local-only WHAT on: only models on this computer are asked, and MCP servers elsewhere are not used. HOST[:PORT],... is the
+  --local-only WHAT on: only models on this computer are asked, and search services and MCP servers elsewhere are not used. HOST[:PORT],... is the
                     same, with these other computers that you trust as much. It is remembered for the next start and all
                     conversations, and only off lifts it. What is said still goes over Discord
   --data DIR        where conversations are saved (default: .misan-discord in your home folder). Their database is a PostgreSQL server
                     of this program, which the first start fetches once (about 30 MB)
-  --database DIR    where that lies, if it can't be started beside the conversations. It is remembered with them
+  --database DIR    where that lies, if it can't be started beside the conversations. It is remembered with them. Or the address
+                    of a server that you run on this computer, such as postgresql://me@localhost:5432/misan. With another --owner, or
+                    with and without --work, it has to be another database there
+  --database-password-env NAME
+                    the environment variable that holds the password for that server. The address must not have it
   --accept-database goes on with a database that is not the one that was there so far, and only does that. Then the service has to be
                     cleared anew for what the assistant knows, with misan-assistant
   -h, --help        this text";
@@ -83,7 +97,8 @@ struct Args {
     token_env: Option<String>,
     model: Option<String>,
     url: Option<String>,
-    api: Option<String>,
+    api: Option<Kind>,
+    check: bool,
     key_env: Option<String>,
     window: Option<u64>,
     /// What the service says that its model can hold.
@@ -111,7 +126,9 @@ struct Args {
     efforts: Vec<String>,
     reach: Option<Reach>,
     data: Option<PathBuf>,
-    database: Option<PathBuf>,
+    database: Option<String>,
+    /// The variable with the password for a database at an address.
+    password_env: Option<String>,
     accept_database: bool,
     help: bool,
 }
@@ -142,7 +159,8 @@ impl Args {
                 "--token-env" => a.token_env = Some(value()?),
                 "--model" => a.model = Some(value()?),
                 "--url" => a.url = Some(value()?),
-                "--api" => a.api = Some(value()?),
+                "--api" => a.api = Some(value()?.parse()?),
+                "--check" => a.check = true,
                 "--key-env" => a.key_env = Some(value()?),
                 "--window" => a.window = Some(number(&name, value()?)?),
                 "--claude" => a.claude = true,
@@ -172,7 +190,8 @@ impl Args {
                 "--choice" => a.choices.push(value()?),
                 "--local-only" => a.reach = Some(value()?.parse()?),
                 "--data" => a.data = Some(value()?.into()),
-                "--database" => a.database = Some(value()?.into()),
+                "--database" => a.database = Some(value()?),
+                "--database-password-env" => a.password_env = Some(value()?),
                 "--accept-database" => a.accept_database = true,
                 "-h" | "--help" => a.help = true,
                 _ => return Err(format!("There is no option {name}. --help shows them all.")),
@@ -181,7 +200,10 @@ impl Args {
         if a.help {
             return Ok(a);
         }
-        if a.owner.is_none() || a.model.is_none() {
+        if a.check && a.api != Some(Kind::Ollama) {
+            return Err("--check needs --api ollama.".into());
+        }
+        if a.model.is_none() || (a.owner.is_none() && !a.check) {
             return Err("--owner and --model are needed. --help shows all options.".into());
         }
         if a.claude && (a.url.is_some() || a.api.is_some() || a.key_env.is_some()) {
@@ -200,45 +222,47 @@ impl Args {
     }
 
     fn model(&self, key: Option<&str>, effort: Option<&str>) -> Result<Arc<dyn Model>, Failed> {
-        let name = self.model.as_deref().unwrap_or_default();
         if self.claude {
-            return claude(name, self.window, effort);
+            return claude(self.model.as_deref().unwrap_or_default(), self.window, effort);
         }
-        let mut model = self.service(name, key)?;
-        if let Some(level) = effort {
-            model = model.effort(level);
-        }
-        Ok(Arc::new(model))
+        Ok(Connection { effort, ..self.service(key) }.model())
     }
 
-    fn service(&self, name: &str, key: Option<&str>) -> Result<Http, Failed> {
-        let api = match self.api.as_deref() {
-            None | Some("responses") => Api::Responses,
-            Some("chat") => Api::ChatCompletions,
-            Some(other) => return Err(format!("--api is responses or chat, not {other}.").into()),
-        };
-        let mut model = Http::new(api, self.url.as_deref().unwrap_or("http://127.0.0.1:11434/v1"), name);
-        if let Some(key) = key {
-            model = model.key(key);
+    fn api(&self) -> Kind {
+        self.api.unwrap_or(Kind::Responses)
+    }
+
+    fn url(&self) -> &str {
+        let usual = if self.api() == Kind::Ollama { OLLAMA } else { "http://127.0.0.1:11434/v1" };
+        self.url.as_deref().unwrap_or(usual)
+    }
+
+    fn service<'a>(&'a self, key: Option<&'a str>) -> Connection<'a> {
+        let model = self.model.as_deref().unwrap_or_default();
+        Connection { kind: self.api(), url: self.url(), model, key, window: self.window, effort: None, sizes: &self.sizes }
+    }
+
+    /// The folder for the data.
+    fn data(&self) -> Result<PathBuf, String> {
+        self.data.clone().or_else(|| std::env::home_dir().map(|h| h.join(".misan-discord"))).ok_or("Say with --data where to save.".into())
+    }
+
+    /// Does what asks the service before there is any conversation, held to the switch for local models only.
+    async fn under<T>(&self, work: impl std::future::Future<Output = T>) -> T {
+        match &self.reach {
+            Some(Reach::LocalOnly(l)) => l.hold(work).await,
+            _ => work.await,
         }
-        if let Some(tokens) = self.window.or_else(|| self.sizes.of(name)) {
-            model = model.window(tokens);
-        }
-        Ok(model)
     }
 
     /// Asks the service how much the model can hold, as far as the user lets it be asked, now or at an earlier start. Gives the folder
     /// for the data.
     async fn begin(&mut self, key: Option<&str>) -> Result<PathBuf, Failed> {
-        let data = self.data.clone().or_else(|| std::env::home_dir().map(|h| h.join(".misan-discord"))).ok_or("Say with --data where to save.")?;
+        let data = self.data()?;
         self.reach = reach::remembered(&data, self.reach.take())?;
         // Not if another model can take its place at the same service, since the size would then be that of the first.
-        if let (Some(name), None, false, None) = (&self.model, self.window, self.claude, &self.picked) {
-            let service = self.service(name, key)?;
-            match &self.reach {
-                Some(Reach::LocalOnly(l)) => l.hold(self.sizes.find(&service)).await,
-                _ => self.sizes.find(&service).await,
-            };
+        if !self.claude && self.picked.is_none() && !self.check {
+            self.under(self.service(key).find_size()).await;
         }
         Ok(data)
     }
@@ -296,7 +320,44 @@ fn take(var: &str) -> Result<(String, String), String> {
     Ok((var.into(), key.trim().into()))
 }
 
-async fn run(mut args: Args, token: (String, String), key: Option<(String, String)>) -> Result<(), Failed> {
+/// Tests the connection to the model, with as much thinking as the bot begins with.
+async fn check(mut args: Args, key: Option<(String, String)>) -> Result<(), Failed> {
+    let key = key.map(|(_, k)| k);
+    args.begin(key.as_deref()).await?;
+    println!("{}", args.under(args.service(key.as_deref()).check()).await?);
+    Ok(())
+}
+
+/// What was in the environment, and is there no more.
+struct Taken {
+    token: (String, String),
+    key: Option<(String, String)>,
+    database: Wanted,
+    search: Option<Service>,
+}
+
+impl Taken {
+    fn of(args: &Args) -> Result<Taken, Failed> {
+        let data = args.data()?;
+        let found = search::read(&data, |name| std::env::var(name).ok())?;
+        let token = take(args.token_env.as_deref().unwrap_or("DISCORD_TOKEN"))?;
+        let key = args.key_env.as_deref().map(take).transpose()?;
+        let owner = args.owner.unwrap_or_default();
+        let database = Setup::wanted(&data, owner, args.work.is_some(), args.database.as_deref(), args.password_env.as_deref())?;
+        // Only now, since it can be the same variable as that of the model.
+        let search = found.map(|(service, variable)| {
+            variable.iter().for_each(|v| std::env::remove_var(v));
+            service
+        });
+        if search.as_ref().is_some_and(|s| s.lacks_key()) {
+            eprintln!("The bot can't search the web, since the variable that search.json names has no key in it.");
+        }
+        Ok(Taken { token, key, database, search })
+    }
+}
+
+async fn run(mut args: Args, taken: Taken) -> Result<(), Failed> {
+    let Taken { token, key, database, search } = taken;
     let owner = args.owner.unwrap_or_default();
     let port = args.port();
     let secret_key = key.as_ref().map(|(_, k)| k.clone());
@@ -324,8 +385,8 @@ async fn run(mut args: Args, token: (String, String), key: Option<(String, Strin
     let server_tools = (args.work.is_some() && !args.no_server_tools).then(|| Rest::new(&token.1)).transpose()?;
     let servers_api = server_tools.map(|r| Arc::new(r) as Arc<dyn misan_plugin_discord_server::Api>);
     let keys = [Some(token), key].into_iter().flatten().collect();
-    let url = (!args.claude).then(|| args.url.clone().unwrap_or_else(|| "http://127.0.0.1:11434/v1".into()));
-    let choices = Choices { model: args.model.clone(), url, window: args.window, sizes: args.sizes, off: args.off, passed: args.trust_reviews, quiet: args.quiet, reach: args.reach, ..Choices::default() };
+    let (url, api) = ((!args.claude).then(|| args.url().into()), (!args.claude).then(|| args.api()));
+    let choices = Choices { model: args.model.clone(), url, api, window: args.window, sizes: args.sizes, off: args.off, passed: args.trust_reviews, quiet: args.quiet, reach: args.reach, ..Choices::default() };
     let channels_file = data.join("channels.json");
     let channels = match std::fs::read(&channels_file) {
         Ok(b) => serde_json::from_slice(&b)?,
@@ -333,7 +394,7 @@ async fn run(mut args: Args, token: (String, String), key: Option<(String, Strin
     };
     let pause = Pause::default();
     let discord = Discord::new(desk.clone(), owner, data.clone(), args.media, servers_api, about, pause.clone())?;
-    let setup = Setup { owner, model, data, database: args.database, project: args.project, work: args.work, mcp: args.mcp.as_ref().map(|f| servers(f)).transpose()?.unwrap_or_default(), choices, allow: args.allow, web: args.web, keys, thinks: Some(thinks), efforts, pause: pause.clone() };
+    let setup = Setup { owner, model, data, database, project: args.project, work: args.work, mcp: args.mcp.as_ref().map(|f| servers(f)).transpose()?.unwrap_or_default(), choices, allow: args.allow, web: args.web, keys, thinks: Some(thinks), efforts, pause: pause.clone() };
     // Before the bot is there for anyone, since the first time takes a while.
     let tell = |t: &str| eprintln!("{t}");
     let base = if args.accept_database { setup.accept(&tell) } else { setup.start(&tell) }.map_err(|e| match e.kind() {
@@ -344,7 +405,11 @@ async fn run(mut args: Args, token: (String, String), key: Option<(String, Strin
     if args.accept_database {
         return Ok(());
     }
-    let rooms = Arc::new(Rooms::open(setup, Arc::new(discord), &base)?);
+    let rooms = Rooms::open(setup, Arc::new(discord), &base)?;
+    let rooms = Arc::new(match search {
+        Some(s) => rooms.with_search(s),
+        None => rooms,
+    });
     // While the model is off, nothing begins by itself.
     let (host, off) = (rooms.clone(), args.switch.clone());
     let card = args.gpu_pause.clone().zip(port);
@@ -378,10 +443,14 @@ fn start() -> Result<(), Failed> {
         return Ok(());
     }
     // Before there are other threads, which could read the variables at the same time.
-    let token = take(args.token_env.as_deref().unwrap_or("DISCORD_TOKEN"))?;
-    let key = args.key_env.as_deref().map(take).transpose()?;
-    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
-    let done = runtime.block_on(run(args, token, key));
+    let runtime = || tokio::runtime::Builder::new_multi_thread().enable_all().build();
+    if args.check {
+        let key = args.key_env.as_deref().map(take).transpose()?;
+        return runtime()?.block_on(check(args, key));
+    }
+    let taken = Taken::of(&args)?;
+    let runtime = runtime()?;
+    let done = runtime.block_on(run(args, taken));
     // A conversation takes ten seconds at most to save its last step. A database that doesn't answer holds up the end no longer.
     runtime.shutdown_timeout(Duration::from_secs(15));
     done
@@ -455,5 +524,24 @@ mod tests {
         let with = |url: &str| read(&format!("--owner 1 --model m --gpu-pause busy {url}"));
         assert_eq!(with("--url http://127.0.0.1:8080/v1").unwrap().port(), Some(8080));
         assert!(["", "--url https://example.com/v1", "--url http://192.168.0.2:8080/v1"].iter().all(|u| with(u).is_err()));
+    }
+
+    /// Each level of thinking has a connection of its own. All of them get what the user chose.
+    #[tokio::test]
+    async fn ollamas_own_interface_gets_the_window_as_the_size_of_its_context() {
+        let model = misan_testkit::stand_in::Ollama::new();
+        let a = read(&format!("--owner 1 --model m --api ollama --window 9000 --url {}/v1", model.url)).unwrap();
+        for effort in [None, Some("low")] {
+            let m = a.model(None, effort).unwrap();
+            assert_eq!(m.window(), Some(9_000));
+            let messages = [misan_harness::model::Message::User("hi".into())];
+            let ask = misan_harness::model::Request { system: "", tools: &[], messages: &messages, max_output: None };
+            m.reply(ask, &mut |_| {}).await.unwrap();
+        }
+        model.check_settings(9_000);
+        assert_eq!(model.asked()[1]["think"], "low");
+        assert_eq!(read("--owner 1 --model m --api ollama").unwrap().url(), OLLAMA);
+        assert!(read("--owner 1 --model m --api smoke").is_err() && read("--model m --api ollama --check").is_ok());
+        assert_eq!(read("--owner 1 --model m").unwrap().api(), Kind::Responses);
     }
 }

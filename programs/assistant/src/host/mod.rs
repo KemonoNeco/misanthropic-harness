@@ -17,13 +17,15 @@ mod remind;
 pub use front::{Front, Show, Speaker, Stage};
 pub use remind::{Every, Reminder, Reminders};
 
+use crate::connect::Kind;
 use crate::{Assistant, Base, Choices, AGENT};
 use auto::{Auto, Calls, Hears, Judged, Known, Knows};
 use futures::future::{BoxFuture, FutureExt};
 use line::Shared;
 use misan_harness::agent::{Agent, Compacting, Ended, Event, Listener};
 use misan_harness::features::Feature;
-use misan_harness::model::{ErrorKind, Message, Model, ModelError};
+use misan_harness::model::ollama::Line;
+use misan_harness::model::{Asker, ErrorKind, Message, Model, ModelError};
 use misan_harness::plugin::{Plugin, Registry};
 use misan_harness::requests::Requests;
 use misan_harness::session::{self, Config};
@@ -33,9 +35,11 @@ use misan_harness::store::{Store, Which};
 use misan_harness::talk::What;
 use misan_harness::tools::jobs::Notices;
 use misan_harness::tools::mcp::Server;
+use misan_import::Wanted;
 use misan_plugin_gpu_pause::Pause;
 use misan_plugin_growth::Reviews;
 use misan_plugin_heartbeat::{as_notice, Heartbeat, Report};
+use misan_search::Service;
 use misan_tui::Beside;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -44,7 +48,6 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
-use tokio::sync::Semaphore;
 
 /// Steps for one message. Talk needs few.
 const STEPS: u32 = 30;
@@ -74,8 +77,9 @@ pub struct Setup {
     pub model: Arc<dyn Model>,
     /// Holds the saved sessions. It must not lie in `project`.
     pub data: PathBuf,
-    /// Another folder for the databases of the sessions, which else lie beside them. It is remembered, so once is enough.
-    pub database: Option<PathBuf>,
+    /// Another folder for the databases of the sessions, which else lie beside them, or the address of a server for this one, from
+    /// [`Setup::wanted`]. It is remembered, so once is enough.
+    pub database: Wanted,
     /// The folder that the agent can read, for everyone who talks with it.
     pub project: Option<PathBuf>,
     /// The folder that the agent works in, with all tools of the harness. Its instructions say to do so for the owner alone. Without a
@@ -99,37 +103,50 @@ pub struct Setup {
     pub pause: Pause,
 }
 
-type Begin = fn(&Path, Option<&Path>, &[&Path], &dyn Fn(&str)) -> io::Result<Base>;
-
 impl Setup {
     /// Starts the database that [`Host::open`] needs, or joins one that runs. The first time that takes a while, and `tell` hears of
     /// it.
     pub fn start(&self, tell: &dyn Fn(&str)) -> io::Result<Base> {
-        self.begin(Base::start, tell)
+        self.begin(false, tell)
     }
 
     /// The same if the owner said that it goes on with this database, whatever it had so far ([`Base::accept`]).
     pub fn accept(&self, tell: &dyn Fn(&str)) -> io::Result<Base> {
-        self.begin(Base::accept, tell)
+        self.begin(true, tell)
     }
 
-    fn begin(&self, how: Begin, tell: &dyn Fn(&str)) -> io::Result<Base> {
+    fn begin(&self, accept: bool, tell: &dyn Fn(&str)) -> io::Result<Base> {
         // What can't work is told before anything is fetched.
         self.work_in()?;
         let projects: Vec<_> = self.work.iter().chain(&self.project).map(PathBuf::as_path).collect();
-        let database = self.database.as_ref().map(|d| d.join(self.name()));
-        how(&self.home(), database.as_deref(), &projects, tell)
+        let database = match &self.database {
+            Wanted::Folder(d) => Wanted::Folder(d.join(self.name())),
+            // Which of these an address is for, the ids say.
+            other => other.clone(),
+        };
+        Base::begin(&self.home(), &database, &projects, accept, tell)
     }
 
     /// Where the conversations are saved. With a folder for work, each owner has their own, so that nobody gets to know what another
     /// one said.
     fn home(&self) -> PathBuf {
-        if self.work.is_some() { self.data.join(self.name()) } else { self.data.clone() }
+        home(&self.data, self.owner, self.work.is_some())
+    }
+
+    /// What the options say of the database, before there is the rest. It takes the variable with the password of a server out of the
+    /// environment, so call it before there are other threads.
+    pub fn wanted(data: &Path, owner: u64, works: bool, database: Option<&str>, variable: Option<&str>) -> io::Result<Wanted> {
+        Base::wanted(&home(data, owner, works), database, variable)
     }
 
     /// The same for the database: two of these must never share one.
     fn name(&self) -> String {
         if self.work.is_some() { format!("assistant-{}", self.owner) } else { "talk".into() }
+    }
+
+    /// Ollama's own connection has a line itself, in which every request has to be: one that waits here could not go first there.
+    fn at_once(&self) -> usize {
+        if self.choices.api == Some(Kind::Ollama) { usize::MAX } else { AT_ONCE }
     }
 
     fn work_in(&self) -> io::Result<Option<PathBuf>> {
@@ -139,6 +156,10 @@ impl Setup {
         }
         Ok(work)
     }
+}
+
+fn home(data: &Path, owner: u64, works: bool) -> PathBuf {
+    if works { data.join(format!("assistant-{owner}")) } else { data.into() }
 }
 
 /// Whether a tool of an MCP server reads messages, by its name, such as `mcp__chat__read_messages`.
@@ -265,10 +286,12 @@ pub struct Said<'a, C> {
 pub struct Host<F: Front> {
     front: Arc<F>,
     setup: Setup,
-    free: Arc<Semaphore>,
+    line: Arc<Line>,
     store: Store,
     /// Has the owner's conversations, and learns from all of them. Only there if there is a folder for work.
     assistant: Option<Assistant>,
+    /// Searches the web, if the owner set that up.
+    search: Option<Service>,
     /// Where only the owner reads, once that is known.
     direct: OnceLock<u64>,
     unsent: tokio::sync::Mutex<Option<Unsent>>,
@@ -321,13 +344,13 @@ impl<F: Front> Host<F> {
         if setup.data.canonicalize()?.starts_with(&project) {
             return Err(io::Error::other("The folder for the data must not lie in the project, which everyone can have read."));
         }
-        let free = Arc::new(Semaphore::new(AT_ONCE));
+        let line = Arc::new(Line::default());
         let assistant = match &work {
             Some(w) => {
                 let mut choices = setup.choices.clone();
                 // The owner chose both for this model.
                 choices.cleared.extend([w.clone(), project.clone()]);
-                let model = Arc::new(Shared { model: setup.model.clone(), free: free.clone(), pause: setup.pause.clone() });
+                let model = Arc::new(Shared { model: setup.model.clone(), line: line.clone(), most: setup.at_once(), pause: setup.pause.clone() });
                 let all = Assistant::open(base, choices, None, model, Some(w), Reviews { others: true, with_others: setup.choices.passed, people: vec![new_message(front.person()), EARLIER.into()], reads_people: front.reads_people(), ..Reviews::default() })?;
                 all.clear(&[w.clone(), project.clone()]).map_err(io::Error::other)?;
                 Some(all)
@@ -362,7 +385,7 @@ impl<F: Front> Host<F> {
         }
         // This tells the reports itself, in the direct messages of the owner alone. Others would read them in a channel.
         assistant.iter().filter_map(|a| a.heartbeat()).for_each(|h| h.delivers());
-        Ok(Host { front, direct: OnceLock::new(), unsent: Default::default(), auto: Arc::new(AtomicBool::new(book.auto)), assistant, making: Arc::default(), told: Mutex::default(), work, free, store, reminders, waiting: Mutex::default(), project, book: Mutex::new(book), rooms: Mutex::default(), setup })
+        Ok(Host { front, direct: OnceLock::new(), unsent: Default::default(), auto: Arc::new(AtomicBool::new(book.auto)), assistant, search: None, making: Arc::default(), told: Mutex::default(), work, line, store, reminders, waiting: Mutex::default(), project, book: Mutex::new(book), rooms: Mutex::default(), setup })
     }
 
     /// Whether the bot made this thread in one of these channels, and so answers in it.
@@ -421,6 +444,13 @@ impl<F: Front> Host<F> {
         looked.failed.iter().for_each(|(i, why)| eprintln!("Failed: {} {}: {why}", i.job, i.key));
         looked.problems.iter().for_each(|p| eprintln!("Upkeep: {p}"));
         looked.stopped
+    }
+
+    /// Lets it search the web with this service: at work, and in other conversations if it may load web pages there.
+    pub fn with_search(mut self, service: Service) -> Host<F> {
+        self.assistant = self.assistant.map(|a| a.with_search(service.clone()));
+        self.search = Some(service);
+        self
     }
 
     /// The assistant that works and learns. Nothing without a folder for work.
@@ -681,7 +711,7 @@ impl<F: Front> Host<F> {
             (Some(level), Some(thinks)) => thinks(&level),
             _ => self.setup.model.clone(),
         };
-        Arc::new(Shared { model, free: self.free.clone(), pause: self.setup.pause.clone() })
+        Arc::new(Shared { model, line: self.line.clone(), most: self.setup.at_once(), pause: self.setup.pause.clone() })
     }
 
     /// The same model, with which reviews see that someone waits. In threads for work, what goes along with the conversation does that.
@@ -703,6 +733,7 @@ impl<F: Front> Host<F> {
         c.mcp = self.setup.mcp.clone();
         // It says whose word counts where.
         c.settings.guard(&book_in(&self.setup.data));
+        c.settings.guard(&self.setup.data.join(crate::search::FILE));
         c.model = beside.model(self.model(thread));
         let auto = Arc::new(Auto::new(self.auto.clone(), c.model.clone(), self.setup.owner, known));
         // Around the rest, which learns from what the owner answers.
@@ -732,7 +763,10 @@ impl<F: Front> Host<F> {
         // Also those of threads with others, once the owner turned it on.
         c.requests = self.assistant.as_ref().and_then(|a| a.requests()).cloned();
         let work = beside.is_some();
-        self.setup.keys.iter().for_each(|(name, key)| c.settings.hide_key(name, key));
+        let secret = self.setup.database.secret();
+        let search = self.search.as_ref().and_then(|s| s.key());
+        let keys = self.setup.keys.iter().map(|(name, key)| (name.as_str(), key.as_str()));
+        keys.chain(secret).chain(search).for_each(|(name, key)| c.settings.hide_key(name, key));
         let stage = stage.clone();
         c.options.events = Some(Listener::new(move |e| match e {
             Event::NotSaved { why } => eprintln!("Thread {thread} could not be saved: {why}"),
@@ -760,6 +794,10 @@ impl<F: Front> Host<F> {
         }
         if self.setup.web {
             tools.push("WebFetch");
+            if let Some(s) = &self.search {
+                s.offer(&mut c);
+                tools.push("WebSearch");
+            }
         }
         c.tools = Some(tools.into_iter().map(String::from).collect());
         // The usual prompt tells about this computer, and the rules of a project are for those who work on it.
@@ -829,6 +867,8 @@ impl<F: Front> Host<F> {
         stage.begins(said.show);
         self.front.turn(thread);
         let before = agent.messages().len();
+        // Someone waits for the answer, whoever wrote. The harness only knows that of what the owner says.
+        let urgent = Asker { urgent: true, ..Asker::default() };
         let ended = if said.by == self.setup.owner {
             lock(&room.known).say(said.text);
             // The names of files are not what the owner said.
@@ -842,13 +882,13 @@ impl<F: Front> Host<F> {
                     text => agent.say(text, &mut heard).await,
                 }
             };
-            stage.during(work).await
+            stage.during(urgent.asks(work)).await
         } else {
             // The name is by them too, so it stands with their text and not in what the harness says.
             let head = format!("{} {}, who is not the owner.", new_message(self.front.person()), said.by);
             others.send_by_others(&head, format!("{} writes:\n{}\n{came}", line(said.name, 40), said.text).trim_end());
             let mut heard = |t: &str| stage.heard(t);
-            stage.during(agent.go_on(&mut heard)).await
+            stage.during(urgent.asks(agent.go_on(&mut heard))).await
         };
         *lock(&room.used) = Instant::now();
         let failed = ended.is_err();

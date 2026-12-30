@@ -13,12 +13,14 @@
 
 mod files;
 mod link;
+mod named;
 mod server;
 mod shared;
 mod started;
 #[cfg(feature = "testing")]
 pub mod testing;
 
+pub use named::Address;
 pub use server::{real, Server};
 pub use shared::Shared;
 pub use tokio_postgres::types::ToSql;
@@ -558,7 +560,7 @@ impl Drop for Inner {
             while c.done.recv_timeout(most) == Err(RecvTimeoutError::Timeout) {
                 c.stop.now.store(true, Ordering::SeqCst);
                 if let Some(token) = locked(&c.stop.token).clone() {
-                    link::cancel(token, self.place.server.as_ref().and_then(|s| s.port()));
+                    link::cancel(token, self.place.port());
                 }
                 most = Duration::from_millis(200);
             }

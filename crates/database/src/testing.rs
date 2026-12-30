@@ -114,6 +114,14 @@ impl Own {
         format!("postgresql://{}:{password}@127.0.0.1:{port}/postgres", config.get_user().unwrap())
     }
 
+    /// Makes a user with this password and a database `misan` of theirs, as somebody has it on a server of their own. Gives its address,
+    /// without the password.
+    pub fn of_user(&self, user: &str, password: &str) -> String {
+        beside(&self.place(), &format!("CREATE ROLE {user} LOGIN PASSWORD '{password}'"));
+        beside(&self.place(), &format!("CREATE DATABASE {user}_misan OWNER {user}"));
+        format!("postgresql://{user}@localhost:{}/{user}_misan", self.port())
+    }
+
     /// As in a crash, with all of its processes. Else a line that is there already can go on for a moment.
     pub fn kill(&self) {
         kill_all(self.pid().unwrap());
@@ -253,6 +261,12 @@ pub fn ask(place: &Place, sql: &str) -> Vec<String> {
     let client = aside(place);
     let rows = wait(client.query(sql, &[]), MOST).unwrap().unwrap();
     rows.iter().map(|r| r.get(0)).collect()
+}
+
+/// All that is in the tables, to look for something that must not be there.
+pub fn whole(place: &Place) -> String {
+    let tables = "SELECT table_to_xml(oid, true, false, '')::text FROM pg_class WHERE relnamespace = 'misan'::regnamespace AND relkind IN ('r', 'p')";
+    ask(place, tables).concat()
 }
 
 /// The folder with the files of its tables, with all in it that was written so far. Only for a server of ours.

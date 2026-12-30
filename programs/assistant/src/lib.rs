@@ -7,6 +7,7 @@
 mod base;
 pub mod bounds;
 pub mod cloud;
+pub mod connect;
 pub mod host;
 mod jobs;
 pub mod requests;
@@ -14,13 +15,14 @@ pub mod search;
 pub mod trial;
 
 pub use base::Base;
+use connect::{Connection, Kind};
 use futures::future::BoxFuture;
 use misan_database::Database;
 use misan_harness::agent::Ended;
 use misan_harness::features::Feature;
 use misan_harness::guard::{Answer, Approver, Question};
 use misan_harness::local::{on_this_computer as is_local, LocalOnly, Reach};
-use misan_harness::model::http::{Api, Http, Sizes};
+use misan_harness::model::http::Sizes;
 use misan_harness::model::Model;
 use misan_harness::record::Recorder;
 use misan_harness::requests::Requests;
@@ -43,6 +45,7 @@ use misan_tui::Beside;
 use serde::{Deserialize, Serialize};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::fs::File;
+use std::future::Future;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
@@ -60,6 +63,9 @@ pub struct Choices {
     pub model: Option<String>,
     /// An OpenAI-style service, or nothing for Claude through its own API.
     pub url: Option<String>,
+    /// Which interface of that service is used. Without it, `chat`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub api: Option<Kind>,
     pub key_env: Option<String>,
     pub window: Option<u64>,
     /// Folders that a model on another computer may see, with the conversations in them. The user can clear more for its service in a
@@ -245,27 +251,29 @@ impl Choices {
     /// The model with this name, or the chosen one.
     pub fn model(&self, name: Option<&str>, key: Option<&str>) -> Result<Arc<dyn Model>, String> {
         let name = name.or(self.model.as_deref()).ok_or("Say with --model which model to use. The assistant remembers it.")?;
-        let Some(url) = &self.url else { return claude(name, self.window, key).map(|m| self.held(m)) };
-        let mut model = Http::new(Api::ChatCompletions, url, name).sizes(&self.sizes);
-        if let Some(key) = key {
-            model = model.key(key);
-        }
-        if let Some(tokens) = self.window {
-            model = model.window(tokens);
-        }
-        Ok(self.held(Arc::new(model)))
+        let Some(service) = self.connection(name, key) else { return claude(name, self.window, key).map(|m| self.held(m)) };
+        Ok(self.held(service.model()))
+    }
+
+    /// The connection to the service for this model. Nothing for Claude through its own API.
+    pub fn connection<'a>(&'a self, model: &'a str, key: Option<&'a str>) -> Option<Connection<'a>> {
+        let (kind, url) = (self.api.unwrap_or(Kind::Chat), self.url.as_deref()?);
+        Some(Connection { kind, url, model, key, window: self.window, effort: None, sizes: &self.sizes })
     }
 
     /// Asks the service how much the model can hold, unless the user said so. The models made from these choices then know it, also
     /// those that were made before.
     pub async fn find_size(&self, key: Option<&str>) {
-        if let (Some(url), Some(name), None) = (&self.url, &self.model, self.window) {
-            let service = Http::new(Api::ChatCompletions, url, name);
-            let service = if let Some(key) = key { service.key(key) } else { service };
-            match self.local_only() {
-                Some(l) => l.hold(self.sizes.find(&service)).await,
-                None => self.sizes.find(&service).await,
-            };
+        if let Some(service) = self.model.as_deref().and_then(|m| self.connection(m, key)) {
+            self.under(service.find_size()).await;
+        }
+    }
+
+    /// Does what asks the service outside of a conversation, held to the switch for local models only if it is on.
+    pub async fn under<T>(&self, work: impl Future<Output = T>) -> T {
+        match self.local_only() {
+            Some(l) => l.hold(work).await,
+            None => work.await,
         }
     }
 }
@@ -305,6 +313,8 @@ struct Parts {
     shared: Database,
     /// As long as this is there, the home gets no other database.
     _used: Option<Arc<File>>,
+    /// The variable with the password of the database, and the password, if the user runs its server.
+    secret: Option<(String, String)>,
     choices: Choices,
     key: Option<String>,
     model: Arc<dyn Model>,
@@ -324,7 +334,7 @@ struct Parts {
     /// Only there if the user set it up.
     cloud: OnceLock<cloud::Cloud>,
     /// The same for searching the web.
-    search: OnceLock<misan_plugin_search::Service>,
+    search: OnceLock<misan_search::Service>,
 }
 
 /// What keeps the state of files, and the fence for scripts.
@@ -381,7 +391,7 @@ impl Beside for Along {
 /// Refuses what can't be the name of a variable, on which the standard library would panic when it is removed. Does not repeat it, since
 /// somebody may have put the key itself there, such as with NAME=KEY.
 fn can_be_variable(name: &str, file: &str) -> Result<(), String> {
-    if name.is_empty() || name.contains(['=', '\0']) {
+    if !misan_harness::env::is_variable(name) {
         return Err(format!("key_env in {file} has to be only the name of the variable that holds the key."));
     }
     Ok(())
@@ -428,7 +438,7 @@ impl Assistant {
         };
         let requests = requests::open(home).map_err(io::Error::other)?;
         let has_jobs = choices.has(Part::Reviews) || heartbeat.is_some();
-        let parts = Arc::new(Parts { home: home.clone(), shared: db.clone(), _used: base.used.clone(), choices, key, model, store: base.store.clone(), growth, reviews, clearance, folders, requests, heartbeat, project: project.clone(), scripts: OnceLock::new(), cloud: OnceLock::new(), search: OnceLock::new() });
+        let parts = Arc::new(Parts { home: home.clone(), shared: db.clone(), _used: base.used.clone(), secret: base.secret.clone(), choices, key, model, store: base.store.clone(), growth, reviews, clearance, folders, requests, heartbeat, project: project.clone(), scripts: OnceLock::new(), cloud: OnceLock::new(), search: OnceLock::new() });
         let upkeep = match has_jobs {
             true => Some(Upkeep::open(db, &home.join("upkeep"), jobs::all(&parts), now, Arc::new(ThisComputer))?),
             false => None,
@@ -467,7 +477,7 @@ impl Assistant {
     }
 
     /// Lets it search the web with this service.
-    pub fn with_search(self, service: misan_plugin_search::Service) -> Assistant {
+    pub fn with_search(self, service: misan_search::Service) -> Assistant {
         let _ = self.parts.search.set(service);
         self
     }
@@ -600,6 +610,7 @@ impl Assistant {
                 (Some(name), Some(key)) => options.hide_key(name, key),
                 _ => options,
             };
+            let options = p.secret.iter().fold(options, |o, (name, password)| o.hide_key(name, password));
             let options = match p.cloud.get().and_then(|c| c.key.as_ref()) {
                 Some((name, key)) => options.hide_key(name, key),
                 None => options,
@@ -708,6 +719,7 @@ impl Parts {
         if let Some((name, key)) = self.cloud.get().and_then(|c| c.key.as_ref()) {
             settings.hide_key(name, key);
         }
+        self.secret.iter().for_each(|(name, password)| settings.hide_key(name, password));
         if let Some((name, key)) = self.search.get().and_then(|s| s.key()) {
             settings.hide_key(name, key);
         }
