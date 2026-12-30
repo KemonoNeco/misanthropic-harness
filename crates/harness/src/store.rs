@@ -9,7 +9,7 @@ mod whole;
 mod words;
 
 use crate::agent::{Event, Listener};
-use crate::decisions::{self, Made};
+use crate::decisions::{self, gap::Mark, Made};
 use crate::env::Hidden;
 use crate::guard::Shared;
 use crate::layers::is_name;
@@ -353,9 +353,10 @@ impl Store {
         t.run(sql, values![id, &*self.folder_name()]).map(drop)
     }
 
-    /// Deletes the long output of a session in the folder of a store. What can't be deleted stays noted, for the next start there.
+    /// Deletes the long output of a session in the folder of a store, and what is noted there about gaps in its history. What can't be deleted stays noted, for the next start there.
     fn delete_outputs(&self, folder: &Path, id: &str) -> io::Result<()> {
         gone(std::fs::remove_dir_all(outputs(folder, id)))?;
+        decisions::gap::forget(folder, id)?;
         let sql = "DELETE FROM outputs WHERE session = $1 AND folder = $2";
         self.db().work(|t| t.run(sql, values![id, &*folder.to_string_lossy()])).map(drop).map_err(failed)
     }
@@ -606,17 +607,6 @@ impl Line {
         Line { kind: DECIDED, data: json(made), words: None, by_user: false }
     }
 
-    /// The call of this decision doesn't start, since this can't be saved. What came of a call before stays as it is.
-    pub fn never_started(&mut self) {
-        const NOTE: &str = "It did not start, since this could not be saved then.";
-        let Some(mut made) = self.is_decision().then(|| serde_json::from_str::<Made>(&self.data).ok()).flatten() else { return };
-        let is_of_result = made.asked.as_deref() == Some("TextByOthers");
-        if made.decided == decisions::Outcome::Allowed && !is_of_result && !made.why.as_ref().is_some_and(|w| w.starts_with(NOTE)) {
-            made.why = Some(made.why.take().map_or(NOTE.into(), |w| format!("{NOTE} {w}")));
-            self.data = json(&made);
-        }
-    }
-
     pub fn is_decision(&self) -> bool {
         self.kind == DECIDED
     }
@@ -855,6 +845,8 @@ struct AtWork {
     done: Option<Result<Vec<Line>, Trouble>>,
     /// What this agent told of last.
     told: Option<Trouble>,
+    /// Says that decisions of this agent are missing.
+    gap: Mark,
 }
 
 impl Aside {
@@ -1188,15 +1180,25 @@ impl Saver {
     fn save_step(&self, job: Job) -> Result<Vec<Line>, Trouble> {
         match self.write_step(&job.lines, |saved| (job.states)(saved)) {
             Ok(step) => {
-                self.aside.lock().told = None;
+                let mut now = self.aside.lock();
+                now.told = None;
+                now.gap.clear();
+                drop(now);
                 if !job.lines.is_empty() {
                     // The agent hears of it later, and may save something before.
                     self.tries().unheard.push(Tried { step, lines: job.lines.clone() });
                 }
                 Ok(job.lines)
             }
-            Err(e) => {
+            Err(mut e) => {
                 let trouble = e.trouble;
+                // Before the agent hears that it failed, since its calls start then if the store refused this.
+                let missing: Vec<_> = job.lines.iter().filter(|l| l.is_decision()).map(|l| l.data.as_str()).collect();
+                let marked = self.aside.lock().gap.set(&self.store.0.folder, &self.session, &self.agent, &missing);
+                if trouble == Trouble::Refused {
+                    e.why += " The session goes on. Until this works again, the history of decisions about its calls has a gap.";
+                    e.why += &marked.map_or_else(|e| format!(" It can't say so itself, since that can't be written: {e}"), |()| " It says so too.".into());
+                }
                 self.tell_once(e);
                 Err(trouble)
             }

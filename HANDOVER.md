@@ -18,7 +18,8 @@ base: `crates/harness/src/decisions.rs`, table `decisions` in 16 parts by sessio
 | 1.9: the lines go with their session, from the files too | `decisions.rs`: `a_deleted_session_takes_its_decisions_along` |
 | 0.7: a made-up key is 0 times in table and export | `decisions.rs`: `a_key_is_in_neither_the_table_nor_the_export`; `decisions_attacks.rs`: the four tests with "key" in the name |
 | In a CSV export, no cell can start a formula | `decisions.rs`: `long_and_strange_calls_are_kept_and_an_export_is_safe_to_open`; `decisions_attacks.rs`: `no_cell_...` |
-| A decision that wasn't saved belongs to a call that didn't start | `decisions_attacks.rs`: `a_call_of_the_model_waits_for_its_line`, `an_inner_call_starts_only_once_its_line_is_saved`, `without_its_table_no_call_runs_that_is_then_in_no_history`; `decisions.rs`: `a_decision_is_saved_before_the_next_question_and_only_once`; `store.rs`: `a_decision_is_there_once_though_the_line_breaks_off_at_any_step` |
+| A call waits for its line while the database is away | `decisions_attacks.rs`: `a_call_of_the_model_waits_for_its_line`, `an_inner_call_starts_only_once_its_line_is_saved`; `decisions.rs`: `a_decision_is_saved_before_the_next_question_and_only_once`; `store.rs`: `a_decision_is_there_once_though_the_line_breaks_off_at_any_step` |
+| N01: if the database refuses the line, the session goes on, the user is told once, and list and export say that there is a gap | `decisions_attacks.rs`: `without_its_table_a_call_runs_and_the_history_says_that_it_has_a_gap`; `decisions_second.rs`: `a_call_whose_line_is_refused_runs_and_has_its_line_later`, the same for an inner call, `a_gap_stays_when_the_session_goes_on_in_another_run` |
 | 1.10: a step is saved within 50 ms | `store.rs`: `saving_a_step_takes_at_most_fifty_milliseconds`, which now saves a decision in each step |
 
 **Time to save a step** (1,000 steps, with the disk written through, on a quiet computer with 4 cores, three runs each in turn). Before is 3913840, and after has a
@@ -34,8 +35,8 @@ The limit is 50 ms for 95 of 100.
 ## What the attack found, and what was changed
 Each has a test that failed before.
 - A call that a tool makes started before its decision was saved. Now it waits like the calls of the model.
-- If the database refused the line, the call ran and was in no history. **Now such a call doesn't start**, and the agent and the user are told. So with a
-  full disk, no call runs. Before, the work went on unsaved. That is the safe reading of "a decision that wasn't saved belongs to a call that didn't start".
+- If the database refused the line, the call ran and nobody could see that the history lacked it. For a while such a call didn't start, which was more than anybody asked for and
+  against N01 ("The session goes on, marked as not saved"). **Now it runs, and the gap is marked.** The first tests of that were changed with it.
 - Keys: as the name of a sub-agent, as a half where the reason of a model was cut, and a known one that looks like a picture.
 - CSV: signs after a line break, a blank, a tab or a semicolon, and in full width get a `'` too. Cells are cut at the 32,767 signs that Excel takes, which is said in
   the cell. The export as JSON lines has all as it is.
@@ -43,10 +44,9 @@ Each has a test that failed before.
 - The search found signs that only JSON adds, missed a Greek word, and took a time far ahead for one long ago.
 
 ## What the second attack found
-11 faults, each with a test in `crates/harness/tests/decisions_second.rs`. In none did a call run without a saved line. All are repaired but for one part of the first, see the limits.
+11 faults, each with a test in `crates/harness/tests/decisions_second.rs`. All are repaired but for one part of the first, see the limits.
 - Halves of keys, and keys with blanks in them, in what a question said and in the name of the work. A work with a long name or a key in it wasn't found by its name.
 - An allow rule that let a call pass was put down to an earlier yes of the user. Now the rule stands there.
-- A call that was allowed, but didn't start since a line could not be saved, stood there as plainly allowed. Now its line says that it did not start.
 - A call that a tool makes could start after a stop, could wait for the lines of others, and could wait forever if its tool tried again after a short time.
 - A decision could get the name of the goal that began while the user was being asked.
 - `note_decision` waited without an end for a table that another program holds. Now 5 seconds, like all else that saves.
@@ -71,6 +71,10 @@ For whoever builds on it:
 - All of them block, so call them in `spawn_blocking`. It is for the user alone: never make it a tool of an agent.
 - Whoever answers in the user's place, in `Approver::ask` or `Reviewer::review`, calls `guard::decided_by(Decider::Model or Rule, name)` in the same task, or it counts as a person.
   A model that passes a call on calls `guard::passed_on_by`. An approver whose time runs out gives `Answer::Late`.
+
+**Gaps:** `Store::gaps(&Wanted)` gives them. While decisions of a run are not saved, a small file in the folder `gaps` of the store has the session, the agent, from when to when, and how
+many are missing. It goes once all is saved after all, and stays if the program ends before. It goes with its session too. `/decisions` says it above each list, whatever else is looked for,
+and an export has it as its first line, with "not saved" as what was decided and the number 0.
 
 ## Every place where a decision is made
 The guard has one function for all calls (`Guard::clear`), and what it may return says who decided. **A new way to let a call pass doesn't compile without a decider:** it needs a
@@ -123,7 +127,9 @@ and agreed tools, and `asked_by`, which `PartOf::new(work, name)` fills. `Questi
 - Sessions that save nothing have no history. So have reviews of `growth` and rounds of `heartbeat`.
 - Lines without a session come only from `note_decision`, so today there are none. Nothing deletes them. With what a user types they grow slowly. If the bridge notes each change that
   it refuses, a program could make them grow without end, so that needs a limit first.
-- A call that was allowed but could not start has the line "allowed", and it says that it did not start.
+- A gap is marked in the folder of the store of that program. Another program with a folder of its own on the same database doesn't see it. If the file can't be written either, such
+  as on a full disk, only the user is told, once.
+- If the computer goes off in the moment between a decision and the first try to save it, nothing marks that. The call didn't run then.
 - If a key that only the settings know stands in the name of a goal, that goal isn't found by the original name, only by the one with the key hidden.
 - "The oldest first" goes by the order in which the lines were saved, which can differ from the time if the database was away.
 - The arguments are cut at 100,000 bytes and long texts in them in the middle, which is said there. The saved conversation has them.
@@ -133,14 +139,13 @@ and agreed tools, and `asked_by`, which `PartOf::new(work, name)` fills. `Questi
 - How Excel and Google Sheets take the CSV was not tried, only LibreOffice.
 
 ## Defaults that the developer has not confirmed
-- **A decision that can't be saved starts no call.** With a full disk or without the database, a session that saves does nothing more than answer.
 - The limits: 20 lines on a page, 100,000 bytes of arguments, 30,000 bytes of what a question said, 5 seconds of waiting for the table.
 - Lines go with their session, and there is no other age at which they go.
 - In Discord, a file goes to the computer of the owner and is not sent.
 
 ## Text for docs/architecture.md, after "What is deleted"
 "**Who decided.** Each step of deciding about a call has a line in the table `decisions`: whether a person, a rule, a model or a time limit decided, which one, why, and how
-long it took. It is saved in the same step as the call, before that starts. If it can't be saved, the call doesn't start. It is a record: the guard never reads it, so nothing
+long it took. It is saved in the same step as the call, before that starts. While the database is away, the call waits. If it refuses the line, the session goes on, the user is told, and list and export say that there is a gap. It is a record: the guard never reads it, so nothing
 in it allows a call. Agents have no tool for it. It goes with its session. A copy of a session has none of the original's lines."
 And in the table of modules: "`decisions` | Who decided about each call, to search and to export".
 

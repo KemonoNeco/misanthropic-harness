@@ -134,8 +134,6 @@ const SAVERS: [&str; 3] = ["MemorySave", "TaskCreate", "TaskUpdate"];
 /// Those that touch only the harness's own state, but wait for the user or change how the agent works.
 const NO_SAVERS: [&str; 2] = ["AskUserQuestion", "EnterPlanMode"];
 const WRAPPED_UP: &str = "The wrap-up of your last turn is over. All your tools work again, also for calls that did not run then.";
-const UNKEPT: &str = "This call did not run: who decided about it can't be saved, and without that no call starts. The user was told why it can't. Tell them \
-                      what is left to do.";
 const SKIPPED: &str = "This call did not start, since a new message arrived. Make it again if it still fits what is wanted.";
 const STOPPED: &str = "The turn was stopped before this call, so it did not start.";
 /// What a hook's remark says that it is about.
@@ -825,11 +823,6 @@ impl Agent {
     /// Whether calls need not wait for the store. What it refused stays unsaved, however long one waits.
     fn may_start(&self) -> bool {
         matches!(self.behind, None | Some(Trouble::Refused))
-    }
-
-    /// Whether the store refuses to keep who decided about a call. Then the call doesn't start, or it would be in no history.
-    fn cant_keep_decisions(&self) -> bool {
-        self.behind == Some(Trouble::Refused) && self.unsaved.iter().any(Line::is_decision)
     }
 
     /// If something is not saved yet, that comes first: until then no model is asked and no call runs, since what comes of it
@@ -1913,14 +1906,10 @@ impl Agent {
             ready.clear();
         }
         // The same if one arrived meanwhile. That they start is saved already, so this is too.
-        let unkept = self.cant_keep_decisions();
-        if !ready.is_empty() && (unkept || self.steer.has_now()) {
-            if unkept {
-                self.unsaved.iter_mut().for_each(Line::never_started);
-            }
-            self.skipped |= !unkept;
+        if !ready.is_empty() && self.steer.has_now() {
+            self.skipped = true;
             for (i, call, _) in ready.drain(..) {
-                self.give(i, ToolResult { id: call.id, text: if unkept { UNKEPT } else { SKIPPED }.into(), error: true, images: vec![], loaded: vec![] });
+                self.give(i, ToolResult { id: call.id, text: SKIPPED.into(), error: true, images: vec![], loaded: vec![] });
             }
             self.save();
         }
@@ -1947,16 +1936,12 @@ impl Agent {
                 self.behind = keep.saver.came_of(&mut self.unsaved).map_or(self.behind, Result::err);
             }
             if self.may_start() {
-                let unkept = self.cant_keep_decisions();
-                if unkept && !cleared_ones.is_empty() {
-                    self.unsaved.iter_mut().for_each(Line::never_started);
-                }
                 // The answer to a question can bring a stop along, and nothing may start after it.
                 let is_stopped = !cleared_ones.is_empty() && self.is_stopped().await;
                 for (call, cleared, to) in cleared_ones.drain(..) {
-                    if unkept || is_stopped || to.is_closed() {
+                    if is_stopped || to.is_closed() {
                         inner -= 1;
-                        let _ = to.send(no(if unkept { UNKEPT } else { STOPPED }));
+                        let _ = to.send(no(STOPPED));
                     } else {
                         at_work.push(self.work(None, call, cleared, Some(to)));
                     }

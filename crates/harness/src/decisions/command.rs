@@ -175,13 +175,26 @@ impl Store {
         let mut all = self.decisions(&wanted, before, SHOWN + 1).map_err(failed)?;
         let is_more = all.len() > SHOWN;
         all.truncate(SHOWN);
+        let gaps = self.gaps_in(&wanted).map_err(failed)?;
         let Some(last) = all.last().map(|d| d.id) else {
-            return Ok(if typed.is_empty() { "No decision about a call is saved yet.".into() } else { format!("No decision fits that.\n{}", how(called)) });
+            return Ok(gaps + &if typed.is_empty() { "No decision about a call is saved yet.".into() } else { format!("No decision fits that.\n{}", how(called)) });
         };
         let shown: Vec<_> = all.iter().map(|d| line(d, utc_offset)).collect();
         let more = if is_more { format!("\nEarlier ones: {called} {}", [again, vec![format!("before:{last}")]].concat().join(" ")) } else { String::new() };
         let how = if typed.is_empty() { format!("\n{}", how(called)) } else { String::new() };
-        Ok(format!("Who decided about calls, the newest first:\n{}{more}{how}", shown.join("\n")))
+        Ok(format!("{gaps}Who decided about calls, the newest first:\n{}{more}{how}", shown.join("\n")))
+    }
+
+    /// So that nobody takes what follows for complete.
+    fn gaps_in(&self, wanted: &Wanted) -> std::io::Result<String> {
+        let all = self.gaps(wanted)?;
+        let more = all.len().saturating_sub(SHOWN);
+        // The newest, as with the decisions.
+        let mut text: String = all.iter().rev().take(SHOWN).map(|g| format!("{g}\n")).collect();
+        if more > 0 {
+            text += &format!("There are {more} earlier gaps. An export has all of them.\n");
+        }
+        Ok(text)
     }
 
     fn exports(&self, called: &str, rest: &str, to: To) -> Result<String, String> {
@@ -201,11 +214,12 @@ impl Store {
         let mut out = BufWriter::new(made);
         let done = self.export_decisions(&wanted, &mut out, format).and_then(|n| {
             out.flush()?;
-            out.get_ref().sync_all().map(|()| n)
+            out.get_ref().sync_all()?;
+            Ok((n, self.gaps_in(&wanted)?))
         });
         drop(out);
         match done {
-            Ok(n) => Ok(format!("{n} decisions are in {}.", path.display())),
+            Ok((n, gaps)) => Ok(format!("{n} decisions are in {}.\n{gaps}", path.display()).trim_end().into()),
             Err(e) => {
                 let gone = std::fs::remove_file(&path).map_or_else(|e| format!("What was written so far is still in {}, since it can't be deleted: {e}", path.display()), |()| "There is no file.".into());
                 Err(format!("The export broke off: {e}. {gone}"))

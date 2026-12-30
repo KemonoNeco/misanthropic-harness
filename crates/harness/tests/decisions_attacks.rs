@@ -8,7 +8,8 @@ mod history;
 use common::*;
 use history::*;
 use futures::future::BoxFuture;
-use misan_harness::decisions::{Decider, Format, Outcome, Wanted};
+use misan_harness::agent::{Event, Listener};
+use misan_harness::decisions::{Decider, Format, Outcome, To, Wanted};
 use misan_harness::guard::{decided_by, Answer, Approver, Question};
 use misan_harness::model::*;
 use misan_harness::plugin::{Hooks, Look, Plugin, Registry};
@@ -108,18 +109,49 @@ async fn a_call_of_the_model_waits_for_its_line() {
     assert!(!made_while_held(false).await);
 }
 
-/// The program ends before the table is back.
+/// The program ends before the table is back. N01: the session goes on, marked as not saved. So the call runs, and the history says what it lacks.
 #[tokio::test]
-async fn without_its_table_no_call_runs_that_is_then_in_no_history() {
+async fn without_its_table_a_call_runs_and_the_history_says_that_it_has_a_gap() {
     let p = place();
     p.user.will(Answer::Yes);
-    let mut a = session::start(p.config(vec![says("1"), calls(&[bash("echo x > made.txt")]), says("2")])).await.unwrap();
+    let mut c = p.config(vec![says("1"), calls(&[bash("echo x > made.txt")]), says("2"), says("3")]);
+    let told = Arc::new(Mutex::new(vec![]));
+    let to = told.clone();
+    c.options.events = Some(Listener::new(move |e| if let Event::NotSaved { why } = e { to.lock().unwrap().push(why.clone()) }));
+    let mut a = session::start(c).await.unwrap();
     a.say("one", &mut |_| {}).await.unwrap();
+    assert!(p.store().gaps(&Wanted::default()).unwrap().is_empty());
     stores::beside(&p.folder, "ALTER TABLE misan.decisions RENAME TO away");
     a.say("two", &mut |_| {}).await.unwrap();
+    a.say("three", &mut |_| {}).await.unwrap();
+    assert_eq!(a.is_saved(), Some(false));
     drop(a);
     stores::beside(&p.folder, "ALTER TABLE misan.away RENAME TO decisions");
-    assert_eq!((p.root.join("made.txt").exists(), p.all().len()), (false, 0), "it ran, and the history does not know of it");
+    assert!(p.root.join("made.txt").exists() && p.all().is_empty());
+    // The user hears it once.
+    let told = told.lock().unwrap().clone();
+    assert!(told.len() == 1 && told[0].contains("has a gap"), "{told:?}");
+
+    let id = p.ids().remove(0);
+    let gaps = p.store().gaps(&Wanted::default()).unwrap();
+    assert!(gaps.len() == 1 && gaps[0].session == id && gaps[0].missing == 1, "{gaps:?}");
+    let list = |typed: &str| p.store().decisions_command("/decisions", typed, 0, To::Anywhere(&p.root)).unwrap();
+    // Also where something else is looked for, since nobody knows what is missing. But not in another session.
+    for typed in ["", "tool:Read", "by:rule words", &format!("session:{id}")] {
+        assert!(list(typed).starts_with("This history has a gap: 1 decisions of the session "), "{typed}: {}", list(typed));
+    }
+    assert!(!list("session:other").contains("gap"));
+    let said = list("export all.csv");
+    assert!(said.starts_with("0 decisions are in ") && said.contains("has a gap"), "{said}");
+    let rows = cells(&std::fs::read_to_string(p.root.join("all.csv")).unwrap());
+    assert!(rows.len() == 2 && rows[1].contains(&"not saved".into()) && rows[1].contains(&id), "{rows:?}");
+    let lines = p.export(&Wanted::default(), Format::JsonLines);
+    let line: Value = serde_json::from_str(lines.trim()).unwrap();
+    assert_eq!((&line["decided"], &line["session"]), (&json!("not saved"), &json!(id)));
+
+    // It goes with the session.
+    p.store().delete(&id).unwrap();
+    assert!(p.store().gaps(&Wanted::default()).unwrap().is_empty() && !list("").contains("gap"));
 }
 
 fn form() -> String {

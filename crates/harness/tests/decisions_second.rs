@@ -267,7 +267,7 @@ async fn a_decision_has_the_work_that_went_on_when_it_was_made() {
     assert_eq!(all[0], ("Side".into(), "goal 7".to_string()), "{all:?}");
 }
 
-// ---- 2. UNKEPT
+// ---- 2. A line that the store refuses
 
 /// The table is away for the first yes, and back at the second question.
 async fn away_for_one(inner: bool) {
@@ -289,7 +289,7 @@ async fn away_for_one(inner: bool) {
         Box::pin(async move {
             let one = || caller.call(input["name"].as_str().unwrap(), input["input"].clone());
             let (first, second) = (one().await, one().await);
-            assert!(!first.ran && second.ran, "{first:?} {second:?}");
+            assert!(first.ran && second.ran, "{first:?} {second:?}");
             Output::ok("")
         })
     });
@@ -308,23 +308,41 @@ async fn away_for_one(inner: bool) {
     a.say("one", &mut |_| {}).await.unwrap();
     a.say("two", &mut |_| {}).await.unwrap();
     let made = std::fs::read_to_string(p.root.join("made.txt")).unwrap_or_default();
-    // It goes on by itself, asks again, and the user heard why.
-    assert_eq!((made.lines().count(), asked.1.load(SeqCst), a.is_saved()), (1, 4, Some(true)));
+    // The session goes on, and the user heard why once.
+    assert_eq!((made.lines().count(), asked.1.load(SeqCst), a.is_saved()), (2, 4, Some(true)));
     assert_eq!(told.lock().unwrap().len(), 1, "{told:?}");
+    // What was missing is saved after all, so no gap is left.
     let all = p.found(&Wanted { tool: Some("Bash".into()), words: "made.txt".into(), ..Wanted::default() });
-    println!("{:?}", all.iter().map(|d| (d.id, d.decided, &d.call, &d.why)).collect::<Vec<_>>());
-    let ran = all.iter().filter(|d| d.decided == Outcome::Allowed && !d.why.as_deref().unwrap_or("").contains("did not start")).count();
-    assert_eq!(ran, 1, "the history shows a call as allowed that never ran, and nothing in it says so");
+    assert_eq!(all.iter().filter(|d| d.decided == Outcome::Allowed).count(), 2, "{all:?}");
+    assert!(p.store().gaps(&Wanted::default()).unwrap().is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_call_that_never_started_is_not_plainly_allowed() {
+async fn a_call_whose_line_is_refused_runs_and_has_its_line_later() {
     away_for_one(false).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn an_inner_call_that_never_started_is_not_plainly_allowed() {
+async fn an_inner_call_whose_line_is_refused_runs_and_has_its_line_later() {
     away_for_one(true).await;
+}
+
+/// Another run of the session that saves all takes away no gap of an earlier one.
+#[tokio::test]
+async fn a_gap_stays_when_the_session_goes_on_in_another_run() {
+    let p = place();
+    let one = || calls(&[bash("echo x")]);
+    let mut a = session::start(p.config(vec![one(), says("1"), one(), says("2")])).await.unwrap();
+    p.user.answers.lock().unwrap().extend([Answer::Yes, Answer::Yes, Answer::Yes]);
+    a.say("one", &mut |_| {}).await.unwrap();
+    stores::beside(&p.folder, "ALTER TABLE misan.decisions RENAME TO away");
+    a.say("two", &mut |_| {}).await.unwrap();
+    drop(a);
+    stores::beside(&p.folder, "ALTER TABLE misan.away RENAME TO decisions");
+    let mut c = p.config(vec![one(), says("3")]);
+    c.resume = Some(p.ids().remove(0));
+    session::start(c).await.unwrap().say("three", &mut |_| {}).await.unwrap();
+    assert_eq!((p.all().len(), p.store().gaps(&Wanted::default()).unwrap().len()), (2, 1));
 }
 
 // ---- 3. An earlier yes
@@ -506,8 +524,9 @@ async fn many_inner_calls_with_the_table_away_and_back() {
             let i = job.input()["i"].as_u64().unwrap();
             ran.lock().unwrap().push(i);
             // Its line has to be there, as another program sees it. A second question would wait for the renamed table.
+            // In the second wave there is no table, and they run all the same.
             let sql = format!("SELECT count(*)::text FROM misan.decisions WHERE input = '{{\"i\":{i}}}'");
-            let there = stores::ask(&folder, &sql) == "1";
+            let there = (100..200).contains(&i) || stores::ask(&folder, &sql) == "1";
             Box::pin(async move {
                 struct Out(Arc<AtomicUsize>, Option<Arc<AtomicUsize>>);
                 impl Drop for Out {
@@ -574,9 +593,12 @@ async fn many_inner_calls_with_the_table_away_and_back() {
     ran.sort();
     ran.dedup();
     assert_eq!((ran.len(), bad.load(SeqCst)), (n, 0), "twice, beside others, or without a line");
-    // Those that somebody waited for all ran, but in the second wave.
+    // All have a line in the end, also those of the second wave.
+    let (sql, gaps) = ("SELECT count(DISTINCT input)::text FROM misan.decisions WHERE tool IN ('Side', 'Alone')", p.store().gaps(&Wanted::default()).unwrap());
+    assert!(stores::ask(&p.folder, sql).parse::<usize>().unwrap() >= n && gaps.is_empty(), "{gaps:?}");
+    // Those that somebody waited for all ran, also in the second wave.
     for (n, wave) in gave.iter().enumerate() {
-        assert!(wave.len() >= 24 && wave.iter().all(|(i, r)| *r == (n != 1) && *r == ran.contains(i)), "wave {n}: {wave:?}");
+        assert!(wave.len() >= 24 && wave.iter().all(|(i, r)| *r && ran.contains(i)), "wave {n}: {wave:?}");
     }
 }
 

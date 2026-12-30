@@ -5,8 +5,10 @@
 //! Each step of deciding has its line, so a call that a model passed on to the user has two, with the same [`Decision::call`].
 
 mod command;
+pub(crate) mod gap;
 
 pub use command::To;
+pub use gap::Gap;
 
 use crate::guard;
 use crate::layers::utc;
@@ -70,6 +72,9 @@ pub enum Outcome {
     /// A model gave no clear answer, or none at all. Then the user is asked too.
     #[serde(rename = "no verdict")]
     NoVerdict,
+    /// Only in an export, for a [`Gap`].
+    #[serde(rename = "not saved")]
+    NotSaved,
 }
 
 impl Decider {
@@ -91,6 +96,7 @@ impl Outcome {
             Outcome::Refused => "refused",
             Outcome::PassedOn => "passed on",
             Outcome::NoVerdict => "no verdict",
+            Outcome::NotSaved => "not saved",
         }
     }
 }
@@ -371,24 +377,28 @@ impl Store {
         Ok(found)
     }
 
-    /// Writes all of them, the oldest first, and says how many there were.
+    /// Writes all of them, the oldest first, and says how many there were. Each [`Gap`] comes before them, as a line with the number 0 that
+    /// is not counted.
     pub fn export_decisions(&self, wanted: &Wanted, to: &mut dyn Write, format: Format) -> io::Result<u64> {
         let mut n = 0;
         if format == Format::Csv {
             to.write_all(csv(&COLUMNS.split(", ").collect::<Vec<_>>()).as_bytes())?;
         }
+        let line = |d: &Decision| match format {
+            Format::JsonLines => json(d) + "\n",
+            Format::Csv => csv(&[
+                &d.id.to_string(), &d.session, &d.agent, &utc(d.at), &d.call, &d.tool, &d.input.to_string(), d.decided.name(),
+                d.decider.name(), &d.who, d.why.as_deref().unwrap_or(""), d.asked.as_deref().unwrap_or(""), &d.took_ms.to_string(),
+                d.part_of.as_deref().unwrap_or(""), d.says.as_deref().unwrap_or(""),
+                d.asked_by.as_deref().unwrap_or(""),
+            ]),
+        };
+        for gap in self.gaps(wanted)? {
+            to.write_all(line(&gap.row()).as_bytes())?;
+        }
         self.each_decision(wanted, 0, true, &mut |d| {
-            let line = match format {
-                Format::JsonLines => json(&d) + "\n",
-                Format::Csv => csv(&[
-                    &d.id.to_string(), &d.session, &d.agent, &utc(d.at), &d.call, &d.tool, &d.input.to_string(), d.decided.name(),
-                    d.decider.name(), &d.who, d.why.as_deref().unwrap_or(""), d.asked.as_deref().unwrap_or(""), &d.took_ms.to_string(),
-                    d.part_of.as_deref().unwrap_or(""), d.says.as_deref().unwrap_or(""),
-                    d.asked_by.as_deref().unwrap_or(""),
-                ]),
-            };
             n += 1;
-            to.write_all(line.as_bytes()).map(|()| true)
+            to.write_all(line(&d).as_bytes()).map(|()| true)
         })?;
         to.flush()?;
         Ok(n)
