@@ -122,7 +122,8 @@ followed. So it covers the model, helpers, reviewers, sub-agents, the search, MC
 it leads is refused. It is saved with the session, and only the user lifts it.
 
 A model of Ollama whose name ends in `:cloud` or `-cloud` runs at ollama.com although the user's own Ollama answers. It counts as a service
-everywhere: for this switch, the clearance, the budget and reviews. If a name hides that and Ollama says so, the request is refused.
+everywhere: for this switch, the clearance, the budget and reviews. A name can hide that. If Ollama says so, the assistant and the bot refuse the
+request, since nobody was asked about that service. `misan` has no clearance, and refuses it only with the switch.
 
 Programs on this computer are not held to it, such as commands or an MCP server that is started as one. Nor are web pages.
 

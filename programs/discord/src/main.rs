@@ -253,12 +253,10 @@ impl Args {
         self.data.clone().or_else(|| std::env::home_dir().map(|h| h.join(".misan-discord"))).ok_or("Say with --data where to save.".into())
     }
 
-    /// Does what asks the service before there is any conversation, held to the switch for local models only.
+    /// Does what asks the service before there is any conversation, held as those are.
     async fn under<T>(&self, work: impl std::future::Future<Output = T>) -> T {
-        match &self.reach {
-            Some(Reach::LocalOnly(l)) => l.hold(work).await,
-            _ => work.await,
-        }
+        let choices = Choices { url: Some(self.url().into()), model: self.model.clone(), reach: self.reach.clone(), ..Choices::default() };
+        choices.under(work).await
     }
 
     /// Asks the service how much the model can hold, as far as the user lets it be asked, now or at an earlier start. Gives the folder

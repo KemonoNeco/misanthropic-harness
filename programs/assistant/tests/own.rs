@@ -95,6 +95,13 @@ async fn an_own_server_can_be_named() {
     let told = run(home, &[&["--accept-database"], &to[..]].concat());
     assert!(told.contains("No folder is cleared"), "{told}");
     assert!(!run(home, &["clear"]).contains(name));
+    // Emptied, it says what to do, and that alone is enough.
+    testing::beside(&place(&other), "DROP SCHEMA misan CASCADE");
+    let (did, why) = program(home, &["clear"], Some(PASSWORD));
+    assert!(!did && why.contains("--accept-database") && !place(&other).is_set_up().unwrap(), "{why}");
+    let told = run(home, &["--accept-database"]);
+    assert!(told.contains("No folder is cleared"), "{told}");
+    run(home, &["clear"]);
     // And back, which is an exchange too.
     assert!(!program(home, &[&["clear"], &named[..]].concat(), Some(PASSWORD)).0);
     // Another home does not get that of this one, nor what a program without ids saved.
@@ -193,6 +200,11 @@ fn the_test_of_the_connection_is_held_to_local_models_only() {
     let (did, why) = program(dir.path(), &[&check[..], &["--local-only", "on"]].concat(), None);
     assert!(!did && why.contains("only local models") && model.asked().is_empty(), "{why}");
     assert!(program(dir.path(), &["check", "--local-only", "off"], None).0 && model.asked().len() == 1);
+    // One here that is passed on is refused in every conversation, so the test must not say that all is well.
+    let here = Ollama::new();
+    here.passes_on();
+    let (did, why) = program(dir.path(), &["check", "--url", &here.url, "--api", "ollama"], None);
+    assert!(!did && why.contains("does not run m itself") && here.asked().is_empty(), "{why}");
 }
 
 fn with_ollama(home: &Path, model: &Ollama) -> (Base, Choices) {

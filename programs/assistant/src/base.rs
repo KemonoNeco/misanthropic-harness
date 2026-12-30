@@ -63,7 +63,11 @@ fn named(home: &Path, database: &Wanted, accept: bool) -> io::Result<Wanted> {
             Err(io::Error::new(io::ErrorKind::NotFound, why))
         }
         Some(At::Folder(gone)) if !misan_import::has_data(&gone) => Ok(Wanted::Folder(gone)),
-        _ => Ok(database.clone()),
+        // Whether it is empty is looked at with the ids, and the user hears there how to accept it.
+        _ => Ok(match database {
+            Wanted::Named(n) if accept || id(home)?.is_some() => Wanted::Named(n.as_said()),
+            other => other.clone(),
+        }),
     }
 }
 

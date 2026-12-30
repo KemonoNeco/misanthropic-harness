@@ -99,6 +99,11 @@ impl fmt::Debug for Named {
 }
 
 impl Named {
+    /// The same as if the user had named it now. For a program that looks by itself whether it is the right one, and whether it is empty.
+    pub fn as_said(&self) -> Named {
+        Named { is_said: true, ..self.clone() }
+    }
+
     fn place(&self) -> io::Result<Place> {
         if self.password.is_none() && self.variable.is_some() {
             // Only its name, since that of a variable that isn't there can be the password itself.
