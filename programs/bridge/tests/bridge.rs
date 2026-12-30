@@ -961,3 +961,42 @@ fn a_home_without_a_database_holds_up_no_end() {
     child.wait().unwrap();
     assert!(start.elapsed() < Duration::from_secs(25), "{:?}", start.elapsed());
 }
+
+/// N63: each change that the bridge lets through or refuses is in the history of decisions, and a client that tries again and again doesn't make it grow.
+#[test]
+fn the_history_has_what_the_bridge_lets_through_and_refuses() {
+    use misan_harness::decisions::{Decider, Wanted};
+    use misan_harness::local::{LocalOnly, Reach};
+    let w = world();
+    let store = misan_harness::store::Store::in_database(&w.home().join("sessions"), w.place.clone()).unwrap();
+    let p = w.folder("shop");
+    w.clear(&p);
+    let id = w.goal(&p, "Repair the shop").id().0;
+    let hint = |n: usize| json!({"goal": id, "text": format!("hint {n}")});
+    let (mut claude, mut codex) = (w.client("claude"), w.client("codex"));
+    (0..20).for_each(|n| drop(claude.fails("add_hint", hint(n))));
+    codex.fails("add_hint", hint(0));
+    claude.fails("withdraw_item", json!({"goal": id, "item": 1, "why": "x"}));
+    w.allow_changes(r#"{"changes": true}"#);
+    claude.reads("add_hint", hint(100));
+    claude.reads("add_hint", hint(101));
+    claude.reads("list_goals", json!({}));
+    let reach = Some(Reach::LocalOnly(LocalOnly::default()));
+    misan_assistant::Choices { reach, ..Default::default() }.save(&w.home()).unwrap();
+    let why = claude.fails("list_goals", json!({}));
+    assert!(why.contains("local models only"), "{why}");
+    drop((claude, codex));
+
+    let mut all = store.decisions(&Wanted { words: "bridge:".into(), ..Wanted::default() }, None, 50).unwrap();
+    all.reverse();
+    assert!(all.iter().all(|d| d.decider == Decider::Rule && d.session.is_empty()), "{all:#?}");
+    let mut seen: Vec<_> = all.iter().map(|d| (d.tool.as_str(), d.asked_by.as_deref().unwrap(), d.decided.name(), d.who.as_str(), d.times)).collect();
+    seen.sort();
+    let (on, off) = ("changes are allowed in bridge/settings.json", "changes are not allowed in bridge/settings.json");
+    assert_eq!(seen, [
+        ("bridge: add_hint", "Claude Code", "allowed", on, 1), ("bridge: add_hint", "Claude Code", "allowed", on, 1),
+        ("bridge: add_hint", "Claude Code", "refused", off, 20), ("bridge: add_hint", "Codex", "refused", off, 1),
+        ("bridge: list_goals", "Claude Code", "refused", "local models only", 1), ("bridge: withdraw_item", "Claude Code", "refused", off, 1),
+    ]);
+    assert_eq!(all.iter().find(|d| d.decided.name() == "allowed").unwrap().input["text"], "hint 100");
+}

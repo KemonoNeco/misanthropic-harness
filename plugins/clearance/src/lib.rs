@@ -506,7 +506,7 @@ impl Hooks for Notes {
         let done = move || -> io::Result<()> {
             if let Some(service) = service {
                 // The call runs, so the user said yes to these.
-                asked.iter().try_for_each(|f| session.clearance.allow(&service, f))?;
+                asked.iter().try_for_each(|f| session.clearance.clears(&service, f).map(drop))?;
                 let folders = folders.iter().cloned().collect::<BTreeSet<_>>();
                 let new = if folders.is_empty() { vec![] } else { session.clearance.not_cleared(&service, &folders)? };
                 if let Some(f) = new.first() {

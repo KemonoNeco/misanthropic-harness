@@ -96,7 +96,8 @@ fn at(d: &Decision, utc_offset: i32) -> String {
 
 fn who(d: &Decision) -> String {
     let more = if d.who == d.decider.name() || d.decider == Decider::Person && d.who == "user" { String::new() } else { format!(" ({})", flat(&d.who, LINE)) };
-    format!("{} by {}{more}", d.decided.name(), d.decider.name())
+    let times = if d.times > 1 { format!(", {} times within an hour", d.times) } else { String::new() };
+    format!("{} by {}{more}{times}", d.decided.name(), d.decider.name())
 }
 
 /// Whose call it was, if not that of the only agent.

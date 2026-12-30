@@ -411,7 +411,11 @@ impl Bot {
                 let status = if in_thread { tokio::task::spawn_blocking(move || rooms.status(at)).await.ok() } else { None };
                 status.map_or(head.clone(), |s| format!("{head}\n{s}"))
             }
-            "auto" => self.rooms.auto(rest),
+            "auto" => {
+                // The history of decisions is in the database, which can take its time.
+                let (rooms, rest) = (self.rooms.clone(), rest.to_string());
+                tokio::task::spawn_blocking(move || rooms.auto(&rest)).await.unwrap_or_else(|_| "That did not work.".into())
+            }
             "learned" => self.rooms.learned(None),
             "undo-learned" => self.rooms.learned(Some(rest)),
             "tasks" => self.rooms.tasks(rest),

@@ -9,7 +9,7 @@ use common::*;
 use futures::future::BoxFuture;
 use history::*;
 use misan_harness::agent::{Event, Listener};
-use misan_harness::decisions::{Decider, Format, Outcome, PartOf, Wanted};
+use misan_harness::decisions::{Decider, Format, Outcome, Outside, PartOf, Wanted};
 use misan_harness::guard::{Answer, Approver, Job, Question};
 use misan_harness::plugin::{Incoming, Plugin, Registry};
 use misan_harness::review::ModelReviewer;
@@ -197,7 +197,7 @@ async fn says_stands_at_the_right_line_without_keys() {
         assert!(!table.contains("Zebra-77") && !table.contains("a1B2a1B2"), "{at}");
         // 7. In the exports too.
         let rows = cells(&p.export(&Wanted::default(), Format::Csv));
-        assert!(rows.iter().all(|r| r.len() == 16) && rows[1][14].contains("bytes were left out"));
+        assert!(rows.iter().all(|r| r.len() == 17) && rows[1][14].contains("bytes were left out"));
     }
 }
 
@@ -618,7 +618,8 @@ async fn strange_notes_are_kept_and_are_no_session() {
     let list = [("", json!(null)), ("a\0b", json!({"\0": "\0"})), ("=1+1", json!("x".repeat(3_000_000))), ("walnut", json!(vec!["ab"; 300_000])), ("d", deep),
         (form.as_str(), json!({form.clone(): form.clone()})), ("same", json!({})), ("same", json!({}))];
     for (what, input) in &list {
-        s.note_decision(what, input, Outcome::Allowed, (Decider::Person, &format!("user {form}")), Some(&format!("{form}\n=2+2"))).unwrap();
+        let (who, why) = (format!("user {form}"), format!("{form}\n=2+2"));
+        s.note_decision(&Outside { who: &who, why: Some(&why), asked_by: Some(&form), ..Outside::user(what, input, Outcome::Allowed) }).unwrap();
     }
     s.delete(&id).unwrap();
     drop(s);
@@ -642,7 +643,7 @@ async fn a_note_does_not_wait_longer_than_a_session_does() {
     let s = p.store();
     let held = hold(&p.folder, 12.0);
     let since = Instant::now();
-    let done = s.note_decision("x", &json!({}), Outcome::Allowed, (Decider::Person, "user"), None);
+    let done = s.note_decision(&Outside::user("x", &json!({}), Outcome::Allowed));
     let took = since.elapsed();
     held.join().unwrap();
     println!("{done:?} after {took:?}");

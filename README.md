@@ -267,6 +267,11 @@ window of the assistant show it with `/decisions`, and the Discord bot shows it 
 It is a record: nothing in it allows a call again, and no agent can read it. Known keys are left out. It goes with its session. If the database is away, a call waits
 for it. If the database can't save a decision, the session goes on, you are told, and each list and export says that the history has a gap there.
 
+What you decide outside of a session is there too, and stays when sessions are deleted: `/tools` and `/mcp` with keep, ask and remove, the checks of a goal that you begin or go
+on with, folders that you clear for a service or take back, and auto mode. So is each change to a goal that [Claude Code or Codex](programs/bridge) wanted. If one of them is
+refused the same again and again, that counts up on one line for an hour. What you say with options at the start of a program, such as `--allow`, is not noted by itself: the line of
+each call that it lets pass names the rule.
+
 ## An assistant that learns
 
 `programs/assistant` is a personal assistant that starts without a character and finds one with you. It changes how it talks and

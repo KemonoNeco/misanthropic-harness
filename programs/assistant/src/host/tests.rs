@@ -678,6 +678,9 @@ async fn the_history_says_whether_the_model_or_the_owner_decided() {
     tokio::join!(t.hear(OWNER, "Write a"), no);
     let mut all = t.host.assistant.as_ref().unwrap().store().decisions(&Wanted::default(), None, 100).unwrap();
     all.reverse();
+    // The owner turned it on and off themselves.
+    let own: Vec<_> = all.extract_if(.., |d| d.session.is_empty()).map(|d| (d.tool, d.decider, d.decided)).collect();
+    assert_eq!(own, [("auto mode".into(), Person, Allowed), ("auto mode".into(), Person, Refused)]);
     let who: Vec<_> = all.iter().map(|d| (d.decider, d.decided)).collect();
     assert_eq!(who, [(Model, PassedOn), (Person, Allowed), (Model, Allowed), (Rule, NoVerdict), (Person, Refused)], "{all:#?}");
     assert_eq!(all[3].who, "auto mode is off");

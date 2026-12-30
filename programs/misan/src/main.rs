@@ -294,7 +294,9 @@ impl Args {
             let more = if e.kind() == std::io::ErrorKind::Other { " (--database puts the database into another folder)" } else { "" };
             format!("{e}{more}")
         })?;
-        Ok(self.opened.get_or_init(|| all).store.clone())
+        let store = &self.opened.get_or_init(|| all).store;
+        self.keep.iter().for_each(|k| k.notes_in(store));
+        Ok(store.clone())
     }
 
     /// The saved session to go on with. `resume` goes before what the options say.

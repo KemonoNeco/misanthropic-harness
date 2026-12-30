@@ -200,6 +200,10 @@ writes it and never reads it, so nothing in it allows a call, and agents have no
 - **Gaps.** While the database is away, calls wait. If it refuses a line, the session goes on, marked as not saved, and a small file in the folder `gaps` of the store says which
   session lacks how many decisions, and from when to when. It goes once they are saved after all, and stays if the program ends before. Each list and export says so.
 
+- **Outside of a session**, whoever does what the user says calls `Store::note_decision` with an `Outside`, or `decisions::note_beside` if it has the database and not the store.
+  Such a line has no session. The bridge, `keep`, `goals`, `clearance` and the assistant do that. What a program can cause as often as it likes sets `counts_up`, or the table
+  would grow without end. If the yes to the checks of a goal can't be noted, it doesn't count, and each run of a check asks.
+
 `Store::decisions_command` is the command `/decisions` for all programs. It is for the user alone: never make it a tool of an agent.
 
 ## Memory

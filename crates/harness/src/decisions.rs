@@ -16,6 +16,7 @@ use crate::requests::clean;
 use crate::store::db::{values, Row, Step, Value as Bound, Wrong};
 use crate::store::{failed, json, millis, new_id, time, Store};
 use crate::tools::{cut, words};
+use misan_database::Database;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::io::{self, Write};
@@ -29,7 +30,8 @@ pub(crate) const TABLE: &str = "
         call TEXT NOT NULL, tool TEXT NOT NULL, input TEXT NOT NULL,
         decided TEXT NOT NULL CHECK (decided IN ('allowed', 'refused', 'passed on', 'no verdict')),
         decider TEXT NOT NULL CHECK (decider IN ('person', 'rule', 'model', 'time limit', 'nobody')),
-        who TEXT NOT NULL, why TEXT, asked TEXT, took_ms BIGINT NOT NULL, part_of TEXT, says TEXT, asked_by TEXT, PRIMARY KEY(id, session)
+        who TEXT NOT NULL, why TEXT, asked TEXT, took_ms BIGINT NOT NULL, part_of TEXT, says TEXT, asked_by TEXT,
+        times BIGINT NOT NULL DEFAULT 1, PRIMARY KEY(id, session)
     ) PARTITION BY HASH(session);
     CREATE INDEX decisions_by_session ON decisions(session, id);
     CREATE INDEX decisions_by_work ON decisions(part_of, id) WHERE part_of IS NOT NULL;
@@ -42,7 +44,7 @@ pub(crate) const TABLE: &str = "
         ALTER who SET STATISTICS 0, ALTER why SET STATISTICS 0, ALTER part_of SET STATISTICS 0,
         ALTER says SET STATISTICS 0, ALTER asked_by SET STATISTICS 0;
 ";
-const COLUMNS: &str = "id, session, agent, at, call, tool, input, decided, decider, who, why, asked, took_ms, part_of, says, asked_by";
+const COLUMNS: &str = "id, session, agent, at, call, tool, input, decided, decider, who, why, asked, took_ms, part_of, says, asked_by, times";
 /// Rows that are read at once.
 const PAGE: usize = 200;
 
@@ -215,6 +217,8 @@ pub struct Decision {
     /// Whose call it was, if several sessions work on something, by the name that questions give the user. See [`PartOf::new`]. The
     /// sub-agent in that session is [`Decision::agent`]. This is not who decided.
     pub asked_by: Option<String>,
+    /// How often it was decided within an hour from `at` on, if that counts up. See [`Outside::counts_up`].
+    pub times: i64,
 }
 
 fn as_utc<S: serde::Serializer>(at: &SystemTime, to: S) -> Result<S::Ok, S::Error> {
@@ -282,6 +286,7 @@ fn decision(r: &Row) -> Result<Decision, Wrong> {
         part_of: r.maybe(13)?,
         says: r.maybe(14)?,
         asked_by: r.maybe(15)?,
+        times: r.number(16)?,
     })
 }
 
@@ -348,21 +353,89 @@ fn csv(cells: &[&str]) -> String {
     cells.iter().map(|c| cell(c)).collect::<Vec<_>>().join(",") + "\r\n"
 }
 
+/// What was decided where no guard is, such as by a command that the user typed. The line has an empty session, so it stays when sessions are
+/// deleted. For programs only: no tool of an agent may lead here. Like all lines, it allows nothing. What has the form of a key is left out, but
+/// the program has to leave out the keys that only it knows. It blocks.
+#[derive(Clone, Copy, Debug)]
+pub struct Outside<'a> {
+    /// What it was, such as `/tools keep`.
+    pub what: &'a str,
+    pub input: &'a Value,
+    pub decided: Outcome,
+    pub decider: Decider,
+    /// See [`Decision::who`].
+    pub who: &'a str,
+    pub why: Option<&'a str>,
+    /// See [`PartOf`].
+    pub part_of: Option<&'a str>,
+    /// Which program wanted it, if it wasn't the user.
+    pub asked_by: Option<&'a str>,
+    /// The same by the same program within an hour counts up on one line, which has the first `input`. For what a program can cause as often as it
+    /// likes, or the history would grow without end.
+    pub counts_up: bool,
+}
+
+impl<'a> Outside<'a> {
+    /// The user said yes to this in person, or took it back, which is [`Outcome::Refused`].
+    pub fn user(what: &'a str, input: &'a Value, decided: Outcome) -> Outside<'a> {
+        Outside { what, input, decided, decider: Decider::Person, who: "user", why: None, part_of: None, asked_by: None, counts_up: false }
+    }
+}
+
+/// For how long the same counts up on one line.
+const SAME: i64 = 3_600_000;
+
+/// [`Store::note_decision`] for whoever has the database of the store and not the store. Nothing is noted, and this is no, if no session was ever
+/// saved there. Then there is no history yet.
+pub fn note_beside(db: &Database, made: &Outside) -> io::Result<bool> {
+    outside(db, made).map_err(failed)
+}
+
+fn outside(db: &Database, made: &Outside) -> Result<bool, Wrong> {
+    let mut line = Made { call: new_id(), ..guard::decided_outside(made.what, made.input, made.decided, (made.decider, made.who.into()), made.why.map(String::from)) };
+    let named = |t: Option<&str>| t.map(|t| fits(&clean(t.into(), &[])));
+    (line.part_of, line.asked_by) = (named(made.part_of), named(made.asked_by));
+    db.work(|w| {
+        let mut t = Step(w);
+        if t.row("SELECT 1 WHERE to_regclass('decisions') IS NOT NULL", &[], |_| Ok(()))?.is_none() {
+            return Ok(false);
+        }
+        // As with what a session saves: longer, something else is wrong.
+        t.0.batch("SET LOCAL lock_timeout = '5s'")?;
+        // This runs again if the line to the database broke off, perhaps after it was saved.
+        if t.row("SELECT 1 FROM decisions WHERE session = '' AND call = $1", values![&line.call], |_| Ok(()))?.is_some() {
+            return Ok(true);
+        }
+        if made.counts_up {
+            // Two programs at once must not both begin a line.
+            t.alone("decisions outside of sessions")?;
+            let sql = "UPDATE decisions SET times = times + 1, call = $1 WHERE session = '' AND id = (
+                           SELECT max(id) FROM decisions WHERE session = '' AND at > $2 AND tool = $3 AND decided = $4 AND decider = $5 AND who = $6
+                           AND why IS NOT DISTINCT FROM $7 AND part_of IS NOT DISTINCT FROM $8 AND asked_by IS NOT DISTINCT FROM $9)";
+            let same = values![&line.call, line.at - SAME, &line.tool, line.decided.name(), line.decider.name(), &line.who, line.why.as_deref(),
+                line.part_of.as_deref(), line.asked_by.as_deref()];
+            if t.run(sql, same)? > 0 {
+                return Ok(true);
+            }
+        }
+        insert(&mut t, "", "", &json(&line)).map(|()| true)
+    })
+}
+
 impl Store {
-    /// Notes what was decided outside of a session, where no guard is: `what` it was, such as a command that the user typed, with its details in
-    /// `input`, how it was decided, and by whom. The line has an empty session, so it stays when sessions are deleted.
-    ///
-    /// For programs only: no tool of an agent may lead here. Like all lines, it allows nothing. What has the form of a key is left out, but
-    /// the program has to leave out the keys that only it knows.
-    pub fn note_decision(&self, what: &str, input: &Value, decided: Outcome, (decider, who): (Decider, &str), why: Option<&str>) -> io::Result<()> {
-        let made = Made { call: new_id(), ..guard::decided_outside(what, input, decided, (decider, who.into()), why.map(String::from)) };
-        self.db().work(|t| {
-            // As with what a session saves: longer, something else is wrong.
-            t.0.batch("SET LOCAL lock_timeout = '5s'")?;
-            // This runs again if the line to the database broke off, perhaps after it was saved.
-            let there = t.row("SELECT 1 FROM decisions WHERE session = '' AND call = $1", values![&made.call], |_| Ok(()))?;
-            if there.is_none() { insert(t, "", "", &json(&made)) } else { Ok(()) }
-        }).map_err(failed)
+    /// Notes what was decided outside of a session, see [`Outside`].
+    pub fn note_decision(&self, made: &Outside) -> io::Result<()> {
+        match outside(&self.db().0, made) {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(io::Error::other("The history of decisions is not there.")),
+            Err(e) => {
+                let e = failed(e);
+                Err(match gap::outside(self.folder()) {
+                    Ok(()) => e,
+                    Err(more) => io::Error::other(format!("{e} The history can't say so itself: {more}")),
+                })
+            }
+        }
     }
 
     /// The decisions about calls, the newest first. For the next page, `before` is the number of the last one of this.
@@ -390,7 +463,7 @@ impl Store {
                 &d.id.to_string(), &d.session, &d.agent, &utc(d.at), &d.call, &d.tool, &d.input.to_string(), d.decided.name(),
                 d.decider.name(), &d.who, d.why.as_deref().unwrap_or(""), d.asked.as_deref().unwrap_or(""), &d.took_ms.to_string(),
                 d.part_of.as_deref().unwrap_or(""), d.says.as_deref().unwrap_or(""),
-                d.asked_by.as_deref().unwrap_or(""),
+                d.asked_by.as_deref().unwrap_or(""), &d.times.to_string(),
             ]),
         };
         for gap in self.gaps(wanted)? {

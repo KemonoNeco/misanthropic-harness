@@ -22,6 +22,7 @@ use auto::{Auto, Calls, Hears, Judged, Known, Knows};
 use futures::future::{BoxFuture, FutureExt};
 use line::Shared;
 use misan_harness::agent::{Agent, Compacting, Ended, Event, Listener};
+use misan_harness::decisions::{Outcome, Outside};
 use misan_harness::features::Feature;
 use misan_harness::model::{ErrorKind, Message, Model, ModelError};
 use misan_harness::plugin::{Plugin, Registry};
@@ -39,6 +40,7 @@ use misan_plugin_keep::Keep;
 use misan_plugin_heartbeat::{as_notice, Heartbeat, Report};
 use misan_tui::Beside;
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -465,6 +467,12 @@ impl<F: Front> Host<F> {
             return "That could not be saved. The log of the bot says why.".into();
         }
         self.auto.store(on, Ordering::SeqCst);
+        drop(book);
+        let decided = if on { Outcome::Allowed } else { Outcome::Refused };
+        let noted = self.assistant.as_ref().map_or(Ok(()), |a| a.store().note_decision(&Outside::user("auto mode", &json!({ "on": on }), decided)));
+        if let Err(e) = noted {
+            eprintln!("The history of decisions could not note auto mode: {e}");
+        }
         if on {
             format!("Auto mode is on. When you give me work, I only ask you about what the model takes for dangerous and you did not allow, and always about money and weakening protection. All else runs, also deleting, sending and installing things. The model can be wrong, and it is the same one that does the work. {} ends that.", self.front.command("auto off"))
         } else {

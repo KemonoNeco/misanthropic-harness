@@ -460,6 +460,7 @@ impl Assistant {
         let requests = requests::open(home).map_err(io::Error::other)?;
         let has_jobs = choices.has(Part::Reviews) || heartbeat.is_some();
         let parts = Arc::new(Parts { home: home.clone(), shared: db.clone(), _used: base.used.clone(), choices, key, model, store: base.store.clone(), growth, reviews, clearance, folders, keep: Keep::new(home), requests, heartbeat, project: project.clone(), scripts: OnceLock::new(), cloud: OnceLock::new(), search: OnceLock::new() });
+        parts.keep.notes_in(&parts.store);
         let upkeep = match has_jobs {
             true => Some(Upkeep::open(db, &home.join("upkeep"), jobs::all(&parts), now, Arc::new(ThisComputer))?),
             false => None,

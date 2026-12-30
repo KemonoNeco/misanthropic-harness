@@ -8,7 +8,7 @@ mod history;
 use common::*;
 use history::*;
 use futures::future::BoxFuture;
-use misan_harness::decisions::{Decider, Format, Outcome, PartOf, To, Wanted};
+use misan_harness::decisions::{Decider, Format, Outcome, Outside, PartOf, To, Wanted};
 use misan_harness::guard::{decided_by, passed_on_by, Answer, Approver, Case, Job, Question, Reviewer, Verdict};
 use misan_harness::model::*;
 use misan_harness::plugin::{Hooks, Incoming, Look, Plugin, Registry};
@@ -593,7 +593,7 @@ async fn an_entry_can_name_the_session_that_asked() {
     let one = p.found(&Wanted { words: "worker bob".into(), ..Wanted::default() });
     assert_eq!((one[0].asked_by.as_deref(), one[0].agent.as_str(), one[0].who.as_str()), (Some("Worker 2 of goal 7"), "bob", "user"));
     assert!(p.export(&Wanted::default(), Format::JsonLines).contains("Worker 2 of goal 7"));
-    assert_eq!(cells(&p.export(&Wanted::default(), Format::Csv))[1].last().unwrap(), "Worker 2 of goal 7");
+    assert_eq!(cells(&p.export(&Wanted::default(), Format::Csv))[1][15], "Worker 2 of goal 7");
 }
 
 /// Such as a tool that the user keeps by a command that they type. No session has it, so it goes with none.
@@ -604,8 +604,10 @@ async fn what_a_program_notes_outside_of_a_session_stays() {
     drop(p.does(vec![bash("echo a")], |_| {}).await);
     let key = format!("ghp_{}", "a1B2".repeat(9));
     let input = json!({"name": "own_it", "version": 2, "at": key});
-    p.store().note_decision("/tools keep", &input, Outcome::Allowed, (Decider::Person, "user"), None).unwrap();
-    p.store().note_decision("change by another program", &json!({}), Outcome::Refused, (Decider::Rule, "changes are off"), Some("a setting")).unwrap();
+    p.store().note_decision(&Outside::user("/tools keep", &input, Outcome::Allowed)).unwrap();
+    let empty = json!({});
+    let other = Outside { decider: Decider::Rule, who: "changes are off", why: Some("a setting"), ..Outside::user("change by another program", &empty, Outcome::Refused) };
+    p.store().note_decision(&other).unwrap();
     let ids = p.ids();
     assert_eq!((ids.len(), p.all().len()), (1, 3), "it is no session");
     p.store().delete(&ids[0]).unwrap();
@@ -699,4 +701,42 @@ async fn a_model_that_leaves_the_call_to_the_user_has_a_line_of_its_own() {
     use Outcome::{Allowed, NoVerdict, PassedOn};
     assert_eq!(who(&all), [(Model, PassedOn), (Person, Allowed), (Model, NoVerdict), (Person, Allowed)], "{all:#?}");
     assert_eq!((all[0].call == all[1].call, all[0].who.as_str(), all[0].why.as_deref()), (true, "judge-2", Some("it is dangerous")));
+}
+
+/// A program that is refused can try again without end, and the history must not grow with it.
+#[tokio::test]
+async fn the_same_refusal_of_the_same_program_counts_up_on_one_line_for_an_hour() {
+    let p = place();
+    let s = p.store();
+    let note = |what: &str, by: &str, why: &str, n: i64| {
+        let input = json!({"text": n});
+        let line = Outside { decider: Decider::Rule, who: "off", why: Some(why), asked_by: Some(by), counts_up: true, ..Outside::user(what, &input, Outcome::Refused) };
+        s.note_decision(&line).unwrap();
+    };
+    (0..200).for_each(|n| note("hint", "one", "no", n));
+    [("hint", "two", "no"), ("item", "one", "no"), ("hint", "one", "never")].iter().for_each(|(what, by, why)| note(what, by, why, 0));
+    note("hint", "one", "no", 7);
+    let seen = || p.all().into_iter().map(|d| (d.tool, d.asked_by.unwrap(), d.why.unwrap(), d.times)).collect::<Vec<_>>();
+    let line = |what: &str, by: &str, why: &str, times| (what.to_string(), by.to_string(), why.to_string(), times);
+    let first = [line("hint", "one", "no", 201), line("hint", "two", "no", 1), line("item", "one", "no", 1), line("hint", "one", "never", 1)];
+    assert_eq!(seen(), first);
+    assert_eq!(p.all()[0].input["text"], 0);
+    assert!(s.decisions_command("/decisions", "", 0, To::Anywhere(&p.root)).unwrap().contains("refused by rule (off), 201 times within an hour: hint"));
+    assert_eq!(cells(&p.export(&Wanted::default(), Format::Csv))[1].last().unwrap(), "201");
+    // After an hour, a new one begins. What the user decides never counts up.
+    stores::beside(&p.folder, "UPDATE misan.decisions SET at = at - 3600001");
+    note("hint", "one", "no", 8);
+    let yes = json!({});
+    (0..2).for_each(|_| s.note_decision(&Outside::user("/tools keep", &yes, Outcome::Allowed)).unwrap());
+    assert_eq!(p.all().iter().map(|d| d.times).collect::<Vec<_>>(), [201, 1, 1, 1, 1, 1, 1]);
+    // Many at once.
+    std::thread::scope(|all| (0..4).for_each(|_| drop(all.spawn(|| (0..10).for_each(|n| note("many", "one", "no", n))))));
+    let many = p.found(&Wanted { tool: Some("many".into()), ..Wanted::default() });
+    assert_eq!(many.iter().map(|d| d.times).collect::<Vec<_>>(), [40]);
+    // What the store refuses is one gap, however often.
+    stores::beside(&p.folder, "ALTER TABLE misan.decisions RENAME COLUMN why TO away");
+    let line = Outside::user("/tools keep", &yes, Outcome::Allowed);
+    (0..3).for_each(|_| drop(s.note_decision(&line).unwrap_err()));
+    let gaps = s.gaps(&Wanted::default()).unwrap();
+    assert!(gaps.len() == 1 && gaps[0].missing == 3 && gaps[0].to_string().contains("3 decisions outside of a session"), "{gaps:?}");
 }

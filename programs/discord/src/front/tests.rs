@@ -985,6 +985,15 @@ async fn a_tool_of_its_own_needs_the_owners_yes_to_its_whole_text() {
     assert!(says("keep it").await.contains("text.txt") && lock(&t.channel.sent)[0].contains(&script));
     assert!(says("").await.contains("asks once in each session"));
     assert!(says("keep it").await.contains("from now on") && says("").await.contains("runs without a question"));
+    // The history has what the owner said here outside of a conversation, and who answers their questions.
+    says("ask it").await;
+    t.rooms.auto("on");
+    t.rooms.auto("off");
+    let mut all = t.rooms.assistant().unwrap().store().decisions(&Wanted { session: Some(String::new()), ..Wanted::default() }, None, 9).unwrap();
+    all.reverse();
+    let all: Vec<_> = all.iter().map(|d| (d.tool.as_str(), d.decided, d.decider)).collect();
+    use misan_harness::decisions::{Decider::Person, Outcome::{Allowed, Refused}, Wanted};
+    assert_eq!(all, [("/tools keep", Allowed, Person), ("/tools ask", Refused, Person), ("auto mode", Allowed, Person), ("auto mode", Refused, Person)]);
 }
 
 #[tokio::test]

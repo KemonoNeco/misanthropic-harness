@@ -31,7 +31,7 @@ impl Gap {
         Decision {
             id: 0, session: self.session.clone(), agent: self.agent.clone(), at: time(self.from), call: String::new(), tool: String::new(),
             input: Value::Null, decided: Outcome::NotSaved, decider: Decider::Nobody, who: "gap in the history".into(), why: Some(self.to_string()),
-            asked: None, took_ms: self.to.saturating_sub(self.from), part_of: None, says: None, asked_by: None,
+            asked: None, took_ms: self.to.saturating_sub(self.from), part_of: None, says: None, asked_by: None, times: 1,
         }
     }
 
@@ -46,7 +46,8 @@ impl std::fmt::Display for Gap {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         let of = if self.agent.is_empty() { String::new() } else { format!(", agent {}", self.agent.escape_debug()) };
         let (from, to) = (utc(time(self.from)), utc(time(self.to)));
-        write!(f, "This history has a gap: {} decisions of the session {}{of} from {from} to {to} could not be saved.", self.missing, self.session)
+        let of = if self.session.is_empty() { "outside of a session".into() } else { format!("of the session {}{of}", self.session) };
+        write!(f, "This history has a gap: {} decisions {of} from {from} to {to} could not be saved.", self.missing)
     }
 }
 
@@ -60,22 +61,10 @@ impl Mark {
         let at: Vec<i64> = lines.iter().map(|l| serde_json::from_str::<Made>(l).map_or_else(|_| millis(SystemTime::now()), |m| m.at)).collect();
         let (Some(from), Some(to)) = (at.iter().min(), at.iter().max()) else { return Ok(()) };
         let gap = Gap { session: session.into(), agent: agent.into(), from: *from, to: *to, missing: at.len() };
-        let folder = store.join(FOLDER);
-        private_folder(&folder)?;
-        // Under another name first, so that nobody finds half of it.
-        let new = folder.join(format!("{}.new", new_id()));
-        let written = private_file(&new).and_then(|mut file| {
-            file.write_all(json(&gap).as_bytes())?;
-            file.sync_all()?;
-            let path = self.0.clone().unwrap_or_else(|| folder.join(format!("{}.json", new_id())));
-            std::fs::rename(&new, &path)?;
-            self.0 = Some(path);
-            Ok(())
-        });
-        if written.is_err() {
-            let _ = std::fs::remove_file(&new);
-        }
-        written
+        let path = self.0.clone().unwrap_or_else(|| store.join(FOLDER).join(format!("{}.json", new_id())));
+        write(&path, &gap)?;
+        self.0 = Some(path);
+        Ok(())
     }
 
     /// All is saved. If the file can't be deleted, the next time tries it again.
@@ -84,6 +73,31 @@ impl Mark {
             self.0 = None;
         }
     }
+}
+
+fn write(path: &Path, gap: &Gap) -> io::Result<()> {
+    let folder = path.parent().expect("it lies in one");
+    private_folder(folder)?;
+    // Under another name first, so that nobody finds half of it.
+    let new = folder.join(format!("{}.new", new_id()));
+    let written = private_file(&new).and_then(|mut file| {
+        file.write_all(json(gap).as_bytes())?;
+        file.sync_all()?;
+        std::fs::rename(&new, path)
+    });
+    if written.is_err() {
+        let _ = std::fs::remove_file(&new);
+    }
+    written
+}
+
+/// One more is missing that belongs to no session. All of them share a file, since a program could cause them without end. Nobody tries them
+/// again, so it stays.
+pub(super) fn outside(store: &Path) -> io::Result<()> {
+    let (path, now) = (store.join(FOLDER).join("outside.json"), millis(SystemTime::now()));
+    let old = std::fs::read_to_string(&path).ok().and_then(|t| serde_json::from_str::<Gap>(&t).ok());
+    let old = old.unwrap_or(Gap { session: String::new(), agent: String::new(), from: now, to: now, missing: 0 });
+    write(&path, &Gap { to: now, missing: old.missing + 1, ..old })
 }
 
 fn all(store: &Path) -> io::Result<Vec<(PathBuf, Gap)>> {

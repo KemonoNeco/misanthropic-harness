@@ -337,7 +337,7 @@ fn a_worker_has_what_the_user_agreed_to_in_the_window_where_they_began_the_goal(
         w.press("y");
     }
     w.seen.until("all-finished");
-    w.press("/goal set Have a file --check test -f made\r");
+    w.press("/goal set Have a file\ncheck: test -f made\r");
     for what in ["touch made", "added-s"] {
         w.seen.until(what);
         w.press("y");
@@ -356,6 +356,29 @@ fn a_worker_has_what_the_user_agreed_to_in_the_window_where_they_began_the_goal(
     assert!(!all.iter().any(|d| d["tool"] == "ToolOffer"));
     let offer = w.decisions(home.path(), "offer.json", "tool:ToolOffer").remove(0);
     assert!(offer["says"].as_str().unwrap().contains("return await call('Bash'") && offer["part_of"].is_null(), "{offer}");
+    // What they typed outside of a session has its line too: the goal with its check, and the tool that they keep and take back.
+    let checks = of("checks of a goal");
+    assert_eq!((&checks["decider"], &checks["decided"], &checks["session"]), (&json!("person"), &json!("allowed"), &json!("")));
+    assert_eq!(checks["input"]["checks"], json!([{"tool": "Bash", "command": "test -f made"}]));
+    // Being shown it is no yes, so the first of these two gives no line.
+    w.press("/tools keep it\r");
+    w.seen.until("type the same once more");
+    let mut typed = vec![];
+    for (n, command) in ["/tools keep it\r", "/tools ask it\r", "/mcp remove s\r"].into_iter().enumerate() {
+        w.press(command);
+        let end = Instant::now() + Duration::from_secs(30);
+        for i in 0.. {
+            typed = w.decisions(home.path(), &format!("typed-{n}-{i}.json"), "by:person");
+            typed.retain(|d| d["session"] == "" && d["tool"] != "checks of a goal");
+            if typed.len() > n {
+                break;
+            }
+            assert!(Instant::now() < end, "{command}: {typed:?}");
+        }
+    }
+    let seen: Vec<_> = typed.iter().map(|d| (d["tool"].as_str().unwrap(), d["decided"].as_str().unwrap(), d["who"].as_str().unwrap())).collect();
+    assert_eq!(seen, [("/tools keep", "allowed", "user"), ("/tools ask", "refused", "user"), ("/mcp remove", "refused", "user")]);
+    assert!(typed[0]["input"]["text"].as_str().unwrap().contains("return await call('Bash'"), "{typed:?}");
     w.press("/quit\r");
     w.ends();
     let sent = sent.lock().unwrap().clone();

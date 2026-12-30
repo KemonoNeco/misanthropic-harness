@@ -520,6 +520,12 @@ fn a_folder_that_was_taken_back_from_a_service_stays_so_at_the_next_start() {
     run(&["report"]);
     let left = run(&["clear"]);
     assert!(!left.contains("far.example") && left.contains("other.example"), "{left}");
+    // The history has each of them once, also the one that was given as an option.
+    let store = misan_import::open(&at.join("sessions"), None, &|_| {}).unwrap().store;
+    let mut all = store.decisions(&misan_harness::decisions::Wanted::default(), None, 9).unwrap();
+    all.reverse();
+    let all: Vec<_> = all.iter().map(|d| (d.tool.as_str(), d.input["service"].as_str().unwrap(), d.decided.name(), d.decider.name())).collect();
+    assert_eq!(all, [("clear", "far.example", "allowed", "person"), ("clear", "other.example", "allowed", "person"), ("unclear", "far.example", "refused", "person")]);
 }
 
 /// Says what it was told to call.
