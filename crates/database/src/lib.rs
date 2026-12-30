@@ -379,6 +379,8 @@ impl Database {
     /// Makes the tables of this part of the harness, or brings them to the last of these steps. A step that was once in use
     /// never changes. One program at a time does this.
     pub fn migrate(&self, part: &str, steps: &[&str]) -> Result<(), Error> {
+        #[cfg(feature = "testing")]
+        testing::note_steps(part, steps);
         self.work(|w| {
             w.run("SELECT pg_advisory_xact_lock($1)", &[&CHANGES])?;
             w.batch(&format!(

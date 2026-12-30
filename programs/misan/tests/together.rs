@@ -119,6 +119,29 @@ fn whoever_stands_before_the_user_passes_on_all_that_is_asked() {
     assert!(found.is_empty(), "{found:#?}");
 }
 
+/// N55 with N64. Containers of one user share one place, which only `Containers::find` knows. With a second one, workers and a security test
+/// would not know of each other and could work in one folder at once.
+#[test]
+fn no_program_builds_a_second_place_for_containers() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let mut left: Vec<PathBuf> = ["plugins", "programs"].map(|f| root.join(f)).into();
+    let (mut looked, mut found) = (0, vec![]);
+    while let Some(folder) = left.pop() {
+        for path in std::fs::read_dir(folder).unwrap().map(|e| e.unwrap().path()) {
+            if path.is_dir() {
+                left.extend(Some(path).filter(|p| !["tests", "target", "containers"].iter().any(|n| p.ends_with(n))));
+            } else if path.extension().is_some_and(|e| e == "rs") && !path.ends_with("tests.rs") {
+                looked += 1;
+                let source = std::fs::read_to_string(&path).unwrap().replace("\r\n", "\n");
+                let source = source.split("\n#[cfg(test)]").next().unwrap_or_default();
+                found.extend(["Containers::find_in", "Containers::find_by"].into_iter().filter(|w| source.contains(w)).map(|w| format!("{}: {w}", path.display())));
+            }
+        }
+    }
+    assert!(looked > 50 && root.join("plugins/containers/src/lib.rs").exists(), "only {looked} were looked at");
+    assert!(found.is_empty(), "{found:#?}");
+}
+
 #[test]
 fn an_approver_that_drops_a_question_is_found() {
     let ways = ["choose".to_string(), "secret".into()];

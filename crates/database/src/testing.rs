@@ -4,7 +4,7 @@
 //! The first run fetches PostgreSQL. After that, no network is needed.
 
 use crate::{files, link, wait, Error, Place, Server, MOST};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 use tokio_postgres::Client;
@@ -12,6 +12,19 @@ use tokio_postgres::Client;
 static SERVER: Mutex<Weak<Server>> = Mutex::new(Weak::new());
 /// The databases of this run, each with the folder that it is for.
 static MADE: Mutex<Option<HashMap<PathBuf, String>>> = Mutex::new(None);
+
+/// The steps by which each part made its tables in this run.
+static STEPS: Mutex<BTreeMap<String, Vec<String>>> = Mutex::new(BTreeMap::new());
+
+pub(crate) fn note_steps(part: &str, steps: &[&str]) {
+    let mut all = STEPS.lock().unwrap_or_else(PoisonError::into_inner);
+    all.insert(part.into(), steps.iter().map(|s| s.to_string()).collect());
+}
+
+/// Those steps, by the names of the parts that were opened so far. So a test needs no way into the parts to try them at each age.
+pub fn steps() -> BTreeMap<String, Vec<String>> {
+    STEPS.lock().unwrap_or_else(PoisonError::into_inner).clone()
+}
 
 /// Where the server of this run lies, and the program files for all of them.
 pub fn folder() -> PathBuf {
