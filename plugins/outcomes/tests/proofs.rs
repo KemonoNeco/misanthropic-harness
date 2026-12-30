@@ -522,6 +522,58 @@ fn an_undo_keeps_a_link_and_who_may_read_the_file() {
     }
 }
 
+/// A link can lead to another one that the user turned meanwhile, and so can the folder.
+#[cfg(unix)]
+#[test]
+fn an_undo_changes_nothing_that_a_link_leads_to_only_now() {
+    use std::os::unix::fs::symlink;
+    let turn = |s: &Set, from: &str, to: &str| {
+        let _ = std::fs::remove_file(s.at(from));
+        symlink(to, s.at(from)).unwrap();
+    };
+    for case in ["chain", "chain to nothing", "folder"] {
+        let s = Set::new();
+        s.file("theirs/more.md", "weeks of work");
+        s.file("theirs/SKILL.md", "weeks of work");
+        match case {
+            "chain" => {
+                turn(&s, "skill/more.md", "current.md");
+            }
+            "chain to nothing" => {
+                turn(&s, "skill/more.md", "current.md");
+                turn(&s, "skill/current.md", "v1.md");
+            }
+            _ => {
+                std::fs::rename(s.at("skill"), s.at("mine")).unwrap();
+                turn(&s, "skill", "mine");
+            }
+        }
+        let p = s.fix("x").unwrap();
+        s.change();
+        p.start().unwrap();
+        // The new version of a file that was not there, which is taken back below.
+        let undo = |p: &Proof| p.put_back().map_err(|e| e.to_string());
+        if case == "folder" {
+            turn(&s, "skill", "theirs");
+        } else {
+            turn(&s, "skill/current.md", "../theirs/more.md");
+        }
+        assert!(undo(&p).unwrap_err().contains("leads somewhere else now"), "{case}");
+        for f in ["more.md", "SKILL.md"] {
+            assert_eq!(std::fs::read_to_string(s.at("theirs").join(f)).unwrap(), "weeks of work", "{case} {f}");
+        }
+        // Once it leads there again, it goes on.
+        match case {
+            "chain" => std::fs::remove_file(s.at("skill/current.md")).unwrap(),
+            "chain to nothing" => turn(&s, "skill/current.md", "v1.md"),
+            _ => turn(&s, "skill", "mine"),
+        }
+        undo(&p).unwrap();
+        p.is_undone().unwrap();
+        assert!(!s.at("skill/more.md").exists() && !s.at("skill/v1.md").exists(), "{case}");
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn a_file_of_a_task_can_still_be_run() {

@@ -60,6 +60,9 @@ struct Fixed {
     /// Where each of the files led if it was a link, and where it really was. Nothing in older proofs.
     #[serde(default)]
     leads: Vec<(Option<PathBuf>, PathBuf)>,
+    /// Where the folder of each file really was.
+    #[serde(default)]
+    folders: Vec<PathBuf>,
     tasks: PathBuf,
     rules: PathBuf,
     /// Each task with the hash of its files.
@@ -242,6 +245,26 @@ fn real(file: &Path) -> PathBuf {
     file.canonicalize().ok().or_else(in_folder).unwrap_or_else(|| file.into())
 }
 
+/// The path with links followed, also if there is nothing yet at the end of it or in its folders.
+fn followed(path: &Path) -> PathBuf {
+    let whole = path.ancestors().find_map(|a| Some((a, a.canonicalize().ok()?)));
+    whole.and_then(|(a, real)| Some(real.join(path.strip_prefix(a).ok()?))).unwrap_or_else(|| path.into())
+}
+
+fn folder_of(file: &Path) -> PathBuf {
+    file.parent().map(followed).unwrap_or_default()
+}
+
+/// Where what is written into a file ends up. A link can lead to another one, and the last one to nothing.
+fn end(file: &Path) -> PathBuf {
+    let mut at = followed(file);
+    for _ in 0..40 {
+        let Ok(to) = std::fs::read_link(&at) else { break };
+        at = followed(&folder_of(&at).join(to));
+    }
+    at
+}
+
 /// Keeps every tool from these folders, and lets the user be asked about each command. With [`Commands`] as the way to the
 /// user, no command runs but those that it names.
 pub fn close(mut settings: Settings, folders: &[&Path]) -> Result<Settings, String> {
@@ -318,7 +341,8 @@ impl Proof {
             expects: t.expects.into(),
             with: t.with.into(),
             rights: absolute.iter().map(|f| rights(f)).collect(),
-            leads: absolute.iter().map(|f| (std::fs::read_link(f).ok(), real(f))).collect(),
+            leads: absolute.iter().map(|f| (std::fs::read_link(f).ok(), end(f))).collect(),
+            folders: absolute.iter().map(|f| folder_of(f)).collect(),
             files: absolute,
             rules_hash: hash_of(&rules)?,
             tasks,
@@ -614,6 +638,11 @@ impl Proof {
     pub fn put_back(&self) -> io::Result<()> {
         for (i, (f, old)) in self.fixed.files.iter().zip(self.kept("old")?).enumerate() {
             let lead = self.fixed.leads.get(i);
+            let elsewhere = || Err(io::Error::other(format!("{} leads somewhere else now, so nothing was changed there.", display(f))));
+            // What lies there is not what the proof is about.
+            if self.fixed.folders.get(i).is_some_and(|was| folder_of(f) != *was) {
+                return elsewhere();
+            }
             if let Some((link, _)) = lead.filter(|(link, _)| std::fs::read_link(f).ok() != *link) {
                 // The change made a link of it, or another one. What that leads to is none of the proof's.
                 crate::log::remove(f)?;
@@ -621,17 +650,14 @@ impl Proof {
                     make_link(to, f)?;
                 }
             }
+            if lead.is_some_and(|(_, was)| end(f) != *was) {
+                return elsewhere();
+            }
             let Some(b) = old else {
                 // Of a link that led to nothing, only what is there now goes.
-                match lead {
-                    Some((Some(_), _)) => f.canonicalize().map_or(Ok(()), |there| crate::log::remove(&there))?,
-                    _ => crate::log::remove(f)?,
-                }
+                crate::log::remove(lead.map_or(f, |(_, was)| was))?;
                 continue;
             };
-            if lead.is_some_and(|(_, was)| real(f) != *was) {
-                return Err(io::Error::other(format!("{} leads somewhere else now, so nothing was written there.", display(f))));
-            }
             // Into the file itself, so that a link leads to it and it belongs to whom it did. If this is cut off, the old version is still
             // in the folder of the proof, which has not ended then.
             let is_there = bytes(f).is_ok_and(|now| now.as_ref() == Some(&b));
