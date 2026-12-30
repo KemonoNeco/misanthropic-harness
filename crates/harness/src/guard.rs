@@ -757,6 +757,9 @@ impl Job {
         let wrote = self.shared.would_run(&format!("{}\n{}", ask.sent.join("\n"), ask.program));
         ask.agent_wrote = wrote.into_iter().map(|w| w.path).collect();
         ask.heard_others = self.heard_others();
+        for text in ask.sent.iter_mut().chain([&mut ask.what, &mut ask.program]) {
+            *text = self.settings.env.hidden.hide(std::mem::take(text));
+        }
         let user = self.approver.clone();
         Box::pin(async move { user.secret(&ask).await })
     }

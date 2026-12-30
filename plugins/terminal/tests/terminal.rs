@@ -554,6 +554,23 @@ async fn the_user_is_told_when_the_agent_wrote_what_asks_for_the_password() {
     assert!(asks[0].agent_wrote.iter().any(|p| p.ends_with("sudo.sh")), "{:?}", asks[0]);
 }
 
+/// The question can be shown and kept elsewhere, like all others.
+#[tokio::test]
+async fn a_known_key_is_not_in_the_question_for_a_password() {
+    let w = World::new();
+    let known = "Zebra-77-stripes";
+    let hides = |c: Config| {
+        c.settings.hide_key("ZOO", known);
+        c
+    };
+    let (mut s, id) = w.open(&hides).await;
+    s.send(id, &format!("X={known}")).await;
+    s.send(id, &format!("echo {known}; read -rsp 'Password: ' p")).await;
+    s.call("TerminalPassword", json!({"terminal": id, "what": format!("for {known}")})).await;
+    let asks = s.user.secrets.lock().unwrap();
+    assert!(asks[0].sent.len() == 2 && !format!("{:?}", asks[0]).contains(known), "{:?}", asks[0]);
+}
+
 #[tokio::test]
 async fn nothing_is_left_after_close() {
     let (w, sleeps) = (World::new(), Sleeps::new(241));
