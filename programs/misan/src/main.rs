@@ -607,9 +607,10 @@ mod tests {
         let url = format!("http://{}", l.local_addr().unwrap());
         let served = std::thread::spawn(move || {
             use std::io::Read;
+            // It says that each connection ends, or the next request could go into one that is just closing.
             // It says no to everything, but only the second request is the chat.
             let mut chat = String::new();
-            for says in ["200 OK\r\ncontent-length: 2\r\n\r\n{}", "400 Bad\r\ncontent-length: 35\r\n\r\n{\"error\":\"m does not support that\"}"] {
+            for says in ["200 OK\r\nconnection: close\r\ncontent-length: 2\r\n\r\n{}", "400 Bad\r\nconnection: close\r\ncontent-length: 35\r\n\r\n{\"error\":\"m does not support that\"}"] {
                 let (mut s, _) = l.accept().unwrap();
                 s.set_read_timeout(Some(std::time::Duration::from_secs(20))).unwrap();
                 let (mut got, mut part) = (vec![], [0; 4096]);

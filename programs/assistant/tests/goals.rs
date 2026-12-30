@@ -154,13 +154,20 @@ async fn the_limit_of_the_month_holds_for_goals_too_and_the_costs_show_them() {
         let base = Base::at(at, misan_database::testing::place(&at.join("sessions"))).unwrap();
         misan_assistant::cloud::costs(at, Some(&base), choices, 0)
     };
-    assert!(costs(&Choices::default()).unwrap_err().contains("no model that costs money"));
+    assert!(costs(&Choices::default()).unwrap_err().contains("no model whose price is known"));
     let desk = open_by(at, &model, paid(Some(0))).goals("/goal ", Arc::new(Yes::default()), |_| ()).await.unwrap();
     desk.command("set Have a file\ncheck: test -f made\nmoney: 2").await.unwrap();
     desk.command("start").await.unwrap();
     tokio::time::timeout(Duration::from_secs(60), desk.rests()).await.unwrap();
     let report = desk.command("show 1").await.unwrap();
     assert!(model.0.lock().unwrap().is_empty() && !report.contains("is done.") && report.contains("are left of the $0.00 for 20"), "{report}");
+    // More for the goal doesn't help, so that isn't what the user is told to do, however often they try.
+    for go in ["go 1", "go 1 money: 10", "go 1"] {
+        let no = desk.command(go).await.unwrap_err();
+        assert!(no.contains("The limit of the month is used up") && no.contains("--dollars-a-month") && !no.contains("money: 10"), "{no}");
+    }
+    let report = desk.command("show 1").await.unwrap();
+    assert!(report.contains("--dollars-a-month") && !report.contains("money: 10"), "{report}");
     drop(desk);
     // What `cloud.json` says holds for goals as well, and never does an option allow more than it.
     let cloud = |most: serde_json::Value| {

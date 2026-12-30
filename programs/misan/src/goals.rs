@@ -97,6 +97,11 @@ impl House for Rooms {
         self.budget().ok()?.0.purpose(&purpose(goal)).ok()?.map(|p| p.to_string())
     }
 
+    fn out_of_month(&self, goal: TaskId) -> Option<String> {
+        let month = self.budget().ok()?.0.purpose(&purpose(goal)).ok()??.by_month?;
+        Some(format!("The limit of the month is used up: {month}. It is for all goals together. --dollars-a-month sets another one at the next start."))
+    }
+
     fn crew(&self, project: &Path, goal: Option<TaskId>) -> Result<Crew, String> {
         let name = self.args.model.as_deref().ok_or("Say with --model which model works on goals.")?;
         let model = self.args.model(name, self.args.effort.as_deref()).map_err(|e| e.to_string())?;

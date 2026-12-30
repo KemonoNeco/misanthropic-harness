@@ -130,6 +130,9 @@ struct OfMonth {
     models: BTreeMap<String, Used>,
     /// The user heard that most of it is used up.
     told: bool,
+    /// For which limit that was. Nothing if an earlier version said it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    told_for: Option<Money>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -166,9 +169,11 @@ impl State {
         let of = self.months.get_mut(month)?;
         let sum = |price: fn(&Used) -> Money| of.models.values().map(price).sum::<Money>();
         let (spent, guessed) = (sum(|u| u.cost.plus(u.at_most)), sum(|u| u.at_most));
-        if !spent.reaches(WARN, limit) || std::mem::replace(&mut of.told, true) {
+        // A higher limit is another one, and most of that can be used up later.
+        if !spent.reaches(WARN, limit) || of.told && of.told_for.is_none_or(|l| limit <= l) {
             return None;
         }
+        (of.told, of.told_for) = (true, Some(limit));
         let guess = match guessed.is_zero() {
             true => String::new(),
             false => format!(" {guessed} of that is the highest price of requests whose cost is not known."),
@@ -736,6 +741,27 @@ mod tests {
             told.push(r.settle(&TOKEN, used(1_000_000)).unwrap().is_some());
         }
         assert_eq!(told, [false, false, false, false, false, false, false, true, false]);
+    }
+
+    #[test]
+    fn the_user_hears_it_again_for_a_higher_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        at(dir.path(), EVE, 0);
+        let with = |dollars| {
+            let db = Database::open(testing::place(dir.path())).unwrap();
+            Budget::with_clock(&db, dir.path(), Money::dollars(dollars), 0, || UNIX_EPOCH + Duration::from_secs(EVE)).unwrap()
+        };
+        let tells = |b: &Budget| {
+            let mut r = take(b, 1).ok().unwrap();
+            r.sent();
+            r.settle(&TOKEN, used(1_000_000)).unwrap().is_some()
+        };
+        let b = with(10);
+        assert_eq!((0..9).filter(|_| tells(&b)).count(), 1);
+        let b = with(20);
+        assert_eq!((0..9).map(|_| tells(&b)).collect::<Vec<_>>(), [false, false, false, false, false, false, true, false, false]);
+        // Back at a lower one, there is nothing new.
+        assert!(!tells(&with(19)));
     }
 
     #[test]

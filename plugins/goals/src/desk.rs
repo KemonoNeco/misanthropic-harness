@@ -61,6 +61,10 @@ pub trait House: Send + Sync {
     fn money(&self, _goal: TaskId) -> Option<String> {
         None
     }
+    /// If it is the limit of the month and not its own that keeps this goal from going on, what the user can do about it. It waits for the database.
+    fn out_of_month(&self, _goal: TaskId) -> Option<String> {
+        None
+    }
     /// It has ended, so what went along holds no longer. A pause is no end. It can be said more than once.
     fn is_over(&self, _goal: TaskId) {}
     /// Something that the user should read, while they do something else. It can hold what others wrote.
@@ -671,9 +675,11 @@ impl Desk {
         if let Some(money) = self.0.house.as_ref().and_then(|h| h.money(id)) {
             write!(out, "\nMoney: {money}").expect("a text takes all");
         }
+        let by_month = self.0.house.as_ref().filter(|_| r.task.state == TaskState::OutOfBudget).and_then(|h| h.out_of_month(id));
         let can = match r.task.state {
             _ if self.0.house.is_none() => String::new(),
-            TaskState::OutOfBudget if r.task.why.contains(NO_MONEY) => format!("{before}go {id} money: 10 goes on with that much in all, as far as the limit of the month allows."),
+            TaskState::OutOfBudget if by_month.is_some() => format!("{} Then {before}go {id} goes on.", by_month.unwrap_or_default()),
+            TaskState::OutOfBudget if r.task.why.contains(NO_MONEY) => format!("{before}go {id} money: 10 goes on with that much in all."),
             TaskState::Waiting | TaskState::Paused if !self.0.mine.borrow().contains(&id) => format!("{before}go {id} goes on with it."),
             TaskState::OutOfBudget => format!("{before}go {id} rounds: {} goes on with more. tokens: and time: go the same way.", r.task.budget.rounds.saturating_mul(2)),
             TaskState::NeedsUser => format!("{before}go {id} goes on, with your answer behind it if you were asked something. {before}yes {id} says that you looked and it is reached."),
@@ -879,6 +885,11 @@ impl Desk {
         }
         if info.state == TaskState::OutOfBudget && more.is_nothing() && !has_room(&info) {
             return Err(format!("Goal {id} has used up its budget: {}. Say how much it can use in all, such as {}go {id} rounds: {}.", info.budget, self.0.before, info.budget.rounds.saturating_mul(2)));
+        }
+        // More for the goal would not help then.
+        let house = self.0.house.clone().filter(|_| info.state == TaskState::OutOfBudget);
+        if let Some(what) = tokio::task::spawn_blocking(move || house.and_then(|h| h.out_of_month(id))).await.ok().flatten() {
+            return Err(format!("Goal {id} can't go on. {what}"));
         }
         // They can have raised the limit before.
         let money = if more.money.is_none() { self.crew(&info.project, Some(id)).await?.money } else { None };

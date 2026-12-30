@@ -679,6 +679,14 @@ async fn a_task_goes_to_the_model_elsewhere_only_from_cleared_folders_and_its_co
     // $3 and $15 for a million: 1,000 tokens and 10.
     let costs = misan_assistant::cloud::costs(home.path(), Some(&base(home.path())), &Choices::default(), 0).unwrap();
     assert!(costs.contains("cloud (far.example): $0.01 for 1 requests"), "{costs}");
+    // What the user says with an option holds for it too. The file allows a dollar.
+    let cloud = misan_assistant::cloud::Cloud::read(home.path(), |_| Ok("a-key".into())).unwrap().unwrap();
+    let c = Choices { url: Some("http://127.0.0.1:1/v1".into()), off: vec![Part::Reviews], dollars_a_month: Some(0), ..Choices::default() };
+    let a = Assistant::open(&base(home.path()), c, None, here.clone(), Some(project.path()), Reviews::default()).unwrap().with_cloud(cloud.with(far.clone()));
+    say(&a, None, "Hello").await;
+    let told = here.0.lock().unwrap().pop().unwrap();
+    assert!(told.contains("Nothing was sent") && far.0.lock().unwrap().len() == 1, "{told}");
+    drop(a);
     // Without the file, nothing is left of it, and a conversation starts as before.
     std::fs::remove_file(&file).unwrap();
     say(&local(), None, "Hello").await;

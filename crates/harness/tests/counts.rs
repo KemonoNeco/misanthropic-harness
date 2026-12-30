@@ -96,6 +96,13 @@ async fn the_counts_are_right() {
     a.say("say it again", &mut |_| {}).await.unwrap();
     assert!(a.used().by_role().is_empty());
     drop(a);
+    // Without a name, nothing is lost.
+    let mut c = config("talk", vec![says("done")]);
+    c.counts_as = CountsAs::Named("".into());
+    let mut a = session::start(c).await.unwrap();
+    a.say("one more", &mut |_| {}).await.unwrap();
+    assert!(a.used().by_role().contains_key("talk"));
+    drop(a);
 
     let sum = Summary::read(&at("log")).unwrap();
     let book = book.lock().unwrap().clone();
