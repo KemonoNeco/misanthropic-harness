@@ -16,7 +16,8 @@ target/release/misan-measure-growth report --out results/qwen4-35b
 ```
 
 - **Begin with `c1`, `c2` and `e3`.** They show whether the learning loop works at all, and need no judge.
-- **Try it first** with `--cases 1`. Then go on with the same command without it: what is done is kept.
+- **Try it first** with `--cases 1`. Then go on with the same command without it: what is done is kept. Only `e4` and `e7` begin anew in another
+  folder, since the conversations of a trial that came to its end are gone.
 - **Stop it** at any time with Ctrl+C. The same command goes on with the next case. A case that was cut short is done again.
 - **If the server refuses a request** (wrong model name, an option that it doesn't know, no key, too small a window for even the first
   request), the run stops, and nothing is saved for that case. Only an answer that takes too long, or a conversation that outgrows the
