@@ -11,11 +11,14 @@
 mod adds;
 mod calls;
 pub(crate) mod hooks;
+mod onlooker;
 
 pub use adds::{Events, Memories, MemoryKind, Rank, Remembered, Section, Shown, Skills};
-pub use calls::{Answered, Caller};
+pub use calls::{Agreed, Answered, Caller};
 pub(crate) use calls::Ask;
 pub use hooks::{Called, Ending, Hooks, Next, Then, Told, CARRIED_BYTES};
+pub use onlooker::Onlooker;
+pub(crate) use onlooker::{Unasked, LOOKS, NAME as JUDGE};
 
 use crate::agent::Listener;
 use crate::local::LocalOnly;
@@ -186,6 +189,7 @@ pub(crate) struct Base {
     pub utc_offset: i32,
     pub memory: Option<Arc<Memory>>,
     pub used: Used,
+    pub onlooker: Onlooker,
 }
 
 impl Say {
@@ -346,6 +350,11 @@ impl Registry {
     /// into the record.
     pub fn judge(&self) -> Arc<dyn Model> {
         self.base.judge.clone()
+    }
+
+    /// Agents that judge with the same model and can look for themselves, but change nothing. There are some once the session has started.
+    pub fn onlooker(&self) -> Onlooker {
+        self.base.onlooker.clone()
     }
 
     /// How many tokens the session took so far, with those of its sub-agents and helpers. It goes on counting while the session runs.
