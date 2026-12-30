@@ -11,8 +11,9 @@ use std::io::{self, Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::process::{ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::mpsc::channel;
+use std::time::Duration;
 
 pub const KIND: ShellKind = ShellKind::Bash;
 const DRIVER: &str = include_str!("driver.sh");
@@ -84,13 +85,16 @@ pub fn end_of_input() -> &'static [u8] {
 }
 
 /// Ends what a shell started, also when the harness is killed: a process of its own that waits until the pipe to it closes. Then it
-/// kills all that has the mark in its environment or belongs to the session of the shell. A program that clears its environment and
-/// leaves the session as well gets away, and so may one of another user, such as root. Those that still have the terminal hear that it
-/// is gone.
+/// kills all that has the mark in its environment or belongs to the session of the shell. If the harness still lives, which it says by
+/// a last line, that also goes for what has the terminal open. Later, its number can be that of another terminal.
+///
+/// A program that clears its environment, leaves the session and closes the terminal gets away, and so may one of another user, such as
+/// root. After a crash, it needs only the first two.
 const WATCH: &str = r#"
 trap '' HUP INT TERM QUIT
 read -r sid tty
-while read -r _; do :; done
+lives=
+while read -r _; do lives=1; done
 n=0
 while [ $n -lt 50 ]; do
   n=$((n + 1))
@@ -99,54 +103,86 @@ while [ $n -lt 50 ]; do
     p=${p#/proc/}
     found="$found ${p%/environ}"
   done
+  if [ -n "$lives" ] && [ -n "$tty" ]; then
+    # The harness itself opens it for a moment now and then.
+    for p in $(find /proc/[0-9]*/fd -lname "/dev/$tty" 2>/dev/null); do
+      p=${p#/proc/}
+      [ "${p%%/*}" != "$2" ] && found="$found ${p%%/*}"
+    done
+  fi
   if [ -n "$sid" ]; then
     for f in /proc/[0-9]*/stat; do
       { read -r l < "$f"; } 2>/dev/null || continue
       p=${l%% *}
-      set -- "$1" ${l##*) }
+      set -- "$1" "$2" ${l##*) }
       # Without those that are dead and only wait for their parent.
-      [ "$5" = "$sid" ] && [ "$2" != Z ] && found="$found $p"
+      [ "$6" = "$sid" ] && [ "$3" != Z ] && found="$found $p"
     done
   fi
   # macOS has no /proc. This finds what still has the terminal.
   [ ! -d /proc/self ] && [ -n "$tty" ] && found=$(ps -o pid= -t "$tty" 2>/dev/null)
-  [ -z "$found" ] && exit 0
+  [ -z "$found" ] && echo gone && exit
   kill -9 $found 2>/dev/null
 done
-exit 1
+echo left
 "#;
+/// Starts it and ends at once, so that it is no child of the harness: whoever kills the harness with all that it started would kill
+/// it too, and leave what got away from the shell.
+const START: &str = r#"exec 3<&0; /bin/sh -c "$0" sh "$@" <&3 3<&- &"#;
 
 pub struct Ender {
-    watch: std::process::Child,
+    mark: String,
+    /// The shell and its terminal, as it is told.
+    shell: String,
+    to: ChildStdin,
+    says: ChildStdout,
 }
 
 impl Ender {
     pub fn new(mark: &str) -> io::Result<Ender> {
+        let mark = format!("{MARK}={mark}");
+        let (to, says) = Ender::watch(&mark)?;
+        Ok(Ender { mark, shell: String::new(), to, says })
+    }
+
+    fn watch(mark: &str) -> io::Result<(ChildStdin, ChildStdout)> {
         let mut c = Command::new("/bin/sh");
         // A group of its own, so that a Ctrl-C for the harness doesn't end it.
-        c.args(["-c", WATCH, "sh", &format!("{MARK}={mark}")]).process_group(0);
-        c.stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).env_remove(MARK).current_dir("/");
-        Ok(Ender { watch: c.spawn()? })
+        c.args(["-c", START, WATCH, mark, &std::process::id().to_string()]).process_group(0);
+        c.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).env_remove(MARK).current_dir("/");
+        let mut starts = c.spawn()?;
+        let ways = starts.stdin.take().zip(starts.stdout.take()).ok_or(io::ErrorKind::BrokenPipe)?;
+        if starts.wait()?.success() { Ok(ways) } else { Err(io::Error::other("nothing would end it")) }
     }
 
     /// From now on it ends this shell too.
     pub fn holds(&mut self, shell: &dyn Child, tty: &Tty) -> io::Result<()> {
         let tty = tty.0.as_deref().map(|t| t.display().to_string()).unwrap_or_default();
         let id = shell.process_id().ok_or(io::ErrorKind::NotFound)?;
-        self.watch.stdin.as_mut().ok_or(io::ErrorKind::BrokenPipe)?.write_all(format!("{id} {}\n", tty.trim_start_matches("/dev/")).as_bytes())
+        self.shell = format!("{id} {}\n", tty.trim_start_matches("/dev/"));
+        self.to.write_all(self.shell.as_bytes())
     }
 
     /// Ends all of it, and waits until that is done. Says whether it is.
-    pub fn end(mut self) -> bool {
-        drop(self.watch.stdin.take());
-        let until = Instant::now() + Duration::from_secs(15);
-        while Instant::now() < until {
-            if let Ok(Some(status)) = self.watch.try_wait() {
-                return status.success();
+    pub fn end(self) -> bool {
+        let (done, is_done) = channel();
+        // On a thread, since a pipe has no time limit.
+        std::thread::spawn(move || {
+            let ends = |(mut to, mut says): (ChildStdin, ChildStdout), first: &str| {
+                let _ = to.write_all(format!("{first}end\n").as_bytes());
+                drop(to);
+                let mut said = String::new();
+                let _ = says.read_to_string(&mut said);
+                said
+            };
+            let mut said = ends((self.to, self.says), "");
+            // A command in the terminal can have killed it.
+            if said.is_empty() {
+                said = Ender::watch(&self.mark).map(|w| ends(w, &self.shell)).unwrap_or_default();
             }
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        false
+            let _ = done.send(said.trim() == "gone");
+        });
+        is_done.recv_timeout(Duration::from_secs(15)).unwrap_or(false)
     }
 }
 

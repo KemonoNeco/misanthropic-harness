@@ -3,7 +3,9 @@ use futures::future::BoxFuture;
 use misan_database::testing;
 use misan_harness::agent::{Agent, Listener};
 use misan_harness::guard::{Answer, Approver, Question, Secret, SecretAsk};
+use misan_harness::model::http::{Api, Http};
 use misan_harness::model::{Heard, Message, Model, ModelError, Reply, Request, ToolResult};
+use misan_harness::requests::Requests;
 use misan_harness::session::{self, Config};
 use misan_harness::settings::Settings;
 use misan_plugin_terminal::Terminals;
@@ -14,6 +16,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
 /// Gives these replies, and notes all that it is sent.
 #[derive(Default)]
@@ -133,23 +136,49 @@ fn same(c: Config) -> Config {
     c
 }
 
-/// The processes with this in their command line, without those that are dead.
-fn processes(with: &str) -> Vec<String> {
-    let all = std::fs::read_dir("/proc").unwrap().flatten().filter_map(|e| std::fs::read(e.path().join("cmdline")).ok());
-    all.map(|c| String::from_utf8_lossy(&c).replace('\0', " ")).filter(|c| c.contains(with)).collect()
-}
+/// Programs that a test starts in a terminal. They can be told from those of other tests and of other runs, end by themselves after a
+/// few minutes, and are ended with this, so that a test that fails leaves nothing behind either.
+struct Sleeps(String);
 
-fn none_left(with: &str) {
-    let until = Instant::now() + Duration::from_secs(20);
-    while !processes(with).is_empty() {
-        assert!(Instant::now() < until, "these are left: {:?}", processes(with));
-        std::thread::sleep(Duration::from_millis(20));
+impl Sleeps {
+    /// `seconds` has to be another one in each test.
+    fn new(seconds: u32) -> Sleeps {
+        Sleeps::of(seconds, std::process::id())
+    }
+    fn of(seconds: u32, run: u32) -> Sleeps {
+        Sleeps(format!("sleep {seconds}.{run:010}"))
+    }
+    /// Starts them in every way that cuts them loose.
+    fn loose(&self) -> String {
+        let s = &self.0;
+        format!("nohup {s}1 >/dev/null 2>&1 & setsid {s}2 & ({s}3 &); (trap '' HUP TERM; exec setsid -f {s}4); env -i {s}5 & {s}6")
+    }
+    /// Those that run, without the dead.
+    fn all(&self) -> Vec<(String, String)> {
+        let all = std::fs::read_dir("/proc").unwrap().flatten();
+        let all = all.filter_map(|e| Some((e.file_name().into_string().ok()?, std::fs::read(e.path().join("cmdline")).ok()?)));
+        all.map(|(id, c)| (id, String::from_utf8_lossy(&c).replace('\0', " "))).filter(|(_, c)| c.starts_with(&self.0)).collect()
+    }
+    fn count(&self) -> usize {
+        self.all().len()
+    }
+    fn none_left(&self) {
+        let until = Instant::now() + Duration::from_secs(20);
+        while self.count() > 0 {
+            assert!(Instant::now() < until, "these are left: {:?}", self.all());
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 }
 
-/// Starts programs in every way that cuts them loose, each with a number of its own.
-fn loose(n: u32) -> String {
-    format!("nohup sleep {n}.1 >/dev/null 2>&1 & setsid sleep {n}.2 & (sleep {n}.3 &); (trap '' HUP TERM; exec setsid -f sleep {n}.4); env -i sleep {n}.5 & sleep {n}.6")
+impl Drop for Sleeps {
+    fn drop(&mut self) {
+        kill(self.all().into_iter().map(|(id, _)| id));
+    }
+}
+
+fn kill(ids: impl IntoIterator<Item = String>) {
+    let _ = std::process::Command::new("kill").arg("-9").args(ids).stderr(std::process::Stdio::null()).status();
 }
 
 const QUESTIONS: &str = r#"
@@ -420,6 +449,76 @@ async fn a_typed_password_is_in_no_record() {
     }
 }
 
+/// A model service that gives these calls one after the other, for a terminal whose number it reads in the requests as a model does.
+async fn service(all: Vec<(&'static str, Value)>) -> (String, Arc<Mutex<Vec<String>>>) {
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (at, got) = (l.local_addr().unwrap(), Arc::new(Mutex::new(vec![])));
+    let log = got.clone();
+    tokio::spawn(async move {
+        for n in 0.. {
+            let (s, _) = l.accept().await.unwrap();
+            let mut s = BufReader::new(s);
+            let (mut line, mut len) = (String::new(), 0);
+            while s.read_line(&mut line).await.unwrap() > 2 {
+                len = line.to_lowercase().strip_prefix("content-length:").map_or(len, |l| l.trim().parse().unwrap());
+                line.clear();
+            }
+            let mut body = vec![0; len];
+            s.read_exact(&mut body).await.unwrap();
+            let body = String::from_utf8(body).unwrap();
+            let id: u64 = body.rsplit("Terminal ").find_map(|t| t.split_once(" is open")?.0.parse().ok()).unwrap_or(0);
+            log.lock().unwrap().push(body);
+            let events = match all.get(n).cloned() {
+                Some((name, mut input)) => {
+                    if input.get("terminal").is_some() {
+                        input["terminal"] = json!(id);
+                    }
+                    let call = json!({"index": 0, "id": format!("c{n}"), "function": {"name": name, "arguments": input.to_string()}});
+                    json!({"choices": [{"delta": {"tool_calls": [call]}, "finish_reason": "tool_calls"}]})
+                }
+                None => json!({"choices": [{"delta": {"content": "done"}, "finish_reason": "stop"}]}),
+            };
+            s.write_all(format!("HTTP/1.1 200 OK\r\nconnection: close\r\n\r\ndata: {events}\n\n").as_bytes()).await.unwrap();
+        }
+    });
+    (format!("http://{at}/v1"), got)
+}
+
+/// With requests kept as they went out (N49), and what really went over the line.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_typed_password_is_in_no_kept_request() {
+    for password in ["x7Q!", "correct-Horse 9 battery"] {
+        let w = World::new();
+        w.file("login.sh", ASKS_PASSWORD);
+        w.file("right.txt", password);
+        let folder = w.dir.path().join("kept");
+        let (url, got) = service(vec![
+            ("ToolSearch", json!({"query": "select:TerminalOpen,TerminalSend,TerminalPassword"})),
+            ("TerminalOpen", json!({})),
+            ("TerminalSend", json!({"terminal": 0, "command": "bash login.sh"})),
+            ("TerminalPassword", json!({"terminal": 0, "what": "a test"})),
+            ("TerminalSend", json!({"terminal": 0, "command": "cat right.txt"})),
+        ])
+        .await;
+        let requests = Requests::open(&folder, Some(Duration::from_secs(3600))).unwrap();
+        let config = |mut c: Config| {
+            (c.model, c.requests) = (Arc::new(Http::new(Api::ChatCompletions, &url, "m")), Some(requests.clone()));
+            c
+        };
+        let mut s = w.session(Answer::Yes, Some(password), &config).await;
+        s.agent.say("Go on.", &mut |_| {}).await.unwrap();
+        assert_eq!(s.user.secrets.lock().unwrap().len(), 1);
+        drop(s);
+        assert_eq!(requests.trouble(), None);
+        let kept: Vec<_> = std::fs::read_dir(&folder).unwrap().map(|f| std::fs::read_to_string(f.unwrap().path()).unwrap()).collect();
+        assert_eq!(kept.len(), 6);
+        for all in [kept.concat(), got.lock().unwrap().concat()] {
+            assert!(all.contains("It is right.") && all.matches("[hidden: password]").count() > 3, "{all}");
+            assert!(!all.contains(password), "{password} is in {:?}", all.lines().find(|l| l.contains(password)));
+        }
+    }
+}
+
 #[tokio::test]
 async fn no_password_is_typed_where_it_shows_or_by_nobody() {
     let w = World::new();
@@ -457,75 +556,123 @@ async fn the_user_is_told_when_the_agent_wrote_what_asks_for_the_password() {
 
 #[tokio::test]
 async fn nothing_is_left_after_close() {
-    let w = World::new();
+    let (w, sleeps) = (World::new(), Sleeps::new(241));
     let (mut s, id) = w.open(&same).await;
-    s.call("TerminalSend", json!({"terminal": id, "command": loose(71001), "wait_ms": 1000})).await;
-    assert_eq!(processes("sleep 71001.").len(), 6);
+    s.call("TerminalSend", json!({"terminal": id, "command": sleeps.loose(), "wait_ms": 1000})).await;
+    assert_eq!(sleeps.count(), 6);
     let r = s.call("TerminalClose", json!({"terminal": id})).await;
     assert!(r.text.contains("All that ran in it has ended"), "{}", r.text);
-    assert_eq!(processes("sleep 71001."), Vec::<String>::new(), "close waits for it");
+    assert_eq!(sleeps.all(), [], "close waits for it");
     let r = s.send(id, "ls").await;
     assert!(r.error && r.text.contains("There is no terminal"), "{}", r.text);
 }
 
 #[tokio::test]
-async fn nothing_is_left_after_the_shell_itself_ended() {
-    let w = World::new();
+async fn close_ends_what_hides_from_it_and_works_though_its_helper_was_killed() {
+    let (w, sleeps) = (World::new(), Sleeps::new(242));
     let (mut s, id) = w.open(&same).await;
-    s.send(id, "nohup sleep 71002.1 >/dev/null 2>&1 &").await;
+    // Has neither the mark nor the session of the shell any more, and no parent, but still the terminal.
+    s.send(id, &format!("env -i setsid -f {}1", sleeps.0)).await;
+    s.send(id, &format!("nohup setsid {}2 >/dev/null 2>&1 &", sleeps.0)).await;
+    // The helper names the mark of this terminal.
+    let r = s.send(id, "for p in /proc/[0-9]*; do grep -qs \"=$MISAN_TERMINAL\" $p/cmdline && echo ${p#/proc/}; done | tee killed | xargs kill -9").await;
+    assert!(!r.error && std::fs::read_to_string(w.project().join("killed")).unwrap().lines().count() > 0, "{}", r.text);
+    assert_eq!(sleeps.count(), 2);
+    let r = s.call("TerminalClose", json!({"terminal": id})).await;
+    assert!(r.text.contains("All that ran in it has ended"), "{}", r.text);
+    assert_eq!(sleeps.all(), []);
+}
+
+#[tokio::test]
+async fn nothing_is_left_after_the_shell_itself_ended() {
+    let (w, sleeps) = (World::new(), Sleeps::new(243));
+    let (mut s, id) = w.open(&same).await;
+    s.send(id, &format!("nohup {}1 >/dev/null 2>&1 &", sleeps.0)).await;
+    assert_eq!(sleeps.count(), 1);
     let r = s.send(id, "echo bye; exit 4").await;
     assert!(r.text.contains("bye") && r.text.contains("exit code 4"), "{}", r.text);
-    none_left("sleep 71002.");
+    sleeps.none_left();
     let r = s.call("TerminalList", json!({})).await;
     assert_eq!(r.text, "No terminal is open.");
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn no_terminal_outlives_the_session() {
-    let w = World::new();
+    let (w, sleeps) = (World::new(), Sleeps::new(244));
     let (mut s, id) = w.open(&same).await;
-    s.call("TerminalSend", json!({"terminal": id, "command": loose(71003), "wait_ms": 1000})).await;
-    assert_eq!(processes("sleep 71003.").len(), 6);
+    s.call("TerminalSend", json!({"terminal": id, "command": sleeps.loose(), "wait_ms": 1000})).await;
+    assert_eq!(sleeps.count(), 6);
     drop(s);
-    none_left("sleep 71003.");
+    sleeps.none_left();
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn task_stop_ends_a_terminal_too() {
-    let w = World::new();
+    let (w, sleeps) = (World::new(), Sleeps::new(245));
     let (mut s, id) = w.open(&same).await;
-    s.call("TerminalSend", json!({"terminal": id, "command": loose(71004), "wait_ms": 1000})).await;
+    s.call("TerminalSend", json!({"terminal": id, "command": sleeps.loose(), "wait_ms": 1000})).await;
+    assert_eq!(sleeps.count(), 6);
     let r = s.call("TaskStop", json!({"task_id": id.to_string()})).await;
     assert!(!r.error, "{}", r.text);
-    none_left("sleep 71004.");
+    sleeps.none_left();
 }
 
 /// Not a test of its own: the program that the next one kills.
 #[tokio::test]
 async fn works_until_it_is_killed() {
     let Some(folder) = std::env::var_os("MISAN_TEST_KILLED") else { return };
-    let w = World::new();
+    let seconds = std::env::var("MISAN_TEST_SECONDS").unwrap().parse().unwrap();
+    let (w, sleeps) = (World::new(), Sleeps::of(seconds, std::os::unix::process::parent_id()));
     let (mut s, id) = w.open(&same).await;
-    s.call("TerminalSend", json!({"terminal": id, "command": loose(71005), "wait_ms": 1000})).await;
+    s.call("TerminalSend", json!({"terminal": id, "command": sleeps.loose(), "wait_ms": 1000})).await;
     std::fs::write(Path::new(&folder).join("ready"), "").unwrap();
-    std::thread::sleep(Duration::from_secs(300));
+    std::thread::sleep(Duration::from_secs(100));
+}
+
+/// The program that is killed, which also ends if the test fails before that.
+struct Harness(std::process::Child);
+
+impl Drop for Harness {
+    fn drop(&mut self) {
+        let _ = (self.0.kill(), self.0.wait());
+    }
+}
+
+/// All processes that this one started, and those that they did, as far as their parents still live.
+fn children(of: u32) -> Vec<String> {
+    let parent = |id: &str| -> Option<u32> {
+        let stat = std::fs::read_to_string(format!("/proc/{id}/stat")).ok()?;
+        stat.rsplit_once(") ")?.1.split(' ').nth(1)?.parse().ok()
+    };
+    let ids: Vec<String> = std::fs::read_dir("/proc").unwrap().flatten().filter_map(|e| e.file_name().into_string().ok()).collect();
+    let own = ids.iter().filter(|id| parent(id) == Some(of));
+    own.flat_map(|id| std::iter::once(id.clone()).chain(children(id.parse().unwrap()))).collect()
 }
 
 #[test]
 fn nothing_is_left_after_the_harness_was_killed() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut c = std::process::Command::new(std::env::current_exe().unwrap());
-    c.args(["--exact", "works_until_it_is_killed"]).env("MISAN_TEST_KILLED", dir.path()).stdout(std::process::Stdio::null());
-    let mut child = c.spawn().unwrap();
-    let until = Instant::now() + Duration::from_secs(120);
-    while !dir.path().join("ready").exists() {
-        assert!(Instant::now() < until && child.try_wait().unwrap().is_none(), "it did not start");
-        std::thread::sleep(Duration::from_millis(20));
+    // Whoever cuts off a program often kills all that it started along with it.
+    for (seconds, with_children) in [(246, false), (247, true)] {
+        let (dir, sleeps) = (tempfile::tempdir().unwrap(), Sleeps::new(seconds));
+        let mut c = std::process::Command::new(std::env::current_exe().unwrap());
+        c.args(["--exact", "works_until_it_is_killed"]).stdout(std::process::Stdio::null());
+        c.env("MISAN_TEST_KILLED", dir.path()).env("MISAN_TEST_SECONDS", seconds.to_string());
+        let mut harness = Harness(c.spawn().unwrap());
+        let until = Instant::now() + Duration::from_secs(90);
+        while !dir.path().join("ready").exists() {
+            assert!(Instant::now() < until && harness.0.try_wait().unwrap().is_none(), "it did not start");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(sleeps.count(), 6);
+        let all = if with_children { children(harness.0.id()) } else { vec![] };
+        harness.0.kill().unwrap();
+        if with_children {
+            assert!(!all.is_empty());
+            kill(all);
+        }
+        harness.0.wait().unwrap();
+        sleeps.none_left();
     }
-    assert_eq!(processes("sleep 71005.").len(), 6);
-    child.kill().unwrap();
-    child.wait().unwrap();
-    none_left("sleep 71005.");
 }
 
 #[tokio::test]

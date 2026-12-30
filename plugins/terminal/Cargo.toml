@@ -27,7 +27,7 @@ win32job = "2.1.0"
 [dev-dependencies]
 misan-database = { path = "../../crates/database", features = ["testing"] }
 misan-testkit = { path = "../../crates/testkit" }
-tokio = { version = "1.55.0", features = ["rt-multi-thread", "macros"] }
+tokio = { version = "1.55.0", features = ["rt-multi-thread", "macros", "net", "io-util"] }
 
 [lints.rust]
 unsafe_code = "forbid"
