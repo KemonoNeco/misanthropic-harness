@@ -2,7 +2,7 @@
 
 use crate::assets::{self, Asset, Assets};
 use crate::certificate;
-use crate::findings::{self, Check, Saved, Tried, Verdict};
+use crate::findings::{self, clean, Check, Saved, Tried, Verdict};
 use crate::gate::{Gate, Got, No, Sending};
 use crate::page::{self, Found};
 use crate::report;
@@ -434,7 +434,7 @@ async fn dns(shared: &Arc<Shared>, job: &Job) -> Result<String, String> {
             Ok(all) if all.is_empty() => _ = writeln!(out, "{kind}: none"),
             Ok(all) => {
                 for r in &all {
-                    let r = job.settings().for_saving(r);
+                    let r = clean(job.settings(), r);
                     let _ = writeln!(out, "{kind}: {}", cut(&r.replace(['\n', '\r'], " "), 1_000));
                 }
                 named(&shared.gate, &a.name, kind, &all, &mut assets);
@@ -469,7 +469,7 @@ fn head(settings: &Settings, got: &Got) -> String {
         let _ = writeln!(out, "{n}: {}", cut(&findings::header(settings, n, v), HEADER));
     }
     if let Some(to) = got.header("location").filter(|_| (300..400).contains(&got.status)) {
-        let _ = writeln!(out, "[It leads to {}, which was not followed.]", cut(&settings.for_saving(to), HEADER));
+        let _ = writeln!(out, "[It leads to {}, which was not followed.]", cut(&clean(settings, to), HEADER));
     }
     out
 }
@@ -488,7 +488,7 @@ async fn site(shared: &Arc<Shared>, job: &Job) -> Result<String, String> {
     let got = shared.gate.send(&Sending::get(base.clone()), false).await.map_err(|e| e.to_string())?;
     let mut out = format!("{}\n{}", a.target, head(job.settings(), &got));
     let title = page::page(&body(&got), &base).title;
-    let _ = writeln!(out, "Title: {}", title.map_or("none".into(), |t| job.settings().for_saving(&t)));
+    let _ = writeln!(out, "Title: {}", title.map_or("none".into(), |t| clean(job.settings(), &t)));
     let mut about = String::new();
     match got.certificate.as_deref().map(certificate::about) {
         None => out += "Certificate: none, since the target speaks plain HTTP\n",
@@ -502,7 +502,7 @@ async fn site(shared: &Arc<Shared>, job: &Job) -> Result<String, String> {
         let said = match shared.gate.send(&Sending::get(join(&base, path)?), false).await {
             // Many sites answer with a page for whatever is asked.
             Ok(g) if g.status == 200 && g.header("content-type").is_some_and(|t| t.contains("html")) => "a web page instead of the file".into(),
-            Ok(g) if g.status == 200 => format!("{} bytes\n{}", g.body.len(), indented(&job.settings().for_saving(&body(&g)))),
+            Ok(g) if g.status == 200 => format!("{} bytes\n{}", g.body.len(), indented(&clean(job.settings(), &body(&g)))),
             Ok(g) => format!("not there (status {})", g.status),
             Err(e) => format!("not known: {e}"),
         };
@@ -599,7 +599,7 @@ async fn api(shared: &Arc<Shared>, job: &Job) -> Result<String, String> {
     let mut assets = Assets::default();
     let mut out = format!("{} endpoints that {} names. None of them was called.\n", found.all.len(), a.target);
     for (i, (e, from)) in found.all.iter().enumerate() {
-        let url = job.settings().for_saving(&e.url);
+        let url = clean(job.settings(), &e.url);
         if let Ok(u) = Url::parse(&url) {
             assets.url(&shared.gate, &u, Some(&e.method), None, &from.join(", "));
         }
@@ -614,7 +614,7 @@ async fn api(shared: &Arc<Shared>, job: &Job) -> Result<String, String> {
         let _ = writeln!(out, "[{} more are in the report.]", found.all.len() - LINES);
     }
     for n in notes {
-        let _ = writeln!(out, "[{}.]", job.settings().for_saving(&n).trim_end_matches('.'));
+        let _ = writeln!(out, "[{}.]", clean(job.settings(), &n).trim_end_matches('.'));
     }
     Ok(out)
 }
@@ -632,7 +632,7 @@ async fn request(shared: &Arc<Shared>, job: &Job) -> Result<String, String> {
     let (s, changes) = args::<RequestArgs>(REQUEST, job.input())?.sending()?;
     let got = shared.gate.send(&s, changes).await.map_err(|e| e.to_string())?;
     let mut out = head(job.settings(), &got);
-    let text = job.settings().for_saving(&body(&got));
+    let text = clean(job.settings(), &body(&got));
     let short = cut(&text, BODY);
     let _ = write!(out, "\n{short}");
     if short.len() < text.len() || got.cut {
@@ -664,7 +664,7 @@ async fn add(shared: &Arc<Shared>, job: &Job, a: AddArgs, s: Sending, changes: b
     let settings = job.shared_settings();
     findings::repeatable(&settings, &s, &a.check)?;
     let tried = findings::judge(&settings, &s, &a.check, shared.gate.send(&s, changes).await);
-    let (title, about) = (settings.for_saving(&a.title), settings.for_saving(&a.about));
+    let (title, about) = (clean(&settings, &a.title), clean(&settings, &a.about));
     let kept = tried.clone();
     let id = shared
         .records(move |shared| shared.records.propose(&shared.test, &title, &a.severity, &about, &Saved::of(&s), &a.check, changes, &kept))
@@ -727,11 +727,11 @@ async fn import(shared: &Arc<Shared>, job: &Job) -> Result<String, String> {
     }
     let (assets, mut odd) = assets::read(&shared.gate, &gave.text)?;
     // A key can stand where a name should. Then neither it nor what belongs to it is kept.
-    let clean = |t: &str| job.settings().for_saving(t) == t;
+    let is_clean = |t: &str| job.settings().for_saving(t) == t;
     let (all, with_key): (Vec<_>, Vec<_>) =
-        assets.all.into_iter().partition(|a| clean(&a.name) && a.parent.as_ref().is_none_or(|(_, p)| clean(p)));
+        assets.all.into_iter().partition(|a| is_clean(&a.name) && a.parent.as_ref().is_none_or(|(_, p)| is_clean(p)));
     odd += with_key.len();
-    let all: Vec<_> = all.into_iter().map(|a| Asset { about: job.settings().for_saving(&a.about), ..a }).collect();
+    let all: Vec<_> = all.into_iter().map(|a| Asset { about: clean(job.settings(), &a.about), ..a }).collect();
     let (count, targets) = (all.len(), all.iter().filter(|a| a.is_target).count());
     // Only what can be nothing but a name or an address, since the words are by others.
     let list: Vec<_> = all.iter().filter(|a| a.kind != assets::ENDPOINT).take(LINES).map(|a| (a.name.clone(), a.is_target)).collect();

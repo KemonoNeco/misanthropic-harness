@@ -102,6 +102,12 @@ pub fn hash(text: &str) -> String {
     Sha256::digest(text.as_bytes()).iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// The text without keys, for whatever is kept or shown. The marks of the harness mean a key that an agent must not write over, so they get
+/// other words here. Else no report could hold one.
+pub fn clean(settings: &Settings, text: &str) -> String {
+    settings.for_saving(text).replace("[hidden: ", "[left out: ")
+}
+
 /// The values of cookies sign somebody in, so only their names and rules are kept.
 pub fn header(settings: &Settings, name: &str, value: &str) -> String {
     if SIGN_IN.iter().any(|s| name.eq_ignore_ascii_case(s)) {
@@ -109,9 +115,9 @@ pub fn header(settings: &Settings, name: &str, value: &str) -> String {
     }
     if name.eq_ignore_ascii_case("set-cookie") {
         let (cookie, rest) = value.split_once(';').map_or((value, String::new()), |(c, r)| (c, format!(";{r}")));
-        return settings.for_saving(&format!("{}=[left out]{rest}", cookie.split('=').next().unwrap_or_default()));
+        return clean(settings, &format!("{}=[left out]{rest}", cookie.split('=').next().unwrap_or_default()));
     }
-    settings.for_saving(value)
+    clean(settings, value)
 }
 
 /// Why this can't be sent again later from what is saved. Keys are never saved, so it must hold none.
@@ -160,12 +166,12 @@ pub fn judge(settings: &Settings, s: &Sending, check: &Check, got: Result<Got, N
         None => (Verdict::There, "all of the check holds".into()),
         Some(why) => (Verdict::Gone, why),
     };
-    let clean = settings.for_saving(&body);
+    let clean = clean(settings, &body);
     let at = check.text.as_ref().or(check.no_text.as_ref()).and_then(|t| clean.find(t.as_str())).unwrap_or(0);
     let headers = |all: &[(String, String)]| all.iter().map(|(n, v)| format!("{n}: {}", header(settings, n, v))).collect::<Vec<_>>();
     let evidence = json!({
-        "request": {"method": s.method, "url": settings.for_saving(s.url.as_str()), "headers": headers(&s.headers),
-            "body": settings.for_saving(&String::from_utf8_lossy(&s.body))},
+        "request": {"method": s.method, "url": clean(settings, s.url.as_str()), "headers": headers(&s.headers),
+            "body": clean(settings, &String::from_utf8_lossy(&s.body))},
         "answer": {"status": got.status, "headers": headers(&got.headers), "body": around(&clean, at), "bytes": got.body.len()},
         "check": check,
         "verdict": verdict.word(),

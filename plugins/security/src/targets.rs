@@ -156,6 +156,10 @@ impl Target {
 
 /// Reads the address of a call. The user sees its text, so that must name the server as it is.
 pub fn address(text: &str) -> Result<Url, String> {
+    // Some programs read one as a slash and others don't, and then they mean different hosts.
+    if text.contains('\\') {
+        return Err("An address can't have a \\ in it. Write %5C for it.".into());
+    }
     let url = Url::parse(text.trim()).map_err(|_| "Write the full address, such as https://example.com/page.")?;
     let target = Target::of(&url).map_err(|e| format!("This address can't be used: {e}."))?;
     let start = format!("{}://{}", url.scheme(), url.host_str().unwrap_or_default());
