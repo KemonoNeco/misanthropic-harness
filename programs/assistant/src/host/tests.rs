@@ -110,7 +110,7 @@ impl Front for Place {
         let at = *lock(&self.0.direct);
         Box::pin(async move { at.ok_or("no".into()) })
     }
-    fn owner(&self, _: u64, _: bool, _: Speaker) -> Arc<dyn Approver> {
+    fn owner(&self, _: u64, _: bool, _: Cause) -> Arc<dyn Approver> {
         Arc::new(Asks(self.0.clone()))
     }
     fn stage(&self, _: u64, _: bool, _: Speaker) -> Result<Bare, String> {
@@ -247,12 +247,15 @@ fn work_in(dir: tempfile::TempDir, change: impl FnOnce(&mut Setup)) -> Test {
 }
 
 fn said(by: u64, text: &str) -> Said<'_, ()> {
-    Said { by, name: "Owner", text, came: Box::pin(async {}), earlier: String::new(), show: Show::All, turn: None }
+    Said { by, name: "Owner", text, came: Box::pin(async {}), earlier: String::new(), show: Show::All, place: None }
 }
 
 impl Test {
     async fn hear(&self, by: u64, text: &str) -> String {
         self.host.hear(THREAD, said(by, text)).await.0
+    }
+    async fn steer(&self, thread: u64, text: &str, earlier: &str) -> bool {
+        self.host.steer(thread, text, earlier, &self.host.line_up(thread, OWNER)).await
     }
     fn replies(&self, all: impl IntoIterator<Item = Reply>) {
         lock(&self.model.replies).extend(all);
@@ -552,11 +555,11 @@ async fn work_does_not_go_on_without_a_folder() {
 #[tokio::test]
 async fn a_message_reaches_the_agent_while_it_works() {
     let t = at_work();
-    assert!(!t.host.steer(THREAD, "Too early", ""));
+    assert!(!t.steer(THREAD, "Too early", "").await);
     t.replies([call("Write", json!({"file_path": t.dir.path().join("a"), "content": "x"}))]);
     let answer = async {
         let (id, _) = t.question().await;
-        assert!(t.host.steer(THREAD, "And use tabs", "Ann: spaces are bad"));
+        assert!(t.steer(THREAD, "And use tabs", "Ann: spaces are bad").await);
         t.front.answer(&id, Answer::Yes);
     };
     tokio::join!(t.hear(OWNER, "Write it"), answer);
@@ -672,7 +675,7 @@ fn what_is_plainly_dangerous_needs_the_owners_word() {
     use misan_harness::plugin::XEffect;
     let is = |command: &str, effect| {
         let input = json!({"command": command});
-        plainly_dangerous(&Question { tool: "Bash".into(), input, effects: vec![effect], why: Why::NeedsYes, paths: vec![], says: None, heard_others: false })
+        plainly_dangerous(&Question { tool: "Bash".into(), input, effects: vec![effect], why: Why::NeedsYes, paths: vec![], says: None, heard_others: false, agent: None })
     };
     for c in ["shutdown /s /t 30", "C:\\Windows\\System32\\shutdown.exe /r", "format D: /q", "rm -rf /", "rm -rf ~/", "Remove-Item -Recurse F:\\", "rm -rf /c/*", "cd x && Restart-Computer", "mkfs.ext4 /dev/sda1", "dd if=x of=/dev/sda"] {
         assert!(is(c, XEffect::PermanentDelete), "{c}");
@@ -772,7 +775,7 @@ fn reviews_get_what_a_tool_read_if_it_is_messages() {
 
 #[test]
 fn a_judge_looks_at_web_pages_and_changed_servers_but_answers_no_question_to_the_owner() {
-    let q = |tool: &str, why| Question { tool: tool.into(), input: json!({}), effects: vec![], why, paths: vec![], says: Some("It changed".into()), heard_others: false };
+    let q = |tool: &str, why| Question { tool: tool.into(), input: json!({}), effects: vec![], why, paths: vec![], says: Some("It changed".into()), heard_others: false, agent: None };
     assert!(is_for_judge(&q("mcp__modtools__list_roles", Why::AlwaysAsks), &["Anything"]) && !is_for_judge(&q("ExitPlanMode", Why::AlwaysAsks), &["Anything"]));
     for tool in ["WebFetch", "WebSearch", "Bash"] {
         assert!(is_for_judge(&q(tool, Why::AlwaysAsks), &["Anything"]), "{tool}");
@@ -805,7 +808,7 @@ async fn a_report_that_can_not_be_posted_is_written_once() {
     with_report(&t).await;
     // Nobody knows yet where to tell it.
     t.host.report().await;
-    assert!(t.host.unsent.lock().await.is_none() && lock(&t.front.posted).is_empty());
+    assert!(t.host.unsent.lock().await.is_empty() && lock(&t.front.posted).is_empty());
     *lock(&t.front.direct) = Some(77);
     t.replies([Reply { text: "All sorted!".into(), ..Reply::default() }]);
     t.front.closed.store(true, Ordering::SeqCst);
@@ -815,10 +818,23 @@ async fn a_report_that_can_not_be_posted_is_written_once() {
     // Not at once again.
     t.host.report().await;
     assert!(lock(&t.front.posted).is_empty());
-    t.host.unsent.lock().await.as_mut().unwrap().next = Instant::now();
+    t.host.unsent.lock().await[0].next = Instant::now();
     t.host.report().await;
     assert_eq!((lock(&t.front.posted).clone(), t.sent().len()), (vec!["All sorted!".to_string()], sent));
     assert!(t.host.heartbeat().unwrap().reports().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_report_that_never_arrives_holds_no_later_one_up() {
+    let t = at_work();
+    *lock(&t.front.direct) = Some(77);
+    for text in ["BLOCKED", "All sorted!"] {
+        with_report(&t).await;
+        t.replies([Reply { text: text.into(), ..Reply::default() }]);
+        t.host.report().await;
+    }
+    assert_eq!(*lock(&t.front.posted), ["All sorted!"]);
+    assert_eq!((t.host.unsent.lock().await.len(), t.host.heartbeat().unwrap().reports().unwrap().len()), (1, 1));
 }
 
 #[tokio::test]
@@ -868,9 +884,9 @@ async fn nothing_overtakes_a_message_of_the_owner_whose_files_load() {
     let slow = Box::pin(async { tokio::time::sleep(Duration::from_millis(50)).await });
     let first = t.host.hear(THREAD, Said { came: slow, ..said(OWNER, "Delete what is on this list") });
     let second = async {
-        let turn = t.host.in_order(THREAD).await;
-        if !t.host.steer(THREAD, "No, don't delete anything", "") {
-            t.host.hear(THREAD, Said { turn: Some(turn), ..said(OWNER, "No, don't delete anything") }).await;
+        let place = t.host.line_up(THREAD, OWNER);
+        if !t.host.steer(THREAD, "No, don't delete anything", "", &place).await {
+            t.host.hear(THREAD, Said { place: Some(place), ..said(OWNER, "No, don't delete anything") }).await;
         }
     };
     tokio::time::timeout(Duration::from_secs(20), async { tokio::join!(first, second) }).await.unwrap();
@@ -880,18 +896,103 @@ async fn nothing_overtakes_a_message_of_the_owner_whose_files_load() {
     assert_eq!((users(&t.sent()), known_words(&t)), (all.map(String::from).into(), all.map(String::from).into()));
 }
 
+/// One from before can still be unread, and is heard first. That lets nothing go before the message whose files loaded.
 #[tokio::test]
 async fn only_the_message_itself_gives_up_its_place_in_line() {
-    use misan_harness::plugin::{Hooks, Told, Who};
     let t = at_work();
-    let known = Knows::default();
-    lock(&known).turn = Some(("Delete what is on this list".into(), t.host.in_order(THREAD).await));
-    let hears = Hears { owner: OWNER, known: known.clone() };
-    // One from before can still be unread, and is heard first.
-    for (text, waits) in [("Look at the files", true), ("Delete what is on this list", false)] {
-        hears.user_message(&Told { agent: &Who { id: 1, name: None }, project: Path::new("/"), text }).await;
-        assert_eq!(t.host.in_order(THREAD).now_or_never().is_none(), waits, "{text}");
+    t.hear(OWNER, "Hello").await;
+    let unread = async {
+        let room = t.host.room(THREAD);
+        let steer = lock(&room.steer).clone().unwrap().0;
+        steer.say(misan_harness::steer::When::Now, "Look at the files");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    let first = t.host.hear(THREAD, Said { came: Box::pin(unread), ..said(OWNER, "Delete what is on this list") });
+    let second = async {
+        assert!(t.steer(THREAD, "No, don't delete anything", "").await);
+    };
+    tokio::join!(first, second);
+    t.host.news(THREAD).await;
+    assert_eq!(users(&t.sent()), ["Hello", "Look at the files", "Delete what is on this list", "No, don't delete anything"]);
+}
+
+/// The work began before both, so neither it nor the judge has to wait until the files of the other message were loaded.
+#[tokio::test]
+async fn a_no_after_a_message_with_files_reaches_the_work_that_goes_on() {
+    let t = at_work();
+    let write = |name: &str| ToolCall { id: name.into(), ..call("Write", json!({"file_path": t.dir.path().join(name), "content": "x"})).calls.remove(0) };
+    t.replies([Reply { calls: vec![write("a"), write("b")], stop: Stop::Tools, ..Reply::default() }]);
+    let (loaded, loads) = tokio::sync::oneshot::channel::<()>();
+    let files = async {
+        while lock(&t.host.room(THREAD).known).said.is_empty() {
+            tokio::task::yield_now().await;
+        }
+        let came = Box::pin(async { drop(loads.await) });
+        t.host.hear(THREAD, Said { came, ..said(OWNER, "Also this list") }).await
+    };
+    let no = async {
+        let (id, _) = t.question().await;
+        assert!(t.steer(THREAD, "No, stop writing", "").await);
+        assert_eq!(known_words(&t), ["Write both", "No, stop writing"]);
+        t.front.answer(&id, Answer::Yes);
+        loaded.send(()).unwrap();
+    };
+    tokio::time::timeout(Duration::from_secs(20), async { tokio::join!(t.hear(OWNER, "Write both"), files, no) }).await.unwrap();
+    // The harness starts none of the calls of that reply once a message arrived.
+    let is = |name: &str| t.dir.path().join(name).exists();
+    assert_eq!((is("a"), is("b"), lock(&t.front.asked).len()), (false, false, 0), "{:?}", t.sent());
+    t.host.news(THREAD).await;
+    // It stays the newest word, for the agent and for the judge.
+    assert_eq!(users(&t.sent()), ["Write both", "No, stop writing", "Also this list", "No, stop writing"]);
+    assert_eq!(known_words(&t), ["Write both", "Also this list", "No, stop writing"]);
+    assert!(notes(&t.sent()).iter().any(|n| n.contains("You can have heard it before")));
+}
+
+#[tokio::test]
+async fn nobody_overtakes_who_wrote_before_them() {
+    let t = at_work();
+    t.hear(OWNER, "Hello").await;
+    t.replies([call("Write", json!({"file_path": t.dir.path().join("a"), "content": "x"}))]);
+    // In the order in which they arrived, although the network was faster for the later ones.
+    let places: Vec<_> = [GUEST, OWNER, OWNER, GUEST].map(|by| t.host.line_up(THREAD, by)).into();
+    let mut all = vec![];
+    for (n, (place, (by, text))) in places.into_iter().zip([(GUEST, "g0"), (OWNER, "o1"), (OWNER, "o2"), (GUEST, "g3")]).enumerate() {
+        let host = &t.host;
+        all.push(async move {
+            tokio::time::sleep(Duration::from_millis(40 - 10 * n as u64)).await;
+            host.hear(THREAD, Said { place: Some(place), ..said(by, text) }).await
+        });
     }
+    let no = async {
+        let (id, _) = t.question().await;
+        t.front.answer(&id, Answer::No);
+    };
+    tokio::time::timeout(Duration::from_secs(20), async { tokio::join!(futures::future::join_all(all), no) }).await.unwrap();
+    let sent = format!("{:?}", t.sent());
+    let at: Vec<_> = ["g0", "o1", "o2", "g3"].iter().map(|w| sent.find(w).unwrap()).collect();
+    assert!(at.is_sorted(), "{at:?}: {sent}");
+}
+
+/// The owner says something in the middle, or has work of their own. Neither makes it theirs, nor someone else's.
+#[tokio::test]
+async fn work_belongs_to_whoever_caused_it() {
+    use misan_harness::plugin::{Called, Hooks, Look, Who};
+    use misan_harness::tools::Access;
+    let known = Knows::default();
+    let calls = Calls { owner: OWNER, known: known.clone() };
+    let (main, project) = (Who { id: 1, name: None }, Path::new("/"));
+    for (by, name) in [(OWNER, "agent-1"), (GUEST, "agent-2")] {
+        lock(&known).cause = by;
+        let input = json!({"prompt": name});
+        calls.before_run(&Look { agent: &main, tool: "Agent", input: &input, access: &Access::Own, effects: &[], project, leaves: false }).await.unwrap();
+        // It can ask before its start is noted.
+        assert_eq!(lock(&known).cause_of(Some(name)), by);
+        let output = format!("Agent {name} works in the background as task 1. A notice will bring its report.");
+        calls.after_call(&Called { agent: &main, tool: "Agent", input: &input, project, output: &output, error: false, ran: true, wrote: &[], inner: false, step: 1 }).await;
+    }
+    lock(&known).cause = OWNER;
+    let of = |name: &str| lock(&known).cause_of(Some(name));
+    assert_eq!((of("agent-1"), of("agent-2"), of("unknown"), lock(&known).cause_of(None)), (OWNER, GUEST, 0, OWNER));
 }
 
 /// Drafts of an earlier review are told while the conversation is opened.
@@ -919,6 +1020,20 @@ async fn drafts_that_wait_are_shown_to_the_owner_alone() {
     }
     t.host.tell_owner().await;
     assert_eq!(lock(&t.front.posted)[1..], ["Given up"]);
+    // Later, the same words are about something new.
+    config.options.events.as_ref().unwrap().hear(&Event::Plugin { plugin: "upkeep".into(), text: "Given up".into(), data: json!({}) });
+    t.host.tell_owner().await;
+    assert_eq!(lock(&t.front.posted)[1..], ["Given up", "Given up"]);
+    // The agent there knows what a yes is about, but not the text, which it may not be allowed to see.
+    t.host.keep_direct(77).unwrap();
+    for (text, knows) in [("Yes, I agree", true), ("Thanks", false)] {
+        t.host.hear(77, said(OWNER, text)).await;
+        let new = t.sent().into_iter().rev().skip_while(|m| !matches!(m, Message::User(_))).skip(1).take_while(|m| !matches!(m, Message::Assistant(_)));
+        let after = t.sent().into_iter().rev().take_while(|m| !matches!(m, Message::Assistant(_)));
+        let told = notes(&new.chain(after).collect::<Vec<_>>());
+        assert_eq!(told.iter().any(|n| n.contains("only count once they agree: 1.")), knows, "{told:?}");
+        assert!(told.iter().all(|n| !n.contains("sloops")), "{told:?}");
+    }
 }
 
 #[tokio::test]
@@ -992,7 +1107,7 @@ async fn after_a_report_the_owner_is_answered_as_before() {
     let writes = async {
         let (id, _) = t.question().await;
         assert_eq!(lock(&t.host.room(DIRECT).known).speaker, 0);
-        assert!(t.host.steer(DIRECT, "Look at the roles later", ""));
+        assert!(t.steer(DIRECT, "Look at the roles later", "").await);
         t.front.answer(&id, Answer::No);
     };
     tokio::time::timeout(Duration::from_secs(20), async { tokio::join!(t.host.report(), writes) }).await.unwrap();
@@ -1140,7 +1255,7 @@ async fn what_the_owner_wants_in_the_turn_of_a_guest_is_theirs() {
     t.replies([call("Write", json!({"file_path": t.dir.path().join("a"), "content": "x"})), call("Remind", json!({"text": "Call the bank", "in_minutes": 1}))]);
     let answer = async {
         let (id, _) = t.question().await;
-        assert!(t.host.steer(THREAD, "Remind me to call the bank", ""));
+        assert!(t.steer(THREAD, "Remind me to call the bank", "").await);
         // Not before the agent hears it, since this call is still for the guest.
         assert_eq!(lock(&t.host.room(THREAD).known).speaker, GUEST);
         t.front.answer(&id, Answer::No);

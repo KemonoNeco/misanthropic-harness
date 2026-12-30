@@ -1,13 +1,15 @@
 //! Auto mode: a model answers for the owner what is not dangerous, by what they wrote and nothing else.
 
-use super::lock;
+use super::{lock, order::Place};
 use futures::future::BoxFuture;
 use misan_harness::guard::{Answer, Approver, Case, Choice, Question, Reviewer, Verdict, Why};
 use misan_harness::model::Model;
-use misan_harness::plugin::{Called, Hooks, Then, Told};
+use misan_harness::plugin::{Called, Hooks, Look, Then, Told};
 use misan_harness::review::ModelReviewer;
+use misan_harness::steer::Steer;
+use misan_harness::tools::jobs::Notices;
 use serde_json::Value;
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -103,14 +105,41 @@ pub(super) struct Known {
     /// By the owner in this conversation, the newest last.
     pub said: VecDeque<String>,
     calls: VecDeque<(String, Value)>,
-    /// The owner's message that the agent is about to hear, with its place in line.
-    pub turn: Option<(String, super::Turn)>,
+    /// The owner's message that the agent is about to hear, with its place and the way to the agent for what comes after it.
+    pub next: Option<(String, Place, Steer, Notices)>,
+    /// Who caused the turn of the main agent. Unlike the speaker, it stays when the owner says something in the middle of it.
+    pub cause: u64,
+    /// The same for each sub-agent.
+    agents: HashMap<String, u64>,
+    /// Calls that are starting sub-agents: the agent that made it, the input and who caused it.
+    starting: Vec<(u64, Value, u64)>,
+    /// Someone other than the owner caused work that can go on in the background, so nobody can tell whose news there is.
+    pub others_began: bool,
 }
+
+/// Tools that can leave something at work behind.
+const BEGINS: [&str; 4] = ["Agent", "SendMessage", "Workflow", "Monitor"];
 
 impl Known {
     pub fn say(&mut self, text: &str) {
         self.said.push_back(text.into());
         self.said.drain(..self.said.len().saturating_sub(KNOWN));
+    }
+
+    /// Hands what the owner wrote after their message to the agent, which heard that one.
+    pub fn heard(&mut self) -> Option<impl FnOnce()> {
+        self.next.take().map(|(_, place, steer, others)| move || place.heard(&steer, &others))
+    }
+
+    /// Who caused what this agent does, or 0 if that is not known.
+    pub fn cause_of(&self, agent: Option<&str>) -> u64 {
+        let Some(name) = agent else { return self.cause };
+        if let Some(who) = self.agents.get(name) {
+            return *who;
+        }
+        // One that has just begun.
+        let one = self.starting.first().map(|(.., who)| *who);
+        one.filter(|w| self.starting.iter().all(|(.., other)| other == w)).unwrap_or(if self.others_began { 0 } else { self.cause })
     }
 
     /// The owner took their last message with this text back.
@@ -123,8 +152,11 @@ impl Known {
 
 pub(super) type Knows = Arc<Mutex<Known>>;
 
-/// Keeps the calls for the judge.
-pub(super) struct Calls(pub Knows);
+/// Keeps the calls for the judge, and who caused the work of each agent.
+pub(super) struct Calls {
+    pub owner: u64,
+    pub known: Knows,
+}
 
 /// A user's message is always by the owner. From when the agent hears it, they are the one who is answered, also in the middle of a turn for
 /// someone else.
@@ -137,20 +169,53 @@ impl Hooks for Hears {
     fn user_message<'a>(&'a self, told: &'a Told<'a>) -> BoxFuture<'a, Then> {
         let mut known = lock(&self.known);
         known.speaker = self.owner;
-        // What the owner wrote after it can follow now. One from before, which the agent hears first, leaves the line as it is.
-        known.turn.take_if(|(text, _)| text == told.text);
+        // What the owner wrote after it can follow now. One from before, which the agent hears first, changes nothing.
+        let follows = if known.next.as_ref().is_some_and(|(text, ..)| text == told.text) { known.heard() } else { None };
         drop(known);
+        if let Some(follows) = follows {
+            follows();
+        }
         Box::pin(async { Then::GoOn })
     }
 }
 
 impl Hooks for Calls {
+    fn before_run<'a>(&'a self, c: &'a Look<'a>) -> BoxFuture<'a, Result<(), String>> {
+        let mut known = lock(&self.known);
+        let cause = known.cause_of(c.agent.name.as_deref());
+        if BEGINS.contains(&c.tool) || c.input["run_in_background"] == true {
+            known.others_began |= cause != self.owner;
+        }
+        if c.tool == "Agent" {
+            // A name can be used again.
+            c.input["name"].as_str().and_then(|name| known.agents.remove(name));
+            known.starting.push((c.agent.id, c.input.clone(), cause));
+        }
+        // Whoever has an agent of someone else go on answers for that no more than before.
+        if let (true, Some(to)) = (c.tool == "SendMessage" && cause != self.owner, c.input["to"].as_str()) {
+            known.agents.insert(to.into(), cause);
+        }
+        drop(known);
+        Box::pin(async { Ok(()) })
+    }
+
     fn after_call<'a>(&'a self, c: &'a Called<'a>) -> BoxFuture<'a, Then> {
+        let mut known = lock(&self.known);
         if c.ran {
-            let calls = &mut lock(&self.0).calls;
+            let calls = &mut known.calls;
             calls.push_back((c.tool.into(), c.input.clone()));
             calls.drain(..calls.len().saturating_sub(KNOWN));
         }
+        let is_start = |(id, input, _): &(u64, Value, u64)| *id == c.agent.id && input == c.input;
+        if let Some(at) = known.starting.iter().position(|s| c.tool == "Agent" && is_start(s)) {
+            let (.., cause) = known.starting.remove(at);
+            // The name can be one that the harness made up.
+            let name = c.output.split_once("gent ").and_then(|(_, rest)| rest.split_once([' ', ':'])).map(|(name, _)| name);
+            if let Some(name) = name.filter(|_| c.ran && !c.error) {
+                known.agents.insert(name.into(), cause);
+            }
+        }
+        drop(known);
         Box::pin(async { Then::GoOn })
     }
 }

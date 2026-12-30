@@ -12,9 +12,11 @@ mod clock;
 mod front;
 mod guests;
 mod line;
+mod order;
 mod remind;
 
-pub use front::{Front, Show, Speaker, Stage};
+pub use front::{Cause, Front, Show, Speaker, Stage};
+pub use order::Place;
 pub use remind::{Every, Reminder, Reminders};
 
 use crate::{Assistant, Choices, AGENT};
@@ -27,7 +29,7 @@ use misan_harness::model::{ErrorKind, Message, Model, ModelError};
 use misan_harness::plugin::{Plugin, Registry};
 use misan_harness::session::{self, Config};
 use misan_harness::settings::Settings;
-use misan_harness::steer::{Steer, When};
+use misan_harness::steer::Steer;
 use misan_harness::store::{Store, Which};
 use misan_harness::talk::What;
 use misan_harness::tools::jobs::Notices;
@@ -128,7 +130,7 @@ impl Plugin for Door {
     fn register(&self, to: &mut Registry) -> io::Result<()> {
         let _ = self.others.set(to.notices());
         lock(&self.reminds).drain(..).for_each(|t| to.main_tool(t));
-        to.hooks(Calls(self.known.clone()));
+        to.hooks(Calls { owner: self.owner, known: self.known.clone() });
         to.hooks(Hears { owner: self.owner, known: self.known.clone() });
         // At work, the questions to the owner decide, as in the terminal.
         if let Some(posting) = self.only_look {
@@ -209,12 +211,13 @@ impl Unsent {
 #[derive(Default)]
 struct ForOwner {
     waiting: Vec<String>,
-    /// All of them since the start. Some are told each time that a conversation is opened, and some in each that is open.
+    /// All since the start that came while a conversation was opened. Some are told each time that one is.
     known: HashSet<String>,
+    /// The numbers of the drafts among them.
+    drafts: HashMap<String, u64>,
+    /// Drafts that were shown to the owner, and that the agent there does not know of yet.
+    shown: Vec<u64>,
 }
-
-/// A place in line, from [`Host::in_order`]. The next message can follow once it is dropped.
-pub type Turn = tokio::sync::OwnedMutexGuard<()>;
 
 /// A message, with its sender as they are named there.
 pub struct Said<'a, C> {
@@ -227,8 +230,8 @@ pub struct Said<'a, C> {
     /// What was said in the channel right before, if this begins a thread.
     pub earlier: String,
     pub show: Show,
-    /// For one by the owner, from [`Host::in_order`]. Without it, the message takes its place once it is handed over.
-    pub turn: Option<Turn>,
+    /// From [`Host::line_up`]. Without it, the message takes its place once it is handed over.
+    pub place: Option<Place>,
 }
 
 /// The assistant, with all its conversations.
@@ -241,7 +244,8 @@ pub struct Host<F: Front> {
     assistant: Option<Assistant>,
     /// Where only the owner reads, once that is known.
     direct: OnceLock<u64>,
-    unsent: tokio::sync::Mutex<Option<Unsent>>,
+    /// Each on its own, so that one that never arrives holds up no other.
+    unsent: tokio::sync::Mutex<Vec<Unsent>>,
     /// It only knows what belongs to the conversation that it made last.
     making: Mutex<()>,
     auto: Arc<AtomicBool>,
@@ -252,8 +256,8 @@ pub struct Host<F: Front> {
     project: PathBuf,
     book: Mutex<Book>,
     rooms: Mutex<HashMap<u64, Arc<Room<F::Stage>>>>,
-    /// See [`Host::in_order`].
-    turns: Mutex<HashMap<u64, Arc<tokio::sync::Mutex<()>>>>,
+    /// See [`Host::line_up`].
+    lines: Arc<order::Lines>,
     /// How often each reminder that is due could not be posted.
     failed: Mutex<HashMap<u64, u64>>,
     /// What plugins told while no message was answered. Others would read it in a channel.
@@ -335,7 +339,7 @@ impl<F: Front> Host<F> {
         }
         // This tells the reports itself, in the direct messages of the owner alone. Others would read them in a channel.
         assistant.iter().filter_map(|a| a.heartbeat()).for_each(|h| h.delivers());
-        Ok(Host { front, direct: OnceLock::new(), unsent: Default::default(), auto: Arc::new(AtomicBool::new(book.auto)), assistant, making: Mutex::default(), work, free, store, reminders, waiting: Mutex::default(), project, book: Mutex::new(book), rooms: Mutex::default(), turns: Mutex::default(), failed: Mutex::default(), for_owner: Arc::default(), setup })
+        Ok(Host { front, direct: OnceLock::new(), unsent: Default::default(), auto: Arc::new(AtomicBool::new(book.auto)), assistant, making: Mutex::default(), work, free, store, reminders, waiting: Mutex::default(), project, book: Mutex::new(book), rooms: Mutex::default(), lines: Arc::default(), failed: Mutex::default(), for_owner: Arc::default(), setup })
     }
 
     /// Whether the bot made this thread in one of these channels, and so answers in it.
@@ -476,9 +480,28 @@ impl<F: Front> Host<F> {
         let Some(at) = self.direct().await else { return };
         for text in all {
             match self.front.post(at, &text).await {
-                Ok(()) => lock(&self.for_owner).waiting.retain(|t| *t != text),
+                Ok(()) => {
+                    let mut news = lock(&self.for_owner);
+                    news.waiting.retain(|t| *t != text);
+                    let draft = news.drafts.remove(&text);
+                    news.shown.extend(draft);
+                }
                 Err(e) => eprintln!("Could not post in {at}: {e}"),
             }
+        }
+    }
+
+    /// Tells the agent in the owner's direct messages which drafts they were shown there, so that it knows what a yes is about. Only the numbers,
+    /// since the text can be from a folder that is not cleared for the model.
+    fn tell_shown(&self, thread: u64, others: &Notices) {
+        if self.direct.get() != Some(&thread) {
+            return;
+        }
+        let shown = std::mem::take(&mut lock(&self.for_owner).shown);
+        if !shown.is_empty() {
+            let all = shown.iter().map(|n| n.to_string()).collect::<Vec<_>>().join(", ");
+            others.send(format!("Your owner was shown these drafts here, which only count once they agree: {all}. LearnedUndo lists them. If they agree to one, \
+                SelfChange with what=draft puts it into effect. If they don't want it, LearnedUndo with drop_draft drops it."));
         }
     }
 
@@ -491,34 +514,34 @@ impl<F: Front> Host<F> {
             return;
         }
         let Some(at) = self.direct().await else { return };
-        if unsent.is_none() {
-            let all = h.reports().unwrap_or_else(|e| { eprintln!("Reports: {e}"); vec![] });
-            if all.is_empty() {
-                return;
-            }
+        let mut all = h.reports().unwrap_or_else(|e| { eprintln!("Reports: {e}"); vec![] });
+        all.retain(|r| !unsent.iter().any(|u| u.ids.contains(&r.id)));
+        if !all.is_empty() {
             if let Err(e) = self.keep_direct(at) {
                 return eprintln!("Reports: {e}");
             }
             let text = self.report_text(at, &all).await;
-            *unsent = Some(Unsent { ids: all.iter().map(|r| r.id).collect(), text: Some(text), tries: 0, next: Instant::now() });
+            unsent.push(Unsent { ids: all.iter().map(|r| r.id).collect(), text: Some(text), tries: 0, next: Instant::now() });
         }
-        let Some(u) = unsent.as_mut().filter(|u| u.next <= Instant::now()) else { return };
-        if let Some(text) = &u.text {
-            if let Err(e) = self.front.post(at, text).await {
-                eprintln!("Could not post in {at}: {e}");
-                u.wait();
-                return;
+        for u in unsent.iter_mut().filter(|u| u.next <= Instant::now()) {
+            if let Some(text) = &u.text {
+                if let Err(e) = self.front.post(at, text).await {
+                    eprintln!("Could not post in {at}: {e}");
+                    u.wait();
+                    continue;
+                }
+                u.text = None;
             }
-            u.text = None;
-        }
-        // If this fails, only this is done again.
-        match h.told(&u.ids) {
-            Ok(()) => *unsent = None,
-            Err(e) => {
-                eprintln!("Reports: {e}");
-                u.wait();
+            // If this fails, only this is done again.
+            match h.told(&u.ids) {
+                Ok(()) => u.ids.clear(),
+                Err(e) => {
+                    eprintln!("Reports: {e}");
+                    u.wait();
+                }
             }
         }
+        unsent.retain(|u| !u.ids.is_empty());
     }
 
     /// What to post about these reports: the words of the agent, or the reports as they are if it has none.
@@ -531,7 +554,12 @@ impl<F: Front> Host<F> {
                 others.send_by_others(&head, &text);
                 // Nobody wrote, so auto mode has no word of the owner to go by, and no tool works that is only for a message of theirs.
                 // If the owner writes meanwhile, it is theirs again, see `Hears`.
-                let before_it = std::mem::take(&mut lock(&room.known).speaker);
+                let before_it = {
+                    let mut known = lock(&room.known);
+                    // The long tasks are the owner's.
+                    known.cause = self.setup.owner;
+                    std::mem::take(&mut known.speaker)
+                };
                 let before = agent.messages().len();
                 stage.task();
                 stage.begins(Show::Steps);
@@ -580,30 +608,36 @@ impl<F: Front> Host<F> {
         text.replace("/undo-learned", &self.front.command("undo-learned")).replace("/learned", &self.front.command("learned"))
     }
 
-    /// Waits until the agent of a thread has what the owner wrote there before. Taken as soon as a message of theirs arrives, and held until
-    /// the message went to [`Host::steer`] or in [`Said::turn`] to [`Host::hear`], so that none overtakes one whose files still load.
-    pub async fn in_order(&self, thread: u64) -> Turn {
-        let turns = {
-            let mut all = lock(&self.turns);
-            all.retain(|_, t| Arc::strong_count(t) > 1);
-            all.entry(thread).or_default().clone()
-        };
-        turns.lock_owned().await
+    /// Takes the place of a message in the order of its thread. To be called as soon as the message arrives, before anything is awaited. The
+    /// place goes along to [`Host::steer`] and [`Host::hear`], or is dropped if the message is for nobody.
+    pub fn line_up(&self, thread: u64, by: u64) -> Place {
+        self.lines.line_up(thread, by == self.setup.owner)
     }
 
-    /// Hands a message by the owner to the agent while it works there, with what others said before it. Not if it is idle.
-    pub fn steer(&self, thread: u64, text: &str, earlier: &str) -> bool {
-        let room = lock(&self.rooms).get(&thread).cloned().filter(|_| self.is_work(thread));
-        let room = room.filter(|r| r.live.try_lock().is_err());
-        let steer = room.as_ref().and_then(|r| lock(&r.steer).clone());
-        // First, so that the judge knows of a no before the next call.
-        if let (Some(r), Some(_)) = (&room, &steer) {
-            lock(&r.known).say(text);
+    /// Hands a message by the owner to the agent while it works there, with what others said before it. Not if it is idle. It does not wait for
+    /// one before it whose files still load, but the agent hears it again after that one, so that it stays the newest word.
+    pub async fn steer(&self, thread: u64, text: &str, earlier: &str, place: &Place) -> bool {
+        if !self.is_work(thread) {
+            return false;
         }
-        let Some((steer, others)) = steer else { return false };
-        tell_earlier(&others, earlier);
-        steer.say(When::Now, text);
-        true
+        let at_work = || {
+            let room = lock(&self.rooms).get(&thread).cloned().filter(|r| r.live.try_lock().is_err())?;
+            let (steer, others) = lock(&room.steer).clone()?;
+            // First, so that the judge knows of a no before the next call.
+            let is_theirs = {
+                let mut known = lock(&room.known);
+                known.say(text);
+                known.cause == self.setup.owner
+            };
+            if !is_theirs {
+                // It counts as a new message for the limit of what others can cause.
+                self.front.turn(thread);
+            }
+            self.tell_shown(thread, &others);
+            tell_earlier(&others, earlier);
+            Some(steer)
+        };
+        self.lines.reach(place, text, at_work).await
     }
 
     /// The threads with an agent at work that is open, and may have [`Host::news`].
@@ -624,6 +658,11 @@ impl<F: Front> Host<F> {
         let is_owed = owed.take().is_some_and(|n| n == agent.messages().len());
         if !is_owed && agent.notice().now_or_never().is_none() {
             return;
+        }
+        {
+            // It comes from work that someone caused before.
+            let mut known = lock(&room.known);
+            known.cause = if known.others_began { 0 } else { self.setup.owner };
         }
         let before = agent.messages().len();
         stage.task();
@@ -708,7 +747,7 @@ impl<F: Front> Host<F> {
         c.model = beside.model(self.model(thread));
         let auto = Arc::new(Auto::new(self.auto.clone(), c.model.clone(), self.setup.owner, known.clone()));
         // Around the rest, which learns from what the owner answers.
-        let owner = beside.user(self.front.owner(thread, true, speaker(&known)));
+        let owner = beside.user(self.front.owner(thread, true, cause(&known)));
         c.approver = Arc::new(Judged { auto: auto.clone(), owner, project: c.settings.project().into(), up_to_owner: self.front.up_to_owner() });
         c.reviewer = Some(auto);
         let mut c = self.front.shape(thread, true, c)?;
@@ -739,10 +778,15 @@ impl<F: Front> Host<F> {
             Event::NotSaved { why } => eprintln!("Thread {thread} could not be saved: {why}"),
             Event::Restarted { .. } => stage.void(),
             // News from other conversations, or of the upkeep.
-            Event::Plugin { plugin, text, .. } if work && (!open.load(Ordering::SeqCst) || plugin == "upkeep") => {
+            Event::Plugin { plugin, text, data } if work && (!open.load(Ordering::SeqCst) || plugin == "upkeep") => {
                 let mut news = lock(&for_owner);
-                if news.known.insert(text.clone()) {
+                // The upkeep tells each thing once, so the same words can be about something new.
+                let is_new = if plugin == "upkeep" { !news.waiting.contains(text) } else { news.known.insert(text.clone()) };
+                if is_new {
                     news.waiting.push(text.clone());
+                }
+                if let Some(number) = data["id"].as_u64().filter(|_| plugin == "growth" && data["input"].is_object()) {
+                    news.drafts.insert(text.clone(), number);
                 }
             }
             Event::Plugin { text, .. } if work => stage.tell(text),
@@ -761,7 +805,7 @@ impl<F: Front> Host<F> {
         for tool in self.front.posting() {
             settings = settings.allow(tool)?;
         }
-        let mut c = Config::new(self.model(thread), settings, self.front.owner(thread, false, speaker(known)));
+        let mut c = Config::new(self.model(thread), settings, self.front.owner(thread, false, cause(known)));
         let mut tools = vec!["AskUserQuestion", "Remind", "Reminders"];
         if self.setup.project.is_some() {
             tools.extend(["Read", "Glob", "Grep"]);
@@ -820,33 +864,45 @@ impl<F: Front> Host<F> {
     /// Takes a message in a thread, and gives the answer to post there. It is empty if a reaction or the like was enough. Also
     /// says whether that is no answer, but only tells that there is none, such as while the model can't be reached.
     pub async fn hear(&self, thread: u64, said: Said<'_, <F::Stage as Stage>::Came>) -> (String, bool) {
-        let turn = match said.turn {
-            None if said.by == self.setup.owner => Some(self.in_order(thread).await),
-            turn => turn,
-        };
+        let place = said.place.unwrap_or_else(|| self.line_up(thread, said.by));
         let room = self.room(thread);
         // One after the other, in the order in which they came.
+        place.is_first().await;
         let mut live = room.live.lock().await;
         let Live { agent, others, stage, beside, .. } = match self.opened(thread, &room, &mut live).await {
             Ok(live) => live,
             Err(e) => return (e, true),
         };
+        place.loads();
         let came = said.came.await;
         self.speaks(thread, said.by);
-        lock(&room.known).speaker = said.by;
+        {
+            let mut known = lock(&room.known);
+            (known.speaker, known.cause) = (said.by, said.by);
+        }
         let came = stage.arrives(came);
         tell_earlier(others, &said.earlier);
         stage.begins(said.show);
         self.front.turn(thread);
         let before = agent.messages().len();
         let ended = if said.by == self.setup.owner {
-            lock(&room.known).say(said.text);
+            place.later(|later| {
+                let mut known = lock(&room.known);
+                later.iter().for_each(|t| known.take_back(t));
+                [said.text].iter().chain(&later).for_each(|t| known.say(t));
+            });
             // The names of files are not what the owner said.
             if !came.is_empty() {
                 others.send_by_others("This came with the owner's message.", &came);
             }
-            // One that is handed over before the agent hears this one would count as earlier.
-            lock(&room.known).turn = turn.filter(|_| !said.text.is_empty()).map(|t| (said.text.into(), t));
+            self.tell_shown(thread, others);
+            let steer = agent.steer();
+            if said.text.is_empty() {
+                place.heard(&steer, others);
+            } else {
+                // What the owner wrote after this one would count as earlier if the agent got it before.
+                lock(&room.known).next = Some((said.text.into(), place, steer, others.clone()));
+            }
             let mut heard = |t: &str| stage.heard(t);
             let work = async {
                 match said.text {
@@ -855,9 +911,14 @@ impl<F: Front> Host<F> {
                 }
             };
             let ended = stage.during(work).await;
-            lock(&room.known).turn = None;
+            // If it ended before that, what came later waits for the next turn.
+            let follows = lock(&room.known).heard();
+            if let Some(follows) = follows {
+                follows();
+            }
             ended
         } else {
+            drop(place);
             // The name is by them too, so it stands with their text and not in what the harness says.
             let head = format!("{} {}, who is not the owner.", new_message(self.front.person()), said.by);
             others.send_by_others(&head, format!("{} writes:\n{}\n{came}", line(said.name, 40), said.text).trim_end());
@@ -986,6 +1047,8 @@ impl<F: Front> Host<F> {
             },
             "continue" => {
                 self.front.turn(thread);
+                // The owner wants this now, whoever wrote last.
+                lock(&room.known).cause = self.setup.owner;
                 let before = agent.messages().len();
                 stage.task();
                 stage.begins(Show::All);
@@ -1065,7 +1128,7 @@ impl<F: Front> Host<F> {
         stage.task();
         {
             let mut known = lock(&room.known);
-            known.speaker = task.who;
+            (known.speaker, known.cause) = (task.who, task.who);
             // The owner's own words, and not the text of the agent. What they said since then counts more, so they come first.
             if let Some(asked) = task.asked.filter(|a| task.who == self.setup.owner && !known.said.contains(a)) {
                 known.said.push_front(asked);
@@ -1150,6 +1213,12 @@ impl<F: Front> Host<F> {
 fn speaker(known: &Knows) -> Speaker {
     let known = known.clone();
     Arc::new(move || lock(&known).speaker)
+}
+
+/// Tells who caused what an agent does.
+fn cause(known: &Knows) -> Cause {
+    let known = known.clone();
+    Arc::new(move |agent| lock(&known).cause_of(agent))
 }
 
 /// Tells what was said in a channel before a message, if anything was.

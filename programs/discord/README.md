@@ -18,7 +18,7 @@ Only the owner, known by their Discord user id.
 | Have it [look after the server](#looking-after-servers), with `--work` | yes | no |
 | Answer the questions of the guard, with buttons | yes | no |
 | [Commands](#commands), direct messages | yes | no |
-| Limit | none | 20 messages an hour each, 500 a day together, and 3 questions to the owner for each message |
+| Limit | none, but without `--work` also 3 questions for each message | 20 messages an hour each, 500 a day together, and 3 questions to the owner for each message. The answer to a fourth is no, and the bot says so |
 
 With `--work DIR`, all in a channel talk to the same agent, which has all tools of the harness. It is told your Discord user id, and to
 trust nobody else. **That is an instruction and no lock:** someone may talk the model into using a tool for them. Then only the guard is left. It asks
@@ -141,8 +141,11 @@ With `--work`, it has tools for the servers that you are in, from [plugins/disco
   messages, it puts 👀 on a message until that is answered, and shows the text so far.
 - What it says between its steps is posted right away. If a message does not get through, it is sent again for about eight minutes. If Discord refuses one for good, the answer says so.
 - While the model still loads, it waits for up to ten minutes instead of giving up.
-- A message that you write while it works for you reaches it at its next step (📨). One with files waits for the end of the work, and what you write after it
-  waits with it. `!stop` does not wait.
+- A message that you write while it works for you reaches it at its next step (📨). One with something that has to load waits for the end of the
+  work: files, stickers, previews of links and messages that you pass on. What you write after it still reaches the work at once, and is told to it again
+  after that one, so that your newest word stays the newest.
+- For the limit of questions, it counts who caused the work and not who wrote last. If both you and someone else had it begin something in the
+  background, it can't tell whose news there is, and then the limit holds.
 - It gets up to 20 messages from the channel that it did not hear yet, as text by others.
 - When a background task ends, it goes on by itself.
 - Text files that people post are read, up to 30,000 characters. So are messages that they pass on, as text by others.

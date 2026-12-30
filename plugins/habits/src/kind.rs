@@ -102,7 +102,7 @@ mod tests {
 
     fn command(settings: &Settings, text: &str) -> Option<Kind> {
         let input = json!({"command": text});
-        let q = Question { tool: "Bash".into(), input, effects: vec![], why: Why::NoReviewer, paths: vec![], says: None, heard_others: false };
+        let q = Question { tool: "Bash".into(), input, effects: vec![], why: Why::NoReviewer, paths: vec![], says: None, heard_others: false, agent: None };
         Kind::of(&q, settings)
     }
 

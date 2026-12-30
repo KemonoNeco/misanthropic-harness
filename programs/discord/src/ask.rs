@@ -4,7 +4,7 @@ use crate::media::Emoji;
 use crate::poll::Poll;
 use crate::text::{exact, length, line, MOST};
 use futures::future::BoxFuture;
-use misan_assistant::host::Speaker;
+use misan_assistant::host::Cause;
 use misan_harness::guard::{Answer, Approver, Choice, Question};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -120,12 +120,21 @@ impl Desk {
         self.asked.lock().unwrap_or_else(PoisonError::into_inner).remove(&thread);
     }
 
-    /// Counts a question, if there is room for one more.
-    fn may_ask(&self, thread: u64) -> bool {
-        let mut asked = self.asked.lock().unwrap_or_else(PoisonError::into_inner);
-        let n = asked.entry(thread).or_default();
-        *n += 1;
-        *n <= QUESTIONS
+    /// Counts a question, if there is room for one more. Says so in the thread when the first is left out.
+    async fn may_ask(&self, thread: u64) -> bool {
+        let n = {
+            let mut asked = self.asked.lock().unwrap_or_else(PoisonError::into_inner);
+            let n = asked.entry(thread).or_default();
+            *n += 1;
+            *n
+        };
+        if n == QUESTIONS + 1 {
+            let left_out = format!("-# I ask my owner at most {QUESTIONS} questions for each message by someone else, so I left out the rest.");
+            if let Err(e) = self.channel.post(thread, &left_out).await {
+                eprintln!("Could not post in {thread}: {e}");
+            }
+        }
+        n <= QUESTIONS
     }
 
     pub fn channel(&self) -> &Arc<dyn Channel> {
@@ -134,7 +143,7 @@ impl Desk {
 
     /// `free` says that it is for the owner's own work, so nobody else can have them called again and again.
     async fn ask(&self, thread: u64, q: &Question, work: bool, free: bool) -> Answer {
-        if !free && !self.may_ask(thread) {
+        if !free && !self.may_ask(thread).await {
             return Answer::Nobody;
         }
         let text = match work.then(|| plain(q)).flatten().or_else(|| shown(q)) {
@@ -186,7 +195,7 @@ impl Desk {
 
     /// Has the owner choose. Gives the labels that they picked.
     async fn choose(&self, thread: u64, c: &Choice, work: bool, free: bool) -> Option<String> {
-        if !free && !self.may_ask(thread) {
+        if !free && !self.may_ask(thread).await {
             return None;
         }
         let mut text = c.question.trim().to_string();
@@ -259,25 +268,25 @@ pub struct Owner {
     pub thread: u64,
     /// Whether this is work of the owner, see [`Setup::work`](misan_assistant::host::Setup::work).
     pub work: bool,
-    pub speaker: Speaker,
+    pub cause: Cause,
 }
 
 impl Owner {
-    /// Others are heard in a thread for work, too.
-    fn is_free(&self) -> bool {
-        self.work && (self.speaker)() == self.desk.owner
+    /// Whether this is the owner's own work. Others are heard in a thread for work, too.
+    fn is_free(&self, agent: Option<&str>) -> bool {
+        self.work && (self.cause)(agent) == self.desk.owner
     }
 }
 
 impl Approver for Owner {
     fn ask<'a>(&'a self, q: &'a Question) -> BoxFuture<'a, Answer> {
-        Box::pin(self.desk.ask(self.thread, q, self.work, self.is_free()))
+        Box::pin(self.desk.ask(self.thread, q, self.work, self.is_free(q.agent.as_deref())))
     }
     fn choose<'a>(&'a self, questions: &'a [Choice]) -> BoxFuture<'a, Option<Vec<String>>> {
         Box::pin(async move {
             let mut all = vec![];
             for q in questions {
-                all.push(self.desk.choose(self.thread, q, self.work, self.is_free()).await?);
+                all.push(self.desk.choose(self.thread, q, self.work, self.is_free(None)).await?);
             }
             Some(all)
         })

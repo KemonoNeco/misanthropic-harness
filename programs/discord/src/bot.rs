@@ -42,6 +42,14 @@ fn may_pass(e: &serenity::Error) -> bool {
     }
 }
 
+/// Keeps the newest message of a place, whichever of two is noted first. Gives the one before.
+fn newer(all: &Mutex<HashMap<u64, u64>>, at: u64, message: u64) -> Option<u64> {
+    let mut all = all.lock().unwrap_or_else(PoisonError::into_inner);
+    let before = all.get(&at).copied();
+    all.insert(at, before.map_or(message, |b| b.max(message)));
+    before
+}
+
 /// Sends a message, also if that takes some tries.
 async fn send(http: &Http, at: ChannelId, message: CreateMessage) -> Result<(), serenity::Error> {
     static LAST: AtomicU64 = AtomicU64::new(0);
@@ -62,19 +70,59 @@ async fn send(http: &Http, at: ChannelId, message: CreateMessage) -> Result<(), 
 }
 
 /// Posts through the API of Discord. Nothing that the bot posts pings anyone, but for a question to the owner.
-pub struct Posts(pub Arc<Http>);
+pub struct Posts {
+    http: Arc<Http>,
+    /// Texts whose last parts did not get through, so that only those are sent if someone tries again.
+    begun: Mutex<Vec<Begun>>,
+}
+
+struct Begun {
+    thread: u64,
+    text: String,
+    /// How many parts are done, and whether Discord refused one of them.
+    done: usize,
+    lost: bool,
+    since: Instant,
+}
+
+/// After this time, the same text is a new one.
+const SAME: Duration = Duration::from_secs(60 * 60);
+
+impl Posts {
+    pub fn new(http: Arc<Http>) -> Posts {
+        Posts { http, begun: Mutex::default() }
+    }
+
+    fn begun(&self) -> MutexGuard<'_, Vec<Begun>> {
+        self.begun.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Takes what is known of an earlier try with this text.
+    fn earlier(&self, thread: u64, text: &str) -> (usize, bool) {
+        let mut all = self.begun();
+        all.retain(|b| b.since.elapsed() < SAME);
+        let at = all.iter().position(|b| b.thread == thread && b.text == text);
+        at.map(|at| all.remove(at)).map_or((0, false), |b| (b.done, b.lost))
+    }
+}
 
 impl Channel for Posts {
     fn post<'a>(&'a self, thread: u64, text: &'a str) -> BoxFuture<'a, Result<(), String>> {
         Box::pin(async move {
             let (at, new) = (ChannelId::new(thread), |part: &str| CreateMessage::new().content(part).allowed_mentions(CreateAllowedMentions::new()));
             let parts = messages(text);
+            let (from, lost) = self.earlier(thread, text);
             let mut refused = vec![];
-            for part in &parts {
-                match send(&self.0, at, new(part)).await {
+            for (n, part) in parts.iter().enumerate().skip(from) {
+                match send(&self.http, at, new(part)).await {
                     Ok(()) => {}
                     // The rest would not get through now either.
-                    Err(e) if may_pass(&e) => return Err(e.to_string()),
+                    Err(e) if may_pass(&e) => {
+                        if n > 0 {
+                            self.begun().push(Begun { thread, text: text.into(), done: n, lost: lost || !refused.is_empty(), since: Instant::now() });
+                        }
+                        return Err(e.to_string());
+                    }
                     Err(e) => refused.push(e.to_string()),
                 }
             }
@@ -82,9 +130,9 @@ impl Channel for Posts {
                 return Err(refused.remove(0));
             }
             // Done all the same, since whoever tries it again would post the other parts twice.
-            if !refused.is_empty() {
+            if lost || !refused.is_empty() {
                 eprintln!("Could not post a part in {at}: {}", refused.join(", "));
-                let _ = send(&self.0, at, new("-# Discord did not take a part of this.")).await;
+                let _ = send(&self.http, at, new("-# Discord did not take a part of this.")).await;
             }
             Ok(())
         })
@@ -98,7 +146,7 @@ impl Channel for Posts {
                 .content(format!("<@{owner}> {text}"))
                 .allowed_mentions(CreateAllowedMentions::new().users([UserId::new(owner)]))
                 .components(vec![CreateActionRow::Buttons(buttons)]);
-            ChannelId::new(thread).send_message(&self.0, message).await.map(drop).map_err(|e| e.to_string())
+            ChannelId::new(thread).send_message(&self.http, message).await.map(drop).map_err(|e| e.to_string())
         })
     }
 
@@ -114,7 +162,7 @@ impl Channel for Posts {
         let own = CreateActionRow::Buttons(vec![CreateButton::new(format!("say:{id}")).label("Something else…").style(ButtonStyle::Secondary)]);
         let to = CreateAllowedMentions::new().users([UserId::new(owner)]);
         let message = CreateMessage::new().content(format!("<@{owner}> {text}")).allowed_mentions(to).components(vec![row, own]);
-        Box::pin(async move { ChannelId::new(thread).send_message(&self.0, message).await.map(drop).map_err(|e| e.to_string()) })
+        Box::pin(async move { ChannelId::new(thread).send_message(&self.http, message).await.map(drop).map_err(|e| e.to_string()) })
     }
 
     fn poll<'a>(&'a self, thread: u64, p: &'a Poll) -> BoxFuture<'a, Result<(), String>> {
@@ -122,33 +170,33 @@ impl Channel for Posts {
         let poll = CreatePoll::new().question(&p.question).answers(answers).duration(Duration::from_secs(p.hours * 60 * 60));
         let poll = if p.several { poll.allow_multiselect() } else { poll };
         let message = CreateMessage::new().poll(poll);
-        Box::pin(async move { ChannelId::new(thread).send_message(&self.0, message).await.map(drop).map_err(|e| e.to_string()) })
+        Box::pin(async move { ChannelId::new(thread).send_message(&self.http, message).await.map(drop).map_err(|e| e.to_string()) })
     }
 
     fn draft<'a>(&'a self, thread: u64, text: &'a str) -> BoxFuture<'a, Result<u64, String>> {
         // It goes away again, so nobody should be called for it.
         let message = CreateMessage::new().content(text).allowed_mentions(CreateAllowedMentions::new()).flags(MessageFlags::SUPPRESS_NOTIFICATIONS);
-        Box::pin(async move { ChannelId::new(thread).send_message(&self.0, message).await.map(|m| m.id.get()).map_err(|e| e.to_string()) })
+        Box::pin(async move { ChannelId::new(thread).send_message(&self.http, message).await.map(|m| m.id.get()).map_err(|e| e.to_string()) })
     }
 
     fn edit<'a>(&'a self, thread: u64, message: u64, text: &'a str) -> BoxFuture<'a, Result<(), String>> {
         let new = EditMessage::new().content(text).allowed_mentions(CreateAllowedMentions::new());
-        Box::pin(async move { ChannelId::new(thread).edit_message(&self.0, message, new).await.map(drop).map_err(|e| e.to_string()) })
+        Box::pin(async move { ChannelId::new(thread).edit_message(&self.http, message, new).await.map(drop).map_err(|e| e.to_string()) })
     }
 
     fn delete(&self, thread: u64, message: u64) -> BoxFuture<'_, Result<(), String>> {
-        Box::pin(async move { ChannelId::new(thread).delete_message(&self.0, message).await.map_err(|e| e.to_string()) })
+        Box::pin(async move { ChannelId::new(thread).delete_message(&self.http, message).await.map_err(|e| e.to_string()) })
     }
 
     fn remind<'a>(&'a self, thread: u64, who: u64, text: &'a str) -> BoxFuture<'a, Result<(), String>> {
         let to = CreateAllowedMentions::new().users([UserId::new(who)]);
         let message = CreateMessage::new().content(format!("⏰ <@{who}> {text}")).allowed_mentions(to);
-        Box::pin(async move { ChannelId::new(thread).send_message(&self.0, message).await.map(drop).map_err(|e| e.to_string()) })
+        Box::pin(async move { ChannelId::new(thread).send_message(&self.http, message).await.map(drop).map_err(|e| e.to_string()) })
     }
 
     fn direct(&self, who: u64) -> BoxFuture<'_, Result<u64, String>> {
         Box::pin(async move {
-            match tokio::time::timeout(Duration::from_secs(20), UserId::new(who).create_dm_channel(&self.0)).await {
+            match tokio::time::timeout(Duration::from_secs(20), UserId::new(who).create_dm_channel(&self.http)).await {
                 Ok(Ok(c)) => Ok(c.id.get()),
                 Ok(Err(e)) => Err(e.to_string()),
                 Err(_) => Err("Discord did not answer in 20 seconds".into()),
@@ -161,17 +209,17 @@ impl Channel for Posts {
             Emoji::Unicode(text) => ReactionType::Unicode(text),
             Emoji::Custom { id, name, animated } => ReactionType::Custom { animated, id: EmojiId::new(id), name: Some(name) },
         };
-        Box::pin(async move { ChannelId::new(channel).create_reaction(&self.0, message, emoji).await.map_err(|e| e.to_string()) })
+        Box::pin(async move { ChannelId::new(channel).create_reaction(&self.http, message, emoji).await.map_err(|e| e.to_string()) })
     }
 
     fn sticker(&self, thread: u64, id: u64) -> BoxFuture<'_, Result<(), String>> {
         let message = CreateMessage::new().add_sticker_id(StickerId::new(id));
-        Box::pin(async move { ChannelId::new(thread).send_message(&self.0, message).await.map(drop).map_err(|e| e.to_string()) })
+        Box::pin(async move { ChannelId::new(thread).send_message(&self.http, message).await.map(drop).map_err(|e| e.to_string()) })
     }
 
     fn file<'a>(&'a self, thread: u64, name: &'a str, bytes: Vec<u8>) -> BoxFuture<'a, Result<(), String>> {
         let message = CreateMessage::new().add_file(CreateAttachment::bytes(bytes, name));
-        Box::pin(async move { ChannelId::new(thread).send_message(&self.0, message).await.map(drop).map_err(|e| e.to_string()) })
+        Box::pin(async move { ChannelId::new(thread).send_message(&self.http, message).await.map(drop).map_err(|e| e.to_string()) })
     }
 }
 
@@ -536,13 +584,14 @@ impl Bot {
         let (at, by) = (m.channel_id.get(), m.author.id.get());
         let text = without_mention(&m.content, *me);
         let command = commands::read(&text).filter(|_| by == self.owner);
-        // Before anything else is awaited. Commands don't wait for a message whose files still load.
-        let turn = if by == self.owner && command.is_none() { Some(self.rooms.in_order(at).await) } else { None };
+        // Before anything is awaited, so that the messages stay in the order in which they came.
+        let mut place = self.rooms.line_up(at, by);
         let here = self.talks_in(ctx, at, m.guild_id).await;
         // There, the bot talks like everyone else.
         let open = here && !self.threads;
         let in_thread = self.is_room(at, by, m.guild_id, open);
         if let Some((c, rest)) = command.filter(|(c, _)| in_thread || here || c.name == "channels") {
+            drop(place);
             self.settle(at, by, m.guild_id, open);
             let answer = self.command(at, m.guild_id.is_none(), in_thread, c, rest).await;
             return self.post(at, &answer).await;
@@ -553,12 +602,13 @@ impl Bot {
             return;
         }
         self.settle(at, by, m.guild_id, open);
-        self.newest.lock().unwrap_or_else(PoisonError::into_inner).insert(at, m.id.get());
+        newer(&self.newest, at, m.id.get());
         // Nobody who just talks in the channel wants to hear about the bot.
         let is_for_me = mentioned || !open;
         let found = media_of(m);
         if text.is_empty() && found.is_empty() {
             if mentioned && here {
+                drop(place);
                 self.post(at, "Mention me together with your question.").await;
             }
             return;
@@ -572,6 +622,7 @@ impl Bot {
             let may = self.limits.lock().unwrap_or_else(PoisonError::into_inner).take(by, Instant::now());
             if let May::No(why) = may {
                 if let Some(why) = why.filter(|_| is_for_me) {
+                    drop(place);
                     self.post(at, why).await;
                 }
                 return;
@@ -579,17 +630,17 @@ impl Bot {
         }
         if !self.switch.is_on() {
             if is_for_me || by == self.owner {
+                drop(place);
                 self.post(at, "I'm turned off right now. My owner can turn me on with `!on`.").await;
             }
             return;
         }
         let earlier = if in_thread && !open { String::new() } else { self.earlier(ctx, m, at).await };
         // Heard at the next step, without waiting for the end.
-        if in_thread && by == self.owner && found.is_empty() && self.rooms.steer(at, &text, &earlier) {
+        if in_thread && by == self.owner && found.is_empty() && self.rooms.steer(at, &text, &earlier, &place).await {
             let _ = m.react(&ctx.http, ReactionType::Unicode("📨".into())).await;
             return;
         }
-        let mut turn = turn;
         let thread = if in_thread {
             at
         } else {
@@ -604,9 +655,7 @@ impl Bot {
         };
         if !in_thread {
             // From here on, what else comes in the channel is another conversation. In the new one, this message is the first.
-            if turn.is_some() {
-                turn = Some(self.rooms.in_order(thread).await);
-            }
+            place = self.rooms.line_up(thread, by);
             if let Err(e) = self.rooms.keep(thread, at) {
                 eprintln!("The thread {thread} could not be saved: {e}");
             }
@@ -634,7 +683,7 @@ impl Bot {
         let message = (at, m.id.get());
         let came = Box::pin(async move { Came { message, extras, media: self.load(found).await } });
         let show = if open { Show::Steps } else { Show::All };
-        let said = Said { turn, earlier, show, by, name: m.author.display_name(), text: &text, came };
+        let said = Said { place: Some(place), earlier, show, by, name: m.author.display_name(), text: &text, came };
         // Typing also stops when it is dropped.
         let (answer, is_none) = tokio::select! {
             answer = self.rooms.hear(thread, said) => answer,
@@ -652,7 +701,7 @@ impl Bot {
 
     /// What people wrote in the channel right before a message, as far as this conversation did not hear it.
     async fn earlier(&self, ctx: &Context, m: &Message, key: u64) -> String {
-        let last = self.heard.lock().unwrap_or_else(PoisonError::into_inner).insert(key, m.id.get()).filter(|_| !self.threads);
+        let last = newer(&self.heard, key, m.id.get()).filter(|_| !self.threads);
         let before = m.channel_id.messages(&ctx.http, GetMessages::new().before(m.id).limit(EARLIER)).await.unwrap_or_default();
         let by_people = before.iter().rev().filter(|m| last.is_none_or(|l| m.id.get() > l) && is_by_a_person(m) && !m.content.trim().is_empty());
         // Nobody else can look like the owner by their name.
@@ -854,13 +903,13 @@ mod tests {
     #[tokio::test]
     async fn a_message_that_does_not_get_through_is_sent_again() {
         let (http, answers) = discord(&[503, 200]);
-        assert_eq!(Posts(Arc::new(http)).post(4, "hello").await, Ok(()));
+        assert_eq!(Posts::new(Arc::new(http)).post(4, "hello").await, Ok(()));
         // As the same message, so that nobody reads it twice.
         let sent = answers.join().unwrap();
         assert!(sent[0].contains("hello") && sent[0].contains("\"enforce_nonce\":true") && sent[0] == sent[1], "{sent:?}");
         // Not one that Discord does not want.
         let (http, answers) = discord(&[403]);
-        assert!(Posts(Arc::new(http)).post(4, "hello").await.is_err());
+        assert!(Posts::new(Arc::new(http)).post(4, "hello").await.is_err());
         answers.join().unwrap();
     }
 
@@ -868,9 +917,28 @@ mod tests {
     async fn a_part_that_discord_refuses_does_not_take_the_others_along() {
         let long = format!("{}{}{}", "one ".repeat(475), "two ".repeat(475), "end");
         let (http, answers) = discord(&[200, 403, 200, 200]);
-        assert_eq!(Posts(Arc::new(http)).post(4, &long).await, Ok(()));
+        assert_eq!(Posts::new(Arc::new(http)).post(4, &long).await, Ok(()));
         let sent = answers.join().unwrap();
         assert!(sent[1].contains("two") && sent[2].contains("\"end\"") && sent[3].contains("did not take a part"), "{sent:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn only_the_parts_that_are_missing_are_sent_again() {
+        let long = format!("{}{}", "one ".repeat(475), "two");
+        // The second part fails each time, and the text is tried again later.
+        let (http, answers) = discord(&[200, 503, 503, 503, 503, 503, 503, 200]);
+        let posts = Posts::new(Arc::new(http));
+        assert!(posts.post(4, &long).await.is_err());
+        assert_eq!(posts.post(4, &long).await, Ok(()));
+        let sent = answers.join().unwrap();
+        assert_eq!((sent.len(), sent.iter().filter(|s| s.contains("one ")).count()), (8, 1));
+    }
+
+    #[test]
+    fn only_the_newest_message_is_kept() {
+        let all = Mutex::default();
+        assert_eq!([5, 7, 6].map(|m| newer(&all, 1, m)), [None, Some(5), Some(7)]);
+        assert_eq!(newer(&all, 1, 8), Some(7));
     }
 
     #[test]

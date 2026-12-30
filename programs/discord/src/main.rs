@@ -291,7 +291,7 @@ async fn run(args: Args, token: (String, String), key: Option<(String, String)>)
         Err(_) => return Err("Discord can't be reached: it did not answer in 20 seconds.".into()),
     }
     let http = Arc::new(http);
-    let posts: Arc<dyn Channel> = Arc::new(Posts(http.clone()));
+    let posts: Arc<dyn Channel> = Arc::new(Posts::new(http.clone()));
     let desk = Arc::new(Desk::new(owner, posts.clone()));
     let secret = token.1.clone();
     let server_tools = (args.work.is_some() && !args.no_server_tools).then(|| Rest::new(&token.1)).transpose()?;

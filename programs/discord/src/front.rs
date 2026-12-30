@@ -7,7 +7,7 @@ use crate::media::{self, lock, Extras, Media, MediaTool, Scene, POSTING};
 use crate::poll::PollTool;
 use crate::text::line;
 use futures::future::BoxFuture;
-use misan_assistant::host::{self, Front, Host, Show, Speaker, Stage};
+use misan_assistant::host::{self, Cause, Front, Host, Show, Speaker, Stage};
 use misan_harness::guard::Approver;
 use misan_harness::plugin::{Plugin, Registry};
 use misan_harness::session::Config;
@@ -129,8 +129,8 @@ impl Front for Discord {
         self.desk.channel().direct(self.owner)
     }
 
-    fn owner(&self, thread: u64, work: bool, speaker: Speaker) -> Arc<dyn Approver> {
-        Arc::new(Owner { desk: self.desk.clone(), thread, work, speaker })
+    fn owner(&self, thread: u64, work: bool, cause: Cause) -> Arc<dyn Approver> {
+        Arc::new(Owner { desk: self.desk.clone(), thread, work, cause })
     }
 
     fn turn(&self, thread: u64) {

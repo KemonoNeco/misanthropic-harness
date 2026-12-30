@@ -10,6 +10,10 @@ use std::sync::Arc;
 /// The id of the user whose message is being answered, or 0 if nobody wrote.
 pub type Speaker = Arc<dyn Fn() -> u64 + Send + Sync>;
 
+/// The id of the user who caused what an agent does, or 0 if that is not known. It gets the name of the sub-agent, or nothing for the main one.
+/// The one whose message is being answered can be someone else, since the owner can write in the middle of it.
+pub type Cause = Arc<dyn Fn(Option<&str>) -> u64 + Send + Sync>;
+
 /// How much people get to see of the work before the answer is there.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub enum Show {
@@ -37,8 +41,8 @@ pub trait Front: Send + Sync + 'static {
     fn direct(&self) -> BoxFuture<'_, Result<u64, String>>;
 
     /// The way to the owner for questions. Nobody else may answer them. `work` says that this is a thread with all tools. Others are heard
-    /// there too, so only `speaker` says whether it was the owner who wrote.
-    fn owner(&self, thread: u64, work: bool, speaker: Speaker) -> Arc<dyn Approver>;
+    /// there too, so only `cause` says whether it is the owner's own work that asks.
+    fn owner(&self, thread: u64, work: bool, cause: Cause) -> Arc<dyn Approver>;
 
     /// A thread turns to a new message or task.
     fn turn(&self, _thread: u64) {}

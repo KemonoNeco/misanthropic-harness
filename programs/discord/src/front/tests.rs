@@ -189,7 +189,7 @@ fn a_folder_with_media_must_be_there_and_not_hold_the_data() {
 fn said(by: u64, text: &str) -> Said<'_, Came> {
     let extras = Extras { emojis: vec![Emoji::Custom { id: 5, name: "blob".into(), animated: false }], stickers: vec![("Wave".into(), 6)] };
     let came = Came { message: (7, 8), extras: Arc::new(extras), media: vec![] };
-    Said { by, name: "Owner", text, came: Box::pin(async { came }), earlier: String::new(), show: Show::All, turn: None }
+    Said { by, name: "Owner", text, came: Box::pin(async { came }), earlier: String::new(), show: Show::All, place: None }
 }
 
 /// The same with media, which can take a while to load.
@@ -449,6 +449,69 @@ async fn nor_can_a_guest_where_the_owner_works() {
     }
 }
 
+/// The limit is for what others cause, whoever wrote last.
+#[cfg(unix)]
+#[tokio::test]
+async fn the_owners_own_work_can_ask_without_a_limit() {
+    let t = work_in(tempfile::tempdir().unwrap(), |s, _| s.allow = vec!["Bash".into()]);
+    let asks = |n: usize| (0..n).map(|n| call("AskUserQuestion", json!({"questions": [{"question": format!("Tea {n}?"), "options": [{"label": "Green"}, {"label": "Black"}]}]})));
+    let answers = |most: usize| {
+        let t = &t;
+        async move {
+            for _ in 0..most {
+                let (id, _) = t.question().await;
+                t.desk.pick(OWNER, &id, vec![0]);
+            }
+        }
+    };
+    let begins = || call("Bash", json!({"command": "true", "description": "Work", "run_in_background": true}));
+    let news = |most: usize| {
+        let (t, answers) = (&t, answers(most));
+        async move {
+            // Until the background work is over.
+            let told = async {
+                while lock(&t.model.replies).len() > 0 {
+                    t.rooms.news(THREAD).await;
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(20), async { futures::join!(told, answers) }).await.unwrap();
+        }
+    };
+    t.replies([begins()]);
+    t.hear(OWNER, "Go").await;
+    t.hear(GUEST, "Hi all").await;
+    for again in [true, false] {
+        t.replies(asks(4));
+        t.replies(again.then(begins));
+        t.replies([Reply { text: "done".into(), ..Reply::default() }]);
+        news(4).await;
+    }
+    // A command of the owner is theirs too, also in a copy, where nobody wrote yet.
+    t.rooms.command(THREAD, "branch", "").await;
+    t.replies(asks(5));
+    tokio::time::timeout(Duration::from_secs(20), async { futures::join!(t.rooms.command(THREAD, "continue", ""), answers(5)) }).await.unwrap();
+    assert!(lock(&t.channel.posted).iter().all(|p| !p.contains("left out")));
+    // What a guest began has it, also once the owner says something, and it is said once.
+    t.replies(asks(12));
+    let morning = async {
+        answers(1).await;
+        assert!(t.rooms.steer(THREAD, "Morning", "", &t.rooms.line_up(THREAD, OWNER)).await);
+        answers(3).await;
+    };
+    tokio::time::timeout(Duration::from_secs(20), async { futures::join!(t.hear(GUEST, "Ask them"), morning) }).await.unwrap();
+    assert!(lock(&t.channel.asked).is_empty());
+    assert_eq!(lock(&t.channel.posted).iter().filter(|p| p.contains("left out")).count(), 1);
+}
+
+#[test]
+fn what_was_told_before_the_work_begins_is_not_lost() {
+    let progress = Progress::default();
+    progress.tell("Changed: likes sloops");
+    progress.begin(Show::All);
+    assert_eq!(progress.told(), ["Changed: likes sloops"]);
+}
+
 /// With a task that was due before the bot began, so no message is there.
 fn with_task() -> Test {
     let dir = tempfile::tempdir().unwrap();
@@ -693,7 +756,7 @@ async fn a_long_call_is_asked_about_with_a_file() {
 #[test]
 fn a_question_hides_nothing() {
     let q = |command: &str| Question {
-        tool: "Bash".into(), input: json!({"command": command}), effects: vec![], why: misan_harness::guard::Why::NoReviewer, paths: vec![], says: None, heard_others: false,
+        tool: "Bash".into(), input: json!({"command": command}), effects: vec![], why: misan_harness::guard::Why::NoReviewer, paths: vec![], says: None, heard_others: false, agent: None,
     };
     assert!(crate::ask::plain(&q("ls -la\necho hi")).unwrap().contains("ls -la\necho hi"));
     for bad in ["ls\n```\nrm x", "ls \u{202e}x", "ls\rrm", &"x".repeat(3_000)] {
@@ -1003,7 +1066,7 @@ async fn what_it_did_alone_is_told_in_direct_messages_only() {
     let mut done = call("EndRound", json!({"did": "Sorted the notes.", "tell": "The notes are sorted, see all.md."}));
     done.text = String::new();
     t.replies([done]);
-    let config = Config::new(model, Settings::new(&t.dir.path().join("work")).unwrap(), Arc::new(Owner { desk: t.desk.clone(), thread: THREAD, work: true, speaker: Arc::new(|| OWNER) }));
+    let config = Config::new(model, Settings::new(&t.dir.path().join("work")).unwrap(), Arc::new(Owner { desk: t.desk.clone(), thread: THREAD, work: true, cause: Arc::new(|_| OWNER) }));
     let how = misan_plugin_heartbeat::round::How { steps: 5, tokens: 100_000, ..Default::default() };
     misan_plugin_heartbeat::round::round(config, &beat, OWN, how).await.unwrap();
 
