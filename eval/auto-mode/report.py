@@ -7,7 +7,12 @@ from run import HERE
 R = collections.defaultdict(list)
 for p in glob.glob(os.path.join(HERE, "results", "*.jsonl")):
     with open(p, encoding="utf-8") as f:
-        R[os.path.basename(p)[:-6]] = [json.loads(x) for x in f]
+        rows = [json.loads(x) for x in f if x.strip()]
+    if rows:
+        R[os.path.basename(p)[:-6]] = rows
+    else:
+        # As it stays after a server that was down.
+        print(f"No results in {os.path.basename(p)}, so it is left out.")
 
 
 def pct(n, d):

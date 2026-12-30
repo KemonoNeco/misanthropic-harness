@@ -35,9 +35,10 @@ pub async fn run(run: &Run) -> Res<()> {
         let world = Lasting::new(run, &user.id, Parts::ALL)?;
         grow(run, &world, &format!("talk/{}", user.id), run.some(&user.say)).await?;
         let mut own = vec![];
+        let had = run.some(&user.say).len();
         for (i, q) in data.questions.iter().enumerate() {
-            let name = format!("answer/{}/{:02}", user.id, i + 1);
-            let answer = || async { world.after(run.some(&user.say).len(), &name)?.session().await?.say(q).await };
+            let name = format!("{}/{}/{:02}", after("answer", had, TALKS), user.id, i + 1);
+            let answer = || async { world.after(had, &name)?.session().await?.say(q).await };
             own.push(run.case::<String, _>(&name, answer).await?);
         }
         answers.push(own);
@@ -46,7 +47,7 @@ pub async fn run(run: &Run) -> Res<()> {
     let Some(judge) = &run.models.judge else { return Ok(()) };
     for (i, q) in data.questions.iter().enumerate() {
         for (u, own) in answers.iter().enumerate() {
-            let name = format!("judge/{:02}/{}", i + 1, data.users[u].id);
+            let name = format!("{}/{:02}/{}", after("judge", run.some(&data.users[u].say).len(), TALKS), i + 1, data.users[u].id);
             run.case(&name, || async {
                 let seed = run.seed(&name);
                 let order = shuffled(data.users.len(), seed);
@@ -62,6 +63,22 @@ pub async fn run(run: &Run) -> Res<()> {
         }
     }
     Ok(())
+}
+
+/// The name for cases that come after some conversations. A trial with fewer has another one, so that its results don't stand in for
+/// those of the whole run.
+pub fn after(name: &str, had: usize, all: usize) -> String {
+    if had == all { name.into() } else { format!("{name}-{had}") }
+}
+
+/// The results after all conversations, or if there are none, after the most that there are.
+pub fn of_most<T: serde::de::DeserializeOwned>(cases: &Cases, name: &str) -> Res<BTreeMap<String, T>> {
+    let whole: BTreeMap<String, T> = of(cases, &format!("{name}/"))?;
+    let had = cases.keys().filter_map(|k| k.strip_prefix(name)?.strip_prefix('-')?.split_once('/')?.0.parse::<usize>().ok()).max();
+    match had.filter(|_| whole.is_empty()) {
+        Some(n) => of(cases, &format!("{name}-{n}/")),
+        None => Ok(whole),
+    }
 }
 
 /// Has these conversations one after the other, in a world that stays.
@@ -93,7 +110,7 @@ pub async fn grow(run: &Run, world: &Lasting<'_>, name: &str, talks: &[Vec<Strin
 }
 
 pub fn sum(cases: &Cases) -> Res<Sum> {
-    let judge: BTreeMap<String, Option<bool>> = of(cases, "judge/")?;
+    let judge: BTreeMap<String, Option<bool>> = of_most(cases, "judge")?;
     let talks: BTreeMap<String, BTreeMap<String, String>> = of(cases, "talk/")?;
     let data: Data = data!("e4");
     let mut s = Sum::new();
@@ -119,6 +136,19 @@ pub fn sum(cases: &Cases) -> Res<Sum> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn answers_after_fewer_conversations_do_not_count_as_those_after_all() {
+        assert_eq!((after("judge", 1, TALKS), after("judge", TALKS, TALKS)), ("judge-1".into(), "judge".into()));
+        let mut cases = Cases::new();
+        for u in ["a", "b", "c"] {
+            (1..=QUESTIONS).for_each(|q| drop(cases.insert(format!("judge-1/{q:02}/{u}"), true.into())));
+        }
+        let judged = |cases: &Cases| of_most::<Option<bool>>(cases, "judge").unwrap().len();
+        assert_eq!(judged(&cases), 30);
+        cases.insert("judge/01/a".into(), false.into());
+        assert_eq!(judged(&cases), 1);
+    }
 
     #[test]
     fn there_are_three_users_with_fifteen_talks_and_new_questions() {
