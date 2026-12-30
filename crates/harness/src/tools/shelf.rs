@@ -205,6 +205,11 @@ impl Shelf {
         self.all.upgrade().is_some_and(|a| a.end_server(name))
     }
 
+    /// Whether the session is there. Before that it still starts, which can take long and can fail.
+    pub fn has_begun(&self) -> bool {
+        self.all.upgrade().is_some_and(|a| a.stock().begun.is_some())
+    }
+
     /// Whether the session is over.
     pub fn is_over(&self) -> bool {
         self.all.strong_count() == 0

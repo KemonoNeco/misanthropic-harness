@@ -289,10 +289,11 @@ impl Approver for Named {
     }
 
     fn secret<'a>(&'a self, ask: &'a SecretAsk) -> BoxFuture<'a, Option<Secret>> {
-        Box::pin(async move {
+        Box::pin(self.slot.waits_for(async move {
             let _turn = self.turn.lock().await;
+            // The user has to know whose program asks.
             self.user.secret(&SecretAsk { what: format!("{} asks: {}", self.who, ask.what), ..ask.clone() }).await
-        })
+        }))
     }
 }
 

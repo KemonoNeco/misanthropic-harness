@@ -1018,6 +1018,145 @@ async fn a_password_is_typed_unseen_and_only_once_the_question_was_read() {
     assert!(typed.try_recv().unwrap().is_none());
 }
 
+/// The prompt closes by itself while the user types, such as when the time of the turn is over. The rest goes nowhere.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_rest_of_a_password_goes_nowhere_when_the_question_closes_by_itself() {
+    let mut d = Desk::new(vec![]).await;
+    let typed = asks_for_password(&mut d, 1);
+    d.look();
+    d.quiet().await;
+    d.types("Wal");
+    drop(typed);
+    d.look();
+    d.types("nut-77");
+    let seen = d.look();
+    d.key(KeyCode::Enter, KeyModifiers::NONE);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let sent = format!("{:?}", d.model.sent.lock().unwrap());
+    assert!(!seen.contains("nut-77") && !sent.contains("nut-77"), "drawn:\n{seen}\nsent to the model: {sent}");
+}
+
+/// Enter is held a little too long, or pressed twice. A message that was only half written must not go out with it.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_enter_too_many_after_a_password_sends_no_half_written_message() {
+    let mut d = Desk::new(vec![]).await;
+    d.types("delete all of");
+    let mut typed = asks_for_password(&mut d, 1);
+    d.look();
+    d.quiet().await;
+    // Who goes on with the message without looking types no password.
+    d.types(" the");
+    assert!(d.look().contains("press Enter to begin"));
+    d.key(KeyCode::Enter, KeyModifiers::NONE);
+    assert!(typed.try_recv().is_err());
+    d.types("Walnut");
+    d.key(KeyCode::Enter, KeyModifiers::NONE);
+    assert_eq!(typed.try_recv().unwrap().unwrap().reveal(), "Walnut");
+    d.look();
+    d.key(KeyCode::Enter, KeyModifiers::NONE);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let sent = format!("{:?}", d.model.sent.lock().unwrap());
+    assert!(!sent.contains("delete all of"), "{sent}");
+}
+
+#[tokio::test]
+async fn the_user_sees_that_the_first_letters_of_a_password_were_not_taken() {
+    let mut d = Desk::new(vec![]).await;
+    let mut typed = asks_for_password(&mut d, 1);
+    d.look();
+    d.types("Wal");
+    d.quiet().await;
+    let before = d.look();
+    d.types("nut");
+    let seen = d.look();
+    d.key(KeyCode::Enter, KeyModifiers::NONE);
+    let got = typed.try_recv().ok().flatten().map(|s| s.reveal().to_string());
+    assert!(got.is_none() || before.contains("not taken") || seen.contains("not taken"), "{got:?} was given, and all that is said is\n{before}\n{seen}");
+}
+
+/// Terminals send a line break in a pasted text as \r.
+#[tokio::test]
+async fn a_pasted_password_ends_at_its_line_break_as_terminals_send_it() {
+    for text in ["Walnut\r", "Walnut\r\n", "Walnut\n", "Walnut\rnext line"] {
+        let mut d = Desk::new(vec![]).await;
+        let mut typed = asks_for_password(&mut d, 1);
+        d.look();
+        d.quiet().await;
+        d.app.press(Pressed { event: Input::Paste(text.into()), pasted: true }, Instant::now());
+        d.key(KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(typed.try_recv().unwrap().unwrap().reveal(), "Walnut", "{text:?}");
+    }
+}
+
+/// Makes the second session slow to start, as one with a browser is, and keeps the way to the user of the first one.
+struct Slow(Arc<Maker>, Arc<Mutex<Vec<Arc<dyn Approver>>>>);
+struct Keeps(Arc<Mutex<Vec<Arc<dyn Approver>>>>);
+impl Beside for Keeps {
+    fn user(&self, user: Arc<dyn Approver>) -> Arc<dyn Approver> {
+        self.0.lock().unwrap().push(user.clone());
+        user
+    }
+}
+impl Program for Slow {
+    fn config(&self, resume: Option<&str>) -> Result<Config, String> {
+        let mut c = self.0.config(resume)?;
+        if !self.1.lock().unwrap().is_empty() {
+            c.mcp = vec![misan_harness::tools::mcp::Server::command("slow", "sleep", ["3"])];
+        }
+        Ok(c)
+    }
+    fn model(&self, name: &str, effort: Option<&str>) -> Result<Arc<dyn Model>, String> {
+        self.0.model(name, effort)
+    }
+    fn models(&self) -> BoxFuture<'_, Result<Vec<String>, String>> {
+        self.0.models()
+    }
+    fn beside(&self) -> Arc<dyn Beside> {
+        Arc::new(Keeps(self.1.clone()))
+    }
+}
+
+/// While /clear starts another session, news from the background wakes the agent of the first one, and it asks for a password. The
+/// new session takes over in the middle of the typing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_password_is_not_sent_to_the_model_when_another_session_takes_over() {
+    let (_dir, maker) = maker(vec![]);
+    let users = Arc::new(Mutex::new(vec![]));
+    let program = Arc::new(Slow(maker.clone(), users.clone()));
+    let ready = begin(program.config(None).unwrap(), Some(program.clone())).await.unwrap();
+    let (press, keys) = unbounded_channel();
+    let mut screen = Terminal::new(TestBackend::new(100, 40)).unwrap();
+    let user = users.lock().unwrap()[0].clone();
+    let asks = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(1_000)).await;
+        let ask = misan_harness::guard::SecretAsk {
+            what: "a test".into(), program: "sudo ls".into(), sent: vec![], agent_wrote: vec![], may_show: false, heard_others: false,
+        };
+        user.secret(&ask).await.map(|s| s.reveal().to_string())
+    });
+    let types = async move {
+        let one = |code| press.send(key(code, KeyModifiers::NONE)).unwrap();
+        "/clear".chars().for_each(|c| one(KeyCode::Char(c)));
+        one(KeyCode::Enter);
+        tokio::time::sleep(Duration::from_millis(2_000)).await;
+        // One letter each 100 ms, until after the new session is there.
+        for c in "correct-horse-battery-staple-walnut".chars() {
+            one(KeyCode::Char(c));
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        one(KeyCode::Enter);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        // Without keys, the window closes.
+        drop(press);
+    };
+    let (closed, ()) = futures::join!(drive(&mut screen, keys, ready), types);
+    closed.unwrap();
+    let (sent, got) = (format!("{:?}", maker.model.sent.lock().unwrap()), asks.await.unwrap());
+    assert!(!sent.contains("walnut"), "the program got {got:?}, and the model {sent}");
+    // The other session waited, so the program has all of it.
+    assert_eq!(got.as_deref(), Some("correct-horse-battery-staple-walnut"));
+}
+
 /// A program with work beside the session in the window.
 struct Works(Arc<Maker>, Arc<Apart>);
 

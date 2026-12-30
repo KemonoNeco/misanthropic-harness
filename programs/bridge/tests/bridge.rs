@@ -682,7 +682,11 @@ fn where_a_name_leads_today_opens_nothing() {
     std::os::unix::fs::symlink(&private, open.join("link")).unwrap();
     let t = w.goal(&open, "Fine");
     let mut c = w.client("claude");
-    for command in ["cat link/a.txt", "cat ./link/a.txt", "cat 'link/a.txt'", "cd link"] {
+    std::fs::create_dir(open.join("sub")).unwrap();
+    std::os::unix::fs::symlink(&private, open.join("sub/link")).unwrap();
+    std::fs::create_dir(open.with_file_name("open-2")).unwrap();
+    for command in ["cat link/a.txt", "cat ./link/a.txt", "cat 'link/a.txt'", "cd link", "cd sub && cat link/a", "cat sub/li*/a", "cat sub/l\"ink\"/a",
+                    "cat ../open{,-2}/a", "cat ../open\"-2\"/a"] {
         let call = w.call(&t, command, MARKER, &[&open]);
         c.fails("read_goal", json!({"goal": t.id().0, "call": call}));
     }

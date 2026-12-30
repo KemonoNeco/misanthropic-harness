@@ -366,7 +366,11 @@ fn named(command: &str, project: &Path, settings: &Settings) -> Vec<PathBuf> {
     let went = went.get(1..).unwrap_or_default();
     let as_word = |plain: &str| plain.trim_end_matches('/').replace(char::is_whitespace, "_");
     let mut found = vec![];
+    let is_all = LazyCell::new(|| misan_harness::named::names_all(command));
     for plain in plain {
+        if misan_harness::named::is_device(&plain) || !plain.is_empty() && plain.trim_matches('/').is_empty() && !*is_all {
+            continue;
+        }
         let b = plain.as_bytes();
         // Git Bash writes a drive as /c/.
         let drive = b.len() > 1 && b[0] == b'/' && b[1].is_ascii_alphabetic() && (b.len() == 2 || b[2] == b'/');
@@ -392,7 +396,8 @@ fn named(command: &str, project: &Path, settings: &Settings) -> Vec<PathBuf> {
                 continue;
             }
             paths.push(home.clone());
-        } else if plain.contains("..") || plain.starts_with('/') {
+        } else if plain.contains('/') && plain.split('/').any(|p| p == "..") || plain.starts_with('/') {
+            // Two dots alone can also be a range. The look below tells that apart.
             paths.push(project.join(&plain));
             if !plain.starts_with('/') {
                 paths.extend(went.iter().map(|w| w.join(&plain)).filter(|p| !is_elsewhere(p) && p.exists()));

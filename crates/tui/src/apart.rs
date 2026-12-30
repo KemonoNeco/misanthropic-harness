@@ -82,9 +82,9 @@ impl Approver for Apart {
     fn secret<'a>(&'a self, ask: &'a SecretAsk) -> BoxFuture<'a, Option<Secret>> {
         Box::pin(async move {
             while let Some(user) = self.now() {
-                let answer = user.secret(ask).await;
-                if answer.is_some() || !self.has_changed(&user) {
-                    return answer;
+                let typed = user.secret(ask).await;
+                if typed.is_some() || !self.has_changed(&user) {
+                    return typed;
                 }
             }
             None
@@ -92,7 +92,7 @@ impl Approver for Apart {
     }
 }
 
-/// Asks in the terminal, line by line, for a program without a window.
+/// Asks in the terminal, line by line, for a program without a window. Nobody types a password here, since the line would show it.
 pub struct AtTerminal {
     lines: tokio::sync::Mutex<UnboundedReceiver<String>>,
     /// While a question waits: what else there is to say, with how.

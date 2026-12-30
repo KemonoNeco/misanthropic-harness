@@ -9,7 +9,8 @@ use misan_harness::model::Model;
 use misan_harness::session::Config;
 use misan_harness::plugin::Plugin;
 use misan_plugin_budget::{Budget, Paid, Price};
-use misan_plugin_goals::{Crew, Desk, Goals, Hand, House, Limited, Make, Money, Order, TaskId, Wanted};
+use misan_plugin_goals::{Crew, Desk, Goals, Hand, House, Limited, Make, Money, Order, Prepare, Prepared, TaskId, Wanted};
+use misan_plugin_keep::Keep;
 use misan_tui::{Apart, AtTerminal, Beside, Command, Program};
 use std::path::Path;
 use std::process::ExitCode;
@@ -100,9 +101,9 @@ impl House for Rooms {
     fn crew(&self, project: &Path, goal: Option<TaskId>) -> Result<Crew, String> {
         let name = self.args.model.as_deref().ok_or("Say with --model which model works on goals.")?;
         let model = self.args.model(name, self.args.effort.as_deref()).map_err(|e| e.to_string())?;
-        let (args, user, project, reach) = (self.args.clone(), self.user.clone(), project.to_path_buf(), self.local.clone().map(Reach::LocalOnly));
+        let (args, user, folder, reach) = (self.args.clone(), self.user.clone(), project.to_path_buf(), self.local.clone().map(Reach::LocalOnly));
         let make: Make = Arc::new(move |model| {
-            let mut c = args.config_in(&project, model).map_err(|e| e.to_string())?;
+            let mut c = args.config_in(&folder, model).map_err(|e| e.to_string())?;
             (c.approver, c.reach) = (user.clone(), reach.clone());
             Ok(c)
         });
@@ -110,6 +111,14 @@ impl House for Rooms {
         // Nobody knows what a service asks for a request. One that the user counts as their own computer costs nothing.
         let paid = !is_local && self.local.is_none();
         let service = (!is_local).then(|| model.address().unwrap_or_else(|| "its service".into()));
+        // Only workers have what the user agreed to for the goal. The planner judges too, and asks.
+        let prepare = |worker_of: Option<i64>| -> Prepare {
+            let keep = self.args.keep_for(project).cloned();
+            Arc::new(move |mut config, _| {
+                keep.iter().for_each(|k| k.joins_goal(&mut config, worker_of));
+                Ok(Prepared { config, shows: None })
+            })
+        };
         let money = match goal.filter(|_| paid) {
             Some(goal) => match self.budget() {
                 // Without a limit of its own, nothing goes out, and the user hears how to set one.
@@ -123,8 +132,16 @@ impl House for Rooms {
             None => None,
         };
         let hand = Hand { local: is_local, service, paid, ..Hand::local(name, model) };
-        let crew = Crew::new(make, Hand { name: format!("{name} as the planner"), ..hand.clone() }, vec![Hand { name: format!("{name} as the worker"), ..hand }]);
-        Ok(Crew { money, ..crew })
+        let planner = Hand { name: format!("{name} as the planner"), prepare: prepare(None), ..hand.clone() };
+        let worker = Hand { name: format!("{name} as the worker"), prepare: prepare(goal.map(|g| g.0)), ..hand };
+        Ok(Crew { money, ..Crew::new(make, planner, vec![worker]) })
+    }
+
+    fn begins(&self, goal: TaskId) {
+        self.args.keep.iter().for_each(|k| k.begins(goal.0));
+    }
+    fn is_over(&self, goal: TaskId) {
+        self.args.keep.iter().for_each(|k| k.is_over(goal.0));
     }
 
     fn tell(&self, text: &str) {
@@ -143,6 +160,7 @@ impl Args {
             let db = Database::open(place)?;
             let goals = Goals::open(&db)?;
             let local = args.local_only()?;
+            args.keep.iter().for_each(Keep::has_goals);
             let project = args.project().to_path_buf();
             Ok::<_, Failed>(Desk::new(goals, &project, before, Some(Arc::new(Rooms { db, args, local, user, tell }))))
         });

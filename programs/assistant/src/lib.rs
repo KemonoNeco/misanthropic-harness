@@ -666,10 +666,6 @@ impl Assistant {
         }
         if p.choices.has(Part::Tools) {
             c.plugins.push(Arc::new(Scripts));
-            // The agent may have written there what it learned elsewhere.
-            if !self.apart {
-                c.plugins.push(Arc::new(p.keep.tools()));
-            }
         }
         let habits = match p.choices.has(Part::Rules) {
             true => Some(Habits::open(&p.home.join("habits")).map_err(|e| format!("The rules that you agreed to can't be read: {e}. --off rules does without."))?),
@@ -733,7 +729,8 @@ impl Assistant {
             browser::add(&mut c, &p.home.join(BROWSER))?;
         }
         if p.choices.has(Part::Tools) {
-            p.keep.serves(&mut c);
+            // The agent may have written into its tools what it learned elsewhere.
+            if self.apart { p.keep.serves(&mut c) } else { p.keep.joins(&mut c) }
         }
         Ok(c)
     }

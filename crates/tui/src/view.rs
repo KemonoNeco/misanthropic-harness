@@ -287,6 +287,8 @@ fn panel(f: &mut Frame, area: Rect, title: &str, keys: &str) -> Rect {
 fn draw_typing(f: &mut Frame, area: Rect, t: &mut Typing) {
     let row = match (t.about.seen, t.is_empty()) {
         (false, _) => "Read to the end first.",
+        (true, _) if t.waits => "Password: press Enter to begin. You were writing a message.",
+        (true, true) if t.missed => "Password: (nothing typed yet. Your first keys were not taken)",
         (true, true) => "Password: (nothing typed yet, and it is not shown)",
         (true, false) => "Password: (typed, and not shown)",
     };

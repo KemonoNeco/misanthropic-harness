@@ -275,6 +275,8 @@ async fn drive<B: Backend>(terminal: &mut Terminal<B>, mut keys: UnboundedReceiv
     let (mut app, mut running) = Running::new(ready);
     let mut starting: Option<BoxFuture<'static, io::Result<Ready>>> = None;
     let mut says = program.as_ref().map(|p| p.news());
+    // The other session once it is there.
+    let mut ready: Option<io::Result<Ready>> = None;
     let mut worktrees = vec![];
     let mut lost = false;
     let mut told = std::pin::pin!(told_to_end());
@@ -293,6 +295,7 @@ async fn drive<B: Backend>(terminal: &mut Terminal<B>, mut keys: UnboundedReceiv
         }
         // The user can call it off.
         starting.take_if(|_| app.starting.is_none());
+        ready.take_if(|_| app.starting.is_none());
         app.tidy();
         if let Err(e) = terminal.draw(|f| app.draw(f)) {
             break Err(io::Error::other(e.to_string()));
@@ -302,7 +305,6 @@ async fn drive<B: Backend>(terminal: &mut Terminal<B>, mut keys: UnboundedReceiv
         }
         let drawn = Instant::now();
         let wait = Duration::from_millis(if app.moves() { 100 } else { 1_000 });
-        let mut ready = None;
         tokio::select! {
             key = keys.recv() => match key {
                 Some(k) => app.press(k, Instant::now()),
@@ -319,11 +321,12 @@ async fn drive<B: Backend>(terminal: &mut Terminal<B>, mut keys: UnboundedReceiv
                 lost = true;
                 break Err(io::Error::other("The agent stopped unexpectedly."));
             }
-            r = async { starting.as_mut().expect("only asked when it is there").await }, if starting.is_some() => ready = Some(r),
+            r = async { starting.as_mut().expect("only asked when it is there").await }, if starting.is_some() && ready.is_none() => ready = Some(r),
             () = &mut told => break Ok(()),
             () = tokio::time::sleep(wait) => {}
         }
-        if let Some(r) = ready {
+        // Not while the user types a password: the rest of it would go to the new session, as a message.
+        if let Some(r) = ready.take_if(|_| !matches!(app.open, Some(ask::Open::Typing(_)))) {
             (starting, app.starting) = (None, None);
             match r {
                 Ok(r) => {

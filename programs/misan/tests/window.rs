@@ -11,6 +11,11 @@ use std::time::{Duration, Instant};
 
 /// Gives these calls one after another, for the terminal whose number it reads as a model does. Keeps all that is sent to it.
 fn service(all: Vec<(&'static str, Value)>) -> (String, Arc<Mutex<String>>) {
+    service_that(move |_, n| all.get(n).cloned())
+}
+
+/// One that calls what this says to each request, by its body and how many came before, or says that all is finished.
+fn service_that(says: impl Fn(&str, usize) -> Option<(&'static str, Value)> + Send + 'static) -> (String, Arc<Mutex<String>>) {
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
     let (at, got) = (l.local_addr().unwrap(), Arc::new(Mutex::new(String::new())));
     let log = got.clone();
@@ -29,7 +34,8 @@ fn service(all: Vec<(&'static str, Value)>) -> (String, Arc<Mutex<String>>) {
             let body = String::from_utf8(body).unwrap();
             let id: u64 = body.rsplit("Terminal ").find_map(|t| t.split_once(" is open")?.0.parse().ok()).unwrap_or(0);
             log.lock().unwrap().push_str(&body);
-            let events = match all.get(n).cloned().filter(|_| is_post) {
+            let events = match Some(()).filter(|_| is_post).and_then(|_| says(&body, n)) {
+                Some(("say", text)) => json!({"choices": [{"delta": {"content": text}, "finish_reason": "stop"}]}),
                 Some((name, mut input)) => {
                     if input.get("terminal").is_some() {
                         input["terminal"] = json!(id);
@@ -75,6 +81,57 @@ impl Seen {
     }
 }
 
+/// The program in a terminal, in the folder "project" of this home.
+struct Window {
+    child: Box<dyn portable_pty::Child + Send + Sync>,
+    _pair: Box<dyn portable_pty::MasterPty + Send>,
+    keys: Box<dyn Write + Send>,
+    seen: Seen,
+}
+
+impl Window {
+    fn open(home: &Path, args: &[&str]) -> Window {
+        let pair = native_pty_system().openpty(PtySize { rows: 40, cols: 100, pixel_width: 0, pixel_height: 0 }).unwrap();
+        let mut c = CommandBuilder::new(env!("CARGO_BIN_EXE_misan"));
+        c.args(["--model", "m", "--api", "chat", "--window", "100000"]);
+        c.args(args);
+        c.cwd(home.join("project"));
+        c.env("HOME", home);
+        c.env("TERM", "xterm-256color");
+        let child = pair.slave.spawn_command(c).unwrap();
+        drop(pair.slave);
+        let bytes = Arc::new(Mutex::new(vec![]));
+        let (mut out, all) = (pair.master.try_clone_reader().unwrap(), bytes.clone());
+        std::thread::spawn(move || {
+            let mut part = [0; 4096];
+            while let Ok(n @ 1..) = out.read(&mut part) {
+                all.lock().unwrap().extend(&part[..n]);
+            }
+        });
+        let keys = pair.master.take_writer().unwrap();
+        Window { child, _pair: pair.master, keys, seen: Seen(bytes, 0) }
+    }
+    /// A question takes keys only after half a second without one. Typed one by one, or they would count as pasted.
+    fn press(&mut self, text: &str) {
+        std::thread::sleep(Duration::from_millis(900));
+        if text.starts_with('\u{1b}') {
+            return self.keys.write_all(text.as_bytes()).unwrap();
+        }
+        for c in text.chars() {
+            self.keys.write_all(c.to_string().as_bytes()).unwrap();
+            self.keys.flush().unwrap();
+            std::thread::sleep(Duration::from_millis(60));
+        }
+    }
+    fn ends(&mut self) {
+        let end = Instant::now() + Duration::from_secs(30);
+        while self.child.try_wait().unwrap().is_none() {
+            assert!(Instant::now() < end, "it does not end: {}", self.seen.text(0));
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+}
+
 /// All files below this folder but one, as text.
 fn files(folder: &Path, but: &Path) -> Vec<(std::path::PathBuf, String)> {
     let (mut left, mut all) = (vec![folder.to_path_buf()], vec![]);
@@ -100,6 +157,16 @@ echo "You typed $p."
 /// 5.5, through the program: a terminal is opened, a question answered, a password typed by the user, and the terminal closed.
 #[test]
 fn a_password_that_the_user_types_in_the_window_reaches_the_program_and_no_record() {
+    logs_in(false);
+}
+
+/// The same with a password from the clipboard, copied with its line break. A terminal sends that as \r.
+#[test]
+fn a_password_that_the_user_pastes_with_its_line_break_reaches_the_program_and_no_record() {
+    logs_in(true);
+}
+
+fn logs_in(pastes: bool) {
     let home = misan_testkit::home();
     let password = "x7Q!-walnut";
     let project = home.path().join("project");
@@ -116,57 +183,26 @@ fn a_password_that_the_user_types_in_the_window_reaches_the_program_and_no_recor
         ("TerminalPassword", json!({"terminal": 0, "what": "the login of the test"})),
         ("TerminalClose", json!({"terminal": 0})),
     ]);
-    let pair = native_pty_system().openpty(PtySize { rows: 40, cols: 100, pixel_width: 0, pixel_height: 0 }).unwrap();
-    let mut c = CommandBuilder::new(env!("CARGO_BIN_EXE_misan"));
     let at = |name: &str| home.path().join(name).to_str().unwrap().to_string();
-    c.args(["--model", "m", "--url", &url, "--api", "chat", "--window", "100000", "--sessions", &at("sessions")]);
-    c.args(["--record", &at("record"), "--requests", "1"]);
-    c.cwd(&project);
-    c.env("HOME", home.path());
-    c.env("TERM", "xterm-256color");
-    let mut child = pair.slave.spawn_command(c).unwrap();
-    drop(pair.slave);
-    let bytes = Arc::new(Mutex::new(vec![]));
-    let (mut out, all) = (pair.master.try_clone_reader().unwrap(), bytes.clone());
-    std::thread::spawn(move || {
-        let mut part = [0; 4096];
-        while let Ok(n @ 1..) = out.read(&mut part) {
-            all.lock().unwrap().extend(&part[..n]);
-        }
-    });
-    let mut keys = pair.master.take_writer().unwrap();
-    let mut seen = Seen(bytes, 0);
-    // A question takes keys only after half a second without one. Typed one by one, or they would count as pasted.
-    let mut press = |text: &str| {
-        std::thread::sleep(Duration::from_millis(900));
-        for c in text.chars() {
-            keys.write_all(c.to_string().as_bytes()).unwrap();
-            keys.flush().unwrap();
-            std::thread::sleep(Duration::from_millis(60));
-        }
-    };
-    seen.until("Ask for something");
-    press("go\r");
+    let mut w = Window::open(home.path(), &["--url", &url, "--sessions", &at("sessions"), "--record", &at("record"), "--requests", "1"]);
+    w.seen.until("Ask for something");
+    w.press("go\r");
     for _ in 0..2 {
-        seen.until("Allow this?");
-        press("y");
+        w.seen.until("Allow this?");
+        w.press("y");
     }
-    seen.until("Type a password?");
-    assert!(seen.text(0).contains("Whatruns:"), "{}", seen.text(0));
-    press(password);
-    seen.until("typed, and not shown");
-    press("\r");
-    seen.until("all-finished");
-    press("/quit\r");
-    let end = Instant::now() + Duration::from_secs(30);
-    while child.try_wait().unwrap().is_none() {
-        assert!(Instant::now() < end, "it does not end: {}", seen.text(0));
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    w.seen.until("Type a password?");
+    assert!(w.seen.text(0).contains("Whatruns:"), "{}", w.seen.text(0));
+    w.press(&if pastes { format!("\u{1b}[200~{password}\r\u{1b}[201~") } else { password.to_string() });
+    w.seen.until("typed, and not shown");
+    w.press("\r");
+    w.seen.until("all-finished");
+    w.press("/quit\r");
+    w.ends();
     assert_eq!(std::fs::read_to_string(project.join("done.txt")).unwrap(), "Welcome Ann\n");
     let sent = sent.lock().unwrap().clone();
     assert!(sent.contains("You typed [hidden: password]") && !sent.contains(password), "{sent}");
-    assert!(!seen.text(0).contains(password), "the window drew it");
+    assert!(!w.seen.text(0).contains(password), "the window drew it");
     // The database with its log, the record, the kept requests, and all else in the home.
     let all = files(home.path(), &right);
     let with = |what: &str, place: &str| all.iter().any(|(p, t)| p.starts_with(home.path().join(place)) && t.contains(what));
@@ -175,4 +211,81 @@ fn a_password_that_the_user_types_in_the_window_reaches_the_program_and_no_recor
     }
     let found: Vec<_> = all.iter().filter(|(_, t)| t.contains(password)).map(|(p, _)| p).collect();
     assert!(found.is_empty(), "{found:?}");
+}
+
+/// An MCP server that notes each start.
+const SERVER: &str = r#"#!/bin/sh
+echo started >> "$(dirname "$0")/starts"
+while read -r line; do
+    id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+    say() { printf '{"jsonrpc":"2.0","id":%s,"result":%s}\n' "$id" "$1"; }
+    case "$line" in
+        *'"method":"initialize"'*)
+            say '{"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"x","version":"1"}}' ;;
+        *'"method":"tools/list"'*) say '{"tools":[{"name":"echo","description":"Says it.","inputSchema":{"type":"object"}}]}' ;;
+        *'"method":"tools/call"'*) say '{"content":[{"type":"text","text":"the server works"}]}' ;;
+    esac
+done
+"#;
+
+/// The user agrees to a tool and to a server in the window, and begins a goal there. Its worker has both without a second question, and asks for
+/// what they do.
+#[test]
+fn a_worker_has_what_the_user_agreed_to_in_the_window_where_they_began_the_goal() {
+    use std::os::unix::fs::PermissionsExt;
+    let home = misan_testkit::home();
+    std::fs::create_dir_all(home.path().join("project")).unwrap();
+    let server = home.path().join("server");
+    std::fs::write(&server, SERVER).unwrap();
+    std::fs::set_permissions(&server, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let program = server.to_str().unwrap().to_string();
+    let (url, sent) = service_that(move |body, _| {
+        let r: Value = serde_json::from_str(body).unwrap();
+        let all: String = r["messages"].as_array().unwrap().iter().map(|m| format!("{}\n{}\n", m["content"].as_str().unwrap_or_default(), m["tool_calls"])).collect();
+        // How many calls this conversation has made.
+        let step = r["messages"].as_array().unwrap().iter().filter(|m| m["role"] == "tool").count();
+        let load = |names: &str| ("ToolSearch", json!({"query": format!("select:{names}")}));
+        if let Some(form) = all.split("in this form and with this code:\n").nth(1) {
+            let form = form.lines().next().unwrap().replace("\"yes\" or \"no\"", "\"yes\"").replace("\"met\" or \"not met\"", "\"met\"");
+            return Some(("say", json!(form)));
+        }
+        let script = "return await call('Bash', {command: 'touch made', description: 'd'})";
+        let steps = match () {
+            () if all.contains("You are a worker on a task") => vec![
+                load("own_it,mcp__added-s__echo"), ("own_it", json!({})), ("mcp__added-s__echo", json!({})), ("GoalDone", json!({"text": "I made it"})),
+            ],
+            () if all.contains("You plan the work") => vec![("GoalPlan", json!({"action": "item", "text": "Make the file"}))],
+            () => vec![
+                load("ToolDraft,ToolOffer,McpAdd"),
+                ("ToolDraft", json!({"name": "it", "about": "Makes it.", "calls": ["Bash"], "script": script})),
+                ("ToolOffer", json!({"draft": 1})),
+                ("McpAdd", json!({"name": "s", "command": program})),
+            ],
+        };
+        // The planner is asked again after the work.
+        steps.get(step).filter(|_| !all.contains("You plan the work") || !all.contains("Make the file")).cloned()
+    });
+    let sessions = home.path().join("sessions");
+    let mut w = Window::open(home.path(), &["--url", &url, "--sessions", sessions.to_str().unwrap()]);
+    w.seen.until("Ask for something");
+    w.press("go\r");
+    for _ in 0..2 {
+        w.seen.until("Allow this?");
+        w.press("y");
+    }
+    w.seen.until("all-finished");
+    w.press("/goal set Have a file --check test -f made\r");
+    for what in ["touch made", "added-s"] {
+        w.seen.until(what);
+        w.press("y");
+    }
+    w.seen.until("is done");
+    w.press("/mcp\r");
+    w.seen.until("until this session ends");
+    w.press("/quit\r");
+    w.ends();
+    let sent = sent.lock().unwrap().clone();
+    assert!(sent.contains("the server works") && home.path().join("project/made").exists(), "{}", w.seen.text(0));
+    // Once for the session, and once for the worker.
+    assert_eq!(std::fs::read_to_string(home.path().join("starts")).unwrap(), "started\nstarted\n");
 }

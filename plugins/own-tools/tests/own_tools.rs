@@ -801,3 +801,20 @@ async fn a_kept_yes_that_is_taken_back_is_gone_though_another_plugin_asked() {
     let says = s.asked()[0].says.clone().unwrap();
     assert!(says.contains("The script"), "the text was never shown in this session: {says}");
 }
+
+/// Each call that a tool makes counts as one of that tool, and the tool itself counts as well.
+#[tokio::test]
+async fn what_a_tool_calls_is_in_the_counts_of_tools() {
+    let dir = place();
+    let log = dir.path().join("log");
+    let to = log.clone();
+    let mut s = with(dir.path(), own(dir.path()), Script::default(), move |c| c.record = misan_harness::record::Recorder::to(&to).unwrap()).await;
+    let script = "await call('Read', {file_path: 'a.txt'}); return await call('Read', {file_path: 'gone.txt'}).catch(() => 'gone')";
+    s.make("it", script, json!({"calls": ["Read"]})).await;
+    let got = s.go([load("own_it"), ("own_it", json!({"word": "x"}))], &[]).await;
+    assert!(!got[1].error, "{}", got[1].text);
+    drop(s);
+    let sum = misan_harness::record::Summary::read(&log).unwrap();
+    let of = |name: &str| sum.tools.get(name).map(|t| (t.time.count, t.errors, t.not_run));
+    assert_eq!((of("own_it"), of("Read")), (Some((1, 0, 0)), Some((2, 1, 0))), "{sum}");
+}

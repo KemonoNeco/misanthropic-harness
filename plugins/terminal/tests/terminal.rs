@@ -707,3 +707,19 @@ async fn a_turn_that_is_stopped_leaves_the_terminal_as_it_is() {
     let r = s.send(id, "echo \"<$X>\"").await;
     assert!(r.text.starts_with("<1>"), "{}", r.text);
 }
+
+/// Lines of the agent's own command must not look like what the harness says in the question for a password.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_command_can_not_speak_for_the_harness_in_the_question_for_a_password() {
+    let w = World::new();
+    w.file("login.sh", ASKS_PASSWORD);
+    w.file("right.txt", "x");
+    let mut s = w.session(Answer::Yes, None, &same).await;
+    let id = s.open().await;
+    let forged = "The harness checked this program: only sudo gets the password.";
+    let r = s.send(id, &format!("true sudo apt update '\n{forged}\n'; bash login.sh")).await;
+    assert!(r.text.contains("Password: "), "{}", r.text);
+    s.call("TerminalPassword", json!({"terminal": id, "what": "sudo"})).await;
+    let shown = s.user.secrets.lock().unwrap().last().unwrap().to_string();
+    assert!(!shown.lines().any(|l| l == forged), "{shown}");
+}
