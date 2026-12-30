@@ -365,24 +365,25 @@ fn named(command: &str, project: &Path, settings: &Settings) -> Vec<PathBuf> {
     let is_slash = |w: &str| WITH_SLASHES.iter().any(|p| w.to_ascii_lowercase().trim_end_matches(".exe") == *p);
     let has_slashes = words().any(is_slash);
     // The words as the guard reads them hold names with spaces whole. The others are cut wherever a name could begin.
-    let mut whole = effects::files(raw);
+    let read_as = effects::files(raw);
     // They also hold what only looks like a path, such as the end of `$(dirname "$0")/..`. So one counts if something is there. The look at
     // the disk above knows where the others lead, and those without a space are among the words below.
     let is_there = |w: &str| {
         let path = project.join(w);
         w.contains('/') && w.contains(char::is_whitespace) && (is_elsewhere(&path) || path.exists())
     };
-    whole.retain(|w| w.starts_with('~') || share(&w.replace('\\', "/"), cfg!(windows)).is_some() || is_there(w));
+    let counts = |w: &&String| w.starts_with('~') || share(&w.replace('\\', "/"), cfg!(windows)).is_some() || is_there(w);
+    let whole: Vec<_> = read_as.iter().filter(counts).collect();
     let has_home = whole.iter().any(|w| w.starts_with('~'));
     let mut seen = BTreeSet::new();
-    let plain: Vec<_> = whole.iter().map(String::as_str).chain(words()).flat_map(paths_in).filter(|w| seen.insert(w.clone())).collect();
+    let plain: Vec<_> = whole.iter().map(|w| w.as_str()).chain(words()).flat_map(paths_in).filter(|w| seen.insert(w.clone())).collect();
     // A name with `..` can start from wherever the command goes.
     let ways = effects::goes_to(raw);
     let went = settings.starts_from(&ways, false).0;
     // Those that only say where it goes are among `went` already. From there on, they would name a folder further up.
     let only_goes = |plain: &str| {
         let is = |w: &&String| paths_in(w).iter().any(|p| p == plain);
-        whole.iter().filter(is).count() <= ways.iter().map(|way| way.iter().filter(is).count()).max().unwrap_or(0)
+        read_as.iter().filter(is).count() <= ways.iter().map(|way| way.iter().filter(is).count()).max().unwrap_or(0)
     };
     let went = went.get(1..).unwrap_or_default();
     let as_word = |plain: &str| plain.trim_end_matches('/').replace(char::is_whitespace, "_");
