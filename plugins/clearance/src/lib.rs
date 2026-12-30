@@ -422,6 +422,11 @@ fn named(command: &str, project: &Path, settings: &Settings) -> Vec<PathBuf> {
     };
     let mut folders: Vec<_> = found.iter().filter(|g| !is_start(g)).map(|g| g.folder.clone()).collect();
     folders.extend(went.iter().filter(|w| !is_elsewhere(w)).filter_map(|w| w.canonicalize().ok()).filter(|w| w.is_dir()));
+    // Also as the disk has the names, which finds those that go on after a bracket or a comma.
+    // What is on another computer and named already isn't asked about twice.
+    let is_new = |f: &PathBuf| !is_elsewhere(f) || !folders.iter().any(|o| o.starts_with(f));
+    let more: Vec<_> = misan_harness::named::by_name(command, project).into_iter().filter(is_new).collect();
+    folders.extend(more);
     folders
 }
 

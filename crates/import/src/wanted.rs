@@ -161,7 +161,7 @@ impl At {
     }
 
     /// The database there. Starts the server if it is ours.
-    pub(crate) fn place(&self, tell: &dyn Fn(&str)) -> io::Result<Place> {
+    pub fn place(&self, tell: &dyn Fn(&str)) -> io::Result<Place> {
         match self {
             At::Folder(f) => Ok(Place::own(Arc::new(Server::start(f, tell)?))),
             At::Server(n) => n.place(),

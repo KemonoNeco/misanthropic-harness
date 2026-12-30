@@ -1,0 +1,26 @@
+[package]
+name = "misan-bridge"
+version = "0.1.0"
+edition.workspace = true
+publish.workspace = true
+description = "Shows the goals of the harness and what came of them to Claude Code and Codex, as an MCP server that only reads unless the user allows more."
+
+[dependencies]
+jiff = "1.1"
+misan-database = { path = "../../crates/database" }
+misan-harness = { path = "../../crates/harness" }
+misan-import = { path = "../../crates/import" }
+misan-plugin-clearance = { path = "../../plugins/clearance" }
+misan-plugin-goals = { path = "../../plugins/goals" }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+tokio = { version = "1.55.0", features = ["rt", "signal"] }
+
+[dev-dependencies]
+misan-assistant = { path = "../assistant" }
+misan-database = { path = "../../crates/database", features = ["testing"] }
+misan-testkit = { path = "../../crates/testkit" }
+tempfile = "3.27.0"
+
+[lints.rust]
+unsafe_code = "forbid"

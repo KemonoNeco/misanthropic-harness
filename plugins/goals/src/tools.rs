@@ -324,6 +324,10 @@ pub(crate) fn named(command: &str, project: &Path) -> Vec<PathBuf> {
             }
         }
     }
+    // The words above are cut at each space, but a name can go on after it.
+    found.extend(misan_harness::named::folders(command, project));
+    found.sort();
+    found.dedup();
     found
 }
 
