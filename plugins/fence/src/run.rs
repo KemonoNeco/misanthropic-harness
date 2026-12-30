@@ -1,5 +1,6 @@
 //! The tool, and one run of a script from the rights that it is given to when they are taken back.
 
+use crate::programs::{self, Started};
 use crate::windows::{names, Container, Letter, Reach, Stop};
 use futures::future::BoxFuture;
 use misan_harness::guard::Job;
@@ -62,7 +63,7 @@ impl Script {
              - Without a folder, it works in {}, which is yours for this session.\n\
              - The folder is the root of a drive of its own while the script runs, and the current folder. Use relative paths.\n\
              - Files over 1 MB can be moved, deleted or replaced, but not written into. Files with keys are not there for it. .git, files \
-             that tell agents or programs what to do, and files with a second name elsewhere can only be read.\n\
+             that tell agents or programs what to do, folders in PATH with programs, and files with a second name elsewhere can only be read.\n\
              - Programs that the user installed for themselves alone can't be started, apart from Python.",
             display(&drafts)
         );
@@ -113,6 +114,7 @@ impl Tool for Script {
             is_draft: job.paths()[0].starts_with(&self.drafts),
             store: self.store.clone(),
             settings: job.shared_settings(),
+            started: started(),
             args: a,
             ended: Arc::default(),
         };
@@ -155,6 +157,7 @@ struct Run {
     is_draft: bool,
     store: Store,
     settings: Arc<Settings>,
+    started: Started,
     args: Args,
     ended: Arc<Mutex<Ended>>,
 }
@@ -234,7 +237,7 @@ fn alone(own: &Path, store: &Store, most: Duration, over: impl Fn() -> bool) -> 
             Ok(open) => {
                 let closed = open.close();
                 if let Some((id, project)) = &open.step {
-                    let text = finish(store, *id, project, open.until);
+                    let text = finish(store, *id, project, &open.folder, open.until);
                     let mut file = File::options().create(true).append(true).open(own.join(TOLD))?;
                     io::Write::write_all(&mut file, text.as_bytes())?;
                 }
@@ -258,7 +261,7 @@ pub fn told(own: &Path) -> Option<String> {
 }
 
 /// Does what comes after a script whose program was cut off.
-fn finish(store: &Store, id: u64, project: &Path, until: Option<SystemTime>) -> String {
+fn finish(store: &Store, id: u64, project: &Path, folder: &Path, until: Option<SystemTime>) -> String {
     let watched = match store.cut_off(id) {
         Ok(Some(w)) => w,
         Ok(None) => return String::new(),
@@ -266,7 +269,8 @@ fn finish(store: &Store, id: u64, project: &Path, until: Option<SystemTime>) -> 
     };
     // The rules of that session are gone, but not what is never for scripts.
     let Ok(settings) = Settings::new(project) else { return format!("A script was cut off in {}, which is gone.\n", display(project)) };
-    format!("A script was cut off when the program ended.{}\n", sum_up(watched, |p| settings.stays_as_it_is(p), until))
+    let started = started();
+    format!("A script was cut off when the program ended.{}\n", sum_up(watched, |p| settings.stays_as_it_is(p) || started.holds(folder, p), until))
 }
 
 /// Moves away what a script must not make, and notes the rest. Gives what is to be said about that.
@@ -409,12 +413,20 @@ impl Run {
 
     /// What the script must not change, but only read, if at all.
     fn stays(&self, path: &Path) -> bool {
-        self.settings.stays_as_it_is(path)
+        self.settings.stays_as_it_is(path) || self.started.holds(&self.folder, path)
+    }
+
+    fn python(&self) -> io::Result<PathBuf> {
+        let mut open = self.settings.folders().all();
+        open.extend([self.settings.project().to_path_buf(), self.folder.clone()]);
+        let plain = |p: &Path| PathBuf::from(display(p).to_lowercase());
+        let open: Vec<_> = open.iter().map(|f| plain(f)).collect();
+        python(&self.own, |p| open.iter().any(|f| plain(p).starts_with(f)))
     }
 
     fn go(self) -> io::Result<Output> {
         let _lock = alone(&self.own, &self.store, WAITS, || self.over())?;
-        let python = if self.args.language == Language::Python { Some(python(&self.own)?) } else { None };
+        let python = if self.args.language == Language::Python { Some(self.python()?) } else { None };
         // What is made in the folder for drafts is of no worth to the user.
         let watched = if self.is_draft {
             None
@@ -617,14 +629,21 @@ fn heard(file: &Path) -> io::Result<String> {
     Ok(format!("{}\n\n[{} bytes left out]\n\n{}", read(0, half)?, size - 2 * half, read(size - half, half)?))
 }
 
+/// The folders that programs are started from now.
+fn started() -> Started {
+    Started::from(&std::env::var_os("PATH").unwrap_or_default())
+}
+
 /// The Python of the user, as a copy that every container may read. Theirs lies in a folder that is only for them, and stays as it is.
-fn python(own: &Path) -> io::Result<PathBuf> {
+///
+/// `is_open` says where agents may change files. The copy lasts, and what is in it runs in other folders too, so none is made from there.
+fn python(own: &Path, is_open: impl Fn(&Path) -> bool) -> io::Result<PathBuf> {
     let none = || io::Error::other("Python is not installed. PowerShell is there");
-    let path = std::env::var_os("PATH").unwrap_or_default();
-    // The one of the store is only a sign for its page, or can't be started like this.
-    let found = std::env::split_paths(&path).map(|d| d.join("python.exe")).find(|p| p.is_file() && !display(p).contains("/WindowsApps/"));
-    let real = std::process::Command::new(found.ok_or_else(none)?).args(["-I", "-c", "import sys; print(sys.base_prefix)"]).output()?;
-    let home = PathBuf::from(String::from_utf8_lossy(&real.stdout).trim());
+    let found = programs::python(&std::env::var_os("PATH").unwrap_or_default(), "python.exe", &is_open)?;
+    let home = programs::home(&found, own)?;
+    if is_open(&home) || home.canonicalize().is_ok_and(|h| is_open(&h)) {
+        return Err(io::Error::other("Python lies where agents may change files. PowerShell is there"));
+    }
     let exe = home.join("python.exe");
     let time = exe.metadata().map_err(|_| none())?.modified()?.duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
     let stamp = format!("{}\n{time}", display(&home));

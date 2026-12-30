@@ -4,6 +4,8 @@
 //!
 //! So far only for Windows. Elsewhere there is no such tool, and commands ask as they always do.
 
+#[cfg(any(windows, test))]
+mod programs;
 #[cfg(windows)]
 mod run;
 #[cfg(windows)]
