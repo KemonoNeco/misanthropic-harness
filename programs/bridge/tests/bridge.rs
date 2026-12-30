@@ -361,7 +361,7 @@ fn broken_huge_and_strange_input_ends_in_an_error() {
         c.fails("read_goal", input);
     }
     c.reads("search_results", json!({"words": "%' \\ \u{0} \u{202e} _"}));
-    c.reads("search_results", json!({"words": "a ".repeat(200_000)}));
+    c.reads("search_results", json!({"words": "a ".repeat(400)}));
     c.fails("search_results", json!({"words": " \n"}));
     assert!(c.reads("list_goals", json!({})).contains("Repair the shop"));
 }
@@ -564,5 +564,183 @@ fn no_bridge_outlives_its_client() {
         assert!(start.elapsed() < soon, "the bridge outlives its client");
         std::thread::sleep(Duration::from_millis(50));
     }
+    drop(held);
+}
+
+/// What is in a folder is told by its whole name, and not by that of another one with which it begins.
+#[test]
+fn a_folder_with_a_space_in_its_name_is_not_the_one_before_it() {
+    let w = world();
+    let open = w.folder("shop");
+    w.clear(&open);
+    let mut c = w.client("claude");
+    for other in ["shop (old)", "shop private", "shop,2", "shop@work", "shop=x", "shop's"] {
+        let private = w.folder(other);
+        std::fs::write(private.join("a.txt"), "x").unwrap();
+        let path = format!("{}/a.txt", private.display());
+        let escaped: String = path.chars().flat_map(|c| (" (),'".contains(c).then_some('\\').into_iter()).chain([c])).collect();
+        for command in [format!("cat \"{path}\""), format!("cat {escaped}"), format!("diff x {path} y")] {
+            let t = w.goal(&open, &format!("{MARKER} {command}"));
+            let call = w.call(&t, &command, MARKER, &[&open]);
+            c.fails("read_goal", json!({"goal": t.id().0, "call": call}));
+            c.reads("read_goal", json!({ "goal": t.id().0 }));
+        }
+        assert!(!c.got.contains(MARKER), "{other}");
+    }
+}
+
+/// The name of a project or a file can lead elsewhere than it did when the text was written.
+#[cfg(unix)]
+#[test]
+fn where_a_name_leads_today_opens_nothing() {
+    let w = world();
+    let (open, private) = (w.folder("open"), w.folder("private"));
+    w.clear(&open);
+    std::fs::write(private.join("a.txt"), "x").unwrap();
+    std::os::unix::fs::symlink(&private, open.join("link")).unwrap();
+    let t = w.goal(&open, "Fine");
+    let mut c = w.client("claude");
+    for command in ["cat link/a.txt", "cat ./link/a.txt", "cat 'link/a.txt'", "cd link"] {
+        let call = w.call(&t, command, MARKER, &[&open]);
+        c.fails("read_goal", json!({"goal": t.id().0, "call": call}));
+    }
+    let moved = w.goal(&private, MARKER);
+    std::fs::rename(&private, private.with_file_name("elsewhere")).unwrap();
+    std::os::unix::fs::symlink(&open, &private).unwrap();
+    c.fails("read_goal", json!({ "goal": moved.id().0 }));
+    c.reads("list_goals", json!({}));
+    assert!(!c.got.contains(MARKER));
+}
+
+/// A reason that came from nobody knows where goes on to the goal that it opens again.
+#[test]
+fn a_reason_of_unknown_origin_is_not_taken_for_the_word_of_the_user() {
+    let w = world();
+    let p = w.folder("open");
+    w.clear(&p);
+    let t = w.goal(&p, "Fine");
+    w.sql(&format!("UPDATE goal_nodes SET why = '{MARKER}', from_others = TRUE WHERE task = {}", t.id()));
+    let mut c = w.client("claude");
+    assert!(c.reads("read_goal", json!({ "goal": t.id().0 })).contains("Something is held back"));
+    assert!(!c.got.contains(MARKER));
+}
+
+/// Where a long text is cut, a harmless word can look like a key. That must not cost all the rest.
+#[test]
+fn a_text_that_looks_like_a_key_hides_no_other() {
+    let w = world();
+    let p = w.folder("open");
+    w.clear(&p);
+    let t = w.goal(&p, "Fine");
+    w.node(&t, Kind::Item, "Another harmless item", &[&p], &[]);
+    w.node(&t, Kind::Item, &format!("{} AKIA{} and so on", "a".repeat(979), "B".repeat(30)), &[&p], &[]);
+    let mut c = w.client("claude");
+    assert!(c.reads("list_items", json!({})).contains("Another harmless item"));
+    assert!(c.reads("read_goal", json!({ "goal": t.id().0 })).contains("Another harmless item"));
+}
+
+#[test]
+fn a_huge_argument_is_refused_at_once() {
+    let w = world();
+    let mut c = w.client("claude");
+    let keys: String = (0..20_000).map(|i| format!("ghp_{i:08}{} ", "a1B2".repeat(8))).collect();
+    let start = std::time::Instant::now();
+    c.fails("search_results", json!({ "words": keys }));
+    c.fails("search_results", json!({"words": "a ".repeat(1_000)}));
+    c.fails("add_hint", json!({"goal": 1, "text": keys}));
+    assert!(start.elapsed() < Duration::from_secs(10), "{:?}", start.elapsed());
+}
+
+/// The user names the variable while the bridge runs.
+#[test]
+fn a_key_that_is_named_later_is_hidden_too() {
+    let w = world();
+    let p = w.folder("shop");
+    w.clear(&p);
+    let own = "blue-Otter-77-swims";
+    let t = w.goal(&p, own);
+    let mut command = bridge(&w.home(), "claude");
+    command.env("MY_OTTER", own);
+    let mut c = Client::of(command);
+    c.asks("ping", json!({}));
+    std::fs::write(w.home().join("search.json"), r#"{"service": "brave", "key_env": "MY_OTTER"}"#).unwrap();
+    c.reads("read_goal", json!({ "goal": t.id().0 }));
+    assert!(!c.got.contains(own));
+}
+
+/// Not even a table for the list of cleared folders. Without one, nothing is cleared.
+#[test]
+fn looking_makes_no_table() {
+    let home = misan_testkit::home();
+    let server = misan_database::Server::start(&home.path().join("sessions-database"), &|_| {}).unwrap();
+    let place = misan_database::Place::own(std::sync::Arc::new(server));
+    let goals = Goals::open(&misan_database::Database::open(place.clone()).unwrap()).unwrap();
+    let project = home.path().join("p");
+    std::fs::create_dir(&project).unwrap();
+    let new = NewTask { by: "a".into(), project: project.to_str().unwrap().into(), title: MARKER.into(), goals: vec![("a".into(), Proof::Look)],
+                        frozen: vec![], budget: Budget::default(), reads: vec![] };
+    goals.add(&new).unwrap();
+    let tables = || misan_database::testing::ask(&place, "SELECT relname::text FROM pg_class WHERE relnamespace = 'misan'::regnamespace ORDER BY 1");
+    let before = tables();
+    let mut c = Client::new(home.path(), "claude");
+    assert!(c.reads("list_goals", json!({})).contains("Something is held back"));
+    assert_eq!(tables(), before);
+    assert!(!c.got.contains(MARKER));
+}
+
+/// What waits takes little room, also if nobody reads the answers.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_flood_does_not_fill_the_memory() {
+    use std::io::Write;
+    let w = world();
+    let mut child = bridge(&w.home(), "claude").spawn().unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let send = std::thread::spawn(move || {
+        let list = r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#;
+        let many = format!(r#"{{"jsonrpc":"2.0","method":"notifications/x","params":[{}0]}}"#, r#"{"":0},"#.repeat(140_000));
+        let cancel = format!(r#"{{"jsonrpc":"2.0","method":"notifications/cancelled","params":{{"requestId":"{}"}}}}"#, "x".repeat(900_000));
+        // Until the bridge is gone.
+        let _ = (0..100).try_for_each(|_| writeln!(input, "{list}"));
+        let _ = (0..100).try_for_each(|_| writeln!(input, "{cancel}"));
+        let _ = (0..100).try_for_each(|_| writeln!(input, "{many}"));
+    });
+    let room = |pid: u32| -> u64 {
+        let text = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap();
+        text.lines().find_map(|l| l.strip_prefix("VmHWM:")).unwrap().trim().trim_end_matches(" kB").parse().unwrap()
+    };
+    std::thread::sleep(Duration::from_secs(6));
+    let most = room(child.id()) / 1024;
+    misan_database::testing::kill(child.id());
+    child.wait().unwrap();
+    send.join().unwrap();
+    assert!(most < 200, "{most} MB");
+}
+
+/// With more to answer than there is time for, it says so, and still stops the database that it started.
+#[test]
+fn an_end_with_much_to_do_leaves_no_server() {
+    let mut w = world();
+    let p = w.folder("shop");
+    w.clear(&p);
+    let t = w.goal(&p, "Repair the shop");
+    let sql = "INSERT INTO goal_nodes(task, by, kind, state, text, folders) SELECT $1, 'n' || n, 'fact', 'reported', repeat('some words ', 100), $2
+               FROM generate_series(1, 3000) n";
+    let (id, folders) = (t.id().0, vec![p.to_str().unwrap().to_string()]);
+    w.db().work(|s| s.run(sql, &[&id, &folders])).unwrap();
+    let home = w.home();
+    let held = std::mem::replace(&mut w.home, misan_testkit::home());
+    drop((t, w));
+    let mut c = Client::new(&home, "claude");
+    for i in 0..900 {
+        c.write(json!({"jsonrpc": "2.0", "id": i, "method": "tools/call", "params": {"name": "read_goal", "arguments": {"goal": id}}}).to_string().as_bytes());
+    }
+    drop(c.input.take());
+    let ended = c.ends(Duration::from_secs(40));
+    let left = server(&home);
+    left.iter().for_each(|p| misan_database::testing::kill(*p));
+    assert!(ended && left.is_none(), "ended: {ended}, server: {left:?}");
+    // Each one got an answer.
+    (0..900).for_each(|i| assert_eq!(c.hear()["id"], i));
     drop(held);
 }

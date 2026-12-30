@@ -25,11 +25,69 @@ impl Goals {
     }
 }
 
-/// The folders outside of the project that a text of the user names, such as the command of a check. Only a guess, and none for a relative
-/// path that stays in the project.
+/// Looks at the disk for one text. A text that names more is taken to name everything.
+const LOOKS: usize = 50_000;
+/// Bytes of a name in a folder, on all usual disks.
+const NAME: usize = 255;
+
+/// The folders outside of the project that a text of the user names, such as the command of a check. Only a guess, but one that would rather
+/// find too much: a name can go on after a space or a bracket, so each one that is really there counts.
 pub fn folders_in(text: &str, project: &Path) -> Vec<PathBuf> {
-    let all = tools::named(text, project).into_iter();
-    all.filter(|f| !f.starts_with(project)).collect()
+    let mut all = tools::named(text, project);
+    let mut left = LOOKS;
+    // As a shell takes it, a backslash can stand before a space in a name.
+    let plain = text.contains('\\').then(|| [text.replace('\\', ""), text.replace('\\', "/")]);
+    for text in [text].into_iter().chain(plain.iter().flatten().map(String::as_str)) {
+        let mut before = ' ';
+        for (i, c) in text.char_indices() {
+            let in_name = |c: char| c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | '/' | '~');
+            // A name can begin with any sign that isn't a space or a quote, and in the middle of a word only behind such a sign.
+            let begins = !c.is_whitespace() && !matches!(c, '"' | '\'' | '`') && !in_name(before);
+            before = c;
+            if begins {
+                let rest = &text[i..];
+                let is_drive = cfg!(windows) && c.is_ascii_alphabetic() && rest.get(1..3) == Some(":/");
+                let home = std::env::home_dir().filter(|_| rest.starts_with("~/"));
+                let (from, rest) = match home {
+                    Some(home) => (home, &rest[2..]),
+                    None if c == '/' => ("/".into(), rest),
+                    None if is_drive => (PathBuf::from(&rest[..3]), &rest[3..]),
+                    None => (project.to_path_buf(), rest),
+                };
+                follow(&from, rest.trim_start_matches('/'), &mut all, &mut left);
+            }
+        }
+    }
+    if left == 0 {
+        all.push("/".into());
+    }
+    all.retain(|f| !f.starts_with(project));
+    all.sort();
+    all.dedup();
+    all
+}
+
+/// Goes down from this folder by all names that are there and with which the text begins.
+fn follow(folder: &Path, text: &str, found: &mut Vec<PathBuf>, left: &mut usize) {
+    let line = text.split(['/', '\n']).next().unwrap_or(text);
+    let ends = line.char_indices().filter(|(i, c)| *i > 0 && !c.is_alphanumeric()).map(|(i, _)| i).chain([line.len()]);
+    for end in ends.take_while(|e| *e <= NAME).filter(|e| *e > 0) {
+        if *left == 0 {
+            return;
+        }
+        *left -= 1;
+        let path = folder.join(&line[..end]);
+        let Ok(real) = path.canonicalize() else { continue };
+        if let Some(rest) = text[end..].strip_prefix('/').filter(|_| real.is_dir()) {
+            let before = found.len();
+            follow(&path, rest.trim_start_matches('/'), found, left);
+            // Only the last one that is there is meant, and not all that lead to it.
+            if found.len() > before {
+                continue;
+            }
+        }
+        found.push(tools::folder_of(&real));
+    }
 }
 
 impl View {

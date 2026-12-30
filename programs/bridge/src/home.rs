@@ -10,6 +10,7 @@ use misan_plugin_clearance::Clearance;
 use misan_plugin_goals::Goals;
 use serde::Deserialize;
 use serde_json::Value;
+use std::cell::OnceCell;
 use std::fs::DirBuilder;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -17,6 +18,8 @@ use std::sync::Arc;
 
 /// All that is the bridge's own in the home. No agent of the harness can change what is in it, see `Parts::config` of the assistant.
 const FOLDER: &str = "bridge";
+/// What the assistant calls the lists of cleared folders in the database.
+const LISTS: &str = "clearance";
 const ALLOWED: &str = "settings.json";
 /// Bytes that a file with settings has at most.
 const LARGEST: u64 = 1 << 20;
@@ -59,13 +62,12 @@ fn small(path: &Path) -> Result<Option<Vec<u8>>, String> {
 impl Home {
     pub fn new(folder: PathBuf, whom: For) -> Result<Home, String> {
         let settings = Settings::new(&folder).map_err(|e| format!("{}: {e}", folder.display()))?;
-        let home = Home { folder, whom, settings };
-        home.hide_keys();
-        Ok(home)
+        Ok(Home { folder, whom, settings })
     }
 
-    /// The variables of this program with keys are hidden already, but for those whose names don't show it. The user named them.
-    fn hide_keys(&self) {
+    /// The variables of this program with keys are hidden already, but for those whose names don't show it. The user names them in files, also
+    /// while this runs.
+    pub fn hide_keys(&self) {
         fn names(v: &Value, to: &mut Vec<String>) {
             match v {
                 Value::Object(o) => o.iter().for_each(|(k, v)| match v {
@@ -94,10 +96,10 @@ impl Home {
         clean(&self.settings, text)
     }
 
-    /// A whole answer, whose parts are clean. Should a key show only now that they stand together, nothing of it goes out.
-    pub fn clean_whole(&self, text: String) -> String {
-        let is_clean = self.settings.for_saving(&text) == text;
-        if is_clean { text } else { "What was to be shown here looks like a key when it stands together, so nothing is shown.".into() }
+    /// A whole answer, whose parts are clean. A line in which a key seems to show only now doesn't go out, but all others do.
+    pub fn clean_whole(&self, text: &str) -> String {
+        let line = |l: &str| if self.settings.for_saving(l) == l { format!("{l}\n") } else { "    | [hidden: a line that looks like a key]\n".into() };
+        text.lines().map(line).collect()
     }
 
     /// Whether the user allowed changes. Looked up at each call, so that a no counts at once.
@@ -142,7 +144,7 @@ fn private(folder: &Path) -> std::io::Result<()> {
 /// The database in use. Its server runs as long as this is there, unless another program uses it too.
 pub struct Base {
     pub db: Database,
-    pub clearance: Clearance,
+    clearance: OnceCell<Clearance>,
 }
 
 impl Base {
@@ -154,9 +156,23 @@ impl Base {
         }
         let server = Server::start(&server, &|t| eprintln!("misan-bridge: {t}"))?;
         let db = Database::open(Place::own(Arc::new(server)))?;
-        // The same lists as the assistant has.
-        let clearance = Clearance::open(&db, "clearance", Some(&home.folder.join("clearance")), std::slice::from_ref(&home.folder));
-        Ok(Some(Base { clearance: clearance.map_err(|e| Error::Other(e.to_string()))?, db }))
+        Ok(Some(Base { db, clearance: OnceCell::new() }))
+    }
+
+    /// The same lists as the assistant has. Nothing if there are none yet, since opening them would make them.
+    pub fn clearance(&self, home: &Home) -> std::io::Result<Option<&Clearance>> {
+        if self.clearance.get().is_none() {
+            let is_there = self.db.look(|w| {
+                let has_table = !w.rows("SELECT 1 WHERE to_regclass('shared') IS NOT NULL", &[])?.is_empty();
+                Ok::<_, Error>(has_table && !w.rows("SELECT 1 FROM shared WHERE name = $1", &[&LISTS])?.is_empty())
+            })?;
+            if !is_there {
+                return Ok(None);
+            }
+            let old = home.folder.join("clearance");
+            let _ = self.clearance.set(Clearance::open(&self.db, LISTS, Some(&old), std::slice::from_ref(&home.folder))?);
+        }
+        Ok(self.clearance.get())
     }
 
     /// Nothing if no goal was ever set here.

@@ -15,14 +15,12 @@ use std::time::Duration;
 /// How long the database is kept after a call, for the next one.
 const KEEP: Duration = Duration::from_secs(2);
 
-/// Whether the server of the database may just be starting or stopping. Whoever ends the program then leaves it behind.
+/// Whether the database is in use, from before its server is started until after it is stopped. Whoever ends the program then leaves it behind.
 pub static IS_AT_SERVER: AtomicBool = AtomicBool::new(false);
 
-fn at_server<T>(what: impl FnOnce() -> T) -> T {
-    IS_AT_SERVER.store(true, Ordering::SeqCst);
-    let done = what();
+fn let_go(base: &mut Option<Base>) {
+    *base = None;
     IS_AT_SERVER.store(false, Ordering::SeqCst);
-    done
 }
 
 pub struct Job {
@@ -52,10 +50,10 @@ fn run(home: &Home, get: &Receiver<Job>) {
         let job = match if base.is_some() { get.recv_timeout(KEEP) } else { get.recv().map_err(RecvTimeoutError::from) } {
             Ok(job) => job,
             Err(RecvTimeoutError::Timeout) => {
-                at_server(|| base = None);
+                let_go(&mut base);
                 continue;
             }
-            Err(RecvTimeoutError::Disconnected) => return at_server(|| drop(base)),
+            Err(RecvTimeoutError::Disconnected) => return let_go(&mut base),
         };
         let done = answer(home, &mut base, &job.ask).unwrap_or_else(|No(text, why)| failed(&text, &why));
         // If nobody waits any more, it is said in the next call.
@@ -80,7 +78,8 @@ fn answer(home: &Home, base: &mut Option<Base>, ask: &Ask) -> Result<Done, No> {
         return Err(No(REFUSED.into(), REFUSED.into()));
     }
     if base.is_none() {
-        *base = at_server(|| Base::open(home))?;
+        IS_AT_SERVER.store(true, Ordering::SeqCst);
+        *base = Base::open(home).inspect_err(|_| IS_AT_SERVER.store(false, Ordering::SeqCst))?;
     }
     let Some(there) = base else { return Err(No("The harness has not saved anything in this home yet.".into(), "no database".into())) };
     Looks::new(home, there, reach).answer(ask)

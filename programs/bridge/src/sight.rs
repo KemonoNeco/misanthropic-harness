@@ -55,8 +55,10 @@ impl<'a> Sight<'a> {
     }
 
     fn ask(&self, folders: &BTreeSet<PathBuf>) -> bool {
-        match self.base.clearance.not_cleared(self.home.whom.service(), folders) {
-            Ok(closed) => closed.is_empty(),
+        let clearance = self.base.clearance(self.home);
+        match clearance.and_then(|c| c.map(|c| c.not_cleared(self.home.whom.service(), folders)).transpose()) {
+            // Without a list, nothing was cleared.
+            Ok(closed) => closed.is_some_and(|c| c.is_empty()),
             Err(e) => {
                 *self.trouble.borrow_mut() = Some(format!("The list of cleared folders can't be read: {e}"));
                 false
@@ -86,7 +88,8 @@ impl<'a> Sight<'a> {
             self.held.set(true);
             return Ok(None);
         }
-        let from = project.clone().map(|p| BTreeSet::from([p]));
+        // Its name can lead elsewhere by now than when its texts were written, so that name has to be cleared as well.
+        let from = project.clone().and_then(|p| and(saved(&[info.project.clone().into()]), [p]));
         Ok(project.filter(|_| self.sees(&from)))
     }
 }
@@ -117,7 +120,9 @@ pub fn of_user(project: &Path, text: &str) -> Origin {
 
 pub fn of_node(project: &Path, n: &Node) -> Origin {
     match n.kind {
-        // Only the user sets one. What was said about it later can come from elsewhere.
+        // What was said about it later came from others, and nobody noted from where.
+        Kind::Goal if n.folders.is_empty() && n.from_others => None,
+        // Only the user sets one.
         Kind::Goal if n.folders.is_empty() => of_user(project, &format!("{}\n{}", n.text, n.why)),
         Kind::Goal => and(saved(&n.folders), of_user(project, &format!("{}\n{}", n.text, n.why)).into_iter().flatten()),
         _ => of_agent(project, &n.folders),

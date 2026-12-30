@@ -15,6 +15,8 @@ use std::time::SystemTime;
 
 /// The most bytes of a hint or a reason. A longer one is refused as a whole, so nothing of it is lost unseen.
 const TEXT: usize = 10_000;
+/// The most bytes to look for.
+const WORDS: usize = 1_000;
 /// Bytes of a text that stands among others.
 const ONE: usize = 1_500;
 
@@ -256,17 +258,19 @@ impl<'a> Looks<'a> {
         page.line("\nWhat has to be reached. Only its own proof closes each:");
         let mut calls = vec![];
         for n in s.graph.nodes.iter().filter(|n| n.kind == Kind::Goal) {
-            let tries = s.view.tries(n.id)?;
-            calls.extend(tries.last().and_then(|t| t.call));
             if !page.sees_node(&s, n) {
                 continue;
             }
+            let tries = s.view.tries(n.id)?;
+            let last: Vec<i64> = tries.last().and_then(|t| t.call).into_iter().collect();
+            let last: Vec<i64> = self.calls(&s, &last, page)?.iter().map(|c| c.id).collect();
+            calls.extend(&last);
             page.node(&s, n, ONE);
             self.proof(&s, n, page);
             if let Some(t) = tries.last() {
                 let how = if t.passed { "passed" } else { "did not pass" };
                 // What it said is not here: only what a call gave has its folders noted.
-                let call = t.call.map_or(String::new(), |c| format!(" It is call {c}."));
+                let call = last.first().map_or(String::new(), |c| format!(" It is call {c}."));
                 page.line(&format!("    Looked at {} time(s), last {}, and it {how}.{call}", tries.len(), time(t.at)));
             }
         }
@@ -397,6 +401,9 @@ impl<'a> Looks<'a> {
     /// Goes through what the client may see, and through nothing else: else it could find out word by word what is held back. For the same
     /// reason, the note on what is held back is the same whatever the words are.
     fn search(&self, goals: &Goals, words: &str, goal: Option<i64>, page: &mut Page) -> Result<(), No> {
+        if words.len() > WORDS {
+            return no(format!("`words` has {} bytes, and the most is {WORDS}.", words.len()));
+        }
         let words: HashSet<String> = words.to_lowercase().split_whitespace().map(String::from).collect();
         if words.is_empty() {
             return no("Say in `words` what to look for.");

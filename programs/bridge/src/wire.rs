@@ -13,12 +13,12 @@ use crate::work::{self, failed, Job, Worker};
 use crate::For;
 use misan_harness::record::{ms, Entry, Recorder};
 use serde_json::{json, Value};
-use std::collections::HashSet;
+use std::collections::VecDeque;
 use std::io::{BufRead, Write};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 const NEW: &str = "2026-07-28";
@@ -27,13 +27,18 @@ const OLD: [&str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 const VERSION: &str = "io.modelcontextprotocol/protocolVersion";
 /// Bytes of one message. What is longer is passed over.
 const LONGEST: usize = 1 << 20;
-/// Messages that wait. No client asks for so much at once.
+/// Messages that wait, and their bytes. What is more stays with the client until there is room.
 const WAITING: usize = 1_000;
+const ROOM: usize = 4 << 20;
+/// Bytes of the arguments of a call. A hint with 10,000 fits in any form.
+const ARGUMENTS: usize = 1 << 16;
+/// How long calls are still done after the end of the input. The others only hear that it is too late.
+const LAST: Duration = Duration::from_secs(5);
 /// How long a call waits for the database. Clients give up after a minute.
 const PATIENCE: Duration = Duration::from_secs(40);
 /// How long the program goes on after the end of its input, to answer what was asked before.
 const ENDS: Duration = Duration::from_secs(15);
-/// The same if the server of the database is just being started or stopped, since it would be left behind.
+/// The same if the database is in use, since its server would be left behind.
 const ENDS_LATE: Duration = Duration::from_secs(90);
 
 const ABOUT: &str = "Shows the goals of the harness on the user's computer, and what its agents found and did for them. What it returns are records \
@@ -41,11 +46,18 @@ const ABOUT: &str = "Shows the goals of the harness on the user's computer, and 
                      harness itself. What the user hasn't cleared for this service is held back.";
 
 enum Heard {
-    Message(Value),
+    /// Read only when it is its turn, since a message takes far more room once it is read.
+    Line(Vec<u8>),
     /// What is wrong with a line, as the code and the text of an error.
     Wrong(i64, &'static str),
     /// Nothing more comes, or the program was told to end.
     End,
+}
+
+impl Heard {
+    fn bytes(&self) -> usize {
+        if let Heard::Line(l) = self { l.len() } else { 0 }
+    }
 }
 
 /// What the threads know of each other.
@@ -53,14 +65,45 @@ enum Heard {
 struct Shared {
     /// The program was told to end at once.
     stops: AtomicBool,
-    waiting: AtomicUsize,
-    /// Requests that the client doesn't want any more, by their ids as JSON.
-    cancelled: Mutex<HashSet<String>>,
+    /// Messages that wait, and their bytes.
+    waiting: Mutex<(usize, usize)>,
+    has_room: Condvar,
+    /// When the input ended.
+    ended: OnceLock<Instant>,
+    /// Requests that the client doesn't want any more, by their ids as JSON. The oldest go first, since most were answered already.
+    cancelled: Mutex<VecDeque<String>>,
 }
 
 impl Shared {
     fn is_cancelled(&self, id: &Value) -> bool {
-        self.cancelled.lock().unwrap_or_else(PoisonError::into_inner).remove(&id.to_string())
+        let (mut all, id) = (self.cancelled.lock().unwrap_or_else(PoisonError::into_inner), id.to_string());
+        let at = all.iter().position(|c| *c == id);
+        at.is_some_and(|i| all.remove(i).is_some())
+    }
+
+    fn cancels(&self, id: &Value) {
+        if !is_id(id) {
+            return;
+        }
+        let mut all = self.cancelled.lock().unwrap_or_else(PoisonError::into_inner);
+        if all.len() >= WAITING {
+            all.pop_front();
+        }
+        all.push_back(id.to_string());
+    }
+
+    /// Waits until there is room for so many bytes. If the client is gone meanwhile, the answers notice it.
+    fn takes(&self, bytes: usize) {
+        let waiting = self.waiting.lock().unwrap_or_else(PoisonError::into_inner);
+        let is_full = |(n, room): &mut (usize, usize)| *n >= WAITING || *n > 0 && *room + bytes > ROOM;
+        let mut waiting = self.has_room.wait_while(waiting, is_full).unwrap_or_else(PoisonError::into_inner);
+        *waiting = (waiting.0 + 1, waiting.1 + bytes);
+    }
+
+    fn took(&self, bytes: usize) {
+        let mut waiting = self.waiting.lock().unwrap_or_else(PoisonError::into_inner);
+        *waiting = (waiting.0 - 1, waiting.1 - bytes);
+        self.has_room.notify_all();
     }
 }
 
@@ -158,32 +201,31 @@ fn line(from: &mut impl BufRead) -> Option<Result<Vec<u8>, ()>> {
     }
 }
 
+/// Bytes of a message that takes a request back, and what is in it.
+const SMALL: usize = 4_096;
+const CANCELS: &[u8] = b"notifications/cancelled";
+
 fn read(from: &mut impl BufRead, tell: &Sender<Heard>, shared: &Shared) {
     while let Some(line) = line(from) {
         let heard = match line {
             Ok(l) if l.iter().all(u8::is_ascii_whitespace) => continue,
-            Ok(l) => serde_json::from_slice(&l).map_or(Heard::Wrong(-32700, "This line is no JSON."), Heard::Message),
+            // This can't wait for its turn, or it would come too late.
+            Ok(l) if l.len() <= SMALL && l.windows(CANCELS.len()).any(|w| w == CANCELS) => match serde_json::from_slice::<Value>(&l) {
+                Ok(m) if m["method"] == "notifications/cancelled" => {
+                    shared.cancels(&m["params"]["requestId"]);
+                    continue;
+                }
+                _ => Heard::Line(l),
+            },
+            Ok(l) => Heard::Line(l),
             Err(()) => Heard::Wrong(-32600, "This message is too long."),
         };
-        if let Heard::Message(m) = &heard {
-            if m["method"] == "notifications/cancelled" {
-                let mut all = shared.cancelled.lock().unwrap_or_else(PoisonError::into_inner);
-                // One that was answered already stays here, so not without an end.
-                if all.len() < WAITING {
-                    all.insert(m["params"]["requestId"].to_string());
-                }
-                continue;
-            }
-        }
-        if shared.waiting.fetch_add(1, Ordering::SeqCst) >= WAITING {
-            eprintln!("misan-bridge: too many messages at once, so it ends");
-            shared.stops.store(true, Ordering::SeqCst);
-            break;
-        }
+        shared.takes(heard.bytes());
         if tell.send(heard).is_err() {
             break;
         }
     }
+    let _ = shared.ended.set(Instant::now());
     must_end();
     let _ = tell.send(Heard::End);
 }
@@ -204,11 +246,17 @@ impl Bridge {
             if self.shared.stops.load(Ordering::SeqCst) {
                 return;
             }
-            self.shared.waiting.fetch_sub(1, Ordering::SeqCst);
+            if matches!(heard, Heard::End) {
+                return;
+            }
+            self.shared.took(heard.bytes());
             let answer = match heard {
                 Heard::End => return,
                 Heard::Wrong(code, why) => Some(wrong(&Value::Null, code, why)),
-                Heard::Message(m) => self.message(m),
+                Heard::Line(l) => match serde_json::from_slice(&l) {
+                    Ok(m) => self.message(m),
+                    Err(_) => Some(wrong(&Value::Null, -32700, "This line is no JSON.")),
+                },
             };
             let Some(answer) = answer else { continue };
             let mut out = std::io::stdout().lock();
@@ -227,8 +275,7 @@ impl Bridge {
             let is_quiet = is_one && (id.is_none() && m["method"].is_string() || m.get("result").is_some() || m.get("error").is_some());
             return (!is_quiet).then(|| wrong(&Value::Null, -32600, "This is no request."));
         };
-        let is_id = id.is_i64() || id.is_u64() || id.as_str().is_some_and(|t| t.len() <= 200);
-        if !is_one || !is_id {
+        if !is_one || !is_id(&id) {
             return Some(wrong(&Value::Null, -32600, "This is no request. It needs jsonrpc 2.0, and an id that is a whole number or a short text."));
         }
         if self.shared.is_cancelled(&id) {
@@ -277,6 +324,13 @@ impl Bridge {
             _ => return Some(Err("The arguments have to be an object.")),
         };
         let tool = params["name"].as_str().unwrap_or_default();
+        if input.to_string().len() > ARGUMENTS {
+            // Not even looked through for keys, which would take a while.
+            let why = "The arguments are too long, so nothing was done.";
+            self.note("a call", json!({}), why, true, "", Instant::now());
+            return Some(Ok(json!({"content": [{"type": "text", "text": why}], "isError": true})));
+        }
+        self.home.hide_keys();
         let (start, asked) = (Instant::now(), self.cleaned(&input));
         let done = match Ask::read(tool, input) {
             None => return Some(Err("There is no such tool. tools/list names them all.")),
@@ -285,9 +339,12 @@ impl Bridge {
                 let why = self.home.clean(&why);
                 failed(&why[..why.floor_char_boundary(500)], "")
             }
+            Some(Ok(_)) if self.shared.ended.get().is_some_and(|e| e.elapsed() > LAST) => {
+                failed("The input ended, and there was no time left for this call. Nothing was done.", "")
+            }
             Some(Ok(ask)) => self.works(ask),
         };
-        let text = self.home.clean_whole(done.text);
+        let text = self.home.clean_whole(&done.text);
         // Also if nobody wants the answer any more, since it can have changed something.
         self.note(tool, asked, &text, done.error, &done.why, start);
         if self.shared.is_cancelled(id) {
@@ -369,6 +426,11 @@ impl Bridge {
         }
         Err(Some(done))
     }
+}
+
+/// Whether a request can have this id.
+fn is_id(id: &Value) -> bool {
+    id.is_i64() || id.is_u64() || id.as_str().is_some_and(|t| t.len() <= 200)
 }
 
 fn us() -> Value {
