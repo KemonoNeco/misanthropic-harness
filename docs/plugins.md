@@ -172,8 +172,9 @@ What it can't do:
 - **It is no protection.** A program that ignores the proxy is not recorded, and nothing says so. Not recorded either are terminals, the browser,
   containers, MCP and language servers, and what `discord-server` and `upkeep` ask on this computer.
 - **Secrets are found by the names beside them.** One without a name is saved, as is one in a column of a table, in base64 under a
-  harmless name, in lines such as `ENV TOKEN x` or `| password | x |`, and in some pages a password without a digit. Sometimes more is hidden than
-  needed.
+  harmless name, in lines such as `ENV TOKEN x` or `| password | x |`, and in some pages a password without a digit. Nor is one found
+  whose name only stands in a label before its field, in a field of its own as in `name=password&value=x`, or in XML that is written as text in
+  other XML. Sometimes more is hidden than needed.
 - **Commands are not recorded if your own variables name a proxy.** They go on using that one, and you are told. A session with a gate for
   requests doesn't start then, since the gate would see nothing.
 - **HTTP/1.1 only.** WebSockets pass without being read, and other upgrades, such as that of `docker attach`, fail. Servers that only know old
