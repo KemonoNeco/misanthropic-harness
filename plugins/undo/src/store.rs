@@ -67,13 +67,16 @@ impl Step {
     /// The room that the kept files take. A second name takes none as long as the file is somewhere.
     fn bytes(&self) -> u64 {
         let is_there = |old: &State| self.files.values().any(|e| matches!(e.after, Some(State::File { .. })) && e.after.as_ref().is_some_and(|a| a.same(old)));
-        // Without an end, it is not known whether the file is gone. The usual case is that it is still there.
-        let is_gone = |e: &Entry| e.after.is_some() && !is_there(&e.before);
-        let size = |e: &Entry| match (&e.before, &e.kept) {
-            (State::File { size, .. }, Some((_, copied))) if *copied || is_gone(e) => *size,
+        // How the step left it can be unknown. While it goes on or was cut off, the file is taken to be there, wherever the script moved it.
+        let is_gone = |path: &Path, e: &Entry| {
+            let may_be_there = self.watched.is_some() || State::of(path).is_ok_and(|now| now.same(&e.before));
+            !is_there(&e.before) && (e.after.is_some() || !may_be_there)
+        };
+        let size = |(path, e): (&PathBuf, &Entry)| match (&e.before, &e.kept) {
+            (State::File { size, .. }, Some((_, copied))) if *copied || is_gone(path, e) => *size,
             _ => 0,
         };
-        self.files.values().map(size).sum()
+        self.files.iter().map(size).sum()
     }
 }
 

@@ -227,6 +227,25 @@ fn a_script_that_was_cut_off_pushes_out_no_older_steps() {
     assert!(left.iter().any(|s| s.id == first.id), "{left:?}");
 }
 
+/// How the script left it is not known then, but the old file is only in the store.
+#[test]
+fn a_large_file_that_the_user_replaced_after_a_cut_takes_room() {
+    let r = rig();
+    let video = r.2.join("video.mp4");
+    let steps = [600_000_000, 700_000_000].map(|size| {
+        std::fs::File::create(&video).unwrap().set_len(size).unwrap();
+        let id = r.3.watch("A script", std::slice::from_ref(&r.2), never).unwrap().id();
+        std::fs::write(r.2.join("new"), size.to_string()).unwrap();
+        let until = std::time::SystemTime::now();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        std::fs::remove_file(&video).unwrap();
+        std::fs::write(&video, "by the user").unwrap();
+        r.3.cut_off(id).unwrap().unwrap().done_by(Some(until)).unwrap().unwrap().id
+    });
+    let left: Vec<_> = Store::open(r.1.path()).unwrap().steps().unwrap().iter().map(|s| s.id).collect();
+    assert_eq!(left, steps[1..]);
+}
+
 #[test]
 fn the_oldest_steps_go_once_there_is_too_much() {
     let r = rig();
