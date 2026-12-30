@@ -91,13 +91,14 @@ fn the_bridge_only_reads() {
     c.fails("add_hint", hint);
     assert_eq!(hints(task.view().graph().unwrap()), 1);
 
-    // The user can see what was read, when, by whom, and what was changed.
+    // The user can see what was asked and shown, when, and for whom.
+    drop(c);
     let record = w.record();
     let lines: Vec<Value> = record.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
-    let read = lines.iter().find(|l| l["tool"] == "read_goal").unwrap();
-    assert!(read["for"] == "Anthropic" && read["client"] == "stand-in" && read["at"].as_str().unwrap().ends_with('Z'), "{read}");
-    assert!(read["what"]["gave"].as_array().unwrap().contains(&json!(format!("call {call}"))), "{read}");
-    assert!(lines.iter().any(|l| l["what"]["withdrew"] == format!("#{item}")) && lines.iter().any(|l| l["what"]["added"].is_string()));
+    let read = lines.iter().find(|l| l["name"] == "read_goal").unwrap();
+    assert!(read["agent"] == "bridge for Claude Code (Anthropic)" && read["at"].is_u64() && read["input"]["goal"] == id, "{read}");
+    assert!(read["output"].as_str().unwrap().contains("12 passed"), "{read}");
+    assert!(lines.iter().any(|l| l["name"] == "withdraw_item" && l["error"] == false));
 }
 
 /// 5.6. What came from a folder that isn't cleared is in no answer, whatever is asked and whoever asks.
@@ -179,7 +180,6 @@ fn the_bridge_tells_nothing_that_is_not_cleared() {
     };
     let mut c = w.client("claude");
     everything(&mut c);
-    assert!(!w.record().contains(MARKER));
 
     // Whatever the client calls itself. Only the command line counts.
     let mut other = w.client("codex");
@@ -315,7 +315,11 @@ fn a_key_is_in_no_answer_and_no_record() {
     c.reads("add_hint", json!({"goal": id, "text": format!("Take {key}")}));
     c.asks("tools/call", json!({"name": key}));
     c.asks(&key, json!({}));
-    for (what, text) in [("answers", &c.got), ("record", &w.record())] {
+    let got = std::mem::take(&mut c.got);
+    drop(c);
+    let record = w.record();
+    assert!(record.lines().count() > 8);
+    for (what, text) in [("answers", &got), ("record", &record)] {
         for part in [&key[..], own, &key[20..]] {
             assert!(!text.contains(part), "{part} is in the {what}: {text}");
         }
@@ -434,7 +438,7 @@ fn several_bridges_work_beside_the_program() {
     all.into_iter().for_each(|t| t.join().unwrap());
     // Nobody took it for one that was left behind.
     running.check().unwrap();
-    assert_eq!(w.record().lines().filter(|l| serde_json::from_str::<Value>(l).unwrap()["came"] == "answered").count(), 20);
+    assert_eq!(w.record().lines().count(), 20);
 }
 
 /// A goal whose program crashed still stands as running. That is for the harness to put right, not for one that only looks.

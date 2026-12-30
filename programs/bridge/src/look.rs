@@ -9,7 +9,6 @@ use misan_database::{random, Error};
 use misan_harness::local::Reach;
 use misan_harness::settings::display;
 use misan_plugin_goals::*;
-use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::time::SystemTime;
@@ -19,11 +18,11 @@ const TEXT: usize = 10_000;
 /// Bytes of a text that stands among others.
 const ONE: usize = 1_500;
 
-/// What a call gets, and what the record says of it.
+/// What a call gets. `why` is only for the record: more of the reason if it got nothing.
 pub struct Done {
     pub text: String,
     pub error: bool,
-    pub record: Value,
+    pub why: String,
 }
 
 /// Why a call got nothing. The first text goes to the client, so it holds nothing that was read. The second one is for the record.
@@ -34,10 +33,14 @@ impl From<Error> for No {
         let text = match &e {
             Error::Away(_) => "The database can't be reached just now, so nothing was read. Try it again later.",
             Error::Busy(_) => "The database is busy, so nothing was read. Try it again later.",
-            _ => "The database gave an error, so nothing was read. The user finds it in the record of the bridge.",
+            _ => "The database gave an error, so nothing was read. The user finds it in the record of the harness.",
         };
         No(text.into(), e.to_string())
     }
+}
+
+fn done(text: String) -> Done {
+    Done { text, error: false, why: String::new() }
 }
 
 fn no<T>(why: impl Into<String>) -> Result<T, No> {
@@ -62,8 +65,6 @@ struct Page<'a> {
     home: &'a Home,
     sight: Sight<'a>,
     body: String,
-    /// The numbers of what was shown, for the record.
-    gave: Vec<String>,
 }
 
 fn time(t: SystemTime) -> String {
@@ -102,7 +103,6 @@ impl Page<'_> {
 
     /// One node, with its number and state.
     fn node(&mut self, s: &Seen, n: &Node, most: usize) {
-        self.gave.push(format!("#{}", n.id));
         let rest = format!("read_goal with goal {} and number {} gives all of it.", s.info.id, n.id);
         let line = format!("  #{} {}, {}, {}, last changed {}:", n.id, n.kind, n.state, Page::by(n), time(n.changed));
         self.line(&line);
@@ -115,7 +115,6 @@ impl Page<'_> {
 
     fn head(&mut self, s: &Seen) {
         let i = &s.info;
-        self.gave.push(format!("goal {}", i.id));
         self.line(&format!("Goal {}, {}, set {}:", i.id, i.state, time(i.made)));
         if self.sight.sees(&of_user(&s.project, &i.title)) {
             self.quote(&i.title, ONE, &format!("read_goal with goal {} gives more.", i.id));
@@ -123,7 +122,6 @@ impl Page<'_> {
     }
 
     fn call(&mut self, s: &Seen, c: &Call, most: usize) {
-        self.gave.push(format!("call {}", c.id));
         let how = match (c.ran, c.error) {
             (false, _) => "refused, so it did not run",
             (_, true) => "ended with an error",
@@ -159,7 +157,7 @@ impl<'a> Looks<'a> {
     }
 
     fn page(&self) -> Page<'a> {
-        Page { home: self.home, sight: Sight::new(self.home, self.base), body: String::new(), gave: vec![] }
+        Page { home: self.home, sight: Sight::new(self.home, self.base), body: String::new() }
     }
 
     fn load(&self, view: View, page: &Page) -> Result<Option<Seen>, No> {
@@ -212,8 +210,7 @@ impl<'a> Looks<'a> {
                  came from. Only the user can clear a folder, with: misan-assistant clear {service} FOLDER\n"
             );
         }
-        let record = json!({"gave": page.gave, "held_back": page.sight.held(), "from": from, "bytes": now.len(), "is_all": more.is_empty()});
-        Ok(Done { text, error: false, record })
+        Ok(done(text))
     }
 
     /// The user can have taken something back while the answer was made.
@@ -471,7 +468,7 @@ impl<'a> Looks<'a> {
         let new = NewNode { from_others: w.from_others, folders: w.folders, ..NewNode::new(&format!("bridge {}{}", random(), random()), Kind::Hint, &w.text) };
         let id = task.add(&new).map_err(unsaved)?;
         let text = format!("The hint is #{id} of goal {goal}. The agents there get it as a text by others, not as the word of the user.");
-        Ok(Done { text, error: false, record: json!({"added": format!("#{id}"), "goal": goal}) })
+        Ok(done(text))
     }
 
     fn withdraw(&self, goals: &Goals, goal: i64, item: i64, why: &str) -> Result<Done, No> {
@@ -491,7 +488,7 @@ impl<'a> Looks<'a> {
         self.is_allowed()?;
         task.set(n.id, State::Dropped, why).map_err(unsaved)?;
         let text = format!("Item #{item} of goal {goal} is withdrawn. The user can open it again.");
-        Ok(Done { text, error: false, record: json!({"withdrew": format!("#{item}"), "goal": goal}) })
+        Ok(done(text))
     }
 }
 
@@ -504,7 +501,7 @@ fn unsaved(e: Error) -> No {
     let text = match &e {
         Error::Away(_) => "The line to the database broke, so it is not known whether this was saved. Look before you do it again.",
         Error::Busy(_) => "The database is busy, and nothing was saved. Try it again later.",
-        _ => "Nothing was saved. The user finds the reason in the record of the bridge.",
+        _ => "Nothing was saved. The user finds the reason in the record of the harness.",
     };
     No(text.into(), e.to_string())
 }

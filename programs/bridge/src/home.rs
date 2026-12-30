@@ -1,23 +1,23 @@
-//! What the bridge uses of the home of the harness: its database, what the user allowed and cleared, and the record of what was read.
+//! What the bridge uses of the home of the harness: its database, what the user allowed and cleared, and the usual record.
 
 use crate::text::clean;
 use crate::For;
 use misan_database::{Database, Error, Place, Server};
 use misan_harness::local::Reach;
+use misan_harness::record::Recorder;
 use misan_harness::settings::Settings;
 use misan_plugin_clearance::Clearance;
 use misan_plugin_goals::Goals;
 use serde::Deserialize;
 use serde_json::Value;
-use std::fs::{DirBuilder, OpenOptions};
-use std::io::{ErrorKind, Write};
+use std::fs::DirBuilder;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 /// All that is the bridge's own in the home. No agent of the harness can change what is in it, see `Parts::config` of the assistant.
 const FOLDER: &str = "bridge";
 const ALLOWED: &str = "settings.json";
-const RECORD: &str = "record.jsonl";
 /// Bytes that a file with settings has at most.
 const LARGEST: u64 = 1 << 20;
 
@@ -125,24 +125,9 @@ impl Home {
         Ok(own)
     }
 
-    /// Adds a line to the record, whole or not at all. Several bridges can do it at once.
-    pub fn note(&self, mut line: Value) -> Result<(), String> {
-        let failed = |e: std::io::Error| format!("the record can't be written: {e}");
-        line["at"] = jiff::Timestamp::now().strftime("%Y-%m-%dT%H:%M:%S%.3fZ").to_string().into();
-        line["for"] = self.whom.service().into();
-        line["process"] = std::process::id().into();
-        let folder = self.folder.join(FOLDER);
-        private(&folder).map_err(failed)?;
-        let mut file = OpenOptions::new();
-        file.create(true).append(true);
-        #[cfg(unix)]
-        std::os::unix::fs::OpenOptionsExt::mode(&mut file, 0o600);
-        let path = folder.join(RECORD);
-        // Opening a pipe would wait for whoever reads it.
-        if path.metadata().is_ok_and(|m| !m.is_file()) {
-            return Err("the record is no file".into());
-        }
-        file.open(path).and_then(|mut f| f.write_all(format!("{line}\n").as_bytes())).map_err(failed)
+    /// The usual record of the harness, where the user sees what was asked and given, and when.
+    pub fn record(&self) -> std::io::Result<Recorder> {
+        Recorder::to(&self.folder.join("record"))
     }
 }
 

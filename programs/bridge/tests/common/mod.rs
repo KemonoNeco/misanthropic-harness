@@ -107,7 +107,8 @@ impl World {
     }
 
     pub fn record(&self) -> String {
-        std::fs::read_to_string(self.home().join("bridge/record.jsonl")).unwrap_or_default()
+        let all = std::fs::read_dir(self.home().join("record")).into_iter().flatten();
+        all.map(|f| std::fs::read_to_string(f.unwrap().path()).unwrap()).collect()
     }
 
     pub fn client(&self, whom: &str) -> Client {

@@ -95,21 +95,6 @@ impl Ask {
             Ask::Hint { .. } | Ask::Withdraw { .. } => 0,
         }
     }
-
-    /// For the record, without the text of a hint, which is in the goal.
-    pub fn say(&self, clean: impl Fn(&str) -> String) -> Value {
-        match self {
-            Ask::List { .. } => json!({}),
-            Ask::Read { goal, number, call, .. } => json!({"goal": goal, "number": number, "call": call}),
-            Ask::Search { words, goal, .. } => {
-                let words = clean(words);
-                json!({"words": words[..words.floor_char_boundary(1_000)], "goal": goal})
-            }
-            Ask::Items { goal, .. } => json!({ "goal": goal }),
-            Ask::Hint { goal, .. } => json!({ "goal": goal }),
-            Ask::Withdraw { goal, item, .. } => json!({"goal": goal, "item": item}),
-        }
-    }
 }
 
 /// Always the same, whatever the user allows, so that the client can keep it.

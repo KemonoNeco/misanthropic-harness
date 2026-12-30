@@ -24,7 +24,7 @@ misan-bridge --home DIR --for claude|codex
 Shows the goals of the harness to Claude Code or Codex, which start it as an MCP server and talk with it over its standard input and
 output. --home is the folder where the harness keeps everything. Only what you cleared for \"Anthropic\" (claude) or \"OpenAI\" (codex) is
 shown. To clear a folder: misan-assistant clear SERVICE DIR
-What was read and when is in bridge/record.jsonl in that folder.";
+What was asked and shown, and when, is in the record of the harness in that folder.";
 
 /// Who gets what this program says.
 #[derive(Clone, Copy, Debug, PartialEq)]

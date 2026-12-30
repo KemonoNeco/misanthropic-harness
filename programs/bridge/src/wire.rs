@@ -11,6 +11,7 @@ use crate::look::Done;
 use crate::tools::{self, Ask};
 use crate::work::{self, failed, Job, Worker};
 use crate::For;
+use misan_harness::record::{ms, Entry, Recorder};
 use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::io::{BufRead, Write};
@@ -72,9 +73,10 @@ pub fn serve(home: PathBuf, whom: For) -> Result<(), String> {
     let reads = move || read(&mut std::io::stdin().lock(), &tell, &theirs);
     std::thread::Builder::new().name("input".into()).spawn(reads).map_err(|e| format!("Can't begin: {e}"))?;
     let worker = work::start(home.clone()).map_err(|e| format!("Can't begin: {e}"))?;
-    let mut bridge = Bridge { home, worker, shared, client: String::new(), busy: None };
+    let mut bridge = Bridge { home, worker, shared, record: None, busy: None };
     bridge.answers(&hear);
     // The database is let go of before the end, or its server would stay.
+    drop(bridge.record);
     let Worker { jobs, thread } = bridge.worker;
     drop(jobs);
     let _ = thread.join();
@@ -190,8 +192,8 @@ struct Bridge {
     home: Home,
     worker: Worker,
     shared: Arc<Shared>,
-    /// What the client calls itself. Only for the record.
-    client: String,
+    /// Made with the first call.
+    record: Option<Recorder>,
     /// A call that took too long and still runs.
     busy: Option<Receiver<Done>>,
 }
@@ -246,7 +248,6 @@ impl Bridge {
         }
         let mut result = match method.as_str() {
             "initialize" => {
-                self.hears_of(&params["clientInfo"]);
                 let asked = params["protocolVersion"].as_str().and_then(|v| OLD.into_iter().find(|o| *o == v));
                 json!({"protocolVersion": asked.unwrap_or(OLD[0]), "capabilities": {"tools": {}}, "serverInfo": us(), "instructions": ABOUT})
             }
@@ -255,13 +256,10 @@ impl Bridge {
             }),
             "ping" => json!({}),
             "tools/list" => json!({"tools": tools::list(), "ttlMs": 3_600_000, "cacheScope": "private"}),
-            "tools/call" => {
-                self.hears_of(&params["_meta"]["io.modelcontextprotocol/clientInfo"]);
-                match self.call(&id, params)? {
-                    Ok(done) => done,
-                    Err(why) => return Some(wrong(&id, -32602, why)),
-                }
-            }
+            "tools/call" => match self.call(&id, params)? {
+                Ok(done) => done,
+                Err(why) => return Some(wrong(&id, -32602, why)),
+            },
             _ => return Some(wrong(&id, -32601, "There is no such method here.")),
         };
         if version.is_some() {
@@ -269,13 +267,6 @@ impl Bridge {
             result["_meta"] = json!({"io.modelcontextprotocol/serverInfo": us()});
         }
         Some(json!({"jsonrpc": "2.0", "id": id, "result": result}))
-    }
-
-    fn hears_of(&mut self, client: &Value) {
-        if let Some(name) = client["name"].as_str() {
-            let name = self.home.clean(name);
-            self.client = name[..name.floor_char_boundary(100)].into();
-        }
     }
 
     /// Nothing if the client doesn't want an answer any more.
@@ -286,36 +277,45 @@ impl Bridge {
             _ => return Some(Err("The arguments have to be an object.")),
         };
         let tool = params["name"].as_str().unwrap_or_default();
-        let (asked, done) = match Ask::read(tool, input) {
-            None => {
-                self.note("", json!({}), "refused", json!({"nothing": "there is no such tool"}));
-                return Some(Err("There is no such tool. tools/list names them all."));
-            }
+        let (start, asked) = (Instant::now(), self.cleaned(&input));
+        let done = match Ask::read(tool, input) {
+            None => return Some(Err("There is no such tool. tools/list names them all.")),
             Some(Err(why)) => {
                 // It can repeat what the client gave.
                 let why = self.home.clean(&why);
-                (json!({}), failed(&why[..why.floor_char_boundary(500)], "the arguments don't fit"))
+                failed(&why[..why.floor_char_boundary(500)], "")
             }
-            Some(Ok(ask)) => (work::say(&self.home, &ask), self.works(ask)),
+            Some(Ok(ask)) => self.works(ask),
         };
+        let text = self.home.clean_whole(done.text);
+        // Also if nobody wants the answer any more, since it can have changed something.
+        self.note(tool, asked, &text, done.error, &done.why, start);
         if self.shared.is_cancelled(id) {
-            self.note(tool, asked, "cancelled, so the client got no answer", done.record);
             return None;
         }
-        let came = if done.error { "nothing" } else { "answered" };
-        // Said before it goes out, so that nothing is read without a trace.
-        let done = if self.note(tool, asked, came, done.record) || done.error {
-            (done.text, done.error)
-        } else {
-            ("The record of the bridge can't be written, so nothing is shown. What was to be changed is changed.".into(), true)
-        };
-        Some(Ok(json!({"content": [{"type": "text", "text": self.home.clean_whole(done.0)}], "isError": done.1})))
+        Some(Ok(json!({"content": [{"type": "text", "text": text}], "isError": done.error})))
     }
 
-    /// False if it couldn't be written down.
-    fn note(&self, tool: &str, asked: Value, came: &str, what: Value) -> bool {
-        let line = json!({"tool": tool, "client": self.client, "asked": asked, "came": came, "what": what});
-        self.home.note(line).inspect_err(|e| eprintln!("misan-bridge: {e}")).is_ok()
+    /// The same value without keys, for the record.
+    fn cleaned(&self, v: &Value) -> Value {
+        match v {
+            Value::String(s) => self.home.clean(s).into(),
+            Value::Array(a) => a.iter().map(|v| self.cleaned(v)).collect(),
+            Value::Object(o) => o.iter().map(|(k, v)| (self.home.clean(k), self.cleaned(v))).collect::<serde_json::Map<_, _>>().into(),
+            v => v.clone(),
+        }
+    }
+
+    /// Writes a call down where the harness writes all calls of tools, under the name of the client.
+    fn note(&mut self, tool: &str, input: Value, output: &str, error: bool, why: &str, start: Instant) {
+        if self.record.is_none() {
+            self.record = self.home.record().inspect_err(|e| eprintln!("misan-bridge: the record can't be written: {e}")).ok();
+        }
+        let Some(record) = &self.record else { return };
+        let more = if why.is_empty() || why == output { String::new() } else { format!("\n[{}]", self.home.clean(why)) };
+        let (name, output, took_ms) = (tool.into(), format!("{output}{more}"), ms(start.elapsed()));
+        let who: Arc<str> = format!("bridge for {} ({})", self.home.whom.program(), self.home.whom.service()).into();
+        record.write_for(Some(&who), || Entry::Tool { name, input, output, error, took_ms });
     }
 
     /// Lets the other thread do it, and waits for that, but not without an end.
@@ -325,7 +325,7 @@ impl Bridge {
         if let Some(before) = self.busy.take() {
             match self.waits(before, start) {
                 // Nobody got that answer, but what it changed is changed.
-                Ok(late) => drop(self.note("", json!({}), "too late, so nobody got the answer", late.record)),
+                Ok(late) => self.note("earlier call", json!({}), &late.text, true, "This came too late, so nobody got the answer.", start),
                 Err(None) => {}
                 Err(still) => {
                     self.busy = still;

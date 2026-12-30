@@ -7,7 +7,6 @@ use crate::home::{Base, Home, REFUSED};
 use crate::look::{Done, Looks, No};
 use crate::tools::Ask;
 use misan_harness::local::Reach;
-use serde_json::{json, Value};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::thread::JoinHandle;
@@ -36,9 +35,9 @@ pub struct Worker {
     pub thread: JoinHandle<()>,
 }
 
-/// An answer that gives nothing, with what the record says of the reason.
+/// An answer that gives nothing, with the reason for the record.
 pub fn failed(text: &str, why: &str) -> Done {
-    Done { text: text.into(), error: true, record: json!({ "nothing": why }) }
+    Done { text: text.into(), error: true, why: why.into() }
 }
 
 pub fn start(home: Home) -> std::io::Result<Worker> {
@@ -58,11 +57,9 @@ fn run(home: &Home, get: &Receiver<Job>) {
             }
             Err(RecvTimeoutError::Disconnected) => return at_server(|| drop(base)),
         };
-        let done = answer(home, &mut base, &job.ask).unwrap_or_else(|No(text, why)| failed(&text, &home.clean(&why)));
-        if let Err(late) = job.tell.send(done) {
-            // Nobody got it, but what it changed is changed.
-            let _ = home.note(json!({"tool": "", "came": "too late, so nobody got the answer", "what": late.0.record}));
-        }
+        let done = answer(home, &mut base, &job.ask).unwrap_or_else(|No(text, why)| failed(&text, &why));
+        // If nobody waits any more, it is said in the next call.
+        let _ = job.tell.send(done);
     }
 }
 
@@ -78,22 +75,13 @@ fn answer(home: &Home, base: &mut Option<Base>, ask: &Ask) -> Result<Done, No> {
             return Err(No(text.into(), format!("choices.json can't be read: {e}")));
         }
     };
-    if ask.changes() {
-        // Before the database is started for it.
-        if !home.may_change() {
-            return Err(No(REFUSED.into(), "changes are not allowed".into()));
-        }
-        // Else something could be changed that no record has.
-        let begins = json!({"tool": "", "came": "begins to change something", "what": say(home, ask)});
-        home.note(begins).map_err(|e| No("Nothing was changed, since the record of the bridge can't be written.".into(), e))?;
+    // Before the database is started for it.
+    if ask.changes() && !home.may_change() {
+        return Err(No(REFUSED.into(), REFUSED.into()));
     }
     if base.is_none() {
         *base = at_server(|| Base::open(home))?;
     }
     let Some(there) = base else { return Err(No("The harness has not saved anything in this home yet.".into(), "no database".into())) };
     Looks::new(home, there, reach).answer(ask)
-}
-
-pub fn say(home: &Home, ask: &Ask) -> Value {
-    ask.say(|t| home.clean(t))
 }
