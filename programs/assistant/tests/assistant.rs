@@ -1166,6 +1166,41 @@ fn a_failed_proof_that_was_decided_elsewhere_is_noted_in_the_journal_once() {
     assert_eq!((learned.read(name).as_deref(), learned.journal().len()), (Some("A THIRD WAY"), 4));
 }
 
+/// The journal hears of the undo only after the proof has put the files back, which looks where each link leads.
+#[cfg(unix)]
+#[test]
+fn the_end_of_a_proof_changes_no_file_that_a_link_leads_to_only_since_then() {
+    use misan_plugin_outcomes::proof::{Proof, Try};
+    let home = tempfile::tempdir().unwrap();
+    let at = |n: &str| home.path().join(n);
+    std::fs::create_dir_all(at("rules")).unwrap();
+    for t in ["one", "two", "three"] {
+        std::fs::create_dir_all(at("tasks").join(t)).unwrap();
+        std::fs::write(at(&format!("tasks/{t}/task.md")), "x").unwrap();
+    }
+    let skill = at("home/agents/assistant/learned/skills/mails");
+    std::fs::create_dir_all(&skill).unwrap();
+    std::fs::write(skill.join("v1.md"), "old").unwrap();
+    std::fs::write(skill.join("v2.md"), "weeks of work").unwrap();
+    let turn = |to: &str| {
+        let _ = std::fs::remove_file(skill.join("SKILL.md"));
+        std::os::unix::fs::symlink(to, skill.join("SKILL.md")).unwrap();
+    };
+    turn("v1.md");
+    let (tasks, rules, files, aside) = (at("tasks"), at("rules"), [skill.join("SKILL.md")], ["three".to_string()]);
+    let t = Try { what: "w", expects: "e", with: "m", tasks: &tasks, rules: &rules, files: &files, aside: &aside, times: 1 };
+    let proof = Proof::fix(&at("p"), &t).unwrap();
+    std::fs::write(skill.join("v1.md"), "new").unwrap();
+    proof.start().unwrap();
+    while let Some(run) = proof.next().unwrap() {
+        proof.grade(&run.id, 5).unwrap();
+    }
+    turn("v2.md");
+    let _ = misan_assistant::trial::finish(&at("home"), &at("p"));
+    assert_eq!(std::fs::read_to_string(skill.join("v2.md")).unwrap(), "weeks of work");
+    assert_eq!(std::fs::read_to_string(skill.join("v1.md")).unwrap(), "old");
+}
+
 /// Keeps what it was told of the skills.
 struct Lists(Mutex<String>);
 

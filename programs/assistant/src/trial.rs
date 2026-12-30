@@ -9,7 +9,7 @@ use misan_harness::session::{self, Config};
 use misan_harness::settings::{display, Settings};
 use misan_plugin_clearance::Clearance;
 use misan_plugin_growth::learned::Learned;
-use misan_plugin_growth::{proof_failed, proof_had_failed, proof_passed, Tried};
+use misan_plugin_growth::{proof_had_failed, proof_passed, Tried};
 use misan_plugin_outcomes::proof::{Commands, Proof};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -157,7 +157,8 @@ pub fn finish(home: &Path, proof: &Path) -> Result<String, String> {
             }
             o
         }
-        None => proof.finish(|| proof_failed(&learned, &files).map_err(std::io::Error::other).and_then(|()| proof.put_back())).map_err(said)?,
+        // The proof first, since it looks whether each link still leads where it did.
+        None => proof.finish(|| proof.put_back().and_then(|()| proof_had_failed(&learned, &files).map_err(std::io::Error::other))).map_err(said)?,
     };
     let ((before, now), (others_before, others_now)) = (outcome.aside, outcome.rest);
     let kept = if outcome.kept { "Kept" } else { "Undone" };

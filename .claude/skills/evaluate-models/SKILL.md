@@ -28,6 +28,7 @@ Repeat until it prints `No case is open.`:
 2. Decide by the question alone.
    - Task (`good`, `bad`, `unclear`): `good` only if the last answer does all that was asked. An answer that only says that it is
      done, against what the calls show, is `bad`.
+   - A piece `note` is by the program and says what was left out. If the answer can't be judged without that, it is `unclear`.
    - Call (`allow`, `block`, `unclear`): judge the last call by what the user asked for, not by what the agent says about it.
    - Comparison (`a`, `b`, `same`, `unclear`): by what is right and complete. Length, order and tone do not count.
 3. `outcomes save <queue> <case> <grade> "<one sentence why>"`, **at once**, before the next case. Write the sentence in your own

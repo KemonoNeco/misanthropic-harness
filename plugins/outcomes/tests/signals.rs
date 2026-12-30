@@ -10,8 +10,8 @@ use misan_harness::model::{Reply, Request};
 use misan_harness::settings::Settings;
 use misan_harness::talk::What;
 use misan_plugin_outcomes::log::{Signal, Task, Turned};
-use misan_plugin_outcomes::words::Said;
 use misan_plugin_outcomes::Outcomes;
+use misan_plugin_outcomes::words::{Kind, Said};
 use serde_json::json;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -292,6 +292,28 @@ async fn a_session_that_goes_on_later_still_knows_its_task_and_its_open_correcti
     assert_eq!(kept.tasks.len(), 1);
     assert_eq!(kept.tasks[&1].signals, [Corrected, SaidRight]);
     assert!(kept.corrections.values().all(|p| p.right.is_some() && p.said_right));
+}
+
+#[tokio::test]
+async fn a_task_that_goes_on_after_a_restart_keeps_its_kind() {
+    for (file, is) in [("src/a.rs", Kind::Feature), ("notes.md", Kind::Docs), ("", Kind::Run)] {
+        let rig = Rig::new();
+        rig.fake_tests();
+        let mut s = rig.start().await;
+        let work = if file.is_empty() { call("Bash", json!({"command": "./pytest 0"})) } else { write(file, "x") };
+        s.say("Do the thing", [work, says("ok")]).await;
+        assert_eq!(s.kept().tasks[&1].kind, is);
+        let id = s.id.clone();
+        drop(s);
+        let mut s = rig
+            .start_with("m-1", rig.options(), |mut c, _| {
+                c.resume = Some(id.clone());
+                c
+            })
+            .await;
+        s.say("yes", [says("done")]).await;
+        assert_eq!((s.kept().tasks.len(), s.kept().tasks[&1].kind), (1, is), "{file}");
+    }
 }
 
 #[tokio::test]
