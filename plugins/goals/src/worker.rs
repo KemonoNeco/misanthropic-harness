@@ -26,6 +26,9 @@ const RENEWS: Duration = Duration::from_secs(15);
 const STEPS: u32 = 100;
 const WHY: usize = 4_000;
 
+/// What it has for the task, beside the tools for the work itself.
+const TOOLS: &[&str] = &["GoalNote", "GoalDone", "GoalSuggest", "GoalLook", "GoalSearch", "ToolSearch"];
+
 const TASK: &str = "You are a worker on a task of a user. The user set the goals below, and another agent planned the work and wrote your item. Do just this item, \
     and leave the rest to others.\n\
     - Look at what is there before you change it, and check what you did.\n\
@@ -244,7 +247,13 @@ async fn does(hall: &Arc<Hall>, post: &Post, hand: &Hand, claim: &Arc<Claim>, re
         tools: Some(tools),
         resume,
         looks: None,
-        change: Box::new(|c| (c.options.max_steps, c.options.wrap_up) = (STEPS.min(c.options.max_steps), WRAP_UP)),
+        change: Box::new(|c| {
+            (c.options.max_steps, c.options.wrap_up) = (STEPS.min(c.options.max_steps), WRAP_UP);
+            if let Some(inside) = &hall.crew.inside {
+                c.tools = Some(inside.tools.iter().cloned().chain(TOOLS.iter().map(|t| t.to_string())).collect());
+                c.plugins.push(inside.worker.clone());
+            }
+        }),
         ready,
     };
     let mut seat = hall.seat(place).await?;

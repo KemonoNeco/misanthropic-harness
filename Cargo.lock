@@ -2420,6 +2420,7 @@ dependencies = [
  "misan-database",
  "misan-harness",
  "misan-plugin-budget",
+ "misan-plugin-containers",
  "misan-plugin-failover",
  "misan-testkit",
  "serde",

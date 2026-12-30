@@ -388,6 +388,7 @@ impl Plugin for Sits {
             }
         }));
         if let Some(looks) = &self.looks {
+            proofs = proofs.runs_in(self.hall.crew.inside.as_ref().map(|i| i.run.clone()));
             proofs = looks.shows.clone().into_iter().fold(proofs, Proofs::shows);
         }
         let prover = Arc::new(proofs.watch(to)?);
@@ -1299,6 +1300,8 @@ async fn sits(hall: &Arc<Hall>, ready: Ready, who: String, said: &str, looks: &A
             c.judge = Some(own);
             (c.store, c.memory, c.summaries) = (None, None, None);
             c.off.push(Feature::Memory);
+            // It runs what the workers wrote.
+            c.plugins.extend(hall.crew.inside.as_ref().map(|i| i.checks.clone()));
         }),
         // It only repeats what was said. The place is for the model that judges.
         ready: Ready { here: Here::AsItSays, ..ready },

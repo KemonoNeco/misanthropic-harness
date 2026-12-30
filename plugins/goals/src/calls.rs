@@ -394,6 +394,9 @@ fn opened(tool: &str) -> String {
     format!("Files may have changed since it was proven, by a {tool} call.")
 }
 
+/// The tools that show a file with its lines: the one of the harness, and that in a container, which shows them in the same form.
+pub(crate) const READS: [&str; 2] = ["Read", "ContainerRead"];
+
 /// How a call went.
 struct How {
     error: bool,
@@ -409,7 +412,7 @@ impl Hooks for Sees {
         let is_this = |c: &&mut Check| !c.has_begun && c.agent == call.agent.id && c.tool == call.tool && c.input == *call.input;
         let does = match call.access {
             Access::Own => Does::Own,
-            Access::Read(_) if call.tool == "Read" => Does::Reads,
+            Access::Read(_) if READS.contains(&call.tool) => Does::Reads,
             Access::Read(_) | Access::Web(_) => Does::Looks,
             _ => Does::MayChange,
         };

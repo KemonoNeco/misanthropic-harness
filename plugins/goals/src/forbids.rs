@@ -331,7 +331,7 @@ impl Task {
         let held = Held { view: self.view().clone(), now: Arc::new(Mutex::new(vec![limit.path.clone()])) };
         let (root, last) = (project.join(&limit.path), "before this limit was known");
         let one = |c: Call| {
-            if c.tool == "Read" || c.by_harness || !c.ran {
+            if crate::calls::READS.contains(&c.tool.as_str()) || c.by_harness || !c.ran {
                 return None;
             }
             if let Some(path) = c.path.filter(|_| !c.error) {

@@ -373,8 +373,8 @@ fn shown(view: &View, n: &Node) -> Result<Option<String>, Error> {
 
 /// The files that calls changed, and the commands that ran. What rests on a folder that this model may not see is left out, and that is said.
 fn changed(view: &View, tools: &Tools, most: usize) -> Result<String, Error> {
-    let files = "SELECT DISTINCT path, folders FROM goal_calls WHERE task = $1 AND ran AND NOT error AND path IS NOT NULL AND tool <> 'Read' ORDER BY path";
-    let commands = "SELECT input, folders FROM goal_calls WHERE task = $1 AND ran AND NOT by_harness AND tool IN ('Bash', 'PowerShell', 'Monitor')
+    let files = "SELECT DISTINCT path, folders FROM goal_calls WHERE task = $1 AND ran AND NOT error AND path IS NOT NULL AND tool NOT IN ('Read', 'ContainerRead') ORDER BY path";
+    let commands = "SELECT input, folders FROM goal_calls WHERE task = $1 AND ran AND NOT by_harness AND tool IN ('Bash', 'PowerShell', 'Monitor', 'ContainerRun')
                     ORDER BY id DESC LIMIT $2";
     let (files, commands) = view.db().look(|w| Ok::<_, Error>((w.rows(files, &[&view.id().0])?, w.rows(commands, &[&view.id().0, &COMMANDS])?)))?;
     let (mut names, mut hidden) = (std::collections::BTreeSet::new(), 0);

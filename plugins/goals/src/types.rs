@@ -340,6 +340,20 @@ pub trait Money: Send + Sync {
 /// Makes a session as the program makes each: with the settings of the project, the way to the user, and where it is saved.
 pub type Make = Arc<dyn Fn(Arc<dyn Model>) -> Result<Config, String> + Send + Sync>;
 
+/// Where the calls of workers run if not on the computer itself, such as in containers. The harness's own checks of their work run there too, since they
+/// run what the workers wrote.
+#[derive(Clone)]
+pub struct Inside {
+    /// For the session of a worker: gives it its tools, and keeps it from all others.
+    pub worker: Arc<dyn Plugin>,
+    /// For the session that runs the checks: only the tool for commands.
+    pub checks: Arc<dyn Plugin>,
+    /// The names of the tools of a worker.
+    pub tools: Vec<String>,
+    /// The one for commands, with the text in `command` and the time in `seconds`. It has the shell of a Linux.
+    pub run: String,
+}
+
 /// Who works on a task: one that plans, and those that do the work.
 #[derive(Clone)]
 pub struct Crew {
@@ -349,6 +363,8 @@ pub struct Crew {
     pub workers: Vec<Hand>,
     /// Judges whether a goal is reached. Without one, the model of the planner does.
     pub judge: Option<Hand>,
+    /// Where the calls of the workers run. Without it, on this computer.
+    pub inside: Option<Inside>,
     /// Whether the planner is a manager: it also looks at each result before it counts, and turns down what isn't right. For a strong model
     /// that leads cheaper ones.
     pub manager: bool,
@@ -368,7 +384,7 @@ impl Crew {
     /// With one worker at a time.
     pub fn new(make: Make, planner: Hand, workers: Vec<Hand>) -> Crew {
         let waits = [60, 300, 900].map(Duration::from_secs).into();
-        Crew { make, planner, workers, judge: None, manager: false, times_down: 3, at_once: 1, local_at_once: 1, quiet: Duration::from_secs(600), waits, money: None }
+        Crew { make, planner, workers, judge: None, inside: None, manager: false, times_down: 3, at_once: 1, local_at_once: 1, quiet: Duration::from_secs(600), waits, money: None }
     }
 
     /// The name of one that costs money, if there is one.
