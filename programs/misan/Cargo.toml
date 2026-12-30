@@ -16,6 +16,8 @@ misan-database = { path = "../../crates/database" }
 misan-harness = { path = "../../crates/harness" }
 misan-import = { path = "../../crates/import" }
 misan-plugin-budget = { path = "../../plugins/budget" }
+misan-plugin-clearance = { path = "../../plugins/clearance" }
+misan-plugin-crew = { path = "../../plugins/crew" }
 misan-plugin-goals = { path = "../../plugins/goals" }
 misan-tui = { path = "../../crates/tui" }
 tokio = { version = "1.55.0", features = ["rt-multi-thread", "macros", "signal", "sync", "time"] }

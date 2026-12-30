@@ -36,15 +36,25 @@ pub fn store(folder: &Path) -> Store {
     Store::in_database(folder, testing::place(folder)).expect("the store of a test")
 }
 
+/// An address that counts as another computer and still leads to this one: its own in its network, or without a network the
+/// one that means all of them.
+pub fn elsewhere() -> std::net::IpAddr {
+    let me = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+    // Sends nothing.
+    let ip = me.connect("192.0.2.1:9").and_then(|()| me.local_addr()).map(|a| a.ip()).ok();
+    ip.filter(|ip| !ip.is_loopback()).unwrap_or(std::net::Ipv4Addr::UNSPECIFIED.into())
+}
+
 /// A new home for a program that a test starts, with a server of its own as the user has it. The program files are there already,
 /// so nothing is fetched. This holds for sessions in `sessions`, whose server lies in `sessions-database`.
 pub fn home() -> tempfile::TempDir {
     let _server = testing::server();
     let mut new = tempfile::Builder::new();
-    // As root, the server runs as another user, who can't enter most temporary folders.
+    // Not in the folder of the build: that mostly lies in the repository, and then all in it counts as the project of an agent.
+    // As root, the server runs as another user, who has to be able to enter this.
     #[cfg(unix)]
     new.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o711));
-    let home = new.prefix("home-").tempdir_in(testing::folder()).expect("a home");
+    let home = new.prefix("home-").tempdir().expect("a home");
     testing::bring_programs(&home.path().join("sessions-database")).expect("the program files");
     home
 }

@@ -674,8 +674,8 @@ impl Engine {
         self.0.pool.all()
     }
 
-    /// The user wants this worker to take a break. It ends the call or the reply that is under way, keeps its item, and begins nothing more until
-    /// they let it [go on](Self::resume_worker). The others work on.
+    /// The user wants this worker to take a break. A reply that is under way is broken off, and a call that runs already comes to its end. It keeps its
+    /// item, and begins nothing more until they let it [go on](Self::resume_worker). The others work on.
     pub fn pause_worker(&self, number: usize) -> Result<WorkerInfo, String> {
         self.0.pool.hold(number, Some(Held::Paused))
     }

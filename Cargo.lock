@@ -2144,6 +2144,8 @@ dependencies = [
  "misan-harness",
  "misan-import",
  "misan-plugin-budget",
+ "misan-plugin-clearance",
+ "misan-plugin-crew",
  "misan-plugin-goals",
  "misan-testkit",
  "misan-tui",
@@ -2164,6 +2166,7 @@ dependencies = [
  "misan-import",
  "misan-plugin-budget",
  "misan-plugin-clearance",
+ "misan-plugin-crew",
  "misan-plugin-engine",
  "misan-plugin-fence",
  "misan-plugin-folders",
@@ -2318,6 +2321,25 @@ dependencies = [
  "globset",
  "misan-gate",
  "misan-harness",
+ "misan-testkit",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
+name = "misan-plugin-crew"
+version = "0.1.0"
+dependencies = [
+ "futures",
+ "misan-database",
+ "misan-harness",
+ "misan-plugin-budget",
+ "misan-plugin-clearance",
+ "misan-plugin-containers",
+ "misan-plugin-engine",
+ "misan-plugin-goals",
  "misan-testkit",
  "serde",
  "serde_json",

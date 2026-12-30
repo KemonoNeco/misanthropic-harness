@@ -11,7 +11,7 @@ use crate::care::aside;
 use crate::frozen::in_one_line;
 use crate::meter::{locked, short, NO_MONEY};
 use crate::types::*;
-use crate::{suggest_criteria, Engine, Error, Goals, Running, Suggested, Task, Tells};
+use crate::{suggest_criteria, Engine, Error, Goals, Running, Suggested, Task, Tells, WorkerState};
 use misan_harness::local::Reach;
 use misan_harness::model::Asker;
 use misan_harness::settings::display;
@@ -85,6 +85,16 @@ pub enum Order {
     LetRun,
     /// What is frozen counts as it is now.
     Freeze(Option<TaskId>),
+    /// The user has the worker with this number pause, go on or stop. The others go on with what there is.
+    Worker(Option<TaskId>, Turn, usize),
+}
+
+/// What a worker is told by the user.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Turn {
+    Pause,
+    Go,
+    Stop,
 }
 
 /// A goal as the user gave it.
@@ -246,6 +256,15 @@ impl Wanted {
         Ok(out)
     }
 
+    /// In a container there is only a shell for what Bash takes, whatever this computer has.
+    fn for_containers(&mut self) {
+        for proof in self.proof.iter_mut().chain(self.criteria.iter_mut().map(|c| &mut c.proof)) {
+            if let Proof::Check { tool, .. } = proof {
+                *tool = "Bash".into();
+            }
+        }
+    }
+
     fn task(&self, project: &str) -> Result<NewTask, Error> {
         let title = short(self.goal.lines().next().unwrap_or_default().trim(), TITLE);
         Ok(NewTask {
@@ -294,7 +313,7 @@ fn more(text: &str) -> Result<(More, String), String> {
 
 impl Order {
     /// What the user can type, with what it does.
-    pub const ALL: [(&'static str, &'static str); 15] = [
+    pub const ALL: [(&'static str, &'static str); 16] = [
         ("", "all goals"),
         ("set TEXT", "a new goal. Lines below it can say more: check: COMMAND, criterion: TEXT, freeze: PATH, rounds: 30"),
         ("suggest TEXT", "the same, but a model first suggests how to tell that it is reached"),
@@ -310,6 +329,7 @@ impl Order {
         ("hold LIMIT", "let a suggested limit hold. drop LIMIT takes one back"),
         ("let-run", "let run what stopped the last check"),
         ("freeze [N]", "take what is frozen as it is now"),
+        ("pause [N] worker 2", "let only this worker take a break. show has their numbers, and go and stop take one the same way"),
     ];
 
     pub fn read(text: &str) -> Result<Order, String> {
@@ -318,10 +338,15 @@ impl Order {
         let rest = rest.trim();
         let (id, said) = which(rest);
         let alone = |order: Order| if said.is_empty() { Ok(order) } else { Err(format!("After {word} only comes the number of a goal, not {said:?}.")) };
+        // Only these words alone: what follows go can be anything that the user wants to say.
+        let of_one = said.strip_prefix("worker").filter(|n| n.starts_with(char::is_whitespace)).and_then(|n| n.trim().trim_start_matches('#').parse::<usize>().ok());
         let limit = |holds| rest.trim_start_matches('#').parse().map(|id| Order::Limit(id, holds)).map_err(|_| format!("After {word} comes the number of a limit."));
         Ok(match word {
             "" => Order::List,
             "show" => alone(Order::Show(id))?,
+            "pause" if of_one.is_some() => Order::Worker(id, Turn::Pause, of_one.unwrap_or_default()),
+            "go" if of_one.is_some() => Order::Worker(id, Turn::Go, of_one.unwrap_or_default()),
+            "stop" | "end" if of_one.is_some() => Order::Worker(id, Turn::Stop, of_one.unwrap_or_default()),
             "pause" => alone(Order::Pause(id))?,
             "stop" | "end" => alone(Order::Stop(id))?,
             "freeze" => alone(Order::Freeze(id))?,
@@ -352,6 +377,7 @@ impl Order {
             "hold" => limit(true)?,
             "drop" => limit(false)?,
             "let-run" => Order::LetRun,
+
             _ => return Err(format!("There is no {word:?} for goals. A new one begins with set.\n{}", Order::help(""))),
         })
     }
@@ -558,6 +584,14 @@ impl Desk {
                 task.freeze().map_err(failed)?;
                 Ok(format!("What is frozen for goal {} counts as it is now.", task.id()))
             }
+            Order::Worker(id, turn, n) => {
+                let e = locked(&me.at_work).clone().filter(|e| id.is_none_or(|id| e.task().id() == id));
+                let e = e.ok_or("That goal is not worked on in this program just now, and only the program that does it can reach its workers.")?;
+                let who = match turn { Turn::Pause => e.pause_worker(n), Turn::Go => e.resume_worker(n), Turn::Stop => e.stop_worker(n) }?;
+                let none = e.workers().iter().all(|w| matches!(w.state, WorkerState::Paused | WorkerState::Stopped));
+                let hint = if none { format!("\nNobody works on it until one goes on: {}go {} worker {n}", me.before, e.task().id()) } else { String::new() };
+                Ok(format!("{who}{hint}"))
+            }
             Order::Set(_) | Order::Suggest(_) | Order::Start(_) | Order::Go(..) | Order::Looked(..) => Err("That can't be done here.".into()),
         }
     }
@@ -644,6 +678,10 @@ impl Desk {
         if let Some(money) = self.0.house.as_ref().and_then(|h| h.money(id)) {
             write!(out, "\nMoney: {money}").expect("a text takes all");
         }
+        // One alone has nothing that the rest doesn't say.
+        if let Some(e) = self.at(id).filter(|e| e.workers().len() > 1) {
+            write!(out, "\nWorkers:\n{}", e.workers().iter().map(|w| format!("  {w}")).collect::<Vec<_>>().join("\n")).expect("a text takes all");
+        }
         let can = match r.task.state {
             _ if self.0.house.is_none() => String::new(),
             TaskState::OutOfBudget if r.task.why.contains(NO_MONEY) => format!("{before}go {id} money: 10 goes on with that much in all."),
@@ -697,11 +735,14 @@ impl Desk {
     }
 
     /// Adds the goal at once, if nothing in it has to be shown before.
-    async fn sets(&self, wanted: Wanted, suggested: usize) -> Result<String, String> {
+    async fn sets(&self, mut wanted: Wanted, suggested: usize) -> Result<String, String> {
         if wanted.goal.is_empty() {
             return Err(format!("Say what the goal is: {}set TEXT", self.0.before));
         }
         let crew = self.crew_for(wanted.budget.money).await?;
+        if crew.inside.is_some() {
+            wanted.for_containers();
+        }
         let services = services(&crew);
         if suggested == 0 && services.is_empty() {
             *locked(&self.0.draft) = None;
@@ -1157,6 +1198,10 @@ impl Desk {
                 match offer {
                     "drop_limit" => out += &format!("\n{}drop {limit} takes it back.", me.before),
                     "hold_limit" => out += &format!("\n{}hold {limit} lets it hold.", me.before),
+                    "resume_worker" => {
+                        let which = data["worker"].as_u64().map_or("NUMBER".into(), |n| n.to_string());
+                        out += &format!("\n{}go {id} worker {which} tries it again.", me.before);
+                    }
                     "let_run" => {
                         let all = data["processes"].as_array().into_iter().flatten().filter_map(|p| p.as_str().map(String::from)).collect();
                         *locked(&left) = Some((id, all));
