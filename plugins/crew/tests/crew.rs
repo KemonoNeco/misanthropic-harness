@@ -257,7 +257,7 @@ async fn without_containers_the_user_is_told_and_commands_ask_as_ever() {
         assert!(tokio::task::spawn_blocking(move || rooms.crew(&project, None)).await.unwrap().unwrap().inside.is_none());
     }
     let told = t.told.lock().unwrap().clone();
-    assert!(told.len() == 1 && told[0].contains("have no containers"), "{told:?}");
+    assert!(told.len() == 1 && told[0].contains("have no containers") && told[0].contains("prove a goal"), "{told:?}");
 }
 
 /// A server here that passes a model on is no computer of the user. Its name can say so, and then its service has to be cleared and paid.

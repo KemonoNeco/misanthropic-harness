@@ -370,7 +370,7 @@ fn read(all: &[String]) -> Result<(Args, PathBuf, Changes), Failure> {
     }
     let home = match &args.home {
         Some(h) => std::path::absolute(h)?,
-        None => std::env::home_dir().ok_or("Say with --home where the assistant should keep everything.")?.join(".misan-assistant"),
+        None => std::env::home_dir().ok_or("Say with --home where the assistant should keep everything.")?.join(misan_assistant::USUAL),
     };
     Ok((args, home, changes))
 }
@@ -871,7 +871,9 @@ fn with_database(args: &Args, base: &Base, choices: &Choices) -> Result<(), Fail
         }
         What::Clear(which) => {
             let clearance = Choices::lists(base)?;
-            match which {
+            // However the user writes it.
+            let which = which.as_ref().map(|(service, folder, may)| (misan_plugin_crew::meant(service), folder, *may));
+            match &which {
                 Some((service, folder, true)) => clearance.allow(service, folder)?,
                 Some((service, folder, false)) => {
                     let _alone = Choices::alone(base.home())?;
@@ -913,7 +915,8 @@ impl Keys {
         let reviewers = Reviewers::beside(home, choices, variable("reviewers.json"))?;
         // Without the key it only can't search, which is no reason not to start.
         let file = home.join(misan_plugin_crew::FILE);
-        let crew = file.exists().then(|| Setup::read(&file, &mut |name| std::env::var(name).map_err(|_| "a variable that key_env names is not set".into()))).transpose()?;
+        // Also a link that leads nowhere is one that the user meant.
+        let crew = file.symlink_metadata().is_ok().then(|| Setup::read(&file, &mut |name| std::env::var(name).map_err(|_| "a variable that key_env names is not set".into()))).transpose()?;
         let (search, key_of_search) = search::read(home, |name| std::env::var(name).ok())?.unzip();
         // Before there are other threads. The commands of the agent must not get the keys.
         let key = match &choices.key_env {

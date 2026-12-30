@@ -206,7 +206,8 @@ freeze: tests
 
 A planner splits the work into items, and workers do them. You are asked about their calls as always. The goal is only reached when each command that
 you set passes and another agent, which looks for itself, finds the work complete. It ends at 30 rounds, 2 million tokens or 2 hours unless you say
-otherwise. A model that costs money needs a price and a limit for the goal. The same works without a window: `misan goal set "..." --check ./bench.sh`.
+otherwise. A model that costs money needs a price and a limit for the goal. Several models can work side by side, with one that plans and checks what the
+others hand in: see [several workers](docs/goals.md#several-workers). The same works without a window: `misan goal set "..." --check ./bench.sh`.
 [docs/goals.md](docs/goals.md) says the rest.
 
 `--help` lists the options, such as the address of the service. Without a window nobody is

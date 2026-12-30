@@ -71,6 +71,8 @@ const CHOICES: &str = "choices.json";
 const LETS_GO: Duration = Duration::from_secs(5);
 /// The folder of the browser, with its profile.
 const BROWSER: &str = "browser";
+/// The home in the user's own folder, if they name no other.
+pub const USUAL: &str = ".misan-assistant";
 
 /// What the user chose with the options. The program keeps it, so that the next start needs none, nor the one that Windows
 /// does. Never a key, only the name of its variable.
@@ -328,7 +330,9 @@ impl Choices {
 pub fn to_clear(service: &str, folder: &Path, home: &Path) -> String {
     let home = std::path::absolute(home).unwrap_or_else(|_| home.into());
     let show = misan_harness::settings::display;
-    format!("misan-assistant clear {service} \"{}\" --home \"{}\"", show(folder), show(&home))
+    let is_usual = std::env::home_dir().is_some_and(|h| h.join(USUAL) == home);
+    let named = if is_usual { String::new() } else { format!(" --home \"{}\"", show(&home)) };
+    format!("misan-assistant clear {service} \"{}\"{named}", show(folder))
 }
 
 /// One that is gone keeps nobody from talking.

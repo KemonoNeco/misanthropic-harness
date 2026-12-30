@@ -21,6 +21,59 @@ On the command line, the same without a window: `misan goal set "Make the parser
 
 You set a goal, and if you want, criteria and the command that proves each. Setting it is your yes to these runs of exactly this command. When the agent stops, the harness runs them, and then another agent looks at the work and judges whether it is complete. Both have to say yes, else the agent is sent back with what is missing. If one check changes files that another goal rests on, that goal's check runs again. After a pause or a crash the checks run again too, and after a restart nothing runs before you go on with the goal. If the agent left a server or another process running, no check runs until it is stopped, and you are told which one it is. You can let one run that has to stay. On Windows and macOS the harness only sees its own background tasks, and says so. If a check writes files into a folder that you froze, it doesn't count, and you are told how to set the goal so that it does.
 
+## Several workers
+
+Without this, one model plans, works and judges, one item at a time. A file says who does it instead. For `misan`, name it with `--crew FILE`. The assistant
+reads `crew.json` in its home when it starts.
+
+```json
+{
+  "models": {
+    "small": { "model": "qwen3-8b", "url": "http://127.0.0.1:8080/v1", "window": 32000 },
+    "strong": { "model": "big-1", "url": "https://api.example.com/v1", "key_env": "EXAMPLE_KEY", "window": 200000,
+                "dollars": { "input": 3, "cached": 0.3, "output": 15 } }
+  },
+  "workers": ["own", "small", ["strong", "small"]],
+  "manager": "strong",
+  "at_once": 3,
+  "local_at_once": 2,
+  "containers": { "image": "alpine:3" }
+}
+```
+
+Each part can be left out.
+
+| Part | What it says | Without it |
+|---|---|---|
+| `models` | Models by names of your own. Without `url` it is Claude through its own API, if the program was built with that. `key_env` names the variable with the key, never the key. `max_output` is the longest reply (default: 8,192 tokens) | only `own`, the model of the program, and in the assistant `cloud` if you set one in `cloud.json` |
+| `workers` | One for each name. The same name twice is two workers. A list is an order: the next one takes over while one can't be asked | `own` |
+| `manager` | This model plans, and looks at each result before it counts. What it turns down goes back with the reason, three times at most. Then the plan has to change | nobody looks at a single result |
+| `planner` | This model only plans. There is a planner or a manager, not both | `own` |
+| `judge` | This model says at the end whether the goal is reached | whoever plans |
+| `at_once` | How many work at the same time | all workers |
+| `local_at_once` | How many models on this computer are asked at the same time. The others wait for a place | what the server says that it has room for, as llama.cpp does, or else 1 |
+| `containers` | The workers and the checks run commands in containers with this image, which you fetch yourself, such as with `docker pull alpine:3`. `"network": true` gives a network to all of them | their commands ask, as they always do |
+
+**Models at a service** get what the goal needs of the project, so each of these comes first:
+- its service is cleared for the project: `misan clear api.example.com DIR --sessions DIR`, or `misan-assistant clear api.example.com DIR`. An agent can't
+  do that. Whoever then reads in a folder that isn't cleared asks this service nothing more, and doesn't see what others read there
+- its price in `dollars` for a million tokens, and a limit for the goal, such as `--money 5`. All models of a goal draw from that one limit. A computer
+  that you name with `--local-only` costs nothing
+- your yes, after you saw who gets something
+
+**One worker** is reached by its number, which `/goal show 1` has: `/goal pause 1 worker 2`, and `go` and `stop` the same way. The others go on. That
+works in the program that works on the goal. If a question to you waits, only that one item waits.
+
+**For one goal** you can say more in lines of their own, or as options such as `--network`: `network` gives its containers a network, and then their
+commands ask, and `outside` lets its workers do without containers, such as for programs of Windows, since containers run Linux.
+
+**Limits.**
+- All workers share the folder of the project. Commands in containers take turns there, so several workers with long commands are hardly faster.
+- `--crew` has to be named again after a restart, and a worker that you paused or stopped is so only until the program ends.
+- What a container sends over a network is not recorded.
+- All containers of your programs share three quarters of the memory that Docker has. Programs of another user don't know of them.
+- One agent alone (`alone`) works outside of containers and has no order of models.
+
 ## How it works
 
 **What is kept.** `plugins/goals` keeps the user's goals in the shared database (`Base::shared`): tasks in a queue, and for each a graph of goals, work items, facts, hints and digests, with a map of the things that they are about, only as pointers and checksums. The database itself refuses a state that a kind can't have, a link into another task, a change to the proof of a goal, and any change to a task that has ended. A work item belongs to one worker for a time that they renew, and is free again when that runs out. After three workers who were not heard of again it is blocked. A change that was saved, but whose answer got lost, is known by its mark when it is tried again, so it undoes nothing that others did since. A task whose program is gone is paused until the user goes on with it. What a check, a number or the other agent had proven is open again then, also for other tasks in the same folder, since the last check can have changed files. A paused task keeps its room as long as a worker still is at an item.
@@ -73,6 +126,13 @@ A check can change files itself, such as a formatter. If another goal could rest
 - **The planner** begins each round as a fresh session with an overview, what changed since its last round, and its own to-do list. It can look and change the plan, and nothing else. A change wakes it after one second of quiet, at the latest after three. Changes close together make one round. While nothing happens it costs one request in 10 minutes, and none if nothing is open. What it was not told to the end, it is told again.
 - **A worker** takes one item in a session of its own with a model of its own, and hands it in with GoalDone. If it ends without that, it is asked once, and then the item is blocked with what it said, which the planner hears. A worker keeps its item as long as it renews it, each 15 seconds for 60. If it can't, it stops before its next call. A model on another computer doesn't go on in a session that read folders which it may not see: it begins the item anew.
 - **An item that came to no end** (blocked, out of steps, stopped) keeps the goal open until the planner opens it again, puts another in its place or drops it with a reason. If it does none of that, you are asked. Only your own word that you looked and it is reached counts more.
+- **Several workers** (`pool.rs`) take open items as soon as they are free, and none goes to two of them. Who asks a model on this computer needs one of the places
+  for that. It gives its place away while a question to you takes longer than 10 seconds.
+- **A manager** (`manager.rs`) looks at each item that was handed in, in a session of its own with a coded answer as that of the judge. Only then it counts. An
+  answer that is not clear is no yes, and after a restart it looks anew. Its looks are no rounds of the budget, but cost tokens, time and money as all else.
+- **An order of models** (`plugins/failover`) asks the next one while the first can't be asked, and never one that may not see what was read. You are told once.
+  If none is left, the work waits. A refusal, such as by a limit in money, is not passed on.
+- **Containers** (`plugins/containers`) take the place of the tools for files and commands. The checks run there too, as `Bash`, also on Windows.
 - **The proofs** are looked for when no item is open and the planner adds none, in a session that asks no model but the one that judges. What is missing goes to the planner once. If it adds nothing then, you are asked. Three looks in a row that fail with nothing done in between end the task as blocked, and six that say the same but for the time that something took. Who works in the last round comes to an end, and that is looked at too.
 - **Questions** reach you one at a time, with the name of who asks. What you declined in one session is refused in the next as well, also in the one that judges.
 - **After a crash or a restart** no model is asked until you say to go on. The item then goes on in its saved session, and no call runs again that was finished.

@@ -111,6 +111,8 @@ It can also open terminals, for programs that ask questions. You are asked about
 fn utc_offset() -> i32 {
     jiff::ZonedDateTime::now().offset().seconds() / 60
 }
+/// Where Ollama is, as others would name it in --url.
+const OLLAMA: &str = "http://127.0.0.1:11434/v1";
 
 type Failed = Box<dyn std::error::Error + Send + Sync>;
 
@@ -306,6 +308,10 @@ impl Args {
         if let Some(tokens) = self.window {
             model = model.context(tokens);
         }
+        // Else its requests would wait here for each other.
+        if let Some(most) = self.setup.local_at_once() {
+            model = model.parallel(most);
+        }
         if let Some(level) = effort {
             model = model.effort(level);
         }
@@ -318,7 +324,7 @@ impl Args {
             Some("chat") => Api::ChatCompletions,
             Some(other) => return Err(format!("--api is responses, chat or ollama, not {other}.").into()),
         };
-        let mut model = Http::new(api, self.url.as_deref().unwrap_or("http://127.0.0.1:11434/v1"), name);
+        let mut model = Http::new(api, self.url.as_deref().unwrap_or(OLLAMA), name);
         if let Some(key) = &self.key {
             model = model.key(key);
         }
@@ -370,10 +376,15 @@ impl Args {
         if let Some(all) = self.opened.get() {
             return Ok(all.store.clone());
         }
+        let real = misan_database::real(project)?;
+        self.opens(folder, Some(&real))
+    }
+
+    /// Opens them. Without a project, no agent works anywhere, so they can lie where they are.
+    fn opens(&self, folder: &Path, project: Option<&Path>) -> Result<Store, Failed> {
         let (sessions, database) = misan_import::locate(folder, &self.wanted)?;
-        let project = misan_database::real(project)?;
         // A session refuses that too, but only once a whole server is set up there.
-        if let Some(f) = [Some(&*sessions), database.folder()].into_iter().flatten().find(|f| f.starts_with(&project)) {
+        if let Some(f) = [Some(&*sessions), database.folder()].into_iter().flatten().find(|f| project.is_some_and(|p| f.starts_with(p))) {
             return Err(format!("Saved sessions and their database must not lie in the project, but {} does.", display(f)).into());
         }
         let tell = |t: &str| eprintln!("{}", shown(t.into(), std::io::stderr()));
@@ -685,14 +696,20 @@ async fn run(mut args: Args) -> Result<ExitCode, Failed> {
 fn clears(args: &Args) -> Result<String, Failed> {
     let (service, folder, may) = args.clear.as_ref().ok_or("There is nothing to clear.")?;
     let sessions = args.sessions.as_deref().ok_or("Say with --sessions where the sessions are.")?;
-    args.store(sessions, args.project())?;
+    args.opens(sessions, None)?;
     let place = args.opened.get().ok_or("The sessions are not open.")?.place.clone();
     let (lists, service, folder) = (args.clearance(&misan_database::Database::open(place)?)?, misan_plugin_crew::meant(service), std::path::absolute(folder)?);
     if *may {
         lists.allow(&service, &folder)?;
         return Ok(format!("{service} may see what is in {}.", display(&folder)));
     }
-    match lists.take_back(&service, &folder)? {
+    let was = lists.take_back(&service, &folder)?;
+    let real = folder.canonicalize().unwrap_or(folder.clone());
+    // It can still be seen as a part of another one.
+    if let Some(around) = lists.cleared()?.remove(&service).into_iter().flatten().find(|f| real.starts_with(f)) {
+        return Err(format!("{service} may still see {}, as a part of {}. Take that back, and clear the folders in it that you want.", display(&folder), display(&around)).into());
+    }
+    match was {
         true => Ok(format!("{service} may not see {} any more.", display(&folder))),
         false => Err(format!("{} is not cleared for {service} by itself.", display(&folder)).into()),
     }

@@ -125,6 +125,18 @@ pub fn service(url: Option<&str>, model: &str) -> Option<String> {
     Some(rest.split(['/', '?', '#']).next().unwrap_or_default().rsplit('@').next().unwrap_or_default().to_lowercase())
 }
 
+/// Whether everybody would read the host out of it in the same way. Else a part of a password could be taken for that.
+fn is_address(url: &str) -> bool {
+    let Some(rest) = url.strip_prefix("https://").or(url.strip_prefix("http://")) else { return false };
+    let host = rest.split(['/', '?', '#']).next().unwrap_or_default().rsplit('@').next().unwrap_or_default();
+    let (name, port) = match host.rfind(':').filter(|at| !host[*at..].contains(']')) {
+        Some(at) => (&host[..at], Some(&host[at + 1..])),
+        None => (host, None),
+    };
+    let is_name = !name.is_empty() && name.chars().all(|c| !c.is_whitespace() && !c.is_control() && !"\\%<>\"^`{|}".contains(c)) && (name.starts_with('[') || !name.contains(':'));
+    is_name && port.is_none_or(|p| p.parse::<u16>().is_ok())
+}
+
 /// The same for a model that is there. One on this computer can still hand on what it gets, and says so.
 pub fn service_of(model: &dyn Model, url: Option<&str>) -> Option<String> {
     let unnamed = || (!model.is_local()).then(|| model.address().unwrap_or_else(|| "its service".into()));
@@ -161,7 +173,14 @@ impl Setup {
     pub fn read(file: &Path, key: &mut dyn FnMut(&str) -> Result<String, String>) -> Result<Setup, String> {
         let failed = |e: &dyn std::fmt::Display| format!("{} can't be used: {e}.", display(file));
         let bytes = std::fs::read(file).map_err(|e| failed(&e))?;
-        let mut setup: Setup = serde_json::from_slice(&bytes).map_err(|e| failed(&e))?;
+        let mut setup: Setup = serde_json::from_slice(&bytes).map_err(|e| {
+            let text = e.to_string();
+            // What stands in a wrong place can be a key, so only names of parts are repeated.
+            match e.is_data() && !["unknown field", "missing field", "duplicate field"].iter().any(|t| text.starts_with(t)) {
+                true => failed(&format!("something else belongs at line {}, column {}", e.line(), e.column())),
+                false => failed(&text),
+            }
+        })?;
         setup.check().map_err(|e| failed(&e))?;
         for name in setup.models.values().filter_map(|m| m.key_env.clone()) {
             // Not repeated, since somebody may have put the key itself there.
@@ -187,6 +206,10 @@ impl Setup {
         }
         for (name, m) in &self.models {
             m.price(name)?;
+            if m.url.as_deref().is_some_and(|u| !is_address(u)) {
+                // Not repeated, since it can hold a password.
+                return Err(format!("the url of {name} is no address such as https://api.example.com/v1"));
+            }
             if name.is_empty() || name == OWN {
                 return Err(format!("{name:?} can't be the name of a model"));
             }
@@ -217,6 +240,11 @@ impl Setup {
     /// The names of all that can be asked.
     fn used(&self) -> BTreeSet<&str> {
         [self.lead()].into_iter().chain(self.workers()).chain(&self.judge).flat_map(Names::all).map(String::as_str).collect()
+    }
+
+    /// How many models on this computer work at once, if the user said so.
+    pub fn local_at_once(&self) -> Option<usize> {
+        self.local_at_once
     }
 
     /// The variables that held keys, with these. A program keeps them from commands and out of what is saved.
@@ -444,7 +472,9 @@ impl House for Rooms {
         let is_test = goal.zip(self.parts.tests.as_ref()).map_or(Ok(false), |(goal, tests)| tests.has(goal))?;
         crew.equips = (!is_test).then_some(equips);
         crew.at_once = setup.at_once.unwrap_or(crew.workers.len());
-        let here = crew.workers.iter().filter(|h| h.local).count().min(crew.at_once);
+        // With more at once than there are workers, some stand for several.
+        let places = crew.at_once.max(crew.workers.len());
+        let here = crew.workers.iter().cycle().take(places).filter(|h| h.local).count().min(crew.at_once);
         crew.local_at_once = match setup.local_at_once {
             Some(most) => most,
             // Nobody has to wait for another.
@@ -461,7 +491,10 @@ impl House for Rooms {
                     let (worker, checks) = pair(boxes.network);
                     crew.inside = Some(Inside { worker, checks, with_network: Some(pair(true)), tools: TOOLS.map(String::from).into(), run: RUN.into() });
                 }
-                Err(why) => self.tell_once(&format!("The workers have no containers, so their commands ask as they always do. {why}")),
+                Err(why) => {
+                    self.tell_once(&format!("The workers have no containers, so their commands ask as they always do, and so do the commands that prove a goal. {why}"));
+                    crew.no_containers = true;
+                }
             }
         }
         Ok(crew)
@@ -507,6 +540,9 @@ impl Rooms {
             return p.own.clone();
         }
         if let Some(own) = p.others.get(name) {
+            if p.setup.models.contains_key(name) {
+                return Err(format!("There are two models called {name}: one of the program and one in the file. Give the one in the file another name."));
+            }
             return Ok(own.clone());
         }
         let Some(c) = p.setup.models.get(name) else {

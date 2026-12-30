@@ -39,7 +39,7 @@ use misan_harness::session::{self, Config};
 use misan_harness::steer::{Address, Steer};
 use misan_harness::tools::jobs::Notices;
 use misan_harness::tools::Access;
-use serde_json::{json, Value};
+use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io;
 use std::path::PathBuf;
@@ -189,6 +189,16 @@ impl Hall {
 
     /// What the program makes of a session for this model, before anything of the task is in it. It may wait for the database.
     pub fn made(self: &Arc<Self>, hand: &Hand, folders: &[PathBuf], post: Option<Arc<Post>>) -> Result<Ready, String> {
+        // Without a clearance, only a model here may see what lies outside of the project. So for such an item, an order is one of those that are here.
+        let is_outside = folders.iter().any(|f| !f.starts_with(self.care.project()));
+        if is_outside && !hand.then.is_empty() && [hand].into_iter().chain(&hand.then).any(|h| !h.local) {
+            let prepared = (hand.prepare)((self.crew.make)(hand.model.clone())?, folders)?;
+            if prepared.shows.is_none() {
+                if let Some(here) = hand.only(|h| h.local) {
+                    return self.made(&here, folders, post);
+                }
+            }
+        }
         let slot = Slot::new(&self.pool, post);
         let mut plugins = vec![];
         let mut limited = |h: &Hand| match h.money.as_ref().or(self.crew.money.as_ref()) {
@@ -224,7 +234,7 @@ impl Hall {
         let known = locked(&self.known).entry(names.join("\n")).or_default().clone();
         let me = Arc::downgrade(self);
         let tells = move |text: &str, data| if let Some(hall) = me.upgrade() {
-            hall.tells_once(text, data);
+            hall.care.tell(text, data);
         };
         let order: Arc<dyn Model> = Arc::new(Order::new(all, may)?.shares(&known).tells(tells));
         prepared.config.model = order.clone();
@@ -232,16 +242,15 @@ impl Hall {
         Ok(Ready { prepared, is_here: order.is_local(), here: Here::Each, model: order, slot })
     }
 
-    fn tells_once(&self, text: &str, data: Value) {
-        if locked(&self.told).insert(text.to_string()) {
-            self.care.tell(text, data);
-        }
-    }
-
     /// The same from async code.
     pub async fn ready(self: &Arc<Self>, hand: &Hand) -> Result<Ready, Fault> {
+        self.ready_for(hand, vec![]).await
+    }
+
+    /// The same for a session that gets a text from these folders.
+    async fn ready_for(self: &Arc<Self>, hand: &Hand, folders: Vec<PathBuf>) -> Result<Ready, Fault> {
         let (me, hand) = (self.clone(), hand.clone());
-        let made = tokio::task::spawn_blocking(move || me.made(&hand, &[], None));
+        let made = tokio::task::spawn_blocking(move || me.made(&hand, &folders, None));
         made.await.unwrap_or_else(|_| Err("Making the session stopped unexpectedly.".into())).map_err(Fault::Kept)
     }
 
@@ -559,18 +568,28 @@ pub struct Engine(Arc<Hall>);
 
 impl Goals {
     /// Lets this crew work on a task that this program runs. `tells` is the way to the user for what no session says.
-    pub fn engine(&self, run: Running, crew: Crew, tells: Tells) -> Result<Engine, Error> {
+    pub fn engine(&self, run: Running, mut crew: Crew, tells: Tells) -> Result<Engine, Error> {
         crew.is_allowed()?;
-        // Said now, and not by each worker when its turn comes. One that takes over is skipped by itself.
+        // Said now, and not by each worker when its turn comes. One that takes over is left out.
         let made = (crew.make)(crew.planner.model.clone()).map_err(Error::Other)?;
         if let Some(Reach::LocalOnly(local)) = made.reach {
             let is_out = |h: &&Hand| [*h].into_iter().chain(&h.then).all(|h| local.may_ask(h.model.as_ref()).is_err());
             if let Some(h) = [&crew.planner].into_iter().chain(&crew.workers).chain(&crew.judge).find(is_out) {
                 return crate::wrong(format!("{} is not on this computer, and you allow only models that are.", h.name));
             }
+            // An order would ask its first one all the same, and that is refused.
+            for h in [&mut crew.planner].into_iter().chain(&mut crew.workers).chain(&mut crew.judge) {
+                if let Some(left) = h.only(|h| local.may_ask(h.model.as_ref()).is_ok()) {
+                    *h = left;
+                }
+            }
         }
         let info = run.task().view().info()?;
-        let (crew, project, run) = (crew.of(&info), PathBuf::from(info.project), Arc::new(run));
+        let crew = crew.of(&info);
+        if crew.no_containers {
+            self.forgets_yes(info.id);
+        }
+        let (project, run) = (PathBuf::from(info.project), Arc::new(run));
         let project = project.canonicalize().unwrap_or(project);
         let has = run.clone();
         let meter = Arc::new(Meter::new(run.task().clone(), Box::new(move |w| has.held.check(w)))?);
@@ -900,9 +919,9 @@ impl Engine {
                     let (hall, said) = (hall.clone(), now.said.clone());
                     work.push(Box::pin(async move { Came::Looked(looks(&hall, &said).await) }));
                 }
-                // The manager looks at what was handed in, also while others work.
+                // The manager looks at what was handed in, also while others work. Its own worker has to be gone, or it could still change something.
                 if now.planner.1.is_none_or(|t| time >= t) {
-                    let new: Vec<_> = at.reported.iter().filter(|i| !checks.contains(i)).copied().take(hall.crew.at_once.saturating_sub(checks.len())).collect();
+                    let new: Vec<_> = at.reported.iter().filter(|i| !checks.contains(i) && !items.contains(i)).copied().take(hall.crew.at_once.saturating_sub(checks.len())).collect();
                     for item in new {
                         checks.push(item);
                         now.quiet_since = time;
@@ -1065,10 +1084,10 @@ impl Engine {
                 return Ok(self.worker_fails(now, fault, &post, item));
             }
             Came::Looked(looked) => return Ok(self.looked(now, looked)),
-            Came::Checked(item, Ok(verdict)) => {
-                now.planner = (0, None);
-                let why = match verdict {
-                    Some(Verdict::Unclear(why)) => {
+            Came::Checked(item, came) => {
+                let why = match came {
+                    Ok(Some(Verdict::Unclear(why))) => {
+                        now.planner = (0, None);
                         let times = now.unclear.entry(item).or_default();
                         *times += 1;
                         if *times < FAILURES {
@@ -1076,22 +1095,25 @@ impl Engine {
                         }
                         format!("The manager gave no clear answer about it {times} times: {}", hall.reason(&why))
                     }
-                    Some(Verdict::MayNotSee) => "It was handed in, but it rests on folders that the manager may not see, so nobody could look at it. Clear \
+                    Ok(Some(Verdict::MayNotSee)) => "It was handed in, but it rests on folders that the manager may not see, so nobody could look at it. Clear \
                         them for its service, or work without a manager.".into(),
-                    Some(Verdict::Right | Verdict::Wrong(_)) | None => {
+                    // It is about this item, and the others can still be looked at.
+                    Err(Fault::NotForIt(why)) => format!("It was handed in, but the manager can't look at it to the end. {}", hall.reason(&why)),
+                    Ok(Some(Verdict::Right | Verdict::Wrong(_)) | None) => {
+                        now.planner = (0, None);
                         now.unclear.remove(&item);
                         return Ok(None);
                     }
+                    Err(fault) => return Ok(self.fails(now, fault)),
                 };
                 now.unclear.remove(&item);
-                hall.care.tell(&format!("Item {item} doesn't count. {why}"), json!({"item": item.0}));
-                let h = hall.clone();
-                match aside(move || h.task().set(item, State::Blocked, why)).await {
-                    Ok(()) | Err(Error::Away(_) | Error::Busy(_)) => {}
+                let (h, text) = (hall.clone(), why.clone());
+                match aside(move || h.task().gives_up(item, &text)).await {
+                    Ok(true) => hall.care.tell(&format!("Item {item} doesn't count. {why}"), json!({"item": item.0})),
+                    Ok(false) | Err(Error::Away(_) | Error::Busy(_)) => {}
                     Err(e) => return Err(e),
                 }
             }
-            Came::Checked(_, Err(fault)) => return Ok(self.fails(now, fault)),
         }
         Ok(None)
     }
@@ -1121,6 +1143,8 @@ impl Engine {
             Fault::NoRoom | Fault::Stopped | Fault::Taken => None,
             Fault::Broken(why) | Fault::NotForIt(why) => Some(End::Blocked(hall.reason(&format!("The model can't be asked. {why}")))),
             Fault::Kept(why) => Some(End::NeedsUser(hall.reason(&why))),
+            // Several that were on their way fail for the same reason, and that is one try.
+            Fault::Away(_) if now.planner.1.is_some_and(|t| t > Instant::now()) => None,
             Fault::Away(why) => {
                 let tries = now.planner.0;
                 let Some(wait) = hall.crew.waits.get(tries).copied() else {
@@ -1330,7 +1354,7 @@ async fn looks(hall: &Arc<Hall>, said: &Words) -> Looked {
 /// Has the manager look at an item that was handed in, in a session of its own.
 pub(crate) async fn looks_at(hall: &Arc<Hall>, item: HandedIn) -> Result<Verdict, Fault> {
     let hand = &hall.crew.planner;
-    let ready = hall.ready(hand).await?;
+    let ready = hall.ready_for(hand, item.item.folders.clone()).await?;
     let who = format!("The manager ({}, about item {})", hand.name, item.item.id);
     let looks = Arc::new(AtLook { item: Some(item), ..AtLook::new(ready.prepared.shows.clone()) });
     sits(hall, ready, who, "It was handed in.", &looks).await?;
@@ -1340,7 +1364,9 @@ pub(crate) async fn looks_at(hall: &Arc<Hall>, item: HandedIn) -> Result<Verdict
         Some(Err(No::Model(e))) => Err(hall.fault(e).await.of(&hand.name)),
         Some(Err(No::Database(e))) => Err(crate::planner::fault(e)),
         Some(Err(No::Unclear(why))) => Ok(Verdict::Unclear(why)),
-        None => Err(Fault::Stopped),
+        None if hall.is_over() => Err(Fault::Stopped),
+        // Else it would begin at once again and again.
+        None => Ok(Verdict::Unclear("The look ended without an answer.".into())),
     }
 }
 

@@ -318,12 +318,19 @@ pub struct Hand {
     /// have to count for the same goal.
     pub money: Option<Arc<dyn Money>>,
     /// Who takes over when this model can't be asked, one after another, in the order of the user. Only their names, models, services and limits in
-    /// money count. One whose service may not see what the session read is skipped: without a word of the program ([`Prepared::others`]), that is
+    /// money count, unless those before one are left out, such as where only local models are allowed: then its `prepare` does as well. One whose service may not see what the session read is skipped: without a word of the program ([`Prepared::others`]), that is
     /// each one elsewhere once the session read outside of the project.
     pub then: Vec<Hand>,
 }
 
 impl Hand {
+    /// The same order with only those that fit. Nothing if there is none.
+    pub(crate) fn only(&self, fits: impl Fn(&Hand) -> bool) -> Option<Hand> {
+        let mut all = [self].into_iter().chain(&self.then).filter(|h| fits(h)).cloned();
+        let first = all.next()?;
+        Some(Hand { then: all.collect(), ..first })
+    }
+
     /// One on this computer, with nothing that the program adds.
     pub fn local(name: &str, model: Arc<dyn Model>) -> Hand {
         let prepare: Prepare = Arc::new(|config, _| Ok(Prepared { config, shows: None, others: None }));
@@ -392,6 +399,9 @@ pub struct Crew {
     /// Where the calls of the workers run. Without it, on this computer.
     pub inside: Option<Inside>,
     pub equips: Option<Equips>,
+    /// The user wanted containers, and there are none here. Then a check asks each time, since it runs what the workers wrote, and the user agreed to
+    /// that for a container.
+    pub no_containers: bool,
     /// Whether the planner is a manager: it also looks at each result before it counts, and turns down what isn't right. For a strong model
     /// that leads cheaper ones.
     pub manager: bool,
@@ -411,7 +421,7 @@ impl Crew {
     /// With one worker at a time.
     pub fn new(make: Make, planner: Hand, workers: Vec<Hand>) -> Crew {
         let waits = [60, 300, 900].map(Duration::from_secs).into();
-        Crew { make, planner, workers, judge: None, inside: None, equips: None, manager: false, times_down: 3, at_once: 1, local_at_once: 1, quiet: Duration::from_secs(600), waits, money: None }
+        Crew { make, planner, workers, judge: None, inside: None, equips: None, no_containers: false, manager: false, times_down: 3, at_once: 1, local_at_once: 1, quiet: Duration::from_secs(600), waits, money: None }
     }
 
     /// The name of one that costs money, if there is one.
@@ -421,7 +431,7 @@ impl Crew {
 
     /// As the user wants it for this goal.
     pub(crate) fn of(self, info: &TaskInfo) -> Crew {
-        Crew { inside: self.inside.and_then(|i| i.of(info)), ..self }
+        Crew { inside: self.inside.and_then(|i| i.of(info)), no_containers: self.no_containers && !info.outside && !info.alone, ..self }
     }
 
     /// All models that can be asked, also those that only take over.

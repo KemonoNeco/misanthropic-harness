@@ -92,10 +92,10 @@ come after [Order of work](#order-of-work), with an order of their own. Size and
 | N50 | Goal graph with evidence | N10, N17, N65 | large | plugin `goals` | yes |
 | N51 | Goal and event loop, with workers | N43, N50 | large | plugin `goals` | yes |
 | N52 | Queue, and tasks that read earlier results | N51 | small | plugin `goals` | yes |
-| N53 | Several workers and events | N51 | large | plugin `goals` | |
-| N54 | Cloud manager | N39, N40, N53 | medium | plugin `goals` | |
-| N55 | A container for each worker | N36, N53 | large | plugin | |
-| N56 | Switching models on failure | N39 | medium | plugin | |
+| N53 | Several workers and events | N51 | large | plugin `goals` | yes |
+| N54 | Cloud manager | N39, N40, N53 | medium | plugin `goals` | yes |
+| N55 | A container for each worker | N36, N53 | large | plugin | yes |
+| N56 | Switching models on failure | N39 | medium | plugin | yes |
 | N57 | Self-made tools | N14 | large | plugin | yes |
 | N58 | Adding MCP servers while running | | medium | base | yes |
 | N59 | Browser setup | N58 | small | programs | yes, 5.4 is left for the developer's computer |

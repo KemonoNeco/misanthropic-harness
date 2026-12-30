@@ -533,6 +533,8 @@ struct Inner {
     closes: AtomicBool,
     /// A goal is worked on here, or is being made ready for that.
     is_busy: AtomicBool,
+    /// The program stays only until its goal is over, and nobody can type anything in it meanwhile.
+    is_alone: AtomicBool,
     runner: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
@@ -564,6 +566,7 @@ impl Desk {
             woken: Notify::new(),
             closes: AtomicBool::new(false),
             is_busy: AtomicBool::new(false),
+            is_alone: AtomicBool::new(false),
             runner: Mutex::default(),
         }))
     }
@@ -851,13 +854,13 @@ impl Desk {
             *locked(&self.0.draft) = None;
             return self.adds(wanted, crew, None).await;
         }
-        let text = self.draft(&wanted, suggested, &services);
+        let text = self.draft(&wanted, suggested, &services, crew.no_containers && !wanted.alone && !wanted.outside);
         *locked(&self.0.asks) = Some(Asks::Start);
         *locked(&self.0.draft) = Some(Draft { wanted, suggested, held });
         Ok(text)
     }
 
-    fn draft(&self, w: &Wanted, suggested: usize, services: &str) -> String {
+    fn draft(&self, w: &Wanted, suggested: usize, services: &str, asks: bool) -> String {
         let before = &self.0.before;
         let mut out = format!("Nothing has begun yet. The goal:\n{}\n", w.goal);
         if let Some(p) = &w.proof {
@@ -872,7 +875,7 @@ impl Desk {
         if !services.is_empty() {
             out += &format!("{services}\n");
         }
-        out += "Its commands run in the project without a question each time.\n";
+        out += if asks { "Its commands ask each time, since there are no containers.\n" } else { "Its commands run in the project without a question each time.\n" };
         out += &match suggested {
             0 => format!("{before}start begins."),
             _ => format!("A model suggested what has a number. {before}start takes all of it, {before}start 1 only that one, and {before}start 0 none of them."),
@@ -977,7 +980,12 @@ impl Desk {
         let checks: Vec<Proof> = graph.nodes.iter().filter(|n| n.kind.is_aim() && n.state != State::Dropped).filter_map(|n| n.proof.clone()).filter(|p| matches!(p, Proof::Check { .. })).collect();
         let mut text = String::new();
         if !checks.is_empty() {
-            text += &format!("These run in {} without a question each time:\n", plain(&task.view().info()?.project));
+            let info = task.view().info()?;
+            let place = plain(&info.project);
+            text += &match crew.clone().of(&info).no_containers {
+                true => format!("These ask each time in {place}, since there are no containers:\n"),
+                false => format!("These run in {place} without a question each time:\n"),
+            };
             checks.iter().for_each(|p| text += &format!("  {}\n", how(p)));
         }
         text += &services(crew);
@@ -1118,6 +1126,7 @@ impl Desk {
     pub async fn alone(&self, order: Order, asks: impl AsyncFn(&str) -> Option<String>, says: impl Fn(&str)) -> Result<bool, String> {
         let mut order = order;
         locked(&self.0.begun).clear();
+        self.0.is_alone.store(true, Ordering::SeqCst);
         let mut text = self.does(order.clone()).await?;
         loop {
             let how = match *locked(&self.0.asks) {
@@ -1343,7 +1352,11 @@ impl Desk {
                     "hold_limit" => out += &format!("\n{}hold {limit} lets it hold.", me.before),
                     "resume_worker" => {
                         let which = data["worker"].as_u64().map_or("NUMBER".into(), |n| n.to_string());
-                        out += &format!("\n{}go {id} worker {which} tries it again.", me.before);
+                        out += &match me.is_alone.load(Ordering::SeqCst) {
+                            // What the user types on a command line is another program, which only reaches the goal as a whole.
+                            true => format!("\n{}pause {id} and then {}go {id} let it try again.", me.before, me.before),
+                            false => format!("\n{}go {id} worker {which} tries it again.", me.before),
+                        };
                     }
                     "let_run" => {
                         let all = data["processes"].as_array().into_iter().flatten().filter_map(|p| p.as_str().map(String::from)).collect();

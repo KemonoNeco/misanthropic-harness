@@ -10,6 +10,7 @@
 use crate::meter::{locked, Clock, Waits};
 use crate::types::*;
 use futures::future::BoxFuture;
+use misan_harness::used;
 use misan_harness::model::{Heard, Model, ModelError, Reply, Request};
 use misan_harness::steer::Steer;
 use std::collections::{BTreeSet, HashMap};
@@ -456,6 +457,15 @@ impl Drop for Asking<'_> {
     }
 }
 
+/// While a session keeps no place, since it waits for tokens that others have.
+pub(crate) struct Gives<'a>(&'a Slot);
+
+impl Drop for Gives<'_> {
+    fn drop(&mut self) {
+        locked(&self.0.own).aside -= 1;
+    }
+}
+
 /// While a session needs no place, since it waits for the user.
 struct Aside<'a>(&'a Slot);
 
@@ -516,6 +526,14 @@ impl Slot {
         let mut own = locked(&self.own);
         own.keeps = is_here;
         own.lets_go();
+    }
+
+    /// Lets others have the place of the session until this goes, unless a request runs in it.
+    pub fn gives_place(&self) -> Gives<'_> {
+        let mut own = locked(&self.own);
+        own.aside += 1;
+        own.lets_go();
+        Gives(self)
     }
 
     /// Waits for a place that the session then keeps. For its beginning.
@@ -629,6 +647,13 @@ impl Slot {
 tokio::task_local! {
     /// Whoever asks has a place for this request already. A second one for the same could never come.
     static HAS_PLACE: ();
+    /// Whether this request of an order went out, or still waits.
+    static IS_SENT: Arc<AtomicBool>;
+}
+
+/// Runs a request that says in there once it goes out.
+pub(crate) async fn sends<T>(is_sent: Arc<AtomicBool>, request: impl Future<Output = T>) -> T {
+    IS_SENT.scope(is_sent, request).await
 }
 
 /// Runs a request that has its place.
@@ -676,6 +701,12 @@ impl Model for Taking {
                 Some(slot) => Some(slot.uses().await),
                 None => None,
             };
+            if self.2.upgrade().is_some_and(|s| s.is_held()) && IS_SENT.try_with(|_| ()).is_ok() {
+                // Whoever counts it sees that too, and drops it.
+                return std::future::pending().await;
+            }
+            let _ = IS_SENT.try_with(|s| s.store(true, Ordering::SeqCst));
+            used::goes_out();
             self.0.reply(r, heard).await
         })
     }
