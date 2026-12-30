@@ -6,6 +6,7 @@ use misan_harness::steer::{Steer, When};
 use misan_harness::tools::jobs::Notices;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use tokio::sync::Notify;
 
 /// The messages of all threads that no agent has heard yet.
@@ -39,6 +40,17 @@ impl Drop for Place {
     }
 }
 
+/// How often whoever waits looks by themselves.
+const LOOK: Duration = Duration::from_millis(500);
+
+/// The way to the agent of a thread.
+pub(super) enum Reach {
+    Works(Steer),
+    Idle,
+    /// Its conversation is just being opened.
+    Opens,
+}
+
 /// What became of a message that is to reach an agent at work.
 enum Went {
     There,
@@ -58,15 +70,20 @@ impl Lines {
     }
 
     /// Hands over what the owner wrote. `to` gives the way to the agent if it is at work.
-    fn hand_over(&self, place: &Place, text: &str, to: impl FnOnce() -> Option<Steer>) -> Went {
+    fn hand_over(&self, place: &Place, text: &str, to: impl FnOnce() -> Reach) -> Went {
         let mut all = lock(&self.all);
         let Some(thread) = all.iter().find(|w| w.number == place.number).map(|w| w.thread) else { return Went::Idle };
         let is_before = |w: &Waits| w.thread == thread && w.number < place.number;
-        let Some(steer) = to() else { return if all.iter().any(is_before) { Went::Soon } else { Went::Idle } };
+        let steer = match to() {
+            Reach::Works(steer) => steer,
+            Reach::Idle if !all.iter().any(is_before) => return Went::Idle,
+            _ => return Went::Soon,
+        };
         // Before one whose files load, it would be the older word.
         let loads = all.iter().any(|w| is_before(w) && w.by_owner && w.loads);
-        for w in all.iter_mut().filter(|w| is_before(w) && w.by_owner) {
-            w.later.push((text.into(), !loads));
+        for (n, w) in all.iter_mut().filter(|w| is_before(w) && w.by_owner).enumerate() {
+            // Behind the first of several, it is told for the first time.
+            w.later.push((text.into(), !loads || n > 0));
         }
         if !loads {
             steer.say(When::Now, text);
@@ -75,7 +92,7 @@ impl Lines {
     }
 
     /// The same, but waits while one before it is about to begin a turn, which can then take it.
-    pub async fn reach(&self, place: &Place, text: &str, to: impl Fn() -> Option<Steer>) -> bool {
+    pub async fn reach(&self, place: &Place, text: &str, to: impl Fn() -> Reach) -> bool {
         loop {
             let mut changed = std::pin::pin!(self.changed.notified());
             // From here on, no change is missed.
@@ -83,7 +100,8 @@ impl Lines {
             match self.hand_over(place, text, &to) {
                 Went::There => return true,
                 Went::Idle => return false,
-                Went::Soon => changed.await,
+                // Also without a sign, since a conversation that is opened by something else gives none.
+                Went::Soon => drop(tokio::time::timeout(LOOK, changed).await),
             }
         }
     }

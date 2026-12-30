@@ -121,7 +121,7 @@ impl Desk {
     }
 
     /// Counts a question, if there is room for one more. Says so in the thread when the first is left out.
-    async fn may_ask(&self, thread: u64) -> bool {
+    fn may_ask(&self, thread: u64) -> bool {
         let n = {
             let mut asked = self.asked.lock().unwrap_or_else(PoisonError::into_inner);
             let n = asked.entry(thread).or_default();
@@ -129,10 +129,14 @@ impl Desk {
             *n
         };
         if n == QUESTIONS + 1 {
-            let left_out = format!("-# I ask my owner at most {QUESTIONS} questions for each message by someone else, so I left out the rest.");
-            if let Err(e) = self.channel.post(thread, &left_out).await {
-                eprintln!("Could not post in {thread}: {e}");
-            }
+            let left_out = format!("-# I ask my owner at most {QUESTIONS} questions for each message, so I left out the rest.");
+            // Beside the work, since that can take minutes while there is no network.
+            let channel = self.channel.clone();
+            tokio::spawn(async move {
+                if let Err(e) = channel.post(thread, &left_out).await {
+                    eprintln!("Could not post in {thread}: {e}");
+                }
+            });
         }
         n <= QUESTIONS
     }
@@ -143,7 +147,7 @@ impl Desk {
 
     /// `free` says that it is for the owner's own work, so nobody else can have them called again and again.
     async fn ask(&self, thread: u64, q: &Question, work: bool, free: bool) -> Answer {
-        if !free && !self.may_ask(thread).await {
+        if !free && !self.may_ask(thread) {
             return Answer::Nobody;
         }
         let text = match work.then(|| plain(q)).flatten().or_else(|| shown(q)) {
@@ -195,7 +199,7 @@ impl Desk {
 
     /// Has the owner choose. Gives the labels that they picked.
     async fn choose(&self, thread: u64, c: &Choice, work: bool, free: bool) -> Option<String> {
-        if !free && !self.may_ask(thread).await {
+        if !free && !self.may_ask(thread) {
             return None;
         }
         let mut text = c.question.trim().to_string();

@@ -986,13 +986,13 @@ async fn work_belongs_to_whoever_caused_it() {
         let input = json!({"prompt": name});
         calls.before_run(&Look { agent: &main, tool: "Agent", input: &input, access: &Access::Own, effects: &[], project, leaves: false }).await.unwrap();
         // It can ask before its start is noted.
-        assert_eq!(lock(&known).cause_of(Some(name)), by);
+        assert_eq!(lock(&known).cause_of(Some(name), OWNER), by);
         let output = format!("Agent {name} works in the background as task 1. A notice will bring its report.");
         calls.after_call(&Called { agent: &main, tool: "Agent", input: &input, project, output: &output, error: false, ran: true, wrote: &[], inner: false, step: 1 }).await;
     }
     lock(&known).cause = OWNER;
-    let of = |name: &str| lock(&known).cause_of(Some(name));
-    assert_eq!((of("agent-1"), of("agent-2"), of("unknown"), lock(&known).cause_of(None)), (OWNER, GUEST, 0, OWNER));
+    let of = |name: &str| lock(&known).cause_of(Some(name), OWNER);
+    assert_eq!((of("agent-1"), of("agent-2"), of("unknown"), lock(&known).cause_of(None, OWNER)), (OWNER, GUEST, 0, OWNER));
 }
 
 /// Drafts of an earlier review are told while the conversation is opened.
@@ -1379,4 +1379,192 @@ async fn what_is_due_happens_by_itself_and_waits_while_the_model_is_off() {
     run_until(&t, false, || lock(&t.front.posted).len() == 2).await;
     assert_eq!(*lock(&t.front.posted), ["Tidied.", "Notes sorted."]);
     assert!(t.host.reminders.due(later()).is_empty() && t.host.heartbeat().unwrap().reports().unwrap().is_empty());
+}
+
+fn order(all: &[Message], words: &[&str]) -> Vec<String> {
+    let mut out = vec![];
+    for m in all {
+        let s = match m { Message::User(t) => format!("U:{t}"), Message::Note(t) => format!("N:{t}"), _ => continue };
+        for w in words { if s.contains(w) { out.push(format!("{}{w}", &s[..2])); } }
+    }
+    out
+}
+
+fn slow(ms: u64) -> BoxFuture<'static, ()> { Box::pin(async move { tokio::time::sleep(Duration::from_millis(ms)).await }) }
+
+#[tokio::test]
+async fn the_owner_does_not_overtake_a_guest_whose_files_load() {
+    let t = at_work();
+    t.hear(OWNER, "Hello").await;
+    let g = t.host.hear(THREAD, Said { came: slow(50), ..said(GUEST, "GGG") });
+    let o = async {
+        let place = t.host.line_up(THREAD, OWNER);
+        let r = t.host.steer(THREAD, "OOO", "", &place).await;
+        if !r { t.host.hear(THREAD, Said { place: Some(place), ..said(OWNER, "OOO") }).await; }
+    };
+    tokio::join!(g, o);
+    t.host.news(THREAD).await;
+    assert_eq!(order(&t.sent(), &["GGG", "OOO"]), ["N:GGG", "U:OOO"]);
+}
+
+#[tokio::test]
+async fn behind_two_messages_with_files_a_text_says_that_it_comes_again() {
+    let t = at_work();
+    t.hear(OWNER, "Hello").await;
+    let p1 = t.host.hear(THREAD, Said { came: slow(50), ..said(OWNER, "FILE1") });
+    let p2 = t.host.hear(THREAD, Said { came: slow(50), ..said(OWNER, "FILE2") });
+    let o = async { assert!(t.steer(THREAD, "TTT", "").await); };
+    tokio::join!(p1, p2, o);
+    t.host.news(THREAD).await;
+    let all = ["U:FILE1", "U:TTT", "U:FILE2", "N:You can have heard it before", "U:TTT"];
+    assert_eq!(order(&t.sent(), &["FILE1", "FILE2", "TTT", "You can have heard it before"]), all);
+}
+
+#[tokio::test]
+async fn a_text_behind_a_message_that_could_not_be_opened_is_heard() {
+    // opening fails with waiters
+    let t = at_work();
+    t.front.broken.store(true, Ordering::SeqCst);
+    let p1 = t.host.hear(THREAD, Said { came: slow(20), ..said(OWNER, "FILE1") });
+    let o = async {
+        let place = t.host.line_up(THREAD, OWNER);
+        if !t.host.steer(THREAD, "TTT", "", &place).await {
+            t.front.broken.store(false, Ordering::SeqCst);
+            t.host.hear(THREAD, Said { place: Some(place), ..said(OWNER, "TTT") }).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(p1, o) }).await.unwrap();
+    assert!(users(&t.sent()).contains(&"TTT".to_string()));
+}
+
+fn after(calls: &Calls, input: &Value, output: &str, error: bool) {
+    use misan_harness::plugin::{Called, Hooks, Who};
+    let main = Who { id: 1, name: None };
+    let _ = calls.after_call(&Called { agent: &main, tool: "Agent", input, project: Path::new("/"), output, error, ran: true, wrote: &[], inner: false, step: 1 }).now_or_never();
+}
+
+fn before(calls: &Calls, tool: &str, input: &Value) {
+    use misan_harness::plugin::{Hooks, Look, Who};
+    use misan_harness::tools::Access;
+    let main = Who { id: 1, name: None };
+    calls.before_run(&Look { agent: &main, tool, input, access: &Access::Own, effects: &[], project: Path::new("/"), leaves: false }).now_or_never().unwrap().unwrap();
+}
+
+#[test]
+fn an_agent_whose_name_has_spaces_keeps_who_caused_it() {
+    let known = Knows::default();
+    let calls = Calls { owner: OWNER, known: known.clone() };
+    lock(&known).cause = OWNER;
+    let i = json!({"prompt": "p", "name": "code review", "run_in_background": true});
+    before(&calls, "Agent", &i);
+    after(&calls, &i, "Agent code review works in the background as task 1. A notice will bring its report.", false);
+    lock(&known).cause = GUEST;
+    assert_eq!(lock(&known).cause_of(Some("code review"), OWNER), OWNER);
+}
+
+#[test]
+fn an_agent_that_failed_and_goes_on_keeps_who_caused_it() {
+    let known = Knows::default();
+    let calls = Calls { owner: OWNER, known: known.clone() };
+    lock(&known).cause = OWNER;
+    let i = json!({"prompt": "p"});
+    before(&calls, "Agent", &i);
+    after(&calls, &i, "Report of agent agent-1:\nIt reached its limit of steps before it was done.", true);
+    before(&calls, "SendMessage", &json!({"to": "agent-1", "message": "go on"}));
+    lock(&known).cause = GUEST;
+    assert_eq!(lock(&known).cause_of(Some("agent-1"), OWNER), OWNER);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn nothing_is_lost_or_stuck_when_all_write_at_once() {
+    for round in 0..15u64 {
+        let t = Arc::new(at_work());
+        let mut all = vec![];
+        for n in 0..40u64 {
+            let t = t.clone();
+            all.push(tokio::spawn(async move {
+                let r = (n * 7919 + round * 104729) % 97;
+                tokio::time::sleep(Duration::from_millis(r % 23)).await;
+                let by = if r % 3 == 0 { GUEST } else { OWNER };
+                let text = format!("m{n}.");
+                let place = t.host.line_up(THREAD, by);
+                if r % 5 == 1 { tokio::time::sleep(Duration::from_millis(r % 7)).await; }
+                if r % 11 == 2 { drop(place); t.host.news(THREAD).await; return None; }
+                if r % 13 == 2 { drop(place); t.host.stop(OWNER, THREAD); return None; }
+                let files = r % 4 == 0;
+                if by == OWNER && !files && t.host.steer(THREAD, &text, "", &place).await { return Some(text); }
+                t.host.hear(THREAD, Said { place: Some(place), came: slow(if files { r % 9 } else { 0 }), ..said(by, &text) }).await;
+                Some(text)
+            }));
+        }
+        let texts = tokio::time::timeout(Duration::from_secs(20), futures::future::join_all(all)).await.expect("deadlock");
+        t.host.news(THREAD).await;
+        t.hear(OWNER, "end").await;
+        let sent = format!("{:?}", t.sent());
+        for x in texts.into_iter().filter_map(|x| x.unwrap()) { assert!(sent.contains(&x), "lost {x}"); }
+        let last = users(&t.sent());
+        let mut said: Vec<String> = known_words(&t); said.reverse();
+        assert_eq!(last.last(), said.first());
+    }
+}
+
+#[tokio::test]
+async fn a_text_reaches_a_conversation_as_soon_as_it_is_open() {
+    for with_guest in [true, false] {
+        let t = at_work();
+        t.hear(OWNER, "Hello").await;
+        let room = t.host.room(THREAD);
+        let way = lock(&room.steer).take();
+        let live = room.live.lock().await;
+        let guest = with_guest.then(|| t.host.line_up(THREAD, GUEST));
+        let text = tokio::time::timeout(Duration::from_secs(5), t.steer(THREAD, "No!", ""));
+        let opens = async {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            // As at the end of `opened`. The task goes on.
+            *lock(&room.steer) = way;
+        };
+        let (r, ()) = tokio::join!(text, opens);
+        assert_eq!(r, Ok(true), "{with_guest}");
+        drop((live, guest));
+    }
+}
+
+#[tokio::test]
+async fn an_error_of_the_model_loses_no_text_that_came_later() {
+    struct Fails(Arc<Scripted>, AtomicBool);
+    impl Model for Fails {
+        fn name(&self) -> &str { "f" }
+        fn reply<'a>(&'a self, r: Request<'a>, h: &'a mut Heard<'a>) -> BoxFuture<'a, Result<Reply, ModelError>> {
+            if self.1.load(Ordering::SeqCst) { return Box::pin(async { Err(serde_err()) }); }
+            self.0.reply(r, h)
+        }
+    }
+    fn serde_err() -> ModelError { ModelError::new(ErrorKind::Rejected, "no") }
+    let s = Arc::new(Scripted::default());
+    let f = Arc::new(Fails(s.clone(), AtomicBool::new(false)));
+    let m = f.clone();
+    let t = work_in(tempfile::tempdir().unwrap(), move |c| c.model = m);
+    t.hear(OWNER, "Hello").await;
+    f.1.store(true, Ordering::SeqCst);
+    let p1 = t.host.hear(THREAD, Said { came: slow(50), ..said(OWNER, "FILE1") });
+    let o = async { assert!(t.steer(THREAD, "TTT", "").await); };
+    let (r, ()) = tokio::join!(p1, o);
+    assert!(r.1);
+    f.1.store(false, Ordering::SeqCst);
+    t.host.news(THREAD).await;
+    t.hear(GUEST, "Hi").await;
+    let sent = lock(&s.last).0.clone();
+    assert_eq!(users(&sent), ["Hello", "FILE1", "TTT"]);
+}
+
+/// Whatever becomes of a message, nobody waits for it for ever.
+#[tokio::test]
+async fn a_message_that_goes_away_before_it_is_heard_holds_nobody_up() {
+    let t = at_work();
+    t.hear(OWNER, "Hello").await;
+    let never = Box::pin(std::future::pending());
+    let gone = tokio::time::timeout(Duration::from_millis(50), t.host.hear(THREAD, Said { came: never, ..said(OWNER, "FILE") })).await;
+    assert!(gone.is_err());
+    tokio::time::timeout(Duration::from_secs(5), t.hear(GUEST, "Hi")).await.unwrap();
+    assert!(lock(&t.host.room(THREAD).known).next.is_none());
 }

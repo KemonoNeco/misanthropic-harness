@@ -144,7 +144,8 @@ With `--work`, it has tools for the servers that you are in, from [plugins/disco
 - A message that you write while it works for you reaches it at its next step (📨). One with something that has to load waits for the end of the
   work: files, stickers, previews of links and messages that you pass on. What you write after it still reaches the work at once, and is told to it again
   after that one, so that your newest word stays the newest.
-- For the limit of questions, it counts who caused the work and not who wrote last. If both you and someone else had it begin something in the
+- For the limit of questions, it counts who caused the work and not who wrote last. Each message begins the count anew, also one by you, so what you write in the
+  middle of the work of someone else brings three more. If both you and someone else had it begin something in the
   background, it can't tell whose news there is, and then the limit holds.
 - It gets up to 20 messages from the channel that it did not hear yet, as text by others.
 - When a background task ends, it goes on by itself.

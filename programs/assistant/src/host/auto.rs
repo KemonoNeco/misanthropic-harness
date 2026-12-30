@@ -111,14 +111,20 @@ pub(super) struct Known {
     pub cause: u64,
     /// The same for each sub-agent.
     agents: HashMap<String, u64>,
-    /// Calls that are starting sub-agents: the agent that made it, the input and who caused it.
-    starting: Vec<(u64, Value, u64)>,
+    /// The same for each background task, by its number. The agents of a workflow have that in their names.
+    tasks: HashMap<String, u64>,
+    /// Calls that are starting agents.
+    starting: Vec<Starting>,
     /// Someone other than the owner caused work that can go on in the background, so nobody can tell whose news there is.
     pub others_began: bool,
 }
 
-/// Tools that can leave something at work behind.
-const BEGINS: [&str; 4] = ["Agent", "SendMessage", "Workflow", "Monitor"];
+struct Starting {
+    by: u64,
+    tool: String,
+    input: Value,
+    cause: u64,
+}
 
 impl Known {
     pub fn say(&mut self, text: &str) {
@@ -131,15 +137,26 @@ impl Known {
         self.next.take().map(|(_, place, steer, others)| move || place.heard(&steer, &others))
     }
 
-    /// Who caused what this agent does, or 0 if that is not known.
-    pub fn cause_of(&self, agent: Option<&str>) -> u64 {
+    /// Who caused what this agent does, or 0 if that is not known. It is the owner's as long as nobody else began anything.
+    pub fn cause_of(&self, agent: Option<&str>, owner: u64) -> u64 {
         let Some(name) = agent else { return self.cause };
-        if let Some(who) = self.agents.get(name) {
+        // As in `review 3/look`.
+        let task = name.split_once('/').map(|(of, _)| of.rsplit(' ').next().unwrap_or(of));
+        if let Some(who) = task.map_or_else(|| self.agents.get(name), |number| self.tasks.get(number)) {
             return *who;
         }
         // One that has just begun.
-        let one = self.starting.first().map(|(.., who)| *who);
-        one.filter(|w| self.starting.iter().all(|(.., other)| other == w)).unwrap_or(if self.others_began { 0 } else { self.cause })
+        let tool = if task.is_some() { "Workflow" } else { "Agent" };
+        let mut all = self.starting.iter().filter(|s| s.tool == tool).map(|s| s.cause);
+        let one = all.next();
+        one.filter(|w| all.all(|other| other == *w)).unwrap_or(if self.others_began { 0 } else { owner })
+    }
+
+    /// The main agent begins a turn for this user, or for nobody if it is 0.
+    pub fn begins(&mut self, cause: u64) {
+        self.cause = cause;
+        // Calls of a turn that was stopped never tell their end.
+        self.starting.clear();
     }
 
     /// The owner took their last message with this text back.
@@ -182,18 +199,18 @@ impl Hooks for Hears {
 impl Hooks for Calls {
     fn before_run<'a>(&'a self, c: &'a Look<'a>) -> BoxFuture<'a, Result<(), String>> {
         let mut known = lock(&self.known);
-        let cause = known.cause_of(c.agent.name.as_deref());
-        if BEGINS.contains(&c.tool) || c.input["run_in_background"] == true {
-            known.others_began |= cause != self.owner;
-        }
-        if c.tool == "Agent" {
+        let cause = known.cause_of(c.agent.name.as_deref(), self.owner);
+        if matches!(c.tool, "Agent" | "Workflow") {
             // A name can be used again.
             c.input["name"].as_str().and_then(|name| known.agents.remove(name));
-            known.starting.push((c.agent.id, c.input.clone(), cause));
+            known.starting.push(Starting { by: c.agent.id, tool: c.tool.into(), input: c.input.clone(), cause });
         }
-        // Whoever has an agent of someone else go on answers for that no more than before.
-        if let (true, Some(to)) = (c.tool == "SendMessage" && cause != self.owner, c.input["to"].as_str()) {
-            known.agents.insert(to.into(), cause);
+        if let (true, Some(to)) = (c.tool == "SendMessage", c.input["to"].as_str()) {
+            // An agent of someone else stays theirs, also if the owner has it go on.
+            let of = known.agents.entry(to.into()).or_insert(cause);
+            if cause != self.owner {
+                *of = cause;
+            }
         }
         drop(known);
         Box::pin(async { Ok(()) })
@@ -206,14 +223,21 @@ impl Hooks for Calls {
             calls.push_back((c.tool.into(), c.input.clone()));
             calls.drain(..calls.len().saturating_sub(KNOWN));
         }
-        let is_start = |(id, input, _): &(u64, Value, u64)| *id == c.agent.id && input == c.input;
-        if let Some(at) = known.starting.iter().position(|s| c.tool == "Agent" && is_start(s)) {
-            let (.., cause) = known.starting.remove(at);
-            // The name can be one that the harness made up.
-            let name = c.output.split_once("gent ").and_then(|(_, rest)| rest.split_once([' ', ':'])).map(|(name, _)| name);
-            if let Some(name) = name.filter(|_| c.ran && !c.error) {
+        let mut cause = known.cause_of(c.agent.name.as_deref(), self.owner);
+        if let Some(at) = known.starting.iter().position(|s| s.by == c.agent.id && s.tool == c.tool && s.input == *c.input) {
+            cause = known.starting.remove(at).cause;
+            // Else it is one that the harness made up, which has no spaces.
+            let made_up = || c.output.split_once("gent ").and_then(|(_, rest)| rest.split_once([' ', ':'])).map(|(name, _)| name);
+            if let Some(name) = c.input["name"].as_str().or_else(made_up).filter(|_| c.ran && c.tool == "Agent") {
                 known.agents.insert(name.into(), cause);
             }
+        }
+        // Also a command that runs longer than it may goes on in the background. All of these say so in this way.
+        let number = c.output.split_once(" as task ").map(|(_, rest)| rest.chars().take_while(char::is_ascii_digit).collect::<String>());
+        let starts = matches!(c.tool, "Agent" | "SendMessage" | "Workflow" | "Bash" | "PowerShell" | "Monitor");
+        if let Some(number) = number.filter(|n| starts && c.ran && !n.is_empty()) {
+            known.others_began |= cause != self.owner;
+            known.tasks.insert(number, cause);
         }
         drop(known);
         Box::pin(async { Then::GoOn })

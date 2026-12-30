@@ -23,6 +23,7 @@ use crate::{Assistant, Choices, AGENT};
 use auto::{Auto, Calls, Hears, Judged, Known, Knows};
 use futures::future::{BoxFuture, FutureExt};
 use line::Shared;
+use order::Reach;
 use misan_harness::agent::{Agent, Compacting, Ended, Event, Listener};
 use misan_harness::features::Feature;
 use misan_harness::model::{ErrorKind, Message, Model, ModelError};
@@ -557,7 +558,7 @@ impl<F: Front> Host<F> {
                 let before_it = {
                     let mut known = lock(&room.known);
                     // The long tasks are the owner's.
-                    known.cause = self.setup.owner;
+                    known.begins(self.setup.owner);
                     std::mem::take(&mut known.speaker)
                 };
                 let before = agent.messages().len();
@@ -621,8 +622,8 @@ impl<F: Front> Host<F> {
             return false;
         }
         let at_work = || {
-            let room = lock(&self.rooms).get(&thread).cloned().filter(|r| r.live.try_lock().is_err())?;
-            let (steer, others) = lock(&room.steer).clone()?;
+            let Some(room) = lock(&self.rooms).get(&thread).cloned().filter(|r| r.live.try_lock().is_err()) else { return Reach::Idle };
+            let Some((steer, others)) = lock(&room.steer).clone() else { return Reach::Opens };
             // First, so that the judge knows of a no before the next call.
             let is_theirs = {
                 let mut known = lock(&room.known);
@@ -635,7 +636,7 @@ impl<F: Front> Host<F> {
             }
             self.tell_shown(thread, &others);
             tell_earlier(&others, earlier);
-            Some(steer)
+            Reach::Works(steer)
         };
         self.lines.reach(place, text, at_work).await
     }
@@ -662,7 +663,8 @@ impl<F: Front> Host<F> {
         {
             // It comes from work that someone caused before.
             let mut known = lock(&room.known);
-            known.cause = if known.others_began { 0 } else { self.setup.owner };
+            let cause = if known.others_began { 0 } else { self.setup.owner };
+            known.begins(cause);
         }
         let before = agent.messages().len();
         stage.task();
@@ -677,6 +679,8 @@ impl<F: Front> Host<F> {
             return;
         }
         let text = answer(thread, agent, before, stage.as_ref(), self.front.begins_anew(), beside.as_ref(), ended);
+        // That can take minutes while there is no network, and the next message must not wait for it.
+        drop(live);
         if let Err(e) = self.front.post(thread, &text).await {
             eprintln!("Could not post in {thread}: {e}");
         }
@@ -747,7 +751,7 @@ impl<F: Front> Host<F> {
         c.model = beside.model(self.model(thread));
         let auto = Arc::new(Auto::new(self.auto.clone(), c.model.clone(), self.setup.owner, known.clone()));
         // Around the rest, which learns from what the owner answers.
-        let owner = beside.user(self.front.owner(thread, true, cause(&known)));
+        let owner = beside.user(self.front.owner(thread, true, cause(&known, self.setup.owner)));
         c.approver = Arc::new(Judged { auto: auto.clone(), owner, project: c.settings.project().into(), up_to_owner: self.front.up_to_owner() });
         c.reviewer = Some(auto);
         let mut c = self.front.shape(thread, true, c)?;
@@ -805,7 +809,7 @@ impl<F: Front> Host<F> {
         for tool in self.front.posting() {
             settings = settings.allow(tool)?;
         }
-        let mut c = Config::new(self.model(thread), settings, self.front.owner(thread, false, cause(known)));
+        let mut c = Config::new(self.model(thread), settings, self.front.owner(thread, false, cause(known, self.setup.owner)));
         let mut tools = vec!["AskUserQuestion", "Remind", "Reminders"];
         if self.setup.project.is_some() {
             tools.extend(["Read", "Glob", "Grep"]);
@@ -838,7 +842,7 @@ impl<F: Front> Host<F> {
         let of = known.clone();
         let who = move || {
             let known = lock(&of);
-            (known.speaker, known.said.back().filter(|_| known.speaker == owner).cloned())
+            (known.speaker, known.said.back().filter(|_| known.speaker == owner).cloned(), known.cause)
         };
         let reminds = remind::tools(thread, work, owner, Arc::new(who), &self.reminders);
         let only_look = (!work).then(|| self.front.posting());
@@ -869,6 +873,8 @@ impl<F: Front> Host<F> {
         // One after the other, in the order in which they came.
         place.is_first().await;
         let mut live = room.live.lock().await;
+        // If this is dropped before the agent hears the message, nobody waits for it any more. Before the lock goes, since the next one can begin then.
+        let _clears = Clears(room.known.clone());
         let Live { agent, others, stage, beside, .. } = match self.opened(thread, &room, &mut live).await {
             Ok(live) => live,
             Err(e) => return (e, true),
@@ -878,7 +884,8 @@ impl<F: Front> Host<F> {
         self.speaks(thread, said.by);
         {
             let mut known = lock(&room.known);
-            (known.speaker, known.cause) = (said.by, said.by);
+            known.speaker = said.by;
+            known.begins(said.by);
         }
         let came = stage.arrives(came);
         tell_earlier(others, &said.earlier);
@@ -1048,7 +1055,7 @@ impl<F: Front> Host<F> {
             "continue" => {
                 self.front.turn(thread);
                 // The owner wants this now, whoever wrote last.
-                lock(&room.known).cause = self.setup.owner;
+                lock(&room.known).begins(self.setup.owner);
                 let before = agent.messages().len();
                 stage.task();
                 stage.begins(Show::All);
@@ -1128,7 +1135,8 @@ impl<F: Front> Host<F> {
         stage.task();
         {
             let mut known = lock(&room.known);
-            (known.speaker, known.cause) = (task.who, task.who);
+            known.speaker = task.who;
+            known.begins(task.cause.unwrap_or(task.who));
             // The owner's own words, and not the text of the agent. What they said since then counts more, so they come first.
             if let Some(asked) = task.asked.filter(|a| task.who == self.setup.owner && !known.said.contains(a)) {
                 known.said.push_front(asked);
@@ -1141,6 +1149,7 @@ impl<F: Front> Host<F> {
         let ended = stage.during(agent.go_on(&mut heard)).await;
         *lock(&room.used) = Instant::now();
         let text = answer(thread, agent, before, stage.as_ref(), self.front.begins_anew(), beside.as_ref(), ended);
+        drop(live);
         if let Err(e) = self.front.post(thread, &text).await {
             eprintln!("Could not post in {thread}: {e}");
         }
@@ -1209,6 +1218,15 @@ impl<F: Front> Host<F> {
     }
 }
 
+struct Clears(Knows);
+
+impl Drop for Clears {
+    fn drop(&mut self) {
+        let next = lock(&self.0).next.take();
+        drop(next);
+    }
+}
+
 /// Tells whose message is being answered.
 fn speaker(known: &Knows) -> Speaker {
     let known = known.clone();
@@ -1216,9 +1234,9 @@ fn speaker(known: &Knows) -> Speaker {
 }
 
 /// Tells who caused what an agent does.
-fn cause(known: &Knows) -> Cause {
+fn cause(known: &Knows, owner: u64) -> Cause {
     let known = known.clone();
-    Arc::new(move |agent| lock(&known).cause_of(agent))
+    Arc::new(move |agent| lock(&known).cause_of(agent, owner))
 }
 
 /// Tells what was said in a channel before a message, if anything was.

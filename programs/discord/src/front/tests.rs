@@ -1206,3 +1206,168 @@ async fn what_was_refused_during_the_work_is_tried_again_at_its_end() {
     progress.during(THREAD, &channel, looks).await;
     assert_eq!((lock(&fake.posted).clone(), progress.lost()), (vec!["two".to_string(), "one".into()], 0));
 }
+
+#[derive(Default)]
+struct Keyed { main: Mutex<VecDeque<Reply>>, sub: Mutex<VecDeque<Reply>>, sent: Mutex<Vec<Message>> }
+
+impl Model for Keyed {
+    fn name(&self) -> &str { "scripted" }
+    fn reply<'a>(&'a self, r: Request<'a>, heard: &'a mut Heard<'a>) -> BoxFuture<'a, Result<Reply, ModelError>> {
+        if matches!(r.messages.first(), Some(Message::User(t)) if t.contains("OWN")) {
+            return Box::pin(async { tokio::time::sleep(Duration::from_secs(1)).await; Ok(Reply { text: "own".into(), ..Reply::default() }) });
+        }
+        let is_sub = matches!(r.messages.first(), Some(Message::User(t)) if t.contains("SUB"));
+        if !is_sub { *lock(&self.sent) = r.messages.to_vec(); }
+        let q = if is_sub { &self.sub } else { &self.main };
+        let reply = lock(q).pop_front().unwrap_or(Reply { text: "done".into(), ..Reply::default() });
+        heard(&reply.text);
+        Box::pin(async { Ok(reply) })
+    }
+}
+
+fn keyed() -> (Test, Arc<Keyed>) {
+    let k = Arc::new(Keyed::default());
+    let m = k.clone();
+    (work_in(tempfile::tempdir().unwrap(), move |s, _| { s.model = m; s.allow = vec!["Workflow".into()]; }), k)
+}
+
+fn writes(t: &Test, tag: &str, n: usize) -> Vec<Reply> {
+    (0..n).map(|i| call("Write", json!({"file_path": t.dir.path().join(format!("{tag}{i}")), "content": "x"}))).collect()
+}
+
+fn flow() -> [Reply; 3] {
+    [call("ToolSearch", json!({"query": "select:Workflow"})), call("Skill", json!({"skill": "workflow-authoring"})), call("Workflow", json!({"script": "export const meta = { name: 'w', description: 'd' };\nawait agent('SUB work', { label: 'x' });\nreturn 1;"}))]
+}
+
+async fn yes_to_flow(t: &Test) {
+    let (id, q) = t.question().await;
+    assert!(q.contains("**Workflow**"), "{q}");
+    t.desk.click(OWNER, &id, true);
+}
+
+/// Answers all questions for a while and counts them.
+async fn count(t: &Test, ms: u64) -> usize {
+    let mut n = 0;
+    for _ in 0..ms / 5 {
+        while let Some((id, q)) = { let one = lock(&t.channel.asked).pop(); one } {
+            // The start of the workflow itself.
+            let is_flow = q.contains("**Workflow**");
+            n += usize::from(!is_flow);
+            t.desk.click(OWNER, &id, is_flow);
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    n
+}
+
+#[tokio::test]
+async fn the_limit_holds_for_the_workflow_of_a_guest() {
+    let (t, k) = keyed();
+    lock(&k.main).extend(flow());
+    *lock(&k.sub) = writes(&t, "s", 6).into();
+    let (_, n) = futures::join!(t.hear(GUEST, "Go"), count(&t, 1500));
+    // The start of the workflow was the first question.
+    assert_eq!(n, 2);
+}
+
+#[tokio::test]
+async fn the_limit_holds_after_the_owner_stopped_an_agent() {
+    let (t, k) = keyed();
+    lock(&k.main).push_back(call("Agent", json!({"description": "d", "prompt": "SUB x"})));
+    *lock(&k.sub) = writes(&t, "o", 1).into();
+    let stops = async { t.question().await; assert!(t.rooms.stop(OWNER, THREAD)); };
+    futures::join!(t.hear(OWNER, "Look into it"), stops);
+    lock(&k.main).extend(flow());
+    *lock(&k.sub) = writes(&t, "s", 6).into();
+    let (_, n) = futures::join!(t.hear(GUEST, "Go"), count(&t, 1500));
+    // The start of the workflow was the first question.
+    assert_eq!(n, 2);
+}
+
+#[tokio::test]
+async fn the_limit_holds_while_an_agent_of_the_owner_works() {
+    let (t, k) = keyed();
+    // The workflow's agent waits with its first question until the owner's turn is on.
+    lock(&k.main).extend(flow());
+    *lock(&k.sub) = writes(&t, "s", 6).into();
+    futures::join!(t.hear(GUEST, "Go"), yes_to_flow(&t));
+    let (first, _) = t.question().await;
+    lock(&k.main).push_back(call("Agent", json!({"description": "d", "prompt": "OWN x"})));
+    let all = async {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        t.desk.click(OWNER, &first, false);
+        // The owner's agent takes one of the replies at most; keep it busy: it is the one that has a question of its own open or is done.
+        count(&t, 1500).await
+    };
+    let (_, n) = futures::join!(t.hear(OWNER, "Look into it"), all);
+    // Each message begins the count anew, also one by the owner. Without a limit, there would be five.
+    assert_eq!(n, 3);
+}
+
+#[tokio::test]
+async fn the_workflow_of_the_owner_has_no_limit_whoever_writes() {
+    let (t, k) = keyed();
+    lock(&k.main).extend(flow());
+    *lock(&k.sub) = writes(&t, "s", 6).into();
+    futures::join!(t.hear(OWNER, "Go"), yes_to_flow(&t));
+    let (first, _) = t.question().await;
+    t.hear(GUEST, "Hi all").await;
+    t.desk.click(OWNER, &first, false);
+    let n = 1 + count(&t, 1500).await;
+    assert_eq!((n, lock(&t.channel.posted).iter().filter(|p| p.contains("left out")).count()), (6, 0));
+}
+
+#[tokio::test]
+async fn the_limit_holds_for_a_task_that_a_guest_had_set() {
+    let (t, k) = keyed();
+    let ask = |n: usize| call("AskUserQuestion", json!({"questions": [{"question": format!("Tea {n}?"), "options": [{"label": "Green"}, {"label": "Black"}]}]}));
+    lock(&k.main).extend([ask(0), call("Remind", json!({"text": "Ask about tea", "in_minutes": 1, "task": true, "every": "day"}))]);
+    let morning = async {
+        let (id, _) = t.question().await;
+        assert!(t.rooms.steer(THREAD, "Morning", "", &t.rooms.line_up(THREAD, OWNER)).await);
+        t.desk.pick(OWNER, &id, vec![0]);
+    };
+    futures::join!(t.hear(GUEST, "Every day, ask your owner about tea"), morning);
+    lock(&k.main).extend((0..6).map(ask));
+    let later = jiff::Timestamp::now().checked_add(jiff::Span::new().minutes(2)).unwrap();
+    let task = t.rooms.remind(later, false).await.remove(0);
+    let all = async { let mut n = 0; for _ in 0..300 { let q = lock(&t.channel.asked).pop(); if let Some((id, _)) = q { n += 1; t.desk.pick(OWNER, &id, vec![0]); } tokio::time::sleep(Duration::from_millis(5)).await; } n };
+    let (_, n) = futures::join!(t.rooms.work_on(task), all);
+    assert_eq!(n, 3);
+}
+
+#[tokio::test]
+async fn a_picture_without_text_comes_before_what_is_asked_about_it() {
+    let (t, k) = keyed();
+    t.hear(OWNER, "Hello").await;
+    let pic = || Media { what: "image \"shot.png\"".into(), picture: Err("no".into()), text: None };
+    let g = t.rooms.hear(THREAD, with_media(said(OWNER, ""), async { tokio::time::sleep(Duration::from_millis(50)).await; vec![pic()] }));
+    let o = async { assert!(t.rooms.steer(THREAD, "What is wrong here?", "", &t.rooms.line_up(THREAD, OWNER)).await); };
+    futures::join!(g, o);
+    t.rooms.news(THREAD).await;
+    let all: Vec<_> = lock(&k.sent).iter().map(|m| format!("{m:?}").chars().take(160).collect::<String>()).collect();
+    let at = |w: &str| all.iter().position(|m| m.contains(w)).unwrap();
+    assert!(at("shot.png") < at("What is wrong"), "{all:#?}");
+}
+
+#[tokio::test]
+async fn the_limit_holds_for_a_command_that_goes_to_the_background_by_itself() {
+    let (t, k) = keyed();
+    lock(&k.main).push_back(call("Bash", json!({"command": "sleep 1", "description": "Work", "timeout": 100})));
+    let (_, n) = futures::join!(t.hear(GUEST, "Go"), count2(&t, 500, true));
+    assert_eq!(n, 1, "{:?}", lock(&k.sent).last());
+    let ask = |n: usize| call("AskUserQuestion", json!({"questions": [{"question": format!("Tea {n}?"), "options": [{"label": "Green"}, {"label": "Black"}]}]}));
+    lock(&k.main).extend((0..6).map(ask));
+    let news = async { for _ in 0..200 { t.rooms.news(THREAD).await; tokio::time::sleep(Duration::from_millis(10)).await; } };
+    let (_, n) = futures::join!(news, count2(&t, 2500, true));
+    assert!(n <= 3, "{n}");
+}
+
+async fn count2(t: &Test, ms: u64, yes: bool) -> usize {
+    let mut n = 0;
+    for _ in 0..ms / 5 {
+        while let Some((id, _)) = { let one = lock(&t.channel.asked).pop(); one } { n += 1; t.desk.click(OWNER, &id, yes); }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    n
+}

@@ -42,6 +42,14 @@ fn may_pass(e: &serenity::Error) -> bool {
     }
 }
 
+/// How long Discord gets for a request that others wait for. Its library sets no limit.
+const SOON: Duration = Duration::from_secs(20);
+
+/// What came of it in that time, if anything did.
+async fn soon<T>(work: impl std::future::Future<Output = T>) -> Option<T> {
+    tokio::time::timeout(SOON, work).await.ok()
+}
+
 /// Keeps the newest message of a place, whichever of two is noted first. Gives the one before.
 fn newer(all: &Mutex<HashMap<u64, u64>>, at: u64, message: u64) -> Option<u64> {
     let mut all = all.lock().unwrap_or_else(PoisonError::into_inner);
@@ -362,11 +370,11 @@ impl Bot {
         if let Some((is, _)) = known.filter(|(_, at)| at.elapsed() < HOME) {
             return is;
         }
-        let is = match ctx.http.get_member(guild, UserId::new(self.owner)).await {
-            Ok(_) => true,
-            Err(serenity::Error::Http(e)) if e.status_code().is_some_and(|c| c.as_u16() == 404) => false,
+        let is = match soon(ctx.http.get_member(guild, UserId::new(self.owner))).await {
+            Some(Ok(_)) => true,
+            Some(Err(serenity::Error::Http(e))) if e.status_code().is_some_and(|c| c.as_u16() == 404) => false,
             // Discord can't be asked right now.
-            Err(_) => return known.is_some_and(|(is, _)| is),
+            _ => return known.is_some_and(|(is, _)| is),
         };
         self.homes.lock().unwrap_or_else(PoisonError::into_inner).insert(guild, (is, Instant::now()));
         is
@@ -638,6 +646,7 @@ impl Bot {
         let earlier = if in_thread && !open { String::new() } else { self.earlier(ctx, m, at).await };
         // Heard at the next step, without waiting for the end.
         if in_thread && by == self.owner && found.is_empty() && self.rooms.steer(at, &text, &earlier, &place).await {
+            drop(place);
             let _ = m.react(&ctx.http, ReactionType::Unicode("📨".into())).await;
             return;
         }
@@ -645,7 +654,7 @@ impl Bot {
             at
         } else {
             let new = CreateThread::new(if text.is_empty() { "Media".into() } else { line(&text, 80) }).auto_archive_duration(AutoArchiveDuration::OneDay);
-            match m.channel_id.create_thread_from_message(&ctx.http, m.id, new).await {
+            match soon(m.channel_id.create_thread_from_message(&ctx.http, m.id, new)).await.unwrap_or_else(|| Err(serenity::Error::Other("Discord did not answer"))) {
                 Ok(t) => t.id.get(),
                 Err(e) => {
                     eprintln!("Could not begin a thread in {at}: {e}");
@@ -663,7 +672,7 @@ impl Bot {
         // Shows that the message was seen, also while others are before it. In a channel, typing says enough.
         let seen = ReactionType::Unicode("👀".into());
         if !open {
-            let _ = m.react(&ctx.http, seen.clone()).await;
+            let _ = soon(m.react(&ctx.http, seen.clone())).await;
         }
         // Nobody types and then says nothing, each time that someone else speaks.
         let types = async {
@@ -702,7 +711,7 @@ impl Bot {
     /// What people wrote in the channel right before a message, as far as this conversation did not hear it.
     async fn earlier(&self, ctx: &Context, m: &Message, key: u64) -> String {
         let last = newer(&self.heard, key, m.id.get()).filter(|_| !self.threads);
-        let before = m.channel_id.messages(&ctx.http, GetMessages::new().before(m.id).limit(EARLIER)).await.unwrap_or_default();
+        let before = soon(m.channel_id.messages(&ctx.http, GetMessages::new().before(m.id).limit(EARLIER))).await.and_then(Result::ok).unwrap_or_default();
         let by_people = before.iter().rev().filter(|m| last.is_none_or(|l| m.id.get() > l) && is_by_a_person(m) && !m.content.trim().is_empty());
         // Nobody else can look like the owner by their name.
         let name = |m: &Message| if m.author.id.get() == self.owner { "[the owner]".into() } else { line(m.author.display_name(), 40).replace('[', "(") };
