@@ -8,6 +8,7 @@ use misan_harness::agent::Ended;
 use misan_harness::decisions::Decider;
 use misan_harness::guard::{decided_by, Answer, Approver, Choice, Question};
 use misan_harness::model::{ErrorKind, Heard, Model, ModelError, Reply, Request};
+use misan_harness::place::{labels_in, Place};
 use misan_harness::plugin::Look;
 use misan_harness::record::{Entry, Recorder};
 use misan_harness::session::{self, Config};
@@ -49,6 +50,9 @@ pub struct Reviews {
     pub reads_people: fn(&str) -> bool,
     /// The folder for the record, in which these runs get a folder of their own called `review`.
     pub record: Option<PathBuf>,
+    /// Makes the place of a conversation from its label, and from whether other people wrote in it. What a review keeps is learned there, and in a
+    /// place that others read, it only sees what was learned there. Without this, conversations with a label count as private.
+    pub place: fn(&str, bool) -> Place,
     /// Reviews until a tidy-up is due, and days, if there was a review meanwhile.
     pub tidy_after: u32,
     pub tidy_days: u64,
@@ -71,6 +75,7 @@ impl Default for Reviews {
             people: vec![],
             reads_people: |_| false,
             record: None,
+            place: |label, _| Place::private(label),
             tidy_after: 20,
             tidy_days: 7,
             used: Arc::default(),
@@ -340,6 +345,8 @@ pub async fn review(mut c: Config, growth: &Growth, session: &str, how: &Reviews
     let profile = c.memory.as_ref().and_then(|m| std::fs::read_to_string(m.join("user/profile.md")).ok()).unwrap_or_default();
     // Without the head of the file, which the memory writes.
     let profile = profile.replace("\r\n", "\n");
+    let head = profile.strip_prefix("---\n").and_then(|t| t.split_once("\n---\n")).map_or("", |(h, _)| h);
+    let profile_places = head.lines().find_map(|l| l.strip_prefix("place:")).map(labels_in).unwrap_or_default();
     let profile = profile.strip_prefix("---\n").and_then(|t| t.split_once("\n---\n")).map_or(profile.clone(), |(_, t)| t.to_string());
     let has_user = new.iter().any(|p| matches!(p.what, What::User(_)));
     let by_people = |o: &&ByOthers| seconds(o.at) >= state.began && o.id <= newest && match &o.tool {
@@ -347,12 +354,19 @@ pub async fn review(mut c: Config, growth: &Growth, session: &str, how: &Reviews
         None => how.people.iter().any(|p| o.head.starts_with(p.as_str())),
     };
     let others: Vec<_> = talk.by_others().iter().filter(by_people).cloned().collect();
-    let mode = Mode::Review { from, others: !others.is_empty(), drafts: !how.passed || !how.with_others && (!has_user || !others.is_empty()), talk: talk.clone(), profile, project: about.project.clone() };
+    c.place = about.place.as_deref().map(|l| (how.place)(l, !others.is_empty()));
+    let place = c.place.clone().filter(Place::is_shared);
+    // One from elsewhere is not for here.
+    let profile = if place.as_ref().is_some_and(|p| !p.is_open(&profile_places)) { String::new() } else { profile };
+    let shared = place.is_some();
+    let mode = Mode::Review { shared, from, others: !others.is_empty(), drafts: !how.passed || !how.with_others && (!has_user || !others.is_empty()), talk: talk.clone(), profile, project: about.project.clone() };
     let mut done = Done::default();
     if new.iter().any(|p| how.counts(&p.what)) {
-        let may_see = |s: &str| crate::tidy::may_see(how, Some(&store), s);
+        // A topic of another place would be told to one where others read.
+        let is_open = |s: &str| place.as_ref().is_none_or(|p| store.get(s).ok().and_then(|s| s.place).is_some_and(|l| p.is_open(&[l])));
+        let may_see = |s: &str| crate::tidy::may_see(how, Some(&store), s) && is_open(s);
         let task = task(growth, &learned, &new, &digest::digest(parts, &others, from, how.digest), offset, may_see);
-        let system = prompts::review(growth, !others.is_empty());
+        let system = prompts::review(growth, !others.is_empty(), shared);
         c.over = Some(session.into());
         if !has_user {
             // It counts at once, and nobody whose word counts was there.
@@ -391,12 +405,28 @@ fn task(growth: &Growth, learned: &Learned, new: &[misan_harness::talk::Part], d
     format!("{text}\n\nThe conversation, from {}:\n{digest}\n[End of the conversation]", learned.today())
 }
 
+/// What stands in double quotes in a line, if it says something.
+fn quotes(line: &str) -> Vec<String> {
+    let l = line.replace(['“', '”', '„'], "\"");
+    l.split('"').skip(1).step_by(2).filter(|q| !signs::says_little(q)).map(String::from).collect()
+}
+
 /// What stands against a call in a review. New lines of the profile must rest on the user's own words.
-/// With messages by `others` in it, all other memories stay as they are, since they count at once.
-pub(crate) fn against(look: &Look, talk: &Talk, from: i64, profile: &str, others: bool) -> Option<String> {
+/// With messages by `others` in it, all other memories stay as they are, since they count at once. Where others read the conversation (`shared`),
+/// there is often no profile, so there they can be written, but each line has to rest on the user's words like one of the profile.
+pub(crate) fn against(look: &Look, talk: &Talk, from: i64, profile: &str, others: bool, shared: bool) -> Option<String> {
     // The memory takes other ways to write it for the same name.
     let name = look.input["name"].as_str().unwrap_or_default().trim().to_lowercase();
     let name = name.strip_suffix(".md").unwrap_or(&name).replace(|c: char| !c.is_alphanumeric(), "");
+    if look.tool == "MemorySave" && name != "profile" && others && shared {
+        let (about, text) = (look.input["description"].as_str().unwrap_or_default(), look.input["text"].as_str().unwrap_or_default());
+        let quoted = |l: &str| quotes(l).iter().any(|q| talk.user_said(q).is_some_and(|i| talk.parts()[i].id > from));
+        let bad: Vec<_> = std::iter::once(about).chain(text.lines()).filter(|l| !signs::words(l).is_empty() && !quoted(l)).collect();
+        return (!bad.is_empty()).then(|| format!(
+            "Other people wrote in this conversation, so the description and each line of the text of a memory end with the user's own words from it in \
+             double quotes. These have none that the user wrote:\n{}", bad.join("\n")
+        ));
+    }
     if look.tool == "MemorySave" && name != "profile" && others {
         return Some("Other people wrote in this conversation, so of the memories only profile can be changed here.".into());
     }
@@ -407,10 +437,6 @@ pub(crate) fn against(look: &Look, talk: &Talk, from: i64, profile: &str, others
     let old: Vec<_> = profile.lines().map(flat).collect();
     let text = look.input["text"].as_str().unwrap_or_default();
     let is_new = |l: &&str| !flat(l).is_empty() && !old.contains(&flat(l));
-    let quotes = |l: &str| -> Vec<String> {
-        let l = l.replace(['“', '”', '„'], "\"");
-        l.split('"').skip(1).step_by(2).filter(|q| !signs::says_little(q)).map(String::from).collect()
-    };
     // A line that was there can be put in other words, as long as it keeps what the user said.
     let held = |t: &str, q: &str| format!(" {} ", flat(t)).contains(&format!(" {} ", flat(q)));
     let rests = |l: &str| quotes(l).iter().any(|q| held(profile, q) || talk.user_said(q).is_some_and(|i| talk.parts()[i].id > from));
@@ -433,5 +459,5 @@ pub(crate) fn against(look: &Look, talk: &Talk, from: i64, profile: &str, others
 /// Notes a change that no model asked for.
 pub(crate) fn by_itself(mode: &Mode, reason: &str) -> Why {
     let (reason, evidence, session) = (reason.into(), String::new(), String::new());
-    Why { by: mode.by(), reason, evidence, session, others: false, batch: mode.batch(), draft: None }
+    Why { by: mode.by(), reason, evidence, session, others: false, batch: mode.batch(), draft: None, places: None }
 }

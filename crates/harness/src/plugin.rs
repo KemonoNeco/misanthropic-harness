@@ -300,7 +300,7 @@ impl Registry {
         self.closed.push(file.into());
     }
 
-    /// Refuses to read what is in this folder, and asks before a change to it. For what holds a password. See [`Settings::lock_away`].
+    /// Refuses to read this file, or what is in this folder, and asks before a change to it. For what holds a password. See [`Settings::lock_away`].
     pub fn lock_away(&mut self, folder: &Path) {
         self.locked_away.push(folder.into());
     }

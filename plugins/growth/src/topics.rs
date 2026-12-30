@@ -147,7 +147,9 @@ pub fn with(here: &Here, n: &Noticed) -> Result<Topic, String> {
             }
             // The sentence about a figure is always almost the same, whatever was noticed.
             let is_like = |t: &Topic| !(n.others && n.counted) && signs::alike(&t.about, about) >= 0.6;
-            if let Some(t) = load(&here.learned).into_iter().find(is_like) {
+            let places = here.learned.places();
+            let is_here = |t: &Topic| here.is_open(&places.of(&file(&t.name), Some(&t.text())));
+            if let Some(t) = load(&here.learned).into_iter().filter(is_here).find(is_like) {
                 return Err(format!("There is the topic {} already: {}. File it there.", t.name, t.about));
             }
             Topic { name, about: line(about), lines: vec![] }
@@ -179,13 +181,24 @@ pub fn with_together(here: &Here, text: &str) -> Result<String, String> {
     Ok(lines.join("\n") + "\n")
 }
 
+/// All of these lines without the ids of the conversations, each with the labels of where that was.
+pub fn each_together(here: &Here) -> Vec<(String, Vec<String>)> {
+    let text = here.learned.read(TOGETHER).unwrap_or_default();
+    let of: BTreeMap<_, _> = here.learned.journal().into_iter().filter(|c| c.file == TOGETHER).map(|c| (c.session, c.places)).collect();
+    let one = |l: &str| {
+        let (line, session) = l.rsplit_once(" [").unwrap_or((l, ""));
+        (line.to_string(), of.get(session.trim_end_matches(']')).cloned().unwrap_or_default())
+    };
+    text.lines().filter(|l| !l.trim().is_empty()).map(one).collect()
+}
+
 /// The newest lines that fit, the newest last and without the ids of the conversations.
 pub fn together(here: &Here) -> Option<String> {
-    let text = here.learned.read(TOGETHER)?;
+    let mut lines = each_together(here);
+    lines.retain(|(_, places)| here.is_open(places));
     let mut left = here.limits.together_chars;
     let mut all = vec![];
-    for l in text.lines().rev().filter(|l| !l.trim().is_empty()) {
-        let l = l.rsplit_once(" [").map_or(l, |(l, _)| l);
+    for (l, _) in lines.into_iter().rev() {
         let Some(rest) = left.checked_sub(l.chars().count() + 1) else { break };
         left = rest;
         all.push(l);

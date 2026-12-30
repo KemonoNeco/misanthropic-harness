@@ -1113,7 +1113,7 @@ mod tests {
         assert_eq!(w.commands().iter().map(|c| c.name).collect::<Vec<_>>(), ["tools", "mcp", "traffic", "learned", "undo-learned", "decisions"]);
         assert_eq!(w.command("learned", "").await.unwrap(), "It has learned nothing yet.");
         let learned = Learned::new(&home.path().join("agents/assistant"), 0);
-        let why = Why { by: By::Review, reason: "You like it.".into(), evidence: String::new(), session: "s".into(), others: false, batch: None, draft: None };
+        let why = Why { by: By::Review, reason: "You like it.".into(), evidence: String::new(), session: "s".into(), others: false, batch: None, draft: None, places: None };
         let id = learned.change(vec![(SELF.into(), Some("I joke.\n".into()))], &why).unwrap()[0].id;
         let shown = w.command("learned", "").await.unwrap();
         assert!(shown.contains("You like it.") && shown.contains(&format!("{id}  ")), "{shown}");

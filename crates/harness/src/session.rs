@@ -11,7 +11,7 @@ use crate::local::{self, LocalOnly, Reach};
 use crate::loops::{self, Limits, LoopGuard};
 use crate::memory::{self, Memory};
 use crate::place::{self, Place};
-use crate::plugin::{Base, Onlooker, Plugin, Registry, States, Unasked, JUDGE, LOOKS, RESERVED, STATE};
+use crate::plugin::{Base, Onlooker, Plugin, Registry, Section, States, Unasked, JUDGE, LOOKS, RESERVED, STATE};
 use crate::record::{About, Asked, Counts, CountsAs, Recorder};
 use crate::requests::Requests;
 use crate::retry::{self, Retries, Tries, Try};
@@ -685,7 +685,12 @@ pub async fn start(mut c: Config) -> io::Result<Agent> {
     failures.into_iter().for_each(|f| notices.send(f));
     common.extend(plugins.tools.iter().cloned());
 
-    let (sections, utc_offset) = (std::mem::take(&mut plugins.sections), c.utc_offset);
+    let (mut sections, utc_offset) = (std::mem::take(&mut plugins.sections), c.utc_offset);
+    if c.place.as_ref().is_some_and(Place::is_shared) {
+        // It is on the user themselves, and written for the agent alone.
+        let text = "Your user wrote something about themselves for you. It is left out here, since others can read this conversation.";
+        sections.push(Section::new("About your user", "This comes with the harness.", 500, move || Some(text.into())).in_place_of(&["USER.md"]));
+    }
     let of_plugins = sections.clone();
     let around = move |settings: &Settings, model: &Arc<dyn Model>, program: &str, plugins: &str, folder: Option<&layers::Agent>, sub: bool| {
         let a = Around { settings, model: model.name(), window: model.window(), program, plugins, sections: &of_plugins, utc_offset };

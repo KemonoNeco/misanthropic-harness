@@ -778,14 +778,16 @@ impl Settings {
         None
     }
 
-    /// Refuses to read what is in this folder, whatever else is allowed, and asks before a change to it as [`Settings::guard`] does.
+    /// Refuses to read this file, or what is in this folder, whatever else is allowed, and asks before a change to it as [`Settings::guard`] does.
     /// A command that reads all below a folder further up asks too.
     pub fn lock_away(&mut self, folder: &Path) -> Result<(), String> {
         let folder = end_of(folder);
         // Nothing in its name may stand for something else in a rule. On Unix, a full path starts with two slashes there.
         let name = globset::escape(&display(&folder));
-        let rule = self.rule(&format!("Read({}{name}/**)", if cfg!(windows) { "" } else { "/" }), true)?;
-        self.deny.push(rule);
+        for end in ["/**", ""] {
+            let rule = self.rule(&format!("Read({}{name}{end})", if cfg!(windows) { "" } else { "/" }), true)?;
+            self.deny.push(rule);
+        }
         self.guard(&folder);
         self.locked_away.push(folder);
         Ok(())

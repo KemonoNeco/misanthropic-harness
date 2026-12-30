@@ -46,6 +46,8 @@ pub struct Rank {
     /// The highest come first.
     pub rank: u64,
     pub note: Option<String>,
+    /// It is not in the list and can't be loaded, such as one from a [place](crate::place) that is not for here.
+    pub hidden: bool,
 }
 
 /// A folder with skills that has a heading and room of its own in the list, so that they take none from the user's. A skill

@@ -161,7 +161,9 @@ impl Skill {
 
     /// The same with folders of plugins, which have room of their own in the list.
     pub(crate) fn with(folders: &[PathBuf], more: &[Skills], settings: &Settings) -> Skill {
-        let all = find(folders, more, settings);
+        let mut all = find(folders, more, settings);
+        let ranks: Vec<_> = more.iter().map(|m| m.rank.clone()).collect();
+        all.retain(|name, f| f.of_plugin.is_none_or(|i| !ranks[i](name).hidden));
         let about = "Loads a skill: instructions for a kind of task. Load it before you start.\nSkills:\n";
         let mut text = about.to_string();
         // Those of the project come last, under a line of their own.

@@ -3,7 +3,8 @@
 
 use misan_harness::layers::{clock, day};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
-use std::collections::BTreeMap;
+use misan_harness::place::{with_labels, BEFORE};
+use std::collections::{BTreeMap, HashMap};
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -55,6 +56,9 @@ pub struct Change {
     /// It waited as a draft, and this is the conversation that the draft came from.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub draft: Option<String>,
+    /// The labels of the places where it was learned.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub places: Vec<String>,
 }
 
 /// Why something is changed.
@@ -67,6 +71,8 @@ pub struct Why {
     pub others: bool,
     pub batch: Option<String>,
     pub draft: Option<String>,
+    /// The labels of where it was learned. Nothing for what the harness or the user does to a text that is there, which keeps those that it has.
+    pub places: Option<Vec<String>>,
 }
 
 #[derive(Clone, Debug)]
@@ -130,7 +136,25 @@ fn back(journal: &[Change], id: u64, keep: bool) -> Result<(BTreeMap<String, Opt
 /// For the line about a text that no change in the journal left.
 fn outside(by: By, why: &Why) -> Why {
     let reason = if by == By::User { "Changed outside of the program." } else { "The change before this was cut off." };
-    Why { by, reason: reason.into(), evidence: String::new(), others: false, batch: None, draft: None, ..why.clone() }
+    Why { by, reason: reason.into(), evidence: String::new(), others: false, batch: None, draft: None, places: Some(vec![]), ..why.clone() }
+}
+
+/// The labels of the files, as the journal has them.
+pub struct Places {
+    all: HashMap<String, Vec<String>>,
+    last: HashMap<String, Option<String>>,
+}
+
+impl Places {
+    /// The labels of a file with this text.
+    pub fn of(&self, file: &str, text: Option<&str>) -> Vec<String> {
+        let mut labels = self.all.get(file).cloned().unwrap_or_default();
+        let is_known = self.last.get(file).is_some_and(|l| l.as_deref() == text);
+        if !is_known && text.is_some() {
+            labels = with_labels(labels, [BEFORE.to_string()]);
+        }
+        labels
+    }
 }
 
 impl Learned {
@@ -270,6 +294,19 @@ impl Learned {
         text.split(|b| *b == b'\n').filter_map(|l| serde_json::from_slice(l).ok()).collect()
     }
 
+    /// Where what is in each file was learned. One that anything unlabelled went into counts as learned in private, and so does one that the
+    /// user changed by hand.
+    pub fn places(&self) -> Places {
+        let (mut all, mut last) = (HashMap::<String, Vec<String>>::new(), HashMap::new());
+        for c in self.journal() {
+            let of_it = all.entry(c.file.clone()).or_default();
+            let new = if c.places.is_empty() { vec![BEFORE.to_string()] } else { c.places };
+            *of_it = with_labels(std::mem::take(of_it), new);
+            last.insert(c.file, c.after);
+        }
+        Places { all, last }
+    }
+
     fn note(&self, changes: &[Change]) -> Result<(), String> {
         let path = self.path(JOURNAL);
         let write = || {
@@ -316,9 +353,10 @@ impl Learned {
     }
 
     fn entry(&self, id: u64, at: SystemTime, file: &str, after: Option<String>, why: &Why, undoes: Option<u64>) -> Change {
-        let Why { by, reason, evidence, session, others, batch, draft } = why.clone();
+        let Why { by, reason, evidence, session, others, batch, draft, places } = why.clone();
+        let places = places.unwrap_or_else(|| self.places().of(file, self.read(file).as_deref()));
         let (at, when) = (seconds(at), clock(at, self.utc_offset));
-        Change { id, at, when, by, file: file.into(), after, reason, evidence, session, others, batch, undoes, draft }
+        Change { id, at, when, by, file: file.into(), after, reason, evidence, session, others, batch, undoes, draft, places }
     }
 
     /// Changes files, each noted in the journal first. Fails without a change if nothing would be different.
@@ -459,7 +497,7 @@ mod tests {
     use super::*;
 
     fn why(by: By, batch: Option<&str>) -> Why {
-        Why { by, reason: "r".into(), evidence: String::new(), session: "s".into(), others: false, batch: batch.map(Into::into), draft: None }
+        Why { by, reason: "r".into(), evidence: String::new(), session: "s".into(), others: false, batch: batch.map(Into::into), draft: None, places: None }
     }
 
     #[test]
