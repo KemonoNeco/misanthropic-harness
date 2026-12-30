@@ -100,7 +100,7 @@ pub(crate) struct Hall {
     /// What the user set, from before any agent of this program could change it.
     wanted: Arc<Mutex<Wanted>>,
     /// What the looks at the proofs told the user.
-    told: Mutex<HashSet<String>>,
+    pub told: Mutex<HashSet<String>>,
     refused: Mutex<Refusals>,
     /// One question at a time, whoever asks.
     turn: Arc<tokio::sync::Mutex<()>>,
