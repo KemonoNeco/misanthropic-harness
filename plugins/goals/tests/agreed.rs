@@ -154,3 +154,33 @@ async fn it_ends_with_the_goal() {
     p.goals.agree(p.id, &[check(TEST)]).unwrap();
     assert_eq!((asked(&p.run([says("done")], []).await), runs(&p)), (vec![], 2));
 }
+
+/// The usual commands for tests ask nothing once they were agreed to, though agents wrote what they run: that is what they are for.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_usual_tests_of_a_project_run_without_a_question() {
+    let write = |path: &str, content: &str| one("Write", json!({"file_path": path, "content": content}));
+    let all = [
+        ("cargo test", "src/lib.rs", "#[test]\nfn it_adds() {\n    std::fs::write(\"/tmp/x\", \"\").unwrap();\n    assert_eq!(1 + 1, 2);\n}\n"),
+        ("npm test", "package.json", "{\"name\": \"p\", \"scripts\": {\"test\": \"node test.js\", \"build\": \"rm -rf dist && tsc\"}}"),
+        ("npm test -- --run", "test.js", "const fs = require('fs');\nfs.rmSync('dist', {recursive: true, force: true});\nconsole.log('ok');\n"),
+        ("python3 -m pytest -q", "test_a.py", "import subprocess, os\n\ndef test_a():\n    os.makedirs('d', exist_ok=True)\n    assert subprocess.run(['true']).returncode == 0\n"),
+        ("pytest", "conftest.py", "import shutil\n\ndef pytest_configure(config):\n    shutil.rmtree('build', ignore_errors=True)\n"),
+        ("make test", "Makefile", "test:\n\tmkdir -p build\n\techo ok\n"),
+        ("make -j4 check", "Makefile", "check: build\n\t./run-tests\nbuild:\n\tcc -o run-tests tests.c\n"),
+        ("go test ./...", "a_test.go", "package a\n\nimport \"testing\"\n\nfunc TestA(t *testing.T) {}\n"),
+        ("./test.sh", "test.sh", "#!/bin/sh\nset -e\nmkdir -p out\necho ok > out/a\n"),
+    ];
+    let mut asks = vec![];
+    for (command, file, content) in all {
+        let p = Proving::new(&[check(command)], &[], |_| {});
+        p.goals.agree(p.id, &[check(command)]).unwrap();
+        let run = p.run([write(file, content), one("Bash", json!({"command": command})), says("done")], [Answer::No, Answer::No, Answer::No]).await;
+        asks.extend(run.asked.iter().map(|q| format!("{command}: {q:?}")));
+    }
+    assert!(asks.is_empty(), "{}", asks.join("\n"));
+    // One that deletes files is asked about if an agent wrote it, as each such command is. The user may not have known of that.
+    let p = Proving::new(&[check("make test")], &[], |_| {});
+    p.goals.agree(p.id, &[check("make test")]).unwrap();
+    let run = p.run([write("Makefile", "test:\n\trm -rf build\n"), says("done")], [Answer::No]).await;
+    assert_eq!(asked(&run), ["make test"]);
+}

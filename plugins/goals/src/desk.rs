@@ -110,21 +110,11 @@ pub struct Wanted {
     /// How the goal itself is proven. Without that, another agent judges it.
     pub proof: Option<Proof>,
     pub criteria: Vec<Criterion>,
-    /// More goals of the same work, which all have to be reached.
-    pub others: Vec<Aim>,
     /// One agent plans and works, without a crew.
     pub alone: bool,
     pub frozen: Vec<PathBuf>,
     pub reads: Vec<TaskId>,
     pub budget: More,
-}
-
-/// One of several goals.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct Aim {
-    pub goal: String,
-    pub proof: Option<Proof>,
-    pub criteria: Vec<Criterion>,
 }
 
 /// How much a goal can cost in money.
@@ -194,13 +184,12 @@ impl More {
 
 impl Wanted {
     /// The words that begin a line of their own below a goal, or that are an option on a command line, with what follows and what it means.
-    pub const PARTS: [(&'static str, &'static str, &'static str); 12] = [
+    pub const PARTS: [(&'static str, &'static str, &'static str); 11] = [
         ("check", "COMMAND", "it is proven when this command ends without an error. After a criterion, it proves that one"),
         ("files", "PATTERN", "it is proven when all files that fit were read, such as docs/*.md, or a share: 80% docs/*.md"),
         ("criterion", "TEXT", "something that has to be so at the end. Can be repeated"),
         ("look", "", "you look at it yourself in the end, and say yes or no"),
         ("freeze", "PATH", "a file or folder that nobody may change, such as the tests. Can be repeated"),
-        ("goal", "TEXT", "one more goal of the same work. What follows is about that one"),
         ("alone", "", "one agent plans and works, without a crew"),
         ("reads", "NUMBER", "an earlier goal whose results this one can read"),
         ("rounds", "NUMBER", "at most so many rounds of planning and work items (default: 30)"),
@@ -230,16 +219,12 @@ impl Wanted {
                 }
             }
             "look" => Proof::Look,
-            "goal" => {
-                self.others.push(Aim { goal: value.into(), ..Aim::default() });
-                return Ok(true);
-            }
             "alone" => {
                 self.alone = true;
                 return Ok(true);
             }
             "criterion" => {
-                self.last().2.push(Criterion { text: value.into(), proof: Proof::Judged });
+                self.criteria.push(Criterion { text: value.into(), proof: Proof::Judged });
                 return Ok(true);
             }
             "freeze" => {
@@ -252,39 +237,24 @@ impl Wanted {
             }
             _ => return self.budget.takes(name, value),
         };
-        let (_, of_goal, criteria) = self.last();
-        match criteria.last_mut() {
+        match self.criteria.last_mut() {
             Some(c) if c.proof == Proof::Judged => c.proof = proof,
-            None if of_goal.is_none() => *of_goal = Some(proof),
+            None if self.proof.is_none() => self.proof = Some(proof),
             _ => {
                 let text = match &proof {
                     Proof::Check { command, .. } => format!("This runs without an error: {}", in_one_line(command)),
                     Proof::Measure { pattern, percent } => format!("{percent}% of {pattern} were read"),
                     _ => "The user looked at it".into(),
                 };
-                criteria.push(Criterion { text, proof });
+                self.criteria.push(Criterion { text, proof });
             }
         }
         Ok(true)
     }
 
-    /// The goal that was named last, with its proof and its criteria.
-    fn last(&mut self) -> (&mut String, &mut Option<Proof>, &mut Vec<Criterion>) {
-        match self.others.last_mut() {
-            Some(a) => (&mut a.goal, &mut a.proof, &mut a.criteria),
-            None => (&mut self.goal, &mut self.proof, &mut self.criteria),
-        }
-    }
-
-    /// All of them.
-    fn aims(&self) -> Vec<Aim> {
-        let first = Aim { goal: self.goal.clone(), proof: self.proof.clone(), criteria: self.criteria.clone() };
-        [first].into_iter().chain(self.others.iter().cloned()).collect()
-    }
-
-    /// The words of the user. A line that begins with the name of a part and a colon is that part, and all other lines are the goal that was named last.
+    /// The words of the user. A line that begins with the name of a part and a colon is that part, and all other lines are the goal.
     pub fn read(text: &str) -> Result<Wanted, String> {
-        let mut out = Wanted::default();
+        let (mut out, mut goal) = (Wanted::default(), vec![]);
         for (i, line) in text.trim().lines().enumerate() {
             let line_ = line.trim();
             let (name, value) = line_.split_once(':').unwrap_or((line_, ""));
@@ -292,15 +262,10 @@ impl Wanted {
             // The first line is the goal, whatever it looks like. A word alone in a line is only a part if nothing has to follow it.
             let is_part = i > 0 && (line_.contains(':') || name == "look" || name == "alone");
             if !(is_part && out.takes(&name, value)?) {
-                let goal = out.last().0;
-                if i > 0 {
-                    goal.push('\n');
-                }
-                goal.push_str(line);
+                goal.push(line);
             }
         }
-        out.goal = out.goal.trim().into();
-        out.others.iter_mut().for_each(|a| a.goal = a.goal.trim().into());
+        out.goal = goal.join("\n").trim().into();
         Ok(out)
     }
 
@@ -310,8 +275,8 @@ impl Wanted {
             by: crate::mark()?,
             project: project.into(),
             title,
-            goals: self.aims().into_iter().map(|a| (a.goal, a.proof.unwrap_or(Proof::Judged))).collect(),
-            criteria: self.aims().into_iter().enumerate().flat_map(|(i, a)| a.criteria.into_iter().map(move |c| (i, c))).collect(),
+            goals: vec![(self.goal.clone(), self.proof.clone().unwrap_or(Proof::Judged))],
+            criteria: self.criteria.iter().map(|c| (0, c.clone())).collect(),
             alone: self.alone,
             frozen: self.frozen.clone(),
             budget: self.budget.on(Budget::default()),
@@ -355,7 +320,7 @@ impl Order {
     /// What the user can type, with what it does.
     pub const ALL: [(&'static str, &'static str); 16] = [
         ("", "all goals"),
-        ("set TEXT", "a new goal. Lines below it can say more: check: COMMAND, criterion: TEXT, goal: ONE MORE, freeze: PATH, rounds: 30"),
+        ("set TEXT", "a new goal, also without the word set. Lines below it can say more: check: COMMAND, criterion: TEXT, freeze: PATH, rounds: 30"),
         ("suggest TEXT", "the same, but a model first suggests how to tell that it is reached"),
         ("start [1 3]", "begin with what was shown, or with only these of what was suggested. 0 is none of them"),
         ("show [N] [all | #12]", "how a goal stands, or all that was done and found for it, or one part of that by its number"),
@@ -423,6 +388,8 @@ impl Order {
             "hold" => limit(true)?,
             "drop" => limit(false)?,
             "let-run" => Order::LetRun,
+            // A sentence is a goal. One or two words can be a mistake in typing, and that must not begin something.
+            _ if text.split_whitespace().nth(2).is_some() && number(rest.split_whitespace().next().unwrap_or_default()).is_none() => Order::Set(Wanted::read(text)?),
             _ => return Err(format!("There is no {word:?} for goals. A new one begins with set.\n{}", Order::help(""))),
         })
     }
@@ -815,7 +782,7 @@ impl Desk {
 
     /// Adds the goal at once, if nothing in it has to be shown before.
     async fn sets(&self, wanted: Wanted, suggested: usize, held: Option<String>) -> Result<String, String> {
-        if wanted.aims().iter().any(|a| a.goal.is_empty()) {
+        if wanted.goal.is_empty() {
             return Err(format!("Say what the goal is: {}set TEXT", self.0.before));
         }
         let crew = self.crew_for(wanted.budget.money).await?;
@@ -832,18 +799,14 @@ impl Desk {
 
     fn draft(&self, w: &Wanted, suggested: usize, services: &str) -> String {
         let before = &self.0.before;
-        let mut out = "Nothing has begun yet. ".to_string();
-        for (n, a) in w.aims().iter().enumerate() {
-            out += &format!("{}:\n{}\n", if n == 0 { "The goal" } else { "And the goal" }, a.goal);
-            if let Some(p) = &a.proof {
-                out += &format!("  {}\n", how(p));
-            }
-            // Only for a single goal something is suggested.
-            let own = a.criteria.len() - suggested;
-            for (i, c) in a.criteria.iter().enumerate() {
-                let mark = if i < own { "  -".to_string() } else { format!("{:>3}.", i - own + 1) };
-                out += &format!("{mark} {}\n     {}\n", c.text, how(&c.proof));
-            }
+        let mut out = format!("Nothing has begun yet. The goal:\n{}\n", w.goal);
+        if let Some(p) = &w.proof {
+            out += &format!("  {}\n", how(p));
+        }
+        let own = w.criteria.len() - suggested;
+        for (i, c) in w.criteria.iter().enumerate() {
+            let mark = if i < own { "  -".to_string() } else { format!("{:>3}.", i - own + 1) };
+            out += &format!("{mark} {}\n     {}\n", c.text, how(&c.proof));
         }
         out += &format!("Budget: {}{}.\n", w.budget.on(Budget::default()), w.budget.money.map(|m| format!(", {m}")).unwrap_or_default());
         if !services.is_empty() {
@@ -860,9 +823,6 @@ impl Desk {
     async fn suggests(&self, mut wanted: Wanted) -> Result<String, String> {
         if wanted.goal.is_empty() {
             return Err(format!("Say what the goal is: {}suggest TEXT", self.0.before));
-        }
-        if !wanted.others.is_empty() {
-            return Err(format!("A model suggests something for one goal at a time. {}set TEXT begins with several.", self.0.before));
         }
         let crew = self.crew_for(wanted.budget.money).await?;
         let services = services(&Crew { workers: vec![], judge: None, ..crew.clone() });

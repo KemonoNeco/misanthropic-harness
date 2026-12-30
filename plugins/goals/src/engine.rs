@@ -649,6 +649,8 @@ struct Now {
     /// What the last look found missing, for the next round of the planner. And whether a round knows it already.
     missing: Option<Words>,
     is_told: bool,
+    /// The items without a decision that the planner heard of last.
+    stuck: Vec<NodeId>,
     /// What the planner said last.
     said: Words,
     brake: Brake,
@@ -751,6 +753,7 @@ impl Engine {
         hall.care.looks_over().await;
         let now = Instant::now();
         let mut now = Now {
+            stuck: vec![],
             missing: None,
             is_told: false,
             said: Words::default(),
@@ -858,6 +861,16 @@ impl Engine {
                         }));
                     }
                 } else if may && is_idle && (now.changed.is_none() || is_last) {
+                    let stuck = if is_last || mode::needs(&now.said.text).is_some() { vec![] } else { at.stuck.clone() };
+                    if stuck != now.stuck {
+                        // Dropped since, or some that nobody decided about: then it is too early for a look.
+                        let all = stuck.iter().map(|i| format!("#{i}")).collect::<Vec<_>>().join(", ");
+                        let text = format!("These items came to no end: {all}. Open each again with a better text, put another one in its place, or drop it with the reason. \
+                                            Until then the proofs are not looked at.");
+                        (now.missing, now.is_told) = ((!stuck.is_empty()).then(|| Words::from(text.as_str())), false);
+                        now.stuck = stuck;
+                        continue;
+                    }
                     // The planner has nothing more in mind, so the proofs are looked for.
                     if now.is_told && !is_last && mode::needs(&now.said.text).is_none() {
                         let missing = now.missing.as_ref().map(|w| w.text.clone()).unwrap_or_default();
@@ -975,7 +988,9 @@ impl Engine {
             let items = |state| graph.nodes.iter().filter(|n| n.kind == Kind::Item && n.state == state).map(|n| n.id).collect();
             // Without a manager they count as soon as their worker is gone.
             let reported = if hall.crew.manager { items(State::Reported) } else { vec![] };
-            Ok(At { end, open: items(State::Open), reported, news: crate::planner::has_news(&task.news()?, hall.given.load(Ordering::SeqCst)) })
+            let is_stuck = |n: &&Node| n.kind == Kind::Item && matches!(n.state, State::Blocked | State::OutOfSteps | State::Stopped);
+            let stuck = graph.nodes.iter().filter(is_stuck).map(|n| n.id).collect();
+            Ok(At { end, open: items(State::Open), reported, stuck, news: crate::planner::has_news(&task.news()?, hall.given.load(Ordering::SeqCst)) })
         });
         match looked.await {
             Ok(at) => Ok(Some(at)),
@@ -1020,6 +1035,7 @@ impl Engine {
                 now.is_unlooked = true;
                 // There is something new to look at.
                 (now.missing, now.is_told) = (None, false);
+                now.stuck.clear();
                 if let Worked::Lost = worked {
                     hall.care.tell(&format!("The worker at item {item} stopped, since the item was opened again, or its time ran out while the database was away. Another one goes on with it."), json!({"item": item.0}));
                 }
@@ -1252,6 +1268,8 @@ struct At {
     open: Vec<NodeId>,
     /// Handed in, and the manager has to look at them.
     reported: Vec<NodeId>,
+    /// Items that came to no end and that nobody decided about.
+    stuck: Vec<NodeId>,
     /// Something changed that the planner has not seen.
     news: bool,
 }

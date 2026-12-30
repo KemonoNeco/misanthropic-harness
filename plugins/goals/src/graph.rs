@@ -926,7 +926,22 @@ fn rests_on(w: &mut Work, task: TaskId, node: NodeId, calls: &[i64]) -> Result<b
          JOIN goal_things t ON t.task = $1 AND t.what = 'file' AND t.name = c.path ORDER BY t.id, c.id DESC ON CONFLICT DO NOTHING"
     );
     w.run(&sql, &[&task.0, &calls, &node.0])?;
+    // Pages and services have no path, so they are told by the call. Whoever brought a fact from one has looked at it.
+    let sql = r"SELECT tool, input, output FROM goal_calls WHERE task = $1 AND id = ANY($2) AND (tool = 'WebFetch' OR tool LIKE 'mcp\_\_%') ORDER BY id";
+    let opened: Vec<Pointer> = w.rows(sql, &[&task.0, &calls])?.iter().flat_map(|r| opened(r.get(0), r.get(1), r.get(2))).collect();
+    map(w, task, node, &opened, false)?;
     Ok(is_new)
+}
+
+/// The page or the service that a call opened, with the checksum of what it gave. Nothing that the map can't hold as a name.
+fn opened(tool: &str, input: &str, output: &str) -> Vec<Pointer> {
+    // A long one was cut in the middle when it was saved, and then nobody can tell.
+    let input: serde_json::Value = serde_json::from_str(input).unwrap_or_default();
+    let service = tool.strip_prefix("mcp__").and_then(|t| t.split_once("__")).map(|(server, _)| ("service", server.to_string()));
+    // Another place in the same page is no other page.
+    let page = input["url"].as_str().map(|u| ("page", u.split('#').next().unwrap_or(u).trim().to_string()));
+    let all = service.into_iter().chain(page).map(|(what, name)| Pointer { what: what.into(), name, sum: Some(crate::forbids::sum_of(output)) });
+    all.filter(|p| check_things(std::slice::from_ref(p)).is_ok()).collect()
 }
 
 /// A new node that was looked over, so that it can be saved within a step.

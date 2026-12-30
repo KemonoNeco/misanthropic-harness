@@ -321,43 +321,6 @@ async fn the_user_opens_what_a_goal_rests_on() {
     assert!(chat.command("evidence 1").await.is_err());
 }
 
-/// 1.1. A piece of work can have several goals, each with its own criteria and proofs. It is done once all are reached.
-#[tokio::test(flavor = "multi_thread")]
-async fn several_goals_are_set_at_once_and_all_have_to_be_reached() {
-    let w = Wanted::read("First\nmore of it\ncheck: test -f made\ncriterion: It is fast\nlook\ngoal: Second\nits second line\ncheck: test -f also\ngoal: Third\nrounds: 9").unwrap();
-    assert_eq!((w.goal.as_str(), w.criteria.len(), w.budget.rounds), ("First\nmore of it", 1, Some(9)));
-    let others: Vec<_> = w.others.iter().map(|a| (a.goal.as_str(), a.proof.is_some(), a.criteria.len())).collect();
-    assert_eq!(others, [("Second\nits second line", true, 0), ("Third", false, 0)]);
-    // The same from a command line.
-    let part = |n: &str, v: &str| (n.to_string(), v.to_string());
-    let Order::Set(w) = Order::of("set First", &[part("check", "true"), part("goal", "Second"), part("look", ""), part("alone", "")]).unwrap() else { panic!() };
-    assert_eq!((w.others[0].goal.as_str(), &w.others[0].proof, w.alone), ("Second", &Some(Proof::Look), true));
-
-    let mut d = d("touch made", |_| ());
-    // With several goals open, an item says which one it is for.
-    let planner = Does::new(|r, _| Ok(match crew::replies(r) {
-        0 if !crew::all(r).contains("Make the thing") => crew::one("GoalPlan", json!({"action": "item", "text": "Make the thing", "goal": 1})),
-        _ => says("All is planned."),
-    }));
-    let (_, worker) = crew_of("touch made");
-    let house = Arc::new(Rooms { dir: d.dir.path().into(), planner, worker, judge: Judges::agrees(), asked: User::new(Answer::Yes), told: Mutex::default(), heard: Mutex::default(), change: |_| () });
-    (d.house, d.desk) = (house.clone(), Desk::new(open(&d.place), &d.dir.path().join("p"), "/goal ", Some(house)));
-    assert!(d.desk.command("suggest One\ngoal: Two").await.unwrap_err().contains("one goal at a time"));
-    assert!(d.desk.command("set One\ngoal:").await.unwrap_err().contains("goal needs a value"));
-    let set = d.says("set Make the file\ncheck: test -f made\ncriterion: It is there\ncheck: ls made\ngoal: Make another\ncheck: test -f other").await;
-    assert!(set.contains("] Make the file\n") && set.contains("] Make another\n") && set.contains("test -f other"), "{set}");
-    d.over().await;
-    // The worker made only the first. Another agent judges once all that can be tested is right, so that one is still open too.
-    let states = || open(&d.place).earlier(TaskId(1)).unwrap().unwrap().graph().unwrap().nodes.into_iter().filter(|n| n.kind.is_aim()).map(|n| (n.text, n.state)).collect::<Vec<_>>();
-    assert_ne!(d.state(1), TaskState::Done);
-    assert_eq!(states(), [("Make the file".into(), State::Open), ("Make another".into(), State::Open), ("It is there".into(), State::Proven)], "{}", d.told());
-    std::fs::write(d.dir.path().join("p/other"), "").unwrap();
-    d.says("go 1 it is there now").await;
-    d.over().await;
-    assert_eq!(d.state(1), TaskState::Done, "{}", d.told());
-    assert!(states().iter().all(|(_, s)| *s == State::Proven), "{:?}", states());
-}
-
 /// All that was done and found can be opened by its number, also what was withdrawn.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_user_opens_each_part_of_a_goal_by_its_number() {
