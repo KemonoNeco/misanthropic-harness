@@ -15,7 +15,7 @@ use crate::schema;
 use crate::secrets::{has_secret, unescaped, without_keys, LEFT_OUT};
 use crate::model::{Asker, Message, ToolCall};
 use crate::origin::{self, Foreign};
-use crate::plugin::{hooks, Caller, Incoming, Look as Seen, Say, Who};
+use crate::plugin::{hooks, Agreed, Caller, Incoming, Look as Seen, Say, Who};
 use crate::record::{ms, By, Counts, Decided, Entry, Recorder};
 use crate::requests::Requests;
 use crate::settings::{display, fold, more_in, Decision, Hit, Paths, Settings, Subject, Taken};
@@ -878,6 +878,9 @@ impl Cleared {
         let marked = by_file.or((reaches_out && by_name.is_none()).then_some(XOrigin::Observed));
         let mut by = by_name.or(marked);
         let mut output = self.tool.run(self.job).await;
+        // Only the tool knows it of what the harness keeps itself.
+        let marked = marked.or((output.by_others && by.is_none()).then_some(XOrigin::Observed));
+        by = by.or(marked);
         if let Some(by) = marked {
             output.text = format!("{}\n{}", origin::mark(by), output.text);
         }
@@ -1308,6 +1311,22 @@ impl Guard {
     }
 
     pub async fn clear(&mut self, tool: Arc<dyn Tool>, call: &ToolCall, msg: u64) -> Result<Cleared, Refused> {
+        self.clear_agreed(tool, call, msg, None).await
+    }
+
+    /// Whether the user agreed beforehand to just this command in just this folder.
+    fn agreed_before(&self, name: &str, plan: &Plan, agreed: Option<&Agreed>) -> bool {
+        let real = |p: &Path| p.canonicalize().ok();
+        let is_it = |a: &&Agreed| {
+            a.tool == name && matches!(&plan.access, Access::Shell(c) if *c == a.command) && real(&a.folder).is_some_and(|f| real(self.settings.project()) == Some(f))
+        };
+        // What the user declined may stand in a script that an agent wrote and that this would run. They did not agree to that.
+        let runs_declined = |a: &Agreed| self.would_run(&a.command).iter().any(|f| self.shared.refused_deed(&self.hide(f.text.clone())).is_some());
+        agreed.filter(is_it).is_some_and(|a| !runs_declined(a))
+    }
+
+    /// The same with what the user agreed to beforehand. It only stands in for a rule of theirs that allows the call.
+    pub(crate) async fn clear_agreed(&mut self, tool: Arc<dyn Tool>, call: &ToolCall, msg: u64, agreed: Option<&Agreed>) -> Result<Cleared, Refused> {
         self.settings = self.place.now().clone();
         let name = tool.spec().name.as_str();
         if !call.input.is_object() {
@@ -1367,6 +1386,9 @@ impl Guard {
             Access::Own | Access::Outside => Subject::Nothing,
         };
         let mut decision = self.settings.decide(name, &subject, &plan.names);
+        if decision == Decision::Unset && self.agreed_before(name, &plan, agreed) {
+            decision = Decision::Allow;
+        }
         let look = if let Access::Shell(c) = &plan.access { self.look_at(c, name == "PowerShell").await } else { Look::default() };
         // Who wants no commands is asked about what is almost one.
         let no_commands = || ["Bash", "PowerShell"].iter().any(|t| self.settings.decide(t, &Subject::Nothing, &[]) == Decision::Deny);

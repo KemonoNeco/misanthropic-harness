@@ -5,6 +5,7 @@ use crate::model::{Heard, Model, ModelError, Reply, Request};
 use crate::record::Open;
 use crate::store::Saver;
 use futures::future::BoxFuture;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -57,9 +58,18 @@ impl Tries {
     }
 }
 
-/// Told of each try, also of one that is dropped: what came of it, how long it took, and how long the wait is until the next one,
-/// if there is one.
-pub(crate) type Each<'a> = dyn FnMut(&Result<Reply, ModelError>, Duration, Option<Duration>) + Send + 'a;
+/// One try, also one that is dropped.
+pub(crate) struct Try<'a> {
+    pub result: &'a Result<Reply, ModelError>,
+    pub took: Duration,
+    /// How many bytes of the reply arrived.
+    pub heard: usize,
+    /// How long the wait is until the next one, if there is one.
+    pub wait: Option<Duration>,
+}
+
+/// Told of each try.
+pub(crate) type Each<'a> = dyn FnMut(Try<'_>) + Send + 'a;
 
 /// Asks until there is a whole reply, or trying again is of no use. Dropping this ends it at once. All requests of a session
 /// come through here, and each first waits until what comes of it could be saved. The switch for [local models only](local) holds here.
@@ -76,18 +86,21 @@ pub(crate) async fn ask(
         if let Some(s) = saver {
             s.ready().await?;
         }
-        let (start, mut some_text) = (Instant::now(), false);
+        let (start, bytes) = (Instant::now(), AtomicUsize::new(0));
         let mut hear = |t: &str| {
-            some_text |= !t.is_empty();
+            bytes.fetch_add(t.len(), Ordering::Relaxed);
             heard(t);
         };
-        let mut open = Open(Some(|r: &Result<Reply, ModelError>| each(r, start.elapsed(), None)));
+        let mut tell = |result: &Result<Reply, ModelError>, wait| {
+            each(Try { result, took: start.elapsed(), heard: bytes.load(Ordering::Relaxed), wait });
+        };
+        let mut open = Open(Some(|r: &Result<Reply, ModelError>| tell(r, None)));
         let result = local::ask(model, r, &mut hear).await;
         // From here on it is told below.
         open.0 = None;
         drop(open);
-        let wait = result.as_ref().err().and_then(|e| tries.wait(plan, e, some_text));
-        each(&result, start.elapsed(), wait);
+        let wait = result.as_ref().err().and_then(|e| tries.wait(plan, e, bytes.load(Ordering::Relaxed) > 0));
+        tell(&result, wait);
         match wait {
             Some(wait) => tokio::time::sleep(wait).await,
             None => {
@@ -127,7 +140,7 @@ impl Model for Patient {
     fn reply<'a>(&'a self, r: Request<'a>, heard: &'a mut Heard<'a>) -> BoxFuture<'a, Result<Reply, ModelError>> {
         Box::pin(async move {
             let mut tries = Tries::default();
-            ask(None, self.model.as_ref(), r, &self.plan, &mut tries, &mut |t: &str| heard(t), &mut |_, _, _| {}).await
+            ask(None, self.model.as_ref(), r, &self.plan, &mut tries, &mut |t: &str| heard(t), &mut |_| {}).await
         })
     }
 }

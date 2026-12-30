@@ -2,17 +2,17 @@
 
 use crate::agent::{Agent, Event, Keep, Options, Renew, Slot, Summaries};
 use crate::features::Feature;
-use crate::guard::{self, Approver, Case, Guard, Job, Offers, OneAtATime, Reviewer, Shared, Verdict};
+use crate::guard::{self, Approver, Case, Guard, Job, Offers, OneAtATime, Refusals, Reviewer, Shared, Verdict};
 use crate::model::{Asker, Heard, Model, ModelError, Part, Reply, Request};
 use crate::history::History;
 use crate::layers::{self, Around, Piece, Prompt, Role};
 use crate::local::{self, LocalOnly, Reach};
 use crate::loops::{self, Limits, LoopGuard};
 use crate::memory::{self, Memory};
-use crate::plugin::{Base, Incoming, Plugin, Registry, States, RESERVED, STATE};
-use crate::record::{About, Counts, Entry, Recorder};
+use crate::plugin::{Base, Incoming, Onlooker, Plugin, Registry, States, Unasked, JUDGE, LOOKS, RESERVED, STATE};
+use crate::record::{About, Asked, Counts, Recorder};
 use crate::requests::Requests;
-use crate::retry::{self, Retries, Tries};
+use crate::retry::{self, Retries, Tries, Try};
 use crate::review::{ModelReviewer, Review};
 use crate::settings::{display, Settings};
 use crate::steer::{Address, Steer};
@@ -27,7 +27,6 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, PoisonError, TryLockError, Weak};
-use std::time::Duration;
 
 /// Everything a session can be given. Only the first three have no default.
 pub struct Config {
@@ -105,6 +104,10 @@ pub struct Config {
     /// Whether only models, search services and MCP servers on this computer may be used, or on the list of the user. It is saved with
     /// the session. Without a word here, one that goes on, or that this one goes [over](Config::over), keeps what it was saved with.
     pub reach: Option<Reach>,
+    /// What was declined or blocked in other sessions, from their [`Address::refusals`], such as those that worked on the same task. It
+    /// counts as refused here too, also on top of what a session that goes on was saved with. So the user is asked about a call that
+    /// they declined there, whatever their rules allow, and it can't be handed to another agent. It only ever restricts.
+    pub refused: Refusals,
     /// Features beyond the base, in the order in which they register.
     pub plugins: Vec<Arc<dyn Plugin>>,
 }
@@ -160,6 +163,7 @@ impl Config {
             tools: None,
             over: None,
             reach: None,
+            refused: Refusals::default(),
             plugins: vec![],
         }
     }
@@ -236,9 +240,10 @@ impl Model for Helper {
             Counts::is_done();
             let name = Some(self.name.into());
             let mut attempt = 0;
-            let mut each = |r: &Result<Reply, ModelError>, took, _: Option<Duration>| {
+            let mut each = |Try { result, took, heard, .. }: Try<'_>| {
                 attempt += 1;
-                self.record.write_for(name.as_ref(), || Entry::reply(model.name(), About::Helper, attempt, r, took));
+                let (model, about, request) = (model.name(), About::Helper, &r);
+                self.record.asked(name.as_ref(), Asked { model, about, attempt, request, result, took, heard });
             };
             let mut tries = Tries::default();
             let saver = self.saver.as_ref();
@@ -520,6 +525,7 @@ pub async fn start(mut c: Config) -> io::Result<Agent> {
     let shared = Shared::of(id, saver.as_ref().map(|s| s.outputs()).unwrap_or_default());
     let shared = shared.keeping(c.requests, Counts::of(&record, "reviewer")).only_local(local.clone());
     let shared = Arc::new(if over.is_some() { shared.asking_as(new_id()) } else { shared });
+    shared.adopt(&c.refused);
     let mut settings = Arc::new(c.settings);
     record.hides(&settings.env.hidden);
     let (notices, from) = jobs::Notices::new();
@@ -556,7 +562,7 @@ pub async fn start(mut c: Config) -> io::Result<Agent> {
             kept.insert(name.to_string(), serde_json::from_str(text).map_err(damaged)?);
         }
     }
-    let states = States::of(kept, saver.as_ref());
+    let (states, onlooker, judge) = (States::of(kept, saver.as_ref()), Onlooker::default(), c.judge.clone());
     let memory = match c.memory.filter(|_| !off.contains(&Feature::Memory)) {
         Some(folder) => Some(Arc::new(Memory::open(&folder, settings.project(), c.model.window(), shared.session())?)),
         None => None,
@@ -574,6 +580,8 @@ pub async fn start(mut c: Config) -> io::Result<Agent> {
         utc_offset: c.utc_offset.unwrap_or(0),
         memory: memory.clone(),
         offers: Offers::of(&questions),
+        used: record.used(),
+        onlooker: onlooker.clone(),
     });
     let tasks = todo::Tasks::default();
     if !off.contains(&Feature::Tasks) {
@@ -752,6 +760,22 @@ pub async fn start(mut c: Config) -> io::Result<Agent> {
             of_all(last.map(|(_, names)| names).unwrap_or_default())
         })
     };
+    // Without the plugins themselves, since they hold this, and the session holds them.
+    let starts_onlooker = {
+        let (model, shared, record, say, settings) = (model.clone(), shared.clone(), record.clone(), Arc::downgrade(&say), settings.clone());
+        let looks = common.iter().filter(|t| LOOKS.contains(&t.spec().name.as_str())).cloned().collect();
+        let looks = without(only(looks, &role), &off);
+        let looks = only(looks, &Role { tools: c.tools.clone(), ..Role::default() });
+        let (options, summaries) = (Options { events: None, ..plain_options.clone() }, c.summaries.clone());
+        Box::new(move |system: &str, own: Vec<Arc<dyn Tool>>, max_steps: u32| {
+            let guard = Guard::with(settings.clone(), Arc::new(Unasked), None, shared.clone()).plugins(say.upgrade()?);
+            let options = Options { system: system.into(), max_steps, max_time: None, ..options.clone() };
+            let tools = looks.iter().cloned().chain(own).collect();
+            let agent = Agent::new(judge.clone().unwrap_or_else(|| current(&model)), tools, guard, record.clone(), options);
+            Some(agent.sub_agent(JUDGE).helps().summaries(summaries.clone()))
+        })
+    };
+    onlooker.makes(starts_onlooker);
     let make = {
         let (model, user, shared, record) = (model.clone(), user.clone(), shared.clone(), record.clone());
         let saver = for_others.clone();

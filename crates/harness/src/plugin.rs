@@ -11,11 +11,14 @@
 mod adds;
 mod calls;
 pub(crate) mod hooks;
+mod onlooker;
 
 pub use adds::{Events, Memories, MemoryKind, Rank, Remembered, Section, Shown, Skills};
-pub use calls::{Answered, Caller};
+pub use calls::{Agreed, Answered, Caller};
 pub(crate) use calls::Ask;
 pub use hooks::{Called, Ending, Hooks, Next, Then, Told, CARRIED_BYTES};
+pub use onlooker::Onlooker;
+pub(crate) use onlooker::{Unasked, LOOKS, NAME as JUDGE};
 
 use crate::agent::Listener;
 use crate::local::LocalOnly;
@@ -27,6 +30,7 @@ use crate::steer::Address;
 use crate::store::Saver;
 use crate::tools::jobs::{Jobs, Notices};
 use crate::tools::{Access, Tool};
+use crate::used::Used;
 pub use misan_gate::XEffect;
 use serde_json::Value;
 use std::collections::{BTreeMap, HashSet};
@@ -194,6 +198,8 @@ pub(crate) struct Base {
     pub utc_offset: i32,
     pub memory: Option<Arc<Memory>>,
     pub offers: Offers,
+    pub used: Used,
+    pub onlooker: Onlooker,
 }
 
 impl Say {
@@ -354,6 +360,16 @@ impl Registry {
     /// into the record.
     pub fn judge(&self) -> Arc<dyn Model> {
         self.base.judge.clone()
+    }
+
+    /// Agents that judge with the same model and can look for themselves, but change nothing. There are some once the session has started.
+    pub fn onlooker(&self) -> Onlooker {
+        self.base.onlooker.clone()
+    }
+
+    /// How many tokens the session took so far, with those of its sub-agents and helpers. It goes on counting while the session runs.
+    pub fn used(&self) -> Used {
+        self.base.used.clone()
     }
 
     /// What this plugin keeps for the session. It is saved with it and there again when it goes on.

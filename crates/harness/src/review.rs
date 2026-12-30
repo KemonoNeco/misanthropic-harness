@@ -282,7 +282,7 @@ impl ModelReviewer {
         let messages = [Message::User(text)];
         let request = Request { system: self.task, tools: &[], messages: &messages, max_output: Some(OUTPUT) };
         let mut hear = |_: &str| {};
-        let ask = Counts::one(self.model.behind(), local::ask(self.model.as_ref(), request, &mut hear));
+        let ask = Counts::one(self.model.behind(), request, local::ask(self.model.as_ref(), request, &mut hear));
         match ask.await {
             Ok(r) if r.stop == Stop::Done => verdict(&r.text, self.task),
             Ok(_) => None,

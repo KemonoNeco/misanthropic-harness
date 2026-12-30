@@ -46,7 +46,8 @@ impl Watched {
         seen.refused = match reply {
             // If not even the first request fits, the server is set up with too little room.
             Err(e) if e.kind == ErrorKind::Rejected && !(seen.answered && says_too_long(&e.message)) => Some(e.to_string()),
-            Err(e) if e.kind == ErrorKind::Auth => Some(e.to_string()),
+            // The model did not even get to see these.
+            Err(e) if matches!(e.kind, ErrorKind::Auth | ErrorKind::Credit | ErrorKind::NotAllowed) => Some(e.to_string()),
             _ => None,
         };
     }
