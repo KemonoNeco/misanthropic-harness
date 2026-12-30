@@ -268,10 +268,15 @@ pub(crate) fn infos(w: &mut Work, one: Option<TaskId>) -> Result<Vec<TaskInfo>, 
 
 /// The nodes of a task, or this one if it is there.
 pub(crate) fn nodes(w: &mut Work, task: TaskId, one: Option<NodeId>) -> Result<Vec<Node>, Error> {
+    nodes_of(w, task, one.map(|n| vec![n.0]))
+}
+
+/// The same, or those of these that are there.
+pub(crate) fn nodes_of(w: &mut Work, task: TaskId, some: Option<Vec<i64>>) -> Result<Vec<Node>, Error> {
     let sql = "SELECT n.id, n.kind, n.state, n.text, n.why, n.from_others, n.folders, n.session, n.made, n.changed,
                    p.kind, p.tool, p.command, p.seconds, p.pattern, p.percent
                FROM goal_nodes n LEFT JOIN goal_proofs p ON p.task = n.task AND p.node = n.id
-               WHERE n.task = $1 AND ($2::bigint IS NULL OR n.id = $2) ORDER BY n.id";
+               WHERE n.task = $1 AND ($2::bigint[] IS NULL OR n.id = ANY($2)) ORDER BY n.id";
     let node = |r: &Row| {
         let proof = match r.get::<_, Option<&str>>(10) {
             None => None,
@@ -299,7 +304,7 @@ pub(crate) fn nodes(w: &mut Work, task: TaskId, one: Option<NodeId>) -> Result<V
             proof,
         })
     };
-    w.rows(sql, &[&task.0, &one.map(|n| n.0)])?.iter().map(node).collect()
+    w.rows(sql, &[&task.0, &some])?.iter().map(node).collect()
 }
 
 fn changes(rows: Vec<Row>) -> Vec<Change> {

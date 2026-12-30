@@ -342,3 +342,24 @@ async fn a_worker_puts_nothing_into_the_agreed_check_that_always_asks() {
         assert_eq!((user.commands().iter().any(|c| c == "bash run.sh"), r.task.state == TaskState::Done), (asks, !asks), "{script}: {:?}\n{r}", user.commands());
     }
 }
+
+/// The shortening fails each time, and nothing else is wrong.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failure_of_the_shortening_does_not_stop_the_engine() {
+    let t = T::new(&[("Make it", check("test -f made"))], Budget::default());
+    let task = t.task();
+    for i in 0..9 {
+        let id = task.add(&node(&format!("h{i}"), Kind::Hint, &format!("old {i}"))).unwrap();
+        task.set(id, State::Withdrawn, "old").unwrap();
+    }
+    beside(&t.place, "UPDATE goal_nodes SET round = -10");
+    beside(&t.place, "ALTER TABLE goal_nodes DISABLE TRIGGER goal_round");
+    beside(&t.place, "UPDATE goal_nodes SET round = -10");
+    beside(&t.place, "ALTER TABLE goal_nodes ENABLE TRIGGER goal_round");
+    beside(&t.place, "ALTER TABLE goal_nodes ADD CONSTRAINT atk CHECK (kind <> 'digest')");
+    assert!(!task.to_shorten().unwrap().is_empty());
+    let worker = Does::new(|r, _| Ok(match replies(r) { 0 => bash("touch made"), 1 => hand_in("made"), _ => says("ok") }));
+    let planner = Does::new(plans(&["make it"]));
+    let r = t.work(planner.clone(), worker).await;
+    assert_eq!(r.task.state, TaskState::Done, "the planner was asked {} times\n{r}", planner.count());
+}

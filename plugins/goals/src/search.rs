@@ -6,17 +6,17 @@
 //! - A call that did not run can't be found: it may have been declined, and nobody can hand that on to another agent.
 //! - What a session gets here counts as read by it, and all that it does from then on is marked with that ([`Marks`]).
 
-use crate::graph::{folders, paths};
+use crate::graph::{folders, nodes_of, paths};
 use crate::overview::{self, within};
 use crate::tools::{say, Seen, TEXT};
-use crate::{lock, wrong, Call, Error, Kind, Node, NodeId, State, Task, TaskId, View, Words};
+use crate::{lock, wrong, Call, Error, Kind, Node, State, Task, TaskId, View, Words};
 use futures::future::BoxFuture;
 use misan_harness::guard::Job;
 use misan_harness::plugin::{Hooks, Look};
 use misan_harness::tools::{args, blocking, cut, Access, Output, Plan, Spec, Tool};
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -179,11 +179,10 @@ pub struct Found {
 const CALL: &str = "tool || E'\\n' || coalesce(path, '') || E'\\n' || input || E'\\n' || output";
 const NODE: &str = "text || E'\\n' || why";
 
-/// How a word can stand in a text whose letters from A to Z were made small, which is all that our server does: with its other letters small
-/// or large, and the same as JSON writes it.
+/// How a word can stand in a text: as it is, in small or large letters, and the same as JSON writes it.
 fn forms(word: &str) -> Vec<String> {
     let word = crate::clean(word);
-    let mut all: Vec<String> = [word.to_lowercase(), word.to_uppercase(), word].map(|w| w.to_ascii_lowercase()).into();
+    let mut all: Vec<String> = vec![word.to_lowercase(), word.to_uppercase(), word];
     let quoted: Vec<String> = all.iter().map(|w| Value::from(w.as_str()).to_string()).map(|w| w[1..w.len() - 1].into()).collect();
     all.extend(quoted);
     all.sort();
@@ -191,44 +190,81 @@ fn forms(word: &str) -> Vec<String> {
     all
 }
 
+/// How many of what was found are looked at in one step.
+const AT_ONCE: usize = 200;
+
 impl View {
     /// What agents did in this task that fits. `sees` decides for each step whether it may be seen, by just what is given back then, so nothing
     /// can change in between. With `true`, it is one of the answer. With `false`, it only tells whether there are more, so nothing of it is
     /// shown and nothing has to be noted. What it refuses is not told here: whoever asks says that something is held back, and says it
     /// whatever is looked for, or the answer tells whether a word stands there.
     pub fn find(&self, what: &Find, sees: &mut dyn FnMut(&Step, bool) -> bool, most: usize) -> Result<Found, Error> {
+        self.find_from(what, &mut |_, _| true, sees, most)
+    }
+
+    /// The same, and `may` is asked first, with nothing but the folders of a step and whether it would be shown. What it refuses is not even
+    /// read, so much that is held back takes no time from which somebody could tell that a word stands there. It is asked once for the same
+    /// folders.
+    pub fn find_from(
+        &self, what: &Find, may: &mut dyn FnMut(&[PathBuf], bool) -> bool, sees: &mut dyn FnMut(&Step, bool) -> bool, most: usize,
+    ) -> Result<Found, Error> {
         let (numbers, all): (Vec<i64>, Vec<String>) =
             (0..).zip(&what.words).flat_map(|(n, w)| forms(w).into_iter().map(move |f| (n, f))).unzip();
+        // Our server was made for letters from A to Z, but since version 18 it can do more if it is told to. An older one that the user named
+        // finds other letters as they are, or all small or all large.
+        let sql = "SELECT EXISTS(SELECT 1 FROM pg_proc WHERE proname = 'casefold') AND EXISTS(SELECT 1 FROM pg_collation WHERE collname = 'pg_unicode_fast')";
+        let is_new: bool = self.db().look(|w| Ok::<_, Error>(w.rows(sql, &[])?[0].get(0)))?;
+        let small = |text: &str| if is_new { format!("casefold(({text}) COLLATE pg_unicode_fast)") } else { format!("lower({text})") };
         // Each word in one of its forms. The text is made small once, and not for each of them.
         let has = |text: &str| {
-            format!("CROSS JOIN LATERAL (SELECT lower({text}) t OFFSET 0) x WHERE task = $1 AND (cardinality($2::bigint[]) = 0 OR (SELECT bool_and(b) FROM
-                         (SELECT bool_or(strpos(t, f) > 0) b FROM unnest($2::bigint[], $3::text[]) u(n, f) GROUP BY n) a))")
+            format!("CROSS JOIN LATERAL (SELECT {} t OFFSET 0) x WHERE task = $1 AND (cardinality($2::bigint[]) = 0 OR (SELECT bool_and(b) FROM
+                         (SELECT bool_or(strpos(t, {}) > 0) b FROM unnest($2::bigint[], $3::text[]) u(n, f) GROUP BY n) a))", small(text), small("f"))
         };
-        let sql = format!(
-            "SELECT TRUE, id, at FROM goal_calls {} AND ran AND $4 UNION ALL
-             SELECT FALSE, id, made FROM goal_nodes {} AND ($5::text IS NULL OR kind = $5) AND ($6::text IS NULL OR state = $6) ORDER BY 3 DESC, 2 DESC",
-            has(CALL), has(NODE)
-        );
+        let calls = format!("SELECT TRUE, id, at, folders FROM goal_calls {} AND ran AND $4", has(CALL));
+        let nodes = format!("SELECT FALSE, id, made, folders FROM goal_nodes {} AND ($5::text IS NULL OR kind = $5) AND ($6::text IS NULL OR state = $6)", has(NODE));
         let (kind, state) = (what.kind.map(Kind::name), what.state.map(State::name));
+        let sql = format!("{calls} UNION ALL {nodes} ORDER BY 3 DESC, 2 DESC");
         let hits = self.db().look(|w| w.rows(&sql, &[&self.id().0, &numbers, &all, &what.calls, &kind, &state]))?;
+        let hits: Vec<(bool, i64, Vec<PathBuf>)> = hits.iter().map(|r| (r.get(0), r.get(1), paths(r, 3))).collect();
+        // Whether a node still fits, in the same step in which it is read.
+        let still = nodes.replace("$5", "$4").replace("$6", "$5") + " AND id = ANY($6)";
         let mut found = Found::default();
-        for r in &hits {
-            let (is_call, id) = (r.get::<_, bool>(0), r.get::<_, i64>(1));
-            let step = if is_call { self.call(id)?.map(Step::Call) } else { self.node(NodeId(id))?.map(Step::Node) };
-            let Some(step) = step else { continue };
-            // It can be in another state by now.
-            if matches!(&step, Step::Node(n) if what.state.is_some_and(|s| s != n.state)) {
-                continue;
-            }
+        let mut known = HashMap::<(Vec<PathBuf>, bool), bool>::new();
+        let (mut left, mut at_once) = (hits.iter(), most.clamp(1, AT_ONCE));
+        while left.len() > 0 {
+            // No more of those that would be shown than there is room for: `may` can note that they were.
             let is_shown = found.steps.len() < most;
-            match (sees(&step, is_shown), is_shown) {
-                (false, _) => {}
-                (true, true) => found.steps.push(step),
-                (true, false) => {
-                    found.more = true;
-                    break;
+            let mut fits = |f: &Vec<PathBuf>| *known.entry((f.clone(), is_shown)).or_insert_with(|| may(f, is_shown));
+            let some: Vec<_> = left.by_ref().filter(|(_, _, f)| fits(f)).take(if is_shown { at_once } else { AT_ONCE }).collect();
+            let before = found.steps.len();
+            let of_some = some.len();
+            let of = |is_call: bool| some.iter().filter(|h| h.0 == is_call).map(|h| h.1).collect::<Vec<i64>>();
+            let (calls, ids) = (of(true), of(false));
+            let mut read: HashMap<(bool, i64), Step> = HashMap::new();
+            if !calls.is_empty() {
+                read.extend(self.calls_of(&calls)?.into_iter().map(|c| ((true, c.id), Step::Call(c))));
+            }
+            if !ids.is_empty() {
+                let nodes = self.db().look(|w| {
+                    let fit = w.rows(&still, &[&self.id().0, &numbers, &all, &kind, &state, &ids])?;
+                    nodes_of(w, self.id(), Some(fit.iter().map(|r| r.get(1)).collect()))
+                })?;
+                read.extend(nodes.into_iter().map(|n| ((false, n.id.0), Step::Node(n))));
+            }
+            for step in some.iter().filter_map(|h| read.remove(&(h.0, h.1))) {
+                let is_shown = found.steps.len() < most;
+                match (sees(&step, is_shown), is_shown) {
+                    (false, _) => {}
+                    (true, true) => found.steps.push(step),
+                    (true, false) => {
+                        found.more = true;
+                        return Ok(found);
+                    }
                 }
             }
+            // Where `sees` refuses many, the next look takes more.
+            let missing = most.saturating_sub(found.steps.len());
+            at_once = if found.steps.len() - before < of_some { (at_once * 2).clamp(1, AT_ONCE) } else { missing.clamp(1, AT_ONCE) };
         }
         Ok(found)
     }
@@ -238,7 +274,9 @@ fn find(view: &View, words: &[String], most: usize, seen: &Seen) -> Result<Words
     let what = Find { words: words.to_vec(), calls: true, ..Find::default() };
     // Only what is shown is asked for, since the session counts as having read there from then on.
     let mut sees = |step: &Step, is_shown: bool| if is_shown { seen.may(step.folders()).is_ok() } else { seen.has(step.folders()) };
-    let found = view.find(&what, &mut sees, (most.saturating_sub(END) / LINE).clamp(1, SHOWN))?;
+    // A step can be from more folders by the time it is read, so it is asked for once more then.
+    let mut may = |folders: &[PathBuf], is_shown: bool| if is_shown { seen.may(folders).is_ok() } else { seen.has(folders) };
+    let found = view.find_from(&what, &mut may, &mut sees, (most.saturating_sub(END) / LINE).clamp(1, SHOWN))?;
     let mut out = Words { text: String::new(), from_others: true, folders: vec![] };
     for step in &found.steps {
         out.text += &format!("\n{}", line(view, step, &forms(&words[0]))?);
@@ -282,9 +320,14 @@ fn line(view: &View, step: &Step, word: &[String]) -> Result<String, Error> {
         }
     };
     let text = step.text();
-    // Small letters from A to Z take the same room, so it is the same place in both.
-    let small = text.to_ascii_lowercase();
-    let at = word.iter().filter_map(|w| small.find(w.as_str())).min().unwrap_or(0);
+    // Each letter made small, with where it stood. One can become several.
+    let (mut small, mut places) = (String::with_capacity(text.len()), vec![]);
+    for (i, c) in text.char_indices() {
+        let from = small.len();
+        small.extend(c.to_lowercase());
+        places.resize(places.len() + small.len() - from, i);
+    }
+    let at = word.iter().filter_map(|w| small.find(&w.to_lowercase())).min().and_then(|at| places.get(at).copied()).unwrap_or(0);
     let rest = &text[text.floor_char_boundary(at.saturating_sub(BEFORE))..];
     let one = |t: &str| t.split_whitespace().collect::<Vec<_>>().join(" ");
     Ok(format!("{}: ...{}...", one(&name), one(cut(rest, AROUND))))
