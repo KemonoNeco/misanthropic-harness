@@ -1,6 +1,6 @@
 //! The tool, and one run of a script from the rights that it is given to when they are taken back.
 
-use crate::programs::{self, Started};
+use crate::programs::{self, over_by, Started, SLACK};
 use crate::rights::{on_file, split, Reach};
 use crate::windows::{names, Container, Letter, Stop};
 use futures::future::BoxFuture;
@@ -177,6 +177,9 @@ struct Open {
     /// When the script is over at the latest.
     #[serde(default)]
     until: Option<SystemTime>,
+    /// The programs that it had to leave as they are. With this, the time of the file says when the program was last seen.
+    #[serde(default)]
+    started: Option<Started>,
 }
 
 impl Open {
@@ -186,6 +189,11 @@ impl Open {
 
     fn save(&self, own: &Path) -> io::Result<()> {
         std::fs::write(Self::at(own), serde_json::to_vec(self)?)
+    }
+
+    /// Says that the program is still there.
+    fn beat(own: &Path) {
+        let _ = File::options().write(true).open(Self::at(own)).and_then(|f| f.set_modified(SystemTime::now()));
     }
 
     /// Takes all rights back. Only once nothing of the script runs any more. The list of what is open stays until [`Open::over`].
@@ -233,12 +241,14 @@ fn alone(own: &Path, store: &Store, most: Duration, over: impl Fn() -> bool) -> 
             _ => std::thread::sleep(Duration::from_millis(50)),
         }
     }
+    let seen = std::fs::metadata(Open::at(own)).and_then(|m| m.modified()).ok();
     if let Ok(text) = std::fs::read(Open::at(own)) {
         match serde_json::from_slice::<Open>(&text) {
             Ok(open) => {
                 let closed = open.close();
                 if let Some((id, project)) = &open.step {
-                    let text = finish(store, *id, project, &open.folder, open.until);
+                    let until = open.until.map(|u| over_by(u, seen.filter(|_| open.started.is_some())));
+                    let text = finish(store, *id, project, &open, until);
                     let mut file = File::options().create(true).append(true).open(own.join(TOLD))?;
                     io::Write::write_all(&mut file, text.as_bytes())?;
                 }
@@ -262,7 +272,7 @@ pub fn told(own: &Path) -> Option<String> {
 }
 
 /// Does what comes after a script whose program was cut off.
-fn finish(store: &Store, id: u64, project: &Path, folder: &Path, until: Option<SystemTime>) -> String {
+fn finish(store: &Store, id: u64, project: &Path, open: &Open, until: Option<SystemTime>) -> String {
     let watched = match store.cut_off(id) {
         Ok(Some(w)) => w,
         Ok(None) => return String::new(),
@@ -270,8 +280,17 @@ fn finish(store: &Store, id: u64, project: &Path, folder: &Path, until: Option<S
     };
     // The rules of that session are gone, but not what is never for scripts.
     let Ok(settings) = Settings::new(project) else { return format!("A script was cut off in {}, which is gone.\n", display(project)) };
-    let started = started();
-    format!("A script was cut off when the program ended.{}\n", sum_up(watched, |p| settings.stays_as_it_is(p) || started.holds(folder, p), until))
+    // As it was then. The user can have made and activated a virtual environment since.
+    let started = open.started.clone().unwrap_or_else(started);
+    let done = sum_up(watched, |p| settings.stays_as_it_is(p) || started.holds(&open.folder, p), until);
+    let also = if done.is_empty() { String::new() } else { format!("\n\n{}", may_be_theirs(open.started.is_some())) };
+    format!("A script was cut off when the program ended.{done}{also}\n")
+}
+
+/// What nobody can tell apart from the work of the script. An older version did not note when the program was last seen.
+fn may_be_theirs(is_seen: bool) -> String {
+    let time = if is_seen { format!("{} seconds", SLACK.as_secs()) } else { "minutes".into() };
+    format!("Changes that the user made in the first {time} after that can be among these.")
 }
 
 /// Moves away what a script must not make, and notes the rest. Gives what is to be said about that.
@@ -353,14 +372,16 @@ struct Inside {
 
 impl Inside {
     /// The rights to the folder itself and what is made in it.
-    fn new(own: &Path, folder: &Path, kept: Option<PathBuf>, step: Option<(u64, PathBuf)>, until: Option<SystemTime>) -> io::Result<Inside> {
-        Self::with(own, folder, kept, step, until, Container::new)
+    fn new(own: &Path, folder: &Path, kept: Option<PathBuf>, step: Option<(u64, PathBuf)>, ends: Option<(SystemTime, Started)>) -> io::Result<Inside> {
+        Self::with(own, folder, kept, step, ends, Container::new)
     }
 
-    fn with(own: &Path, folder: &Path, kept: Option<PathBuf>, step: Option<(u64, PathBuf)>, until: Option<SystemTime>, make: fn(&str) -> io::Result<Container>) -> io::Result<Inside> {
+    fn with(own: &Path, folder: &Path, kept: Option<PathBuf>, step: Option<(u64, PathBuf)>, ends: Option<(SystemTime, Started)>, make: fn(&str) -> io::Result<Container>) -> io::Result<Inside> {
         let letter = Letter::new(folder)?;
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
-        let open = Open { container: format!("misan-{}-{now}", std::process::id()), letter: letter.letter(), folder: folder.into(), kept, step, until };
+        let (until, started) = ends.unzip();
+        let container = format!("misan-{}-{now}", std::process::id());
+        let open = Open { container, letter: letter.letter(), folder: folder.into(), kept, step, until, started };
         open.save(own)?;
         let container = make(&open.container).inspect_err(|_| {
             // Nothing got rights yet.
@@ -466,7 +487,7 @@ impl Run {
         let step = watched.map(|w| (w.id(), self.settings.project().to_path_buf()));
         // It ends with the program, and before that when its time is up. A little more, since that is not looked at all the time.
         let until = SystemTime::now() + Duration::from_secs(self.args.seconds.unwrap_or(SECONDS.0) + 60);
-        let inside = Inside::new(&self.own, &self.folder, watched.map(Watched::place), step, Some(until))?;
+        let inside = Inside::new(&self.own, &self.folder, watched.map(Watched::place), step, Some((until, self.started.clone())))?;
         if self.is_draft {
             self.grant_drafts(&inside.container)?;
         }
@@ -575,6 +596,7 @@ impl Run {
             None => format!("{line} \"{}\"", shown(&file)),
         };
         let said = place.join("said.txt");
+        Open::beat(&self.own);
         let running = inside.start(&line, given, place, &said)?;
         {
             let mut ended = self.ended.lock().unwrap_or_else(PoisonError::into_inner);
@@ -584,7 +606,12 @@ impl Run {
             }
         }
         let end = Instant::now() + Duration::from_secs(self.args.seconds.unwrap_or(SECONDS.0));
+        let mut beat = Instant::now();
         let how = loop {
+            if Instant::now() >= beat {
+                Open::beat(&self.own);
+                beat = Instant::now() + Duration::from_secs(1);
+            }
             match running.wait(Duration::from_millis(200)) {
                 Ok(Some(code)) => break End::With(code),
                 Err(e) => break End::Stopped(format!("Windows did not say how it goes on: {e}")),
@@ -728,7 +755,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (own, store) = (dir.path().join("own"), Store::open(&dir.path().join("undo")).unwrap());
         std::fs::create_dir(&own).unwrap();
-        let open = Open { container: "x".repeat(300), letter: 'G', folder: dir.path().join("gone"), kept: None, step: None, until: None };
+        let open = Open { container: "x".repeat(300), letter: 'G', folder: dir.path().join("gone"), kept: None, step: None, until: None, started: None };
         open.save(&own).unwrap();
         assert!(try_out(dir.path(), &store).is_err());
         try_out(dir.path(), &store).unwrap();

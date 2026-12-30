@@ -3,10 +3,12 @@
 
 use misan_harness::env::Env;
 use misan_harness::settings::{display, native};
+use serde::{Deserialize, Serialize};
 use std::ffi::OsStr;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::{Duration, SystemTime};
 
 /// Endings of what is started from a folder in `PATH`, or loaded by what is.
 const ENDINGS: &[&str] = &["exe", "com", "bat", "cmd", "ps1", "dll"];
@@ -21,7 +23,15 @@ fn environment(folder: &Path) -> Option<&Path> {
     folder.ancestors().take(2).find(|f| f.join("pyvenv.cfg").exists())
 }
 
+/// The folders that belong to a Python as a whole, seen from a folder in `PATH`: it runs its library from there, outside the fence too.
+fn with_library(folder: &Path) -> impl Iterator<Item = &Path> {
+    let is_near = |f: &Path| f.join("pyvenv.cfg").exists() || f.join("python.exe").exists();
+    // Conda also puts folders in `PATH` that lie deeper.
+    folder.ancestors().enumerate().filter(move |(i, f)| (*i < 2 && is_near(f)) || f.join("conda-meta").exists()).map(|(_, f)| f)
+}
+
 /// The folders that programs are started from.
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Started {
     folders: Vec<PathBuf>,
     /// Python also runs what lies elsewhere in these, such as each `.pth` file.
@@ -34,7 +44,7 @@ impl Started {
         // Also as they are named: a link on the way could be replaced by a folder.
         let both = |p: PathBuf| [p.canonicalize().ok(), Some(p)].into_iter().flatten();
         let all: Vec<_> = std::env::split_paths(path).filter_map(|p| std::path::absolute(p).ok()).flat_map(both).collect();
-        let environments = all.iter().filter_map(|f| environment(f)).map(plain).collect();
+        let environments = all.iter().flat_map(|f| with_library(f)).map(plain).collect();
         Started { folders: all.iter().map(|f| plain(f)).collect(), environments }
     }
 
@@ -79,6 +89,14 @@ pub fn home(python: &Path, folder: &Path) -> io::Result<PathBuf> {
     // -S leaves out the folder with packages. A `.pth` file in there would run, with -I too.
     let said = c.args(["-I", "-S", "-c", "import sys; print(sys.base_prefix)"]).current_dir(native(folder)).output()?;
     Ok(PathBuf::from(String::from_utf8_lossy(&said.stdout).trim()))
+}
+
+/// How long a script can go on after the program was last seen, which says so each second. It ends with the program.
+pub const SLACK: Duration = Duration::from_secs(10);
+
+/// When a script was over at the latest whose program was cut off: `until` by its time limit, or soon after the program was last seen.
+pub fn over_by(until: SystemTime, seen: Option<SystemTime>) -> SystemTime {
+    seen.map_or(until, |s| until.min(s + SLACK))
 }
 
 #[cfg(test)]
@@ -141,6 +159,37 @@ mod tests {
         assert!(started.holds(&tools, &tools.join("git.EXE")));
         assert!(!started.holds(&tools, &tools.join("a.txt")) && !started.holds(&tools, &tools.join("sub/git.exe")));
         assert!(!started.holds(&tools.join("sub"), &tools.join("sub/git.exe")));
+    }
+
+    #[test]
+    fn scripts_leave_the_library_of_a_python_in_path_as_it_is() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = dir.path().canonicalize().unwrap();
+        for f in ["Python312/python.exe", "conda/conda-meta/history", "embedded/python.exe", "tools/git.exe"] {
+            write(&at.join(f), "");
+        }
+        let path = ["Python312/Scripts", "conda/Library/usr/bin", "embedded", "tools"].map(|f| at.join(f));
+        let started = Started::from(&std::env::join_paths(path).unwrap());
+        for f in ["Python312/Lib/os.py", "Python312/python312._pth", "conda/Lib/os.py", "embedded/python312.zip", "embedded/sub/a.py"] {
+            let file = at.join(f);
+            let folder = file.ancestors().find(|p| p.parent() == Some(&*at)).unwrap();
+            // Above it, right in it and below.
+            for root in [&*at, folder, file.parent().unwrap()] {
+                assert!(started.holds(root, &file), "{f} in {root:?}");
+            }
+        }
+        assert!(!started.holds(&at.join("tools"), &at.join("tools/a.py")) && !started.holds(&at, &at.join("a.py")));
+        // Also for what is done after a cut, when `PATH` can be another one.
+        let kept: Started = serde_json::from_slice(&serde_json::to_vec(&started).unwrap()).unwrap();
+        assert!(kept.holds(&at, &at.join("conda/Lib/os.py")) && !kept.holds(&at, &at.join("a.py")));
+    }
+
+    #[test]
+    fn a_script_that_was_cut_off_was_over_soon_after_the_program_was_last_seen() {
+        let at = |s| SystemTime::UNIX_EPOCH + Duration::from_secs(s);
+        assert_eq!(over_by(at(700), Some(at(100))), at(100) + SLACK);
+        assert_eq!(over_by(at(700), Some(at(699))), at(700));
+        assert_eq!(over_by(at(700), None), at(700));
     }
 
     /// With the Python of this computer, since what `-I` leaves in is up to that.
