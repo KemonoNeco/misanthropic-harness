@@ -75,7 +75,7 @@ store/open/ID
 store/sessions/db
 ID | - | ada | - | 0 | 2 | go
 ID |  | message | {"User":"go"}
-ID |  | message | {"Assistant":{"text":"done","calls":[],"stop":"Done","usage":{"input":0,"cached":0,"output":0},"first":null,"native":null,"full":false}}
+ID |  | message | {"Assistant":{"text":"done","calls":[],"stop":"Done","usage":{"input":0,"cached":0,"output":0,"cache_not_told":true},"first":null,"native":null,"full":false}}
 ID | agent | {"replies":1,"tokens":0,"counted":0,"kept":[0,0],"next_try":0,"summed":false,"last_summary":"","halted":null,"told":[],"loaded":[]}
 ID | agents | []
 ID | facts | {"all":[],"dropped":0}

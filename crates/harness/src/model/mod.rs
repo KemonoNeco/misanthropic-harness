@@ -53,12 +53,71 @@ pub enum Stop {
     Refused(String),
 }
 
-/// `input` counts all input tokens, and `cached` the part of them that was read from a cache.
+/// `input` counts all input tokens, and `cached` the part of them that was read from a cache. `None` if the service did not
+/// say, which is not the same as nothing.
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Serialize)]
+#[serde(from = "SavedUsage", into = "SavedUsage")]
 pub struct Usage {
     pub input: u64,
-    pub cached: u64,
+    pub cached: Option<u64>,
     pub output: u64,
+}
+
+/// How it stands in a file. Builds from before `cached` could be not known take nothing but a number there, and two builds can use
+/// the same folder. So a 0 with a mark beside it, which they pass over, stands for what the service did not say.
+#[derive(Deserialize, Serialize)]
+struct SavedUsage {
+    input: u64,
+    #[serde(default)]
+    cached: Option<u64>,
+    output: u64,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    cache_not_told: bool,
+}
+
+impl From<SavedUsage> for Usage {
+    fn from(s: SavedUsage) -> Usage {
+        Usage { input: s.input, cached: s.cached.filter(|_| !s.cache_not_told), output: s.output }
+    }
+}
+
+impl From<Usage> for SavedUsage {
+    fn from(u: Usage) -> SavedUsage {
+        SavedUsage { input: u.input, cached: Some(u.cached.unwrap_or(0)), output: u.output, cache_not_told: u.cached.is_none() }
+    }
+}
+
+/// What the server itself measured while it made a reply. Nothing here comes from the clock of the harness, whose times also
+/// hold the way to the server and the wait for its turn.
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Serialize)]
+pub struct Speed {
+    /// Tokens of the input that were read, without those from a cache, and the milliseconds that took.
+    pub read: u64,
+    pub read_ms: f64,
+    /// Tokens that were written, and the milliseconds that took.
+    pub wrote: u64,
+    pub wrote_ms: f64,
+    /// Tokens that were guessed ahead, and how many of them were right. `None` if the server guessed none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drafted: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accepted: Option<u64>,
+}
+
+impl Speed {
+    /// Tokens read in a second. `None` if there were none to read, as when all came from the cache.
+    pub fn reads(&self) -> Option<f64> {
+        rate(self.read, self.read_ms)
+    }
+
+    /// Tokens written in a second.
+    pub fn writes(&self) -> Option<f64> {
+        rate(self.wrote, self.wrote_ms)
+    }
+}
+
+fn rate(tokens: u64, ms: f64) -> Option<f64> {
+    (tokens > 0 && ms > 0.0).then(|| tokens as f64 * 1000.0 / ms)
 }
 
 /// The reply as the service sent it. It goes back to the same model, which may need parts that the internal format has
@@ -76,6 +135,9 @@ pub struct Reply {
     pub calls: Vec<ToolCall>,
     pub stop: Stop,
     pub usage: Usage,
+    /// How fast it went, if the server says so.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speed: Option<Speed>,
     /// How long until the first part of the reply arrived.
     pub first: Option<Duration>,
     pub native: Option<Native>,
@@ -221,6 +283,26 @@ fn same<'a>(r: &'a Reply, format: &str, model: &str) -> Option<&'a Value> {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    /// Two builds can use one folder, and the older one stops at anything but a number.
+    #[test]
+    fn a_cache_that_is_not_known_is_saved_so_that_older_builds_can_read_it() {
+        #[derive(Deserialize)]
+        struct Older {
+            cached: u64,
+        }
+        for cached in [None, Some(0), Some(7)] {
+            let usage = Usage { input: 9, cached, output: 1 };
+            let text = serde_json::to_string(&usage).unwrap();
+            assert_eq!(serde_json::from_str::<Older>(&text).unwrap().cached, cached.unwrap_or(0));
+            assert_eq!(serde_json::from_str::<Usage>(&text).unwrap(), usage);
+        }
+        // As builds in between wrote it.
+        let read = |text: &str| serde_json::from_str::<Usage>(text).unwrap().cached;
+        assert_eq!((read(r#"{"input":9,"cached":null,"output":1}"#), read(r#"{"input":9,"cached":3,"output":1}"#)), (None, Some(3)));
+    }
+
     #[test]
     fn what_servers_say_of_pictures_is_known() {
         // llama-server, Ollama, LM Studio and vLLM.

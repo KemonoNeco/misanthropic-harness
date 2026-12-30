@@ -14,7 +14,7 @@ use futures::future::BoxFuture;
 use misan_harness::agent::Ended;
 use misan_harness::features::Feature;
 use misan_harness::guard::{Answer, Approver, Question};
-use misan_harness::model::http::{Api, Http};
+use misan_harness::model::http::{Api, Http, Sizes};
 use misan_harness::model::Model;
 use misan_harness::record::Recorder;
 use misan_harness::session::Config;
@@ -68,6 +68,9 @@ pub struct Choices {
     pub handover: Option<PathBuf>,
     /// The hours on the user's clock in which it does not work on long tasks, from the first to before the second. Default: 23 to 8.
     pub quiet: Option<(u8, u8)>,
+    /// What the service says that its models can hold. It is asked again at each start.
+    #[serde(skip)]
+    pub sizes: Sizes,
 }
 
 /// What can be switched off.
@@ -186,7 +189,7 @@ impl Choices {
     pub fn model(&self, name: Option<&str>, key: Option<&str>) -> Result<Arc<dyn Model>, String> {
         let name = name.or(self.model.as_deref()).ok_or("Say with --model which model to use. The assistant remembers it.")?;
         let Some(url) = &self.url else { return claude(name, self.window, key) };
-        let mut model = Http::new(Api::ChatCompletions, url, name);
+        let mut model = Http::new(Api::ChatCompletions, url, name).sizes(&self.sizes);
         if let Some(key) = key {
             model = model.key(key);
         }
@@ -194,6 +197,15 @@ impl Choices {
             model = model.window(tokens);
         }
         Ok(Arc::new(model))
+    }
+
+    /// Asks the service how much the model can hold, unless the user said so. The models made from these choices then know it, also
+    /// those that were made before.
+    pub async fn find_size(&self, key: Option<&str>) {
+        if let (Some(url), Some(name), None) = (&self.url, &self.model, self.window) {
+            let service = Http::new(Api::ChatCompletions, url, name);
+            self.sizes.find(&if let Some(key) = key { service.key(key) } else { service }).await;
+        }
     }
 }
 
@@ -606,6 +618,10 @@ impl Parts {
         let mut settings = settings.refuse_keys(&self.choices.key_files);
         // It says what may be spent.
         settings.guard(&self.home.join(cloud::FILE));
+        // Whatever can be switched off, no agent of any kind sets up the model server, also none that works in the background.
+        if let Some(folder) = misan_plugin_engine::home::usual() {
+            settings = misan_plugin_engine::Engine::new(folder).keeps_from(settings)?;
+        }
         let mut c = Config::new(self.model.clone(), settings, Arc::new(Nobody));
         cloud::agent(&self.home, self.cloud.get())?;
         (c.agents, c.agent) = (Some(self.home.join("agents")), Some(AGENT.into()));

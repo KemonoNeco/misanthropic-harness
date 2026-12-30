@@ -1,11 +1,12 @@
 //! The user's own rules, and which files need care.
 
-use crate::effects;
+use crate::effects::{self, Changes, Written};
 use crate::env::Env;
 use crate::reads::{sure_part, whole_folders, Runs};
+use crate::tools::Access;
 use globset::{Candidate, GlobBuilder, GlobMatcher, GlobSet, GlobSetBuilder};
 use std::cell::LazyCell;
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::io;
 use std::path::{Component, Path, PathBuf};
 use misan_gate::XEffect;
@@ -112,6 +113,8 @@ pub struct Settings {
     /// Files and folders that say what the agent may do, and those with standing instructions for it.
     guarding: Vec<PathBuf>,
     standing: Vec<PathBuf>,
+    /// Settings of programs that the user starts beside the harness, see `close`.
+    closing: Vec<PathBuf>,
     folders: Granted,
     /// Rules that the user agreed to while the session runs. Copies share them.
     added: Arc<RwLock<Vec<Rule>>>,
@@ -342,6 +345,7 @@ impl Settings {
             env,
             guarding,
             standing,
+            closing: vec![],
             folders: Granted::default(),
             added: Arc::default(),
             no_keys: None,
@@ -528,6 +532,38 @@ impl Settings {
         self.standing.push(end_of(path));
     }
 
+    /// Closes the settings of a program that the user starts beside the harness, such as a server for models, since they say what
+    /// is started. No agent of the session can change them, also not with a yes: neither the folder with this JSON file, nor the
+    /// files that it names, nor what [`is_library`] beside those. If one of them is a JSON file too, that also
+    /// holds for the files that it names.
+    ///
+    /// The file is read again for each call, so it may come later or change. A command counts by its text, so a script that an
+    /// agent wrote and the user lets run is not held back.
+    pub fn close(&mut self, file: &Path) {
+        self.closing.push(file.into());
+    }
+
+    /// The first of these files that is closed, see [`Settings::close`]. If a command is too much to look at as a whole, that is the
+    /// first one of all, since a yes would not open it either. `bash` says that Bash runs the command, and no other shell.
+    pub(crate) fn closed_by(&self, access: &Access, bash: bool) -> Option<PathBuf> {
+        if self.closing.is_empty() {
+            return None;
+        }
+        let closed = Closed::now(&self.closing);
+        match access {
+            Access::Change(paths) => paths.both().find_map(|p| closed.on(p, &Reach::Holds)),
+            Access::Shell(command) => {
+                let effects::Closely { each, mut goes, perhaps, words, all_seen: read } = effects::closely(command, bash);
+                goes.extend(closed.folders_by(&perhaps, &words, |w| Some(clean(&self.place(&self.project, w)?.0))).into_iter().map(|f| vec![f]));
+                let (hits, looked) = self.command_hits(each, &goes, recurses(command), true, &|p, reach| closed.on(p, reach));
+                // As long as nothing was set up, there is nothing that a command could change unseen.
+                let is_set_up = |file: &&PathBuf| !(read && looked) && file.parent().is_some_and(Path::exists);
+                hits.into_iter().next().or_else(|| self.closing.iter().find(is_set_up).cloned())
+            }
+            _ => None,
+        }
+    }
+
     /// What a change to this file means for the agent itself. With `holds`, a folder also counts for what is in it.
     fn on_agent(&self, path: &Path, holds: bool) -> Option<XEffect> {
         let within = |all: &[PathBuf]| {
@@ -546,10 +582,14 @@ impl Settings {
         }
     }
 
-    /// Whether changing this always asks, wherever it is: it holds keys, or says what agents or other programs do, or a rule of the
-    /// user says so. For what works on many files in one call, see [`Access::Within`](crate::tools::Access::Within).
+    /// Whether changing this always asks, wherever it is, or is refused: it holds keys, or says what agents or other programs do, or a rule
+    /// of the user says so, or it is [closed](Settings::close). For what works on many files in one call, see
+    /// [`Access::Within`](crate::tools::Access::Within).
     pub fn stays_as_it_is(&self, path: &Path) -> bool {
-        self.is_protected(path) || self.on_agent(path, false).is_some() || self.is_ruled(path, &["Read", "Edit", "Write"])
+        self.is_protected(path)
+            || self.on_agent(path, false).is_some()
+            || self.is_ruled(path, &["Read", "Edit", "Write"])
+            || (!self.closing.is_empty() && Closed::now(&self.closing).on(path, &Reach::Own).is_some())
     }
 
     /// The same for reading it.
@@ -574,60 +614,94 @@ impl Settings {
     /// The same for a command, by the files that it names, from each folder that it may be in. This runs while others
     /// wait, so like `decide_reading_from` it asks the disk as little as it can, and only so often.
     pub(crate) fn command_changes_agent(&self, command: &str) -> Vec<XEffect> {
-        let (mut files, mut moved, wild) = effects::changed_files(command);
-        if files.is_empty() {
-            return vec![];
+        let on = |p: &Path, reach: &Reach| self.on_agent(p, !matches!(reach, Reach::Own));
+        let (mut found, all) = self.command_hits(vec![effects::written(command)], &effects::goes_to(command), recurses(command), false, &on);
+        // What is too much to look at counts as a change.
+        found.extend((!all).then_some(XEffect::WeakenOwnGuard));
+        found
+    }
+
+    /// What `on` says about the files that these commands may change, each from any of the folders that all of them go to, and whether
+    /// all of them were looked at. With `closely`, also about those that they only may delete or replace.
+    fn command_hits<T>(
+        &self,
+        each: Vec<Written>,
+        goes_to: &[Vec<String>],
+        deep: bool,
+        closely: bool,
+        on: &dyn Fn(&Path, &Reach) -> Option<T>,
+    ) -> (Vec<T>, bool) {
+        if each.iter().all(|w| w.changes.files.is_empty() && (!closely || w.changes.doubt.is_empty())) {
+            return (vec![], true);
         }
         // Which shell runs it is not known, so a `*` may also stand for names with a dot.
-        let deep = recurses(command);
-        let (bases, too_many) = self.starts_in(&effects::goes_to(command), true, deep);
-        // What is too much to look at counts as a change.
-        let mut found: Vec<_> = too_many.map(|_| XEffect::WeakenOwnGuard).into_iter().collect();
-        // A name with `*`, `?` or `[` also stands for what it fits on disk, mostly in quotes too, as some shells and programs
-        // take those. The `{}` where find puts a name is no wildcard of the command, so it is left out here.
-        let written = command.contains("{}").then(|| effects::changed_files(&command.replace("{}", "\u{fffc}")));
-        let (words, moves, wild) = written.unwrap_or_else(|| (files.clone(), moved.clone(), wild));
-        let (mut entries, mut listed) = (MOST_ENTRIES, Listed::new());
-        for word in words.iter().filter(|w| has_wildcard(w) && wild.contains(*w)) {
-            let Some(all) = self.matching(&bases, word, (true, deep), &mut entries, &mut listed) else {
-                found.push(XEffect::WeakenOwnGuard);
-                break;
-            };
-            for path in all.iter().map(|p| display(p)) {
-                if moves.contains(word) {
-                    moved.insert(path.clone());
-                }
-                files.push(path);
-            }
-        }
-        let (mut folders, mut left) = (Folders::default(), MOST_LOOKS);
+        let (bases, too_many) = self.starts_in(goes_to, true, deep);
+        let mut folders = Folders::default();
         let starts: Vec<Start> = bases.iter().map(|b| Start::new(&self.project, b, &mut folders)).collect();
-        // No guarded file lies above or below a folder that is far from them.
-        let near = |t: &String| self.on_agent(Path::new(t), true).is_some();
+        // No such file lies above or below a folder that is far from them.
+        let near = |t: &String| on(Path::new(t), &Reach::Near).is_some();
         let far: Vec<_> = starts.iter().map(|s| !s.texts.iter().any(near)).collect();
-        for file in &files {
-            let holds = moved.contains(file);
-            let text = if cfg!(windows) { file.replace('\\', "/") } else { file.clone() };
-            let below = plain_below(&text);
-            for (i, start) in starts.iter().take(if is_whole(&text) { 1 } else { starts.len() }).enumerate() {
-                let below = below.as_ref().filter(|(first, _)| start.has_no(first));
-                if below.is_some() && far[i] {
-                    continue;
-                }
-                let cost = if below.is_some() { 1 } else { ON_DISK };
-                if i > 0 && left < cost {
-                    found.push(XEffect::WeakenOwnGuard);
-                    return found;
-                }
-                left -= if i > 0 { cost } else { 0 };
-                let texts = match below {
-                    Some((_, below)) => start.texts.iter().map(|t| format!("{t}{below}")).collect(),
-                    None => self.leads(start.folder, &text, &mut folders),
+        let (mut entries, mut listed, mut links) = (MOST_ENTRIES, Listed::new(), Links { left: MOST_SKIMMED, seen: HashMap::new() });
+        let (mut found, mut all_seen, mut left) = (vec![], too_many.is_none(), MOST_LOOKS);
+        for Written { mut changes, own } in each {
+            let mut doubt = if closely { changes.count_doubt() } else { HashSet::new() };
+            // A name with `*`, `?` or `[` also stands for what it fits on disk, mostly in quotes too, as some shells and programs
+            // take those.
+            let own = own.map(|mut own| {
+                let doubt = if closely { own.count_doubt() } else { HashSet::new() };
+                (own, doubt)
+            });
+            let Changes { mut files, mut moved, wild, gets, finds, .. } = changes;
+            let (words, moves, wild, doubts) =
+                own.map_or_else(|| (files.clone(), moved.clone(), wild, doubt.clone()), |(own, doubt)| (own.files, own.moved, own.wild, doubt));
+            for word in words.iter().filter(|w| has_wildcard(w) && wild.contains(*w)) {
+                let (from, rest) = self.varies(&bases, word);
+                // In a folder far from what counts, only a link leads there. There can be very many files in such a folder.
+                let skims = closely && !rest.contains('/') && !from.iter().any(|f| self.leads(&self.project, &display(f), &mut folders).iter().any(near));
+                let all = if skims { links.matching(&from, &rest) } else { matching(from, &rest, (true, deep), &mut entries, &mut listed) };
+                let Some(all) = all else {
+                    all_seen = false;
+                    break;
                 };
-                found.extend(texts.iter().filter_map(|t| self.on_agent(Path::new(t), holds)));
+                for path in all.iter().map(|p| display(p)) {
+                    if moves.contains(word) {
+                        moved.insert(path.clone());
+                    }
+                    if doubts.contains(word) {
+                        doubt.insert(path.clone());
+                    }
+                    files.push(path);
+                }
+            }
+            for file in &files {
+                let reach = match (gets.get(file), finds.get(file)) {
+                    (Some(names), _) => Reach::Gets(names),
+                    _ if moved.contains(file) => Reach::Holds,
+                    (_, Some(names)) => Reach::Finds(names),
+                    _ => Reach::Own,
+                };
+                let perhaps = doubt.contains(file).then_some(Reach::Perhaps);
+                let text = if cfg!(windows) { file.replace('\\', "/") } else { file.clone() };
+                let below = plain_below(&text);
+                for (i, start) in starts.iter().take(if is_whole(&text) { 1 } else { starts.len() }).enumerate() {
+                    let below = below.as_ref().filter(|(first, _)| start.has_no(first));
+                    if below.is_some() && far[i] {
+                        continue;
+                    }
+                    let cost = if below.is_some() { 1 } else { ON_DISK };
+                    if i > 0 && left < cost {
+                        return (found, false);
+                    }
+                    left -= if i > 0 { cost } else { 0 };
+                    let texts = match below {
+                        Some((_, below)) => start.texts.iter().map(|t| format!("{t}{below}")).collect(),
+                        None => self.leads(start.folder, &text, &mut folders),
+                    };
+                    found.extend(texts.iter().filter_map(|t| on(Path::new(t), &reach).or_else(|| on(Path::new(t), perhaps.as_ref()?))));
+                }
             }
         }
-        found
+        (found, all_seen)
     }
 
     /// `follow` is for rules that restrict: those also hold where a link leads, and `x *` also holds for `x` alone.
@@ -938,15 +1012,20 @@ impl Settings {
         left: &mut usize,
         listed: &mut Listed,
     ) -> Option<Vec<PathBuf>> {
+        let (from, rest) = self.varies(bases, word);
+        matching(from, &rest, stars, left, listed)
+    }
+
+    /// The folders that a word with wildcards starts from, up to the first part that varies, and the rest of it.
+    fn varies(&self, bases: &[PathBuf], word: &str) -> (Vec<PathBuf>, String) {
         let text = if cfg!(windows) { word.replace('\\', "/") } else { word.into() };
-        // What comes before the first part that varies, and the rest.
         let at = text.split_inclusive('/').take_while(|p| !has_wildcard(p)).map(str::len).sum();
         let (fixed, rest) = text.split_at(at);
         let from = match is_whole(fixed) {
             true => self.place(&self.project, fixed).into_iter().map(|(full, _)| clean(&full)).collect(),
             false => bases.iter().map(|b| b.join(fixed)).collect(),
         };
-        matching(from, rest, stars, left, listed)
+        (from, rest.into())
     }
 
     /// Whether a word with `*`, `?` or `[` could stand for a file with keys, wherever the command looks for it.
@@ -1140,6 +1219,38 @@ pub(crate) fn recurses(command: &str) -> bool {
 
 /// The most files and folders that are looked through for one command.
 const MOST_BELOW: usize = 50_000;
+
+/// The most entries of folders that are looked at only for whether they are links, which takes about a second.
+const MOST_SKIMMED: usize = 2_000_000;
+
+/// The links in folders that were looked at for one command.
+struct Links {
+    left: usize,
+    seen: HashMap<PathBuf, Rc<[PathBuf]>>,
+}
+
+impl Links {
+    /// Those in these folders that a name with wildcards stands for. `None` if there is too much to look at.
+    fn matching(&mut self, folders: &[PathBuf], name: &str) -> Option<Vec<PathBuf>> {
+        let Ok(fits) = glob(&fold(name), true) else { return Some(vec![]) };
+        let mut found = vec![];
+        for folder in folders {
+            if !self.seen.contains_key(folder) {
+                let mut all = vec![];
+                for e in std::fs::read_dir(native(folder)).into_iter().flatten().filter_map(Result::ok) {
+                    self.left = self.left.checked_sub(1)?;
+                    if e.file_type().is_ok_and(|t| t.is_symlink()) {
+                        all.push(folder.join(e.file_name()));
+                    }
+                }
+                self.seen.insert(folder.clone(), all.into());
+            }
+            let is_named = |p: &&PathBuf| p.file_name().is_some_and(|n| fits.is_match(fold(&n.to_string_lossy())));
+            found.extend(self.seen[folder].iter().filter(is_named).cloned());
+        }
+        Some(found)
+    }
+}
 
 fn has_wildcard(text: &str) -> bool {
     text.contains(['*', '?', '['])
@@ -1468,6 +1579,176 @@ fn follow(plain: &Path) -> Result<PathBuf, String> {
             },
         }
     }
+}
+
+/// All files of a model. One that is split names its parts `…-00001-of-00003.gguf`.
+pub fn model_parts(first: &Path) -> Vec<PathBuf> {
+    let split = || {
+        let name = first.file_name()?.to_str()?;
+        let rest = name.strip_suffix(".gguf")?;
+        let (head, count) = rest.rsplit_once("-of-")?;
+        let start = head.strip_suffix("00001")?;
+        let number: u32 = count.parse().ok().filter(|n| count.len() == 5 && (2..1000).contains(n))?;
+        Some((1..=number).map(|i| first.with_file_name(format!("{start}{i:05}-of-{count}.gguf"))).collect())
+    };
+    split().unwrap_or_else(|| vec![first.into()])
+}
+
+/// Whether this is a library by its name. Programs load those that lie beside them, so they are as much of a program as its own file.
+pub fn is_library(path: &Path) -> bool {
+    let name = path.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
+    [".dll", ".so", ".dylib"].iter().any(|end| name.ends_with(end)) || name.contains(".so.")
+}
+
+/// What happens to a file or folder.
+enum Reach<'a> {
+    /// Only itself, so a folder does not count for what is in it.
+    Own,
+    /// All that is in it, too.
+    Holds,
+    /// The same, but it is not sure. Then a folder far above counts for nothing, or no archive could be unpacked in the home folder.
+    Perhaps,
+    /// None of this: it only asks whether something lies in it, at any depth.
+    Near,
+    /// The same, but if it is a folder that is there already, only what has these names in it.
+    Gets(&'a [String]),
+    /// Only what fits one of these names, at any depth, and all that is in that.
+    Finds(&'a [String]),
+}
+
+/// What [`Settings::close`] closes, as the files say it now.
+struct Closed {
+    paths: Vec<PathBuf>,
+    /// Folders in which libraries are closed too, also those that are not there yet.
+    beside: Vec<PathBuf>,
+    /// Whether there is a folder yet for one of the files that say what is closed.
+    is_set_up: bool,
+}
+
+impl Closed {
+    /// Settings are small. A model can be named without an end that says so, and is not read.
+    const MOST: u64 = 1024 * 1024;
+
+    fn now(files: &[PathBuf]) -> Closed {
+        let is_set_up = files.iter().any(|f| f.parent().is_some_and(Path::exists));
+        let mut all = Closed { paths: vec![], beside: vec![], is_set_up };
+        for file in files {
+            all.add(file.parent().unwrap_or(file));
+            for named in named_in(file) {
+                model_parts(&named).iter().for_each(|p| all.add(p));
+                named_in(&named).iter().flat_map(|n| model_parts(n)).for_each(|p| all.add(&p));
+            }
+        }
+        all
+    }
+
+    fn add(&mut self, path: &Path) {
+        for path in [path.to_path_buf(), end_of(path)] {
+            let path = PathBuf::from(fold(&display(&path)));
+            if self.paths.contains(&path) {
+                continue;
+            }
+            self.beside.extend(path.parent().map(PathBuf::from));
+            self.paths.push(path);
+        }
+    }
+
+    /// The folders on the way to what is closed that a command may go to by these words, as with `$(dirname /a/b)` and `$(echo /a)/b`.
+    /// The others of the command may say where that begins. `place` says where a word leads.
+    fn folders_by(&self, words: &[String], others: &[String], place: impl Fn(&str) -> Option<PathBuf>) -> Vec<String> {
+        if words.is_empty() {
+            return vec![];
+        }
+        let pieces: HashSet<String> = words.iter().flat_map(|w| w.split(['/', '\\'])).map(fold).collect();
+        let any = pieces.iter().any(|p| has_wildcard(p));
+        let is_path = |w: &&String| w.contains(['/', '\\', '~']) || w.contains("..");
+        let places = |all: &[String]| all.iter().filter(is_path).filter_map(|w| place(w)).map(|p| PathBuf::from(fold(&display(&p)))).collect::<HashSet<_>>();
+        let above = |p: &Path| self.paths.iter().any(|q| q.starts_with(p));
+        let own: HashSet<PathBuf> = places(words).iter().flat_map(|p| p.ancestors().map(PathBuf::from).collect::<Vec<_>>()).filter(|p| above(p)).collect();
+        let near: HashSet<PathBuf> = places(others).into_iter().filter(|p| above(p)).collect();
+        let mut found = vec![];
+        for path in self.paths.iter().chain(&self.beside) {
+            for folder in path.ancestors() {
+                let below = |n: &PathBuf| folder != n && folder.strip_prefix(n).is_ok_and(|rest| any || rest.iter().all(|p| p.to_str().is_some_and(|p| pieces.contains(p))));
+                let leads = own.contains(folder) || own.iter().chain(&near).any(below);
+                let text = display(folder);
+                if leads && !found.contains(&text) && folder.is_dir() {
+                    found.push(text);
+                }
+            }
+        }
+        found
+    }
+
+    fn on(&self, path: &Path, reach: &Reach) -> Option<PathBuf> {
+        let folded = fold(&display(path));
+        let own = Path::new(&folded);
+        let is_beside = |folder: &Path| self.beside.iter().any(|b| b == folder);
+        let is_own = self.paths.iter().any(|p| own.starts_with(p)) || (is_library(own) && own.parent().is_some_and(is_beside));
+        let near = || self.paths.iter().any(|p| p.starts_with(own));
+        // As long as nothing is there, a folder far above can be replaced: that changes nothing, and is asked about like all else.
+        let next_to = || self.paths.iter().any(|p| p.parent() == Some(own));
+        let holds = || if self.is_set_up { near() } else { next_to() };
+        let hit = is_own || match reach {
+            Reach::Own => false,
+            Reach::Near => near(),
+            Reach::Holds => holds(),
+            Reach::Perhaps => next_to(),
+            Reach::Gets(names) if path.is_dir() => near() && {
+                let next: Vec<_> = self.paths.iter().filter_map(|p| p.strip_prefix(own).ok()?.iter().next()?.to_str()).collect();
+                // A `*` alone says nothing about what gets there.
+                let is_far = !next_to();
+                names.iter().filter(|name| !(is_far && name.chars().all(|c| c == '*'))).any(|name| {
+                    // Some file systems take no account of letter case.
+                    let fits = has_wildcard(name).then(|| cased(name, false, true).ok()).flatten();
+                    // With a wildcard at the end, it can be a library, too.
+                    let any_end = name.rsplit('.').next().is_some_and(has_wildcard);
+                    next.iter().any(|n| n.eq_ignore_ascii_case(name) || fits.as_ref().is_some_and(|f| f.is_match(n)))
+                        || (is_beside(own) && (any_end || is_library(Path::new(name))))
+                })
+            },
+            Reach::Gets(_) => holds(),
+            Reach::Finds(names) => names.iter().any(|name| {
+                let Ok(fits) = cased(name, false, true) else { return true };
+                let is_found = |p: &Path| p.strip_prefix(own).is_ok_and(|p| p.iter().any(|part| part.to_str().is_none_or(|n| fits.is_match(n))));
+                // The folder itself is found, too, by its name.
+                let itself = [".", ".."].iter().any(|n| fits.is_match(n)) || own.file_name().and_then(|n| n.to_str()).is_some_and(|n| fits.is_match(n));
+                let any_end = name.rsplit('.').next().is_some_and(has_wildcard);
+                (itself && holds()) || self.paths.iter().any(|p| is_found(p))
+                    || ((any_end || is_library(Path::new(name))) && self.beside.iter().any(|b| b.starts_with(own)))
+            }),
+        };
+        hit.then(|| path.into())
+    }
+}
+
+/// The files that a JSON file names, at any depth: by a whole path, or by one from its own folder or from the one that it calls `cwd`.
+/// None if it can't be read, since nothing can be started by it then.
+fn named_in(file: &Path) -> Vec<PathBuf> {
+    fn walk(value: &serde_json::Value, from: &[PathBuf], found: &mut Vec<PathBuf>) {
+        match value {
+            serde_json::Value::String(s) if !s.is_empty() && s.len() < 5000 => {
+                // Windows starts a program also without the end of its name.
+                let ends = if cfg!(windows) { &["", ".exe"][..] } else { &[""] };
+                let all = from.iter().flat_map(|f| ends.iter().map(move |end| f.join(format!("{s}{end}"))));
+                found.extend(all.filter(|p| p.is_file()));
+            }
+            serde_json::Value::Array(all) => all.iter().for_each(|v| walk(v, from, found)),
+            serde_json::Value::Object(all) => all.values().for_each(|v| walk(v, from, found)),
+            _ => {}
+        }
+    }
+    let mut found = vec![];
+    let is_json = file.extension().is_some_and(|e| e.eq_ignore_ascii_case("json"));
+    if is_json && file.metadata().is_ok_and(|m| m.is_file() && m.len() <= Closed::MOST) {
+        let text = std::fs::read_to_string(file).unwrap_or_default();
+        if let Ok(value) = serde_json::from_str::<serde_json::Value>(text.trim_start_matches('\u{feff}')) {
+            let own = file.parent().unwrap_or(file);
+            let from: Vec<_> = value["cwd"].as_str().map(|cwd| own.join(cwd)).into_iter().chain([own.to_path_buf()]).collect();
+            walk(&value, &from, &mut found);
+        }
+    }
+    found
 }
 
 /// Where a path leads, also if its end is not there yet.

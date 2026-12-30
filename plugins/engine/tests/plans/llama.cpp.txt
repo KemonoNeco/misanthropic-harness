@@ -1,0 +1,1168 @@
+## dense-8b-q4, no card, 16 GB of memory
+chosen  ctx-size 32768: Part of the model is not on a card, so more would be slow to read. Without it, the server makes room for 81152 tokens and does not look at how much memory is free.
+chosen  cache-ram 2048: The server would keep up to 8192 MB of earlier prompts, which is too much for a computer with 16384 MB.
+left    parallel: By itself, the server keeps four that share all the room, so a side task does not push out the main one.
+left    n-gpu-layers: By itself, the server puts as many on the card as fit, and moves the experts of a mixture first.
+left    threads: What it brings depends on the computer, so tuning tries it.
+left    threads-batch: What it brings depends on the computer, so tuning tries it.
+left    ubatch-size: What it brings depends on the computer, and it can change answers. Tuning tries it with --also ubatch-size.
+left    spec-type: What it brings depends on the computer, and it can change answers. Tuning tries it with --also spec-type.
+left    moe-cache-fit: The model is not a mixture of experts.
+left    cache-type-k: Half the memory for a conversation, but it is kept less exactly. Set it yourself, with cache-type-v, if you need the room.
+left    cache-reuse: The harness keeps the start of a prompt the same to the byte, so there is little to gain. It also turns off sharing between conversations.
+left    flash-attn: By itself, the server uses it wherever it works.
+The server would get: cache-ram 2048, ctx-size 32768
+Tuning could try: threads 6 with threads-batch 8, threads 4 with threads-batch 8, threads-batch 16, ubatch-size 1024, ubatch-size 2048, spec-type ngram-mod
+
+## dense-8b-q4, no card, 32 GB of memory
+chosen  ctx-size 32768: Part of the model is not on a card, so more would be slow to read. Without it, the server makes room for 131072 tokens and does not look at how much memory is free.
+left    cache-ram: The 8192 MB for earlier prompts are fine here. They bring a conversation back after a side task.
+left    parallel: By itself, the server keeps four that share all the room, so a side task does not push out the main one.
+left    n-gpu-layers: By itself, the server puts as many on the card as fit, and moves the experts of a mixture first.
+left    threads: What it brings depends on the computer, so tuning tries it.
+left    threads-batch: What it brings depends on the computer, so tuning tries it.
+left    ubatch-size: What it brings depends on the computer, and it can change answers. Tuning tries it with --also ubatch-size.
+left    spec-type: What it brings depends on the computer, and it can change answers. Tuning tries it with --also spec-type.
+left    moe-cache-fit: The model is not a mixture of experts.
+left    cache-type-k: Half the memory for a conversation, but it is kept less exactly. Set it yourself, with cache-type-v, if you need the room.
+left    cache-reuse: The harness keeps the start of a prompt the same to the byte, so there is little to gain. It also turns off sharing between conversations.
+left    flash-attn: By itself, the server uses it wherever it works.
+The server would get: ctx-size 32768
+Tuning could try: threads 6 with threads-batch 8, threads 4 with threads-batch 8, threads-batch 16, ubatch-size 1024, ubatch-size 2048, spec-type ngram-mod
+
+## dense-8b-q4, no card, 64 GB of memory
+chosen  ctx-size 32768: Part of the model is not on a card, so more would be slow to read. Without it, the server makes room for 131072 tokens and does not look at how much memory is free.
+left    cache-ram: The 8192 MB for earlier prompts are fine here. They bring a conversation back after a side task.
+left    parallel: By itself, the server keeps four that share all the room, so a side task does not push out the main one.
+left    n-gpu-layers: By itself, the server puts as many on the card as fit, and moves the experts of a mixture first.
+left    threads: What it brings depends on the computer, so tuning tries it.
+left    threads-batch: What it brings depends on the computer, so tuning tries it.
+left    ubatch-size: What it brings depends on the computer, and it can change answers. Tuning tries it with --also ubatch-size.
+left    spec-type: What it brings depends on the computer, and it can change answers. Tuning tries it with --also spec-type.
+left    moe-cache-fit: The model is not a mixture of experts.
+left    cache-type-k: Half the memory for a conversation, but it is kept less exactly. Set it yourself, with cache-type-v, if you need the room.
+left    cache-reuse: The harness keeps the start of a prompt the same to the byte, so there is little to gain. It also turns off sharing between conversations.
+left    flash-attn: By itself, the server uses it wherever it works.
+The server would get: ctx-size 32768
+Tuning could try: threads 6 with threads-batch 8, threads 4 with threads-batch 8, threads-batch 16, ubatch-size 1024, ubatch-size 2048, spec-type ngram-mod
+
+## dense-8b-q4, a card with 8 GB, 16 GB of memory
+chosen  ctx-size 32768: Part of the model is not on a card, so more would be slow to read. Without it, the server shrinks the conversation to as little as 4096 tokens if memory is short.
+chosen  cache-ram 2048: The server would keep up to 8192 MB of earlier prompts, which is too much for a computer with 16384 MB.
+left    parallel: By itself, the server keeps four that share all the room, so a side task does not push out the main one.
+left    n-gpu-layers: By itself, the server puts as many on the card as fit, and moves the experts of a mixture first.
+left    threads: What it brings depends on the computer, so tuning tries it.
+left    threads-batch: What it brings depends on the computer, so tuning tries it.
+left    ubatch-size: What it brings depends on the computer, and it can change answers. Tuning tries it with --also ubatch-size.
+left    spec-type: What it brings depends on the computer, and it can change answers. Tuning tries it with --also spec-type.
+left    moe-cache-fit: The model is not a mixture of experts.
+left    cache-type-k: Half the memory for a conversation, but it is kept less exactly. Set it yourself, with cache-type-v, if you need the room.
+left    cache-reuse: The harness keeps the start of a prompt the same to the byte, so there is little to gain. It also turns off sharing between conversations.
+left    flash-attn: By itself, the server uses it wherever it works.
+The server would get: cache-ram 2048, ctx-size 32768
+Tuning could try: threads 6 with threads-batch 8, threads 4 with threads-batch 8, threads-batch 16, ubatch-size 1024, ubatch-size 2048, spec-type ngram-mod
+
+## dense-8b-q4, a card with 8 GB, 32 GB of memory
+chosen  ctx-size 32768: Part of the model is not on a card, so more would be slow to read. Without it, the server shrinks the conversation to as little as 4096 tokens if memory is short.
+left    cache-ram: The 8192 MB for earlier prompts are fine here. They bring a conversation back after a side task.
+left    parallel: By itself, the server keeps four that share all the room, so a side task does not push out the main one.
+left    n-gpu-layers: By itself, the server puts as many on the card as fit, and moves the experts of a mixture first.
+left    threads: What it brings depends on the computer, so tuning tries it.
+left    threads-batch: What it brings depends on the computer, so tuning tries it.
+left    ubatch-size: What it brings depends on the computer, and it can change answers. Tuning tries it with --also ubatch-size.
+left    spec-type: What it brings depends on the computer, and it can change answers. Tuning tries it with --also spec-type.
+left    moe-cache-fit: The model is not a mixture of experts.
+left    cache-type-k: Half the memory for a conversation, but it is kept less exactly. Set it yourself, with cache-type-v, if you need the room.
+left    cache-reuse: The harness keeps the start of a prompt the same to the byte, so there is little to gain. It also turns off sharing between conversations.
+left    flash-attn: By itself, the server uses it wherever it works.
+The server would get: ctx-size 32768
+Tuning could try: threads 6 with threads-batch 8, threads 4 with threads-batch 8, threads-batch 16, ubatch-size 1024, ubatch-size 2048, spec-type ngram-mod
+
+## dense-8b-q4, a card with 8 GB, 64 GB of memory
+chosen  ctx-size 32768: Part of the model is not on a card, so more would be slow to read. Without it, the server shrinks the conversation to as little as 4096 tokens if memory is short.
+left    cache-ram: The 8192 MB for earlier prompts are fine here. They bring a conversation back after a side task.
+left    parallel: By itself, the server keeps four that share all the room, so a side task does not push out the main one.
+left    n-gpu-layers: By itself, the server puts as many on the card as fit, and moves the experts of a mixture first.
+left    threads: What it brings depends on the computer, so tuning tries it.
+left    threads-batch: What it brings depends on the computer, so tuning tries it.
+left    ubatch-size: What it brings depends on the computer, and it can change answers. Tuning tries it with --also ubatch-size.
+left    spec-type: What it brings depends on the computer, and it can change answers. Tuning tries it with --also spec-type.
+left    moe-cache-fit: The model is not a mixture of experts.
+left    cache-type-k: Half the memory for a conversation, but it is kept less exactly. Set it yourself, with cache-type-v, if you need the room.
+left    cache-reuse: The harness keeps the start of a prompt the same to the byte, so there is little to gain. It also turns off sharing between conversations.
+left    flash-attn: By itself, the server uses it wherever it works.
+The server would get: ctx-size 32768
+Tuning could try: threads 6 with threads-batch 8, threads 4 with threads-batch 8, threads-batch 16, ubatch-size 1024, ubatch-size 2048, spec-type ngram-mod
+
+## dense-8b-q4, a card with 12 GB, 16 GB of memory
+chosen  ctx-size 32768: This is the most that fits on the card beside the model. Without it, the server shrinks the conversation to as little as 4096 tokens if memory is short.
+chosen  cache-ram 2048: The server would keep up to 8192 MB of earlier prompts, which is too much for a computer with 16384 MB.
+left    parallel: By itself, the server keeps four that share all the room, so a side task does not push out the main one.
+left    n-gpu-layers: By itself, the server puts as many on the card as fit, and moves the experts of a mixture first.
+left    threads: The whole model is on the card, so the processor has little to do.
+left    threads-batch: The whole model is on the card, so the processor has little to do.
+left    ubatch-size: What it brings depends on the computer, and it can change answers. Tuning tries it with --also ubatch-size.
+left    spec-type: What it brings depends on the computer, and it can change answers. Tuning tries it with --also spec-type.
+left    moe-cache-fit: The model is not a mixture of experts.
+left    cache-type-k: Half the memory for a conversation, but it is kept less exactly. Set it yourself, with cache-type-v, if you need the room.
+left    cache-reuse: The harness keeps the start of a prompt the same to the byte, so there is little to gain. It also turns off sharing between conversations.
+left    flash-attn: By itself, the server uses it wherever it works.
+The server would get: cache-ram 2048, ctx-size 32768
+Tuning could try: ubatch-size 1024, ubatch-size 2048, spec-type ngram-mod
+
+## dense-8b-q4, a card with 12 GB, 32 GB of memory
+chosen  ctx-size 32768: This is the most that fits on the card beside the model. Without it, the server shrinks the conversation to as little as 4096 tokens if memory is short.
+left    cache-ram: The 8192 MB for earlier prompts are fine here. They bring a conversation back after a side task.
+left    parallel: By itself, the server keeps four that share all the room, so a side task does not push out the main one.
+left    n-gpu-layers: By itself, the server puts as many on the card as fit, and moves the experts of a mixture first.
+left    threads: The whole model is on the card, so the processor has little to do.
+left    threads-batch: The whole model is on the card, so the processor has little to do.
+left    ubatch-size: What it brings depends on the computer, and it can change answers. Tuning tries it with --also ubatch-size.
+left    spec-type: What it brings depends on the computer, and it can change answers. Tuning tries it with --also spec-type.
+left    moe-cache-fit: The model is not a mixture of experts.
+left    cache-type-k: Half the memory for a conversation, but it is kept less exactly. Set it yourself, with cache-type-v, if you need the room.
+left    cache-reuse: The harness keeps the start of a prompt the same to the byte, so there is little to gain. It also turns off sharing between conversations.
+left    flash-attn: By itself, the server uses it wherever it works.
+The server would get: ctx-size 32768
+Tuning could try: ubatch-size 1024, ubatch-size 2048, spec-type ngram-mod
+
+## dense-8b-q4, a card with 12 GB, 64 GB of memory
+chosen  ctx-size 32768: This is the most that fits on the card beside the model. Without it, the server shrinks the conversation to as little as 4096 tokens if memory is short.
+left    cache-ram: The 8192 MB for earlier prompts are fine here. They bring a conversation back after a side task.
+left    parallel: By itself, the server keeps four that share all the room, so a side task does not push out the main one.
+left    n-gpu-layers: By itself, the server puts as many on the card as fit, and moves the experts of a mixture first.
+left    threads: The whole model is on the card, so the processor has little to do.
+left    threads-batch: The whole model is on the card, so the processor has little to do.
+left    ubatch-size: What it brings depends on the computer, and it can change answers. Tuning tries it with --also ubatch-size.
+left    spec-type: What it brings depends on the computer, and it can change answers. Tuning tries it with --also spec-type.
+left    moe-cache-fit: The model is not a mixture of experts.
+left    cache-type-k: Half the memory for a conversation, but it is kept less exactly. Set it yourself, with cache-type-v, if you need the room.
+left    cache-reuse: The harness keeps the start of a prompt the same to the byte, so there is little to gain. It also turns off sharing between conversations.
+left    flash-attn: By itself, the server uses it wherever it works.
+The server would get: ctx-size 32768
+Tuning could try: ubatch-size 1024, ubatch-size 2048, spec-type ngram-mod
+
+## dense-8b-q4, a card with 16 GB, 16 GB of memory
+chosen  ctx-size 65536: This is the most that fits on the card beside the model. Without it, the server shrinks the conversation to as little as 4096 tokens if memory is short.
+chosen  cache-ram 2048: The server would keep up to 8192 MB of earlier prompts, which is too much for a computer with 16384 MB.
+left    parallel: By itself, the server keeps four that share all the room, so a side task does not push out the main one.
+left    n-gpu-layers: By itself, the server puts as many on the card as fit, and moves the experts of a mixture first.
+left    threads: The whole model is on the card, so the processor has little to do.
+left    threads-batch: The whole model is on the card, so the processor has little to do.
+left    ubatch-size: What it brings depends on the computer, and it can change answers. Tuning tries it with --also ubatch-size.
+left    spec-type: What it brings depends on the computer, and it can change answers. Tuning tries it with --also spec-type.
+left    moe-cache-fit: The model is not a mixture of experts.
+left    cache-type-k: Half the memory for a conversation, but it is kept less exactly. Set it yourself, with cache-type-v, if you need the room.
+left    cache-reuse: The harness keeps the start of a prompt the same to the byte, so there is little to gain. It also turns off sharing between conversations.
+left    flash-attn: By itself, the server uses it wherever it works.
+The server would get: cache-ram 2048, ctx-size 65536
+Tuning could try: ubatch-size 1024, ubatch-size 2048, spec-type ngram-mod
+
+## dense-8b-q4, a card with 16 GB, 32 GB of memory
+chosen  ctx-size 65536: This is the most that fits on the card beside the model. Without it, the server shrinks the conversation to as little as 4096 tokens if memory is short.
+left    cache-ram: The 8192 MB for earlier prompts are fine here. They bring a conversation back after a side task.
+left    parallel: By itself, the server keeps four that share all the room, so a side task does not push out the main one.
+left    n-gpu-layers: By itself, the server puts as many on the card as fit, and moves the experts of a mixture first.
+left    threads: The whole model is on the card, so the processor has little to do.
+left    threads-batch: The whole model is on the card, so the processor has little to do.
+left    ubatch-size: What it brings depends on the computer, and it can change answers. Tuning tries it with --also ubatch-size.
+left    spec-type: What it brings depends on the computer, and it can change answers. Tuning tries it with --also spec-type.
+left    moe-cache-fit: The model is not a mixture of experts.
+left    cache-type-k: Half the memory for a conversation, but it is kept less exactly. Set it yourself, with cache-type-v, if you need the room.
+left    cache-reuse: The harness keeps the start of a prompt the same to the byte, so there is little to gain. It also turns off sharing between conversations.
+left    flash-attn: By itself, the server uses it wherever it works.
+The server would get: ctx-size 65536
+Tuning could try: ubatch-size 1024, ubatch-size 2048, spec-type ngram-mod
+
+## dense-8b-q4, a card with 16 GB, 64 GB of memory
+chosen  ctx-size 65536: This is the most that fits on the card beside the model. Without it, the server shrinks the conversation to as little as 4096 tokens if memory is short.
+left    cache-ram: The 8192 MB for earlier prompts are fine here. They bring a conversation back after a side task.
+left    parallel: By itself, the server keeps four that share all the room, so a side task does not push out the main one.
+left    n-gpu-layers: By itself, the server puts as many on the card as fit, and moves the experts of a mixture first.
+left    threads: The whole model is on the card, so the processor has little to do.
+left    threads-batch: The whole model is on the card, so the processor has little to do.
+left    ubatch-size: What it brings depends on the computer, and it can change answers. Tuning tries it with --also ubatch-size.
+left    spec-type: What it brings depends on the computer, and it can change answers. Tuning tries it with --also spec-type.
+left    moe-cache-fit: The model is not a mixture of experts.
+left    cache-type-k: Half the memory for a conversation, but it is kept less exactly. Set it yourself, with cache-type-v, if you need the room.
+left    cache-reuse: The harness keeps the start of a prompt the same to the byte, so there is little to gain. It also turns off sharing between conversations.
+left    flash-attn: By itself, the server uses it wherever it works.
+The server would get: ctx-size 65536
+Tuning could try: ubatch-size 1024, ubatch-size 2048, spec-type ngram-mod
+
+## dense-8b-q4, a card with 24 GB, 16 GB of memory
+chosen  ctx-size 131072: This is the most that fits on the card beside the model. Without it, the server shrinks the conversation to as little as 4096 tokens if memory is short.
+chosen  cache-ram 2048: The server would keep up to 8192 MB of earlier prompts, which is too much for a computer with 16384 MB.
+left    parallel: By itself, the server keeps four that share all the room, so a side task does not push out the main one.
+left    n-gpu-layers: By itself, the server puts as many on the card as fit, and moves the experts of a mixture first.
+left    threads: The whole model is on the card, so the processor has little to do.
+left    threads-batch: The whole model is on the card, so the processor has little to do.
+left    ubatch-size: What it brings depends on the computer, and it can change answers. Tuning tries it with --also ubatch-size.
+left    spec-type: What it brings depends on the computer, and it can change answers. Tuning tries it with --also spec-type.
+left    moe-cache-fit: The model is not a mixture of experts.
+left    cache-type-k: Half the memory for a conversation, but it is kept less exactly. Set it yourself, with cache-type-v, if you need the room.
+left    cache-reuse: The harness keeps the start of a prompt the same to the byte, so there is little to gain. It also turns off sharing between conversations.
+left    flash-attn: By itself, the server uses it wherever it works.
+The server would get: cache-ram 2048, ctx-size 131072
+Tuning could try: ubatch-size 1024, ubatch-size 2048, spec-type ngram-mod
+
+## dense-8b-q4, a card with 24 GB, 32 GB of memory
+chosen  ctx-size 131072: This is the most that fits on the card beside the model. Without it, the server shrinks the conversation to as little as 4096 tokens if memory is short.
+left    cache-ram: The 8192 MB for earlier prompts are fine here. They bring a conversation back after a side task.
+left    parallel: By itself, the server keeps four that share all the room, so a side task does not push out the main one.
+left    n-gpu-layers: By itself, the server puts as many on the card as fit, and moves the experts of a mixture first.
+left    threads: The whole model is on the card, so the processor has little to do.
+left    threads-batch: The whole model is on the card, so the processor has little to do.
+left    ubatch-size: What it brings depends on the computer, and it can change answers. Tuning tries it with --also ubatch-size.
+left    spec-type: What it brings depends on the computer, and it can change answers. Tuning tries it with --also spec-type.
+left    moe-cache-fit: The model is not a mixture of experts.
+left    cache-type-k: Half the memory for a conversation, but it is kept less exactly. Set it yourself, with cache-type-v, if you need the room.
+left    cache-reuse: The harness keeps the start of a prompt the same to the byte, so there is little to gain. It also turns off sharing between conversations.
+left    flash-attn: By itself, the server uses it wherever it works.
+The server would get: ctx-size 131072
+Tuning could try: ubatch-size 1024, ubatch-size 2048, spec-type ngram-mod
+
+## dense-8b-q4, a card with 24 GB, 64 GB of memory
+chosen  ctx-size 131072: This is the most that fits on the card beside the model. Without it, the server shrinks the conversation to as little as 4096 tokens if memory is short.
+left    cache-ram: The 8192 MB for earlier prompts are fine here. They bring a conversation back after a side task.
+left    parallel: By itself, the server keeps four that share all the room, so a side task does not push out the main one.
+left    n-gpu-layers: By itself, the server puts as many on the card as fit, and moves the experts of a mixture first.
+left    threads: The whole model is on the card, so the processor has little to do.
+left    threads-batch: The whole model is on the card, so the processor has little to do.
+left    ubatch-size: What it brings depends on the computer, and it can change answers. Tuning tries it with --also ubatch-size.
+left    spec-type: What it brings depends on the computer, and it can change answers. Tuning tries it with --also spec-type.
+left    moe-cache-fit: The model is not a mixture of experts.
+left    cache-type-k: Half the memory for a conversation, but it is kept less exactly. Set it yourself, with cache-type-v, if you need the room.
+left    cache-reuse: The harness keeps the start of a prompt the same to the byte, so there is little to gain. It also turns off sharing between conversations.
+left    flash-attn: By itself, the server uses it wherever it works.
+The server would get: ctx-size 131072
+Tuning could try: ubatch-size 1024, ubatch-size 2048, spec-type ngram-mod
+
+## dense-8b-q4, a card with 48 GB, 16 GB of memory
+chosen  ctx-size 131072: This is the most that fits on the card beside the model. Without it, the server shrinks the conversation to as little as 4096 tokens if memory is short.
+chosen  cache-ram 2048: The server would keep up to 8192 MB of earlier prompts, which is too much for a computer with 16384 MB.
+left    parallel: By itself, the server keeps four that share all the room, so a side task does not push out the main one.
+left    n-gpu-layers: By itself, the server puts as many on the card as fit, and moves the experts of a mixture first.
+left    threads: The whole model is on the card, so the processor has little to do.
+left    threads-batch: The whole model is on the card, so the processor has little to do.
+left    ubatch-size: What it brings depends on the computer, and it can change answers. Tuning tries it with --also ubatch-size.
+left    spec-type: What it brings depends on the computer, and it can change answers. Tuning tries it with --also spec-type.
+left    moe-cache-fit: The model is not a mixture of experts.
+left    cache-type-k: Half the memory for a conversation, but it is kept less exactly. Set it yourself, with cache-type-v, if you need the room.
+left    cache-reuse: The harness keeps the start of a prompt the same to the byte, so there is little to gain. It also turns off sharing between conversations.
+left    flash-attn: By itself, the server uses it wherever it works.
+The server would get: cache-ram 2048, ctx-size 131072
+Tuning could try: ubatch-size 1024, ubatch-size 2048, spec-type ngram-mod
+
+## dense-8b-q4, a card with 48 GB, 32 GB of memory
+chosen  ctx-size 131072: This is the most that fits on the card beside the model. Without it, the server shrinks the conversation to as little as 4096 tokens if memory is short.
+left    cache-ram: The 8192 MB for earlier prompts are fine here. They bring a conversation back after a side task.
+left    parallel: By itself, the server keeps four that share all the room, so a side task does not push out the main one.
+left    n-gpu-layers: By itself, the server puts as many on the card as fit, and moves the experts of a mixture first.
+left    threads: The whole model is on the card, so the processor has little to do.
+left    threads-batch: The whole model is on the card, so the processor has little to do.
+left    ubatch-size: What it brings depends on the computer, and it can change answers. Tuning tries it with --also ubatch-size.
+left    spec-type: What it brings depends on the computer, and it can change answers. Tuning tries it with --also spec-type.
+left    moe-cache-fit: The model is not a mixture of experts.
+left    cache-type-k: Half the memory for a conversation, but it is kept less exactly. Set it yourself, with cache-type-v, if you need the room.
+left    cache-reuse: The harness keeps the start of a prompt the same to the byte, so there is little to gain. It also turns off sharing between conversations.
+left    flash-attn: By itself, the server uses it wherever it works.
+The server would get: ctx-size 131072
+Tuning could try: ubatch-size 1024, ubatch-size 2048, spec-type ngram-mod
+
+## dense-8b-q4, a card with 48 GB, 64 GB of memory
+chosen  ctx-size 131072: This is the most that fits on the card beside the model. Without it, the server shrinks the conversation to as little as 4096 tokens if memory is short.
+left    cache-ram: The 8192 MB for earlier prompts are fine here. They bring a conversation back after a side task.
+left    parallel: By itself, the server keeps four that share all the room, so a side task does not push out the main one.
+left    n-gpu-layers: By itself, the server puts as many on the card as fit, and moves the experts of a mixture first.
+left    threads: The whole model is on the card, so the processor has little to do.
+left    threads-batch: The whole model is on the card, so the processor has little to do.
+left    ubatch-size: What it brings depends on the computer, and it can change answers. Tuning tries it with --also ubatch-size.
+left    spec-type: What it brings depends on the computer, and it can change answers. Tuning tries it with --also spec-type.
+left    moe-cache-fit: The model is not a mixture of experts.
+left    cache-type-k: Half the memory for a conversation, but it is kept less exactly. Set it yourself, with cache-type-v, if you need the room.
+left    cache-reuse: The harness keeps the start of a prompt the same to the byte, so there is little to gain. It also turns off sharing between conversations.
+left    flash-attn: By itself, the server uses it wherever it works.
+The server would get: ctx-size 131072
+Tuning could try: ubatch-size 1024, ubatch-size 2048, spec-type ngram-mod
+
+## mixture-30b-q4, no card, 16 GB of memory
+left    ctx-size: The model and a conversation of 16384 tokens don't fit into the memory of this computer.
+chosen  cache-ram 0: The server would keep up to 8192 MB of earlier prompts, but the model, a conversation and the system leave less than 1024 MB of the 16384 MB of this computer. So after a side task, the server may need to read the conversation again.
+left    parallel: By itself, the server keeps four that share all the room, so a side task does not push out the main one.
+left    n-gpu-layers: By itself, the server puts as many on the card as fit, and moves the experts of a mixture first.
+left    threads: What it brings depends on the computer, so tuning tries it.
+left    threads-batch: What it brings depends on the computer, so tuning tries it.
+left    ubatch-size: What it brings depends on the computer, and it can change answers. Tuning tries it with --also ubatch-size.
+left    spec-type: What it brings depends on the computer, and it can change answers. Tuning tries it with --also spec-type.
+left    moe-cache-fit: What it brings depends on the computer, and no value is known that could be better on this one.
+left    cache-type-k: Half the memory for a conversation, but it is kept less exactly. Set it yourself, with cache-type-v, if you need the room.
+left    cache-reuse: The harness keeps the start of a prompt the same to the byte, so there is little to gain. It also turns off sharing between conversations.
+left    flash-attn: By itself, the server uses it wherever it works.
+The server would get: cache-ram 0
+Tuning could try: threads 6 with threads-batch 8, threads 4 with threads-batch 8, threads-batch 16, ubatch-size 1024, ubatch-size 2048, spec-type ngram-mod
+
+## mixture-30b-q4, no card, 32 GB of memory
+chosen  ctx-size 32768: Part of the model is not on a card, so more would be slow to read. Without it, the server makes room for 144128 tokens and does not look at how much memory is free.
+chosen  cache-ram 7168: The server would keep up to 8192 MB of earlier prompts, but the model, a conversation and the system leave only 7903 MB of the 32768 MB of this computer.
+left    parallel: By itself, the server keeps four that share all the room, so a side task does not push out the main one.
+left    n-gpu-layers: By itself, the server puts as many on the card as fit, and moves the experts of a mixture first.
+left    threads: What it brings depends on the computer, so tuning tries it.
+left    threads-batch: What it brings depends on the computer, so tuning tries it.
+left    ubatch-size: What it brings depends on the computer, and it can change answers. Tuning tries it with --also ubatch-size.
+left    spec-type: What it brings depends on the computer, and it can change answers. Tuning tries it with --also spec-type.
+left    moe-cache-fit: What it brings depends on the computer, and no value is known that could be better on this one.
+left    cache-type-k: Half the memory for a conversation, but it is kept less exactly. Set it yourself, with cache-type-v, if you need the room.
+left    cache-reuse: The harness keeps the start of a prompt the same to the byte, so there is little to gain. It also turns off sharing between conversations.
+left    flash-attn: By itself, the server uses it wherever it works.
+The server would get: cache-ram 7168, ctx-size 32768
+Tuning could try: threads 6 with threads-batch 8, threads 4 with threads-batch 8, threads-batch 16, ubatch-size 1024, ubatch-size 2048, spec-type ngram-mod
+
+## mixture-30b-q4, no card, 64 GB of memory
+chosen  ctx-size 32768: Part of the model is not on a card, so more would be slow to read. Without it, the server makes room for 262144 tokens and does not look at how much memory is free.
+left    cache-ram: The 8192 MB for earlier prompts are fine here. They bring a conversation back after a side task.
+left    parallel: By itself, the server keeps four that share all the room, so a side task does not push out the main one.
+left    n-gpu-layers: By itself, the server puts as many on the card as fit, and moves the experts of a mixture first.
+left    threads: What it brings depends on the computer, so tuning tries it.
+left    threads-batch: What it brings depends on the computer, so tuning tries it.
+left    ubatch-size: What it brings depends on the computer, and it can change answers. Tuning tries it with --also ubatch-size.
+left    spec-type: What it brings depends on the computer, and it can change answers. Tuning tries it with --also spec-type.
+left    moe-cache-fit: What it brings depends on the computer, and no value is known that could be better on this one.
+left    cache-type-k: Half the memory for a conversation, but it is kept less exactly. Set it yourself, with cache-type-v, if you need the room.
+left    cache-reuse: The harness keeps the start of a prompt the same to the byte, so there is little to gain. It also turns off sharing between conversations.
+left    flash-attn: By itself, the server uses it wherever it works.
+The server would get: ctx-size 32768
+Tuning could try: threads 6 with threads-batch 8, threads 4 with threads-batch 8, threads-batch 16, ubatch-size 1024, ubatch-size 2048, spec-type ngram-mod
+
+## mixture-30b-q4, a card with 8 GB, 16 GB of memory
+left    ctx-size: The model and a conversation of 16384 tokens don't fit into the memory of this computer.
+chosen  cache-ram 0: The server would keep up to 8192 MB of earlier prompts, but the model, a conversation and the system leave less than 1024 MB of the 16384 MB of this computer. So after a side task, the server may need to read the conversation again.
+left    parallel: By itself, the server keeps four that share all the room, so a side task does not push out the main one.
+left    n-gpu-layers: By itself, the server puts as many on the card as fit, and moves the experts of a mixture first.
+left    threads: What it brings depends on the computer, so tuning tries it.
+left    threads-batch: What it brings depends on the computer, so tuning tries it.
+left    ubatch-size: What it brings depends on the computer, and it can change answers. Tuning tries it with --also ubatch-size.
+left    spec-type: What it brings depends on the computer, and it can change answers. Tuning tries it with --also spec-type.
+left    moe-cache-fit: What it brings depends on the computer, and it can change answers. Tuning tries it with --also moe-cache-fit.
+left    cache-type-k: Half the memory for a conversation, but it is kept less exactly. Set it yourself, with cache-type-v, if you need the room.
+left    cache-reuse: The harness keeps the start of a prompt the same to the byte, so there is little to gain. It also turns off sharing between conversations.
+left    flash-attn: By itself, the server uses it wherever it works.
+The server would get: cache-ram 0
+Tuning could try: threads 6 with threads-batch 8, threads 4 with threads-batch 8, threads-batch 16, ubatch-size 1024, ubatch-size 2048, spec-type ngram-mod, moe-cache-fit
+
+## mixture-30b-q4, a card with 8 GB, 32 GB of memory
+chosen  ctx-size 32768: Part of the model is not on a card, so more would be slow to read. Without it, the server shrinks the conversation to as little as 4096 tokens if memory is short.
+left    cache-ram: The 8192 MB for earlier prompts are fine here. They bring a conversation back after a side task.
+left    parallel: By itself, the server keeps four that share all the room, so a side task does not push out the main one.
+left    n-gpu-layers: By itself, the server puts as many on the card as fit, and moves the experts of a mixture first.
+left    threads: What it brings depends on the computer, so tuning tries it.
+left    threads-batch: What it brings depends on the computer, so tuning tries it.
+left    ubatch-size: What it brings depends on the computer, and it can change answers. Tuning tries it with --also ubatch-size.
+left    spec-type: What it brings depends on the computer, and it can change answers. Tuning tries it with --also spec-type.
+left    moe-cache-fit: What it brings depends on the computer, and it can change answers. Tuning tries it with --also moe-cache-fit.
+left    cache-type-k: Half the memory for a conversation, but it is kept less exactly. Set it yourself, with cache-type-v, if you need the room.
+left    cache-reuse: The harness keeps the start of a prompt the same to the byte, so there is little to gain. It also turns off sharing between conversations.
+left    flash-attn: By itself, the server uses it wherever it works.
+The server would get: ctx-size 32768
+Tuning could try: threads 6 with threads-batch 8, threads 4 with threads-batch 8, threads-batch 16, ubatch-size 1024, ubatch-size 2048, spec-type ngram-mod, moe-cache-fit
+
+## mixture-30b-q4, a card with 8 GB, 64 GB of memory
+chosen  ctx-size 32768: Part of the model is not on a card, so more would be slow to read. Without it, the server shrinks the conversation to as little as 4096 tokens if memory is short.
+left    cache-ram: The 8192 MB for earlier prompts are fine here. They bring a conversation back after a side task.
+left    parallel: By itself, the server keeps four that share all the room, so a side task does not push out the main one.
+left    n-gpu-layers: By itself, the server puts as many on the card as fit, and moves the experts of a mixture first.
+left    threads: What it brings depends on the computer, so tuning tries it.
+left    threads-batch: What it brings depends on the computer, so tuning tries it.
+left    ubatch-size: What it brings depends on the computer, and it can change answers. Tuning tries it with --also ubatch-size.
+left    spec-type: What it brings depends on the computer, and it can change answers. Tuning tries it with --also spec-type.
+left    moe-cache-fit: What it brings depends on the computer, and it can change answers. Tuning tries it with --also moe-cache-fit.
+left    cache-type-k: Half the memory for a conversation, but it is kept less exactly. Set it yourself, with cache-type-v, if you need the room.
+left    cache-reuse: The harness keeps the start of a prompt the same to the byte, so there is little to gain. It also turns off sharing between conversations.
+left    flash-attn: By itself, the server uses it wherever it works.
+The server would get: ctx-size 32768
+Tuning could try: threads 6 with threads-batch 8, threads 4 with threads-batch 8, threads-batch 16, ubatch-size 1024, ubatch-size 2048, spec-type ngram-mod, moe-cache-fit
+
+## mixture-30b-q4, a card with 12 GB, 16 GB of memory
+chosen  ctx-size 32768: Part of the model is not on a card, so more would be slow to read. Without it, the server shrinks the conversation to as little as 4096 tokens if memory is short.
+chosen  cache-ram 0: The server would keep up to 8192 MB of earlier prompts, but the model, a conversation and the system leave less than 1024 MB of the 16384 MB of this computer. So after a side task, the server may need to read the conversation again.
+left    parallel: By itself, the server keeps four that share all the room, so a side task does not push out the main one.
+left    n-gpu-layers: By itself, the server puts as many on the card as fit, and moves the experts of a mixture first.
+left    threads: What it brings depends on the computer, so tuning tries it.
+left    threads-batch: What it brings depends on the computer, so tuning tries it.
+left    ubatch-size: What it brings depends on the computer, and it can change answers. Tuning tries it with --also ubatch-size.
+left    spec-type: What it brings depends on the computer, and it can change answers. Tuning tries it with --also spec-type.
+left    moe-cache-fit: What it brings depends on the computer, and it can change answers. Tuning tries it with --also moe-cache-fit.
+left    cache-type-k: Half the memory for a conversation, but it is kept less exactly. Set it yourself, with cache-type-v, if you need the room.
+left    cache-reuse: The harness keeps the start of a prompt the same to the byte, so there is little to gain. It also turns off sharing between conversations.
+left    flash-attn: By itself, the server uses it wherever it works.
+The server would get: cache-ram 0, ctx-size 32768
+Tuning could try: threads 6 with threads-batch 8, threads 4 with threads-batch 8, threads-batch 16, ubatch-size 1024, ubatch-size 2048, spec-type ngram-mod, moe-cache-fit
+
+## mixture-30b-q4, a card with 12 GB, 32 GB of memory
+chosen  ctx-size 32768: Part of the model is not on a card, so more would be slow to read. Without it, the server shrinks the conversation to as little as 4096 tokens if memory is short.
+left    cache-ram: The 8192 MB for earlier prompts are fine here. They bring a conversation back after a side task.
+left    parallel: By itself, the server keeps four that share all the room, so a side task does not push out the main one.
+left    n-gpu-layers: By itself, the server puts as many on the card as fit, and moves the experts of a mixture first.
+left    threads: What it brings depends on the computer, so tuning tries it.
+left    threads-batch: What it brings depends on the computer, so tuning tries it.
+left    ubatch-size: What it brings depends on the computer, and it can change answers. Tuning tries it with --also ubatch-size.
+left    spec-type: What it brings depends on the computer, and it can change answers. Tuning tries it with --also spec-type.
+left    moe-cache-fit: What it brings depends on the computer, and it can change answers. Tuning tries it with --also moe-cache-fit.
+left    cache-type-k: Half the memory for a conversation, but it is kept less exactly. Set it yourself, with cache-type-v, if you need the room.
+left    cache-reuse: The harness keeps the start of a prompt the same to the byte, so there is little to gain. It also turns off sharing between conversations.
+left    flash-attn: By itself, the server uses it wherever it works.
+The server would get: ctx-size 32768
+Tuning could try: threads 6 with threads-batch 8, threads 4 with threads-batch 8, threads-batch 16, ubatch-size 1024, ubatch-size 2048, spec-type ngram-mod, moe-cache-fit
+
+## mixture-30b-q4, a card with 12 GB, 64 GB of memory
+chosen  ctx-size 32768: Part of the model is not on a card, so more would be slow to read. Without it, the server shrinks the conversation to as little as 4096 tokens if memory is short.
+left    cache-ram: The 8192 MB for earlier prompts are fine here. They bring a conversation back after a side task.
+left    parallel: By itself, the server keeps four that share all the room, so a side task does not push out the main one.
+left    n-gpu-layers: By itself, the server puts as many on the card as fit, and moves the experts of a mixture first.
+left    threads: What it brings depends on the computer, so tuning tries it.
+left    threads-batch: What it brings depends on the computer, so tuning tries it.
+left    ubatch-size: What it brings depends on the computer, and it can change answers. Tuning tries it with --also ubatch-size.
+left    spec-type: What it brings depends on the computer, and it can change answers. Tuning tries it with --also spec-type.
+left    moe-cache-fit: What it brings depends on the computer, and it can change answers. Tuning tries it with --also moe-cache-fit.
+left    cache-type-k: Half the memory for a conversation, but it is kept less exactly. Set it yourself, with cache-type-v, if you need the room.
+left    cache-reuse: The harness keeps the start of a prompt the same to the byte, so there is little to gain. It also turns off sharing between conversations.
+left    flash-attn: By itself, the server uses it wherever it works.
+The server would get: ctx-size 32768
+Tuning could try: threads 6 with threads-batch 8, threads 4 with threads-batch 8, threads-batch 16, ubatch-size 1024, ubatch-size 2048, spec-type ngram-mod, moe-cache-fit
+
+## mixture-30b-q4, a card with 16 GB, 16 GB of memory
+chosen  ctx-size 32768: Part of the model is not on a card, so more would be slow to read. Without it, the server shrinks the conversation to as little as 4096 tokens if memory is short.
+chosen  cache-ram 2048: The server would keep up to 8192 MB of earlier prompts, which is too much for a computer with 16384 MB.
+left    parallel: By itself, the server keeps four that share all the room, so a side task does not push out the main one.
+left    n-gpu-layers: By itself, the server puts as many on the card as fit, and moves the experts of a mixture first.
+left    threads: What it brings depends on the computer, so tuning tries it.
+left    threads-batch: What it brings depends on the computer, so tuning tries it.
+left    ubatch-size: What it brings depends on the computer, and it can change answers. Tuning tries it with --also ubatch-size.
+left    spec-type: What it brings depends on the computer, and it can change answers. Tuning tries it with --also spec-type.
+left    moe-cache-fit: What it brings depends on the computer, and it can change answers. Tuning tries it with --also moe-cache-fit.
+left    cache-type-k: Half the memory for a conversation, but it is kept less exactly. Set it yourself, with cache-type-v, if you need the room.
+left    cache-reuse: The harness keeps the start of a prompt the same to the byte, so there is little to gain. It also turns off sharing between conversations.
+left    flash-attn: By itself, the server uses it wherever it works.
+The server would get: cache-ram 2048, ctx-size 32768
+Tuning could try: threads 6 with threads-batch 8, threads 4 with threads-batch 8, threads-batch 16, ubatch-size 1024, ubatch-size 2048, spec-type ngram-mod, moe-cache-fit
+
+## mixture-30b-q4, a card with 16 GB, 32 GB of memory
+chosen  ctx-size 32768: Part of the model is not on a card, so more would be slow to read. Without it, the server shrinks the conversation to as little as 4096 tokens if memory is short.
+left    cache-ram: The 8192 MB for earlier prompts are fine here. They bring a conversation back after a side task.
+left    parallel: By itself, the server keeps four that share all the room, so a side task does not push out the main one.
+left    n-gpu-layers: By itself, the server puts as many on the card as fit, and moves the experts of a mixture first.
+left    threads: What it brings depends on the computer, so tuning tries it.
+left    threads-batch: What it brings depends on the computer, so tuning tries it.
+left    ubatch-size: What it brings depends on the computer, and it can change answers. Tuning tries it with --also ubatch-size.
+left    spec-type: What it brings depends on the computer, and it can change answers. Tuning tries it with --also spec-type.
+left    moe-cache-fit: What it brings depends on the computer, and it can change answers. Tuning tries it with --also moe-cache-fit.
+left    cache-type-k: Half the memory for a conversation, but it is kept less exactly. Set it yourself, with cache-type-v, if you need the room.
+left    cache-reuse: The harness keeps the start of a prompt the same to the byte, so there is little to gain. It also turns off sharing between conversations.
+left    flash-attn: By itself, the server uses it wherever it works.
+The server would get: ctx-size 32768
+Tuning could try: threads 6 with threads-batch 8, threads 4 with threads-batch 8, threads-batch 16, ubatch-size 1024, ubatch-size 2048, spec-type ngram-mod, moe-cache-fit
+
+## mixture-30b-q4, a card with 16 GB, 64 GB of memory
+chosen  ctx-size 32768: Part of the model is not on a card, so more would be slow to read. Without it, the server shrinks the conversation to as little as 4096 tokens if memory is short.
+left    cache-ram: The 8192 MB for earlier prompts are fine here. They bring a conversation back after a side task.
+left    parallel: By itself, the server keeps four that share all the room, so a side task does not push out the main one.
+left    n-gpu-layers: By itself, the server puts as many on the card as fit, and moves the experts of a mixture first.
+left    threads: What it brings depends on the computer, so tuning tries it.
+left    threads-batch: What it brings depends on the computer, so tuning tries it.
+left    ubatch-size: What it brings depends on the computer, and it can change answers. Tuning tries it with --also ubatch-size.
+left    spec-type: What it brings depends on the computer, and it can change answers. Tuning tries it with --also spec-type.
+left    moe-cache-fit: What it brings depends on the computer, and it can change answers. Tuning tries it with --also moe-cache-fit.
+left    cache-type-k: Half the memory for a conversation, but it is kept less exactly. Set it yourself, with cache-type-v, if you need the room.
+left    cache-reuse: The harness keeps the start of a prompt the same to the byte, so there is little to gain. It also turns off sharing between conversations.
+left    flash-attn: By itself, the server uses it wherever it works.
+The server would get: ctx-size 32768
+Tuning could try: threads 6 with threads-batch 8, threads 4 with threads-batch 8, threads-batch 16, ubatch-size 1024, ubatch-size 2048, spec-type ngram-mod, moe-cache-fit
+
+## mixture-30b-q4, a card with 24 GB, 16 GB of memory
+chosen  ctx-size 32768: This is the most that fits on the card beside the model. Without it, the server shrinks the conversation to as little as 4096 tokens if memory is short.
+chosen  cache-ram 2048: The server would keep up to 8192 MB of earlier prompts, which is too much for a computer with 16384 MB.
+left    parallel: By itself, the server keeps four that share all the room, so a side task does not push out the main one.
+left    n-gpu-layers: By itself, the server puts as many on the card as fit, and moves the experts of a mixture first.
+left    threads: The whole model is on the card, so the processor has little to do.
+left    threads-batch: The whole model is on the card, so the processor has little to do.
+left    ubatch-size: What it brings depends on the computer, and it can change answers. Tuning tries it with --also ubatch-size.
+left    spec-type: What it brings depends on the computer, and it can change answers. Tuning tries it with --also spec-type.
+left    moe-cache-fit: All experts fit on the card.
+left    cache-type-k: Half the memory for a conversation, but it is kept less exactly. Set it yourself, with cache-type-v, if you need the room.
+left    cache-reuse: The harness keeps the start of a prompt the same to the byte, so there is little to gain. It also turns off sharing between conversations.
+left    flash-attn: By itself, the server uses it wherever it works.
+The server would get: cache-ram 2048, ctx-size 32768
+Tuning could try: ubatch-size 1024, ubatch-size 2048, spec-type ngram-mod
+
+## mixture-30b-q4, a card with 24 GB, 32 GB of memory
+chosen  ctx-size 32768: This is the most that fits on the card beside the model. Without it, the server shrinks the conversation to as little as 4096 tokens if memory is short.
+left    cache-ram: The 8192 MB for earlier prompts are fine here. They bring a conversation back after a side task.
+left    parallel: By itself, the server keeps four that share all the room, so a side task does not push out the main one.
+left    n-gpu-layers: By itself, the server puts as many on the card as fit, and moves the experts of a mixture first.
+left    threads: The whole model is on the card, so the processor has little to do.
+left    threads-batch: The whole model is on the card, so the processor has little to do.
+left    ubatch-size: What it brings depends on the computer, and it can change answers. Tuning tries it with --also ubatch-size.
+left    spec-type: What it brings depends on the computer, and it can change answers. Tuning tries it with --also spec-type.
+left    moe-cache-fit: All experts fit on the card.
+left    cache-type-k: Half the memory for a conversation, but it is kept less exactly. Set it yourself, with cache-type-v, if you need the room.
+left    cache-reuse: The harness keeps the start of a prompt the same to the byte, so there is little to gain. It also turns off sharing between conversations.
+left    flash-attn: By itself, the server uses it wherever it works.
+The server would get: ctx-size 32768
+Tuning could try: ubatch-size 1024, ubatch-size 2048, spec-type ngram-mod
+
+## mixture-30b-q4, a card with 24 GB, 64 GB of memory
+chosen  ctx-size 32768: This is the most that fits on the card beside the model. Without it, the server shrinks the conversation to as little as 4096 tokens if memory is short.
+left    cache-ram: The 8192 MB for earlier prompts are fine here. They bring a conversation back after a side task.
+left    parallel: By itself, the server keeps four that share all the room, so a side task does not push out the main one.
+left    n-gpu-layers: By itself, the server puts as many on the card as fit, and moves the experts of a mixture first.
+left    threads: The whole model is on the card, so the processor has little to do.
+left    threads-batch: The whole model is on the card, so the processor has little to do.
+left    ubatch-size: What it brings depends on the computer, and it can change answers. Tuning tries it with --also ubatch-size.
+left    spec-type: What it brings depends on the computer, and it can change answers. Tuning tries it with --also spec-type.
+left    moe-cache-fit: All experts fit on the card.
+left    cache-type-k: Half the memory for a conversation, but it is kept less exactly. Set it yourself, with cache-type-v, if you need the room.
+left    cache-reuse: The harness keeps the start of a prompt the same to the byte, so there is little to gain. It also turns off sharing between conversations.
+left    flash-attn: By itself, the server uses it wherever it works.
+The server would get: ctx-size 32768
+Tuning could try: ubatch-size 1024, ubatch-size 2048, spec-type ngram-mod
+
+## mixture-30b-q4, a card with 48 GB, 16 GB of memory
+chosen  ctx-size 262144: This is the most that fits on the card beside the model. Without it, the server shrinks the conversation to as little as 4096 tokens if memory is short.
+chosen  cache-ram 2048: The server would keep up to 8192 MB of earlier prompts, which is too much for a computer with 16384 MB.
+left    parallel: By itself, the server keeps four that share all the room, so a side task does not push out the main one.
+left    n-gpu-layers: By itself, the server puts as many on the card as fit, and moves the experts of a mixture first.
+left    threads: The whole model is on the card, so the processor has little to do.
+left    threads-batch: The whole model is on the card, so the processor has little to do.
+left    ubatch-size: What it brings depends on the computer, and it can change answers. Tuning tries it with --also ubatch-size.
+left    spec-type: What it brings depends on the computer, and it can change answers. Tuning tries it with --also spec-type.
+left    moe-cache-fit: All experts fit on the card.
+left    cache-type-k: Half the memory for a conversation, but it is kept less exactly. Set it yourself, with cache-type-v, if you need the room.
+left    cache-reuse: The harness keeps the start of a prompt the same to the byte, so there is little to gain. It also turns off sharing between conversations.
+left    flash-attn: By itself, the server uses it wherever it works.
+The server would get: cache-ram 2048, ctx-size 262144
+Tuning could try: ubatch-size 1024, ubatch-size 2048, spec-type ngram-mod
+
+## mixture-30b-q4, a card with 48 GB, 32 GB of memory
+chosen  ctx-size 262144: This is the most that fits on the card beside the model. Without it, the server shrinks the conversation to as little as 4096 tokens if memory is short.
+left    cache-ram: The 8192 MB for earlier prompts are fine here. They bring a conversation back after a side task.
+left    parallel: By itself, the server keeps four that share all the room, so a side task does not push out the main one.
+left    n-gpu-layers: By itself, the server puts as many on the card as fit, and moves the experts of a mixture first.
+left    threads: The whole model is on the card, so the processor has little to do.
+left    threads-batch: The whole model is on the card, so the processor has little to do.
+left    ubatch-size: What it brings depends on the computer, and it can change answers. Tuning tries it with --also ubatch-size.
+left    spec-type: What it brings depends on the computer, and it can change answers. Tuning tries it with --also spec-type.
+left    moe-cache-fit: All experts fit on the card.
+left    cache-type-k: Half the memory for a conversation, but it is kept less exactly. Set it yourself, with cache-type-v, if you need the room.
+left    cache-reuse: The harness keeps the start of a prompt the same to the byte, so there is little to gain. It also turns off sharing between conversations.
+left    flash-attn: By itself, the server uses it wherever it works.
+The server would get: ctx-size 262144
+Tuning could try: ubatch-size 1024, ubatch-size 2048, spec-type ngram-mod
+
+## mixture-30b-q4, a card with 48 GB, 64 GB of memory
+chosen  ctx-size 262144: This is the most that fits on the card beside the model. Without it, the server shrinks the conversation to as little as 4096 tokens if memory is short.
+left    cache-ram: The 8192 MB for earlier prompts are fine here. They bring a conversation back after a side task.
+left    parallel: By itself, the server keeps four that share all the room, so a side task does not push out the main one.
+left    n-gpu-layers: By itself, the server puts as many on the card as fit, and moves the experts of a mixture first.
+left    threads: The whole model is on the card, so the processor has little to do.
+left    threads-batch: The whole model is on the card, so the processor has little to do.
+left    ubatch-size: What it brings depends on the computer, and it can change answers. Tuning tries it with --also ubatch-size.
+left    spec-type: What it brings depends on the computer, and it can change answers. Tuning tries it with --also spec-type.
+left    moe-cache-fit: All experts fit on the card.
+left    cache-type-k: Half the memory for a conversation, but it is kept less exactly. Set it yourself, with cache-type-v, if you need the room.
+left    cache-reuse: The harness keeps the start of a prompt the same to the byte, so there is little to gain. It also turns off sharing between conversations.
+left    flash-attn: By itself, the server uses it wherever it works.
+The server would get: ctx-size 262144
+Tuning could try: ubatch-size 1024, ubatch-size 2048, spec-type ngram-mod
+
+## dense-32b-q5, no card, 16 GB of memory
+left    ctx-size: The model and a conversation of 16384 tokens don't fit into the memory of this computer.
+chosen  cache-ram 0: The server would keep up to 8192 MB of earlier prompts, but the model, a conversation and the system leave less than 1024 MB of the 16384 MB of this computer. So after a side task, the server may need to read the conversation again.
+left    parallel: By itself, the server keeps four that share all the room, so a side task does not push out the main one.
+left    n-gpu-layers: By itself, the server puts as many on the card as fit, and moves the experts of a mixture first.
+left    threads: What it brings depends on the computer, so tuning tries it.
+left    threads-batch: What it brings depends on the computer, so tuning tries it.
+left    ubatch-size: What it brings depends on the computer, and it can change answers. Tuning tries it with --also ubatch-size.
+left    spec-type: What it brings depends on the computer, and it can change answers. Tuning tries it with --also spec-type.
+left    moe-cache-fit: The model is not a mixture of experts.
+left    cache-type-k: Half the memory for a conversation, but it is kept less exactly. Set it yourself, with cache-type-v, if you need the room.
+left    cache-reuse: The harness keeps the start of a prompt the same to the byte, so there is little to gain. It also turns off sharing between conversations.
+left    flash-attn: By itself, the server uses it wherever it works.
+The server would get: cache-ram 0
+Tuning could try: threads 6 with threads-batch 8, threads 4 with threads-batch 8, threads-batch 16, ubatch-size 1024, ubatch-size 2048, spec-type ngram-mod
+
+## dense-32b-q5, no card, 32 GB of memory
+chosen  ctx-size 16384: Part of the model is not on a card, so more would be slow to read. Without it, the server makes room for 36096 tokens and does not look at how much memory is free.
+chosen  cache-ram 2048: The server would keep up to 8192 MB of earlier prompts, but the model, a conversation and the system leave only 2426 MB of the 32768 MB of this computer.
+left    parallel: By itself, the server keeps four that share all the room, so a side task does not push out the main one.
+left    n-gpu-layers: By itself, the server puts as many on the card as fit, and moves the experts of a mixture first.
+left    threads: What it brings depends on the computer, so tuning tries it.
+left    threads-batch: What it brings depends on the computer, so tuning tries it.
+left    ubatch-size: What it brings depends on the computer, and it can change answers. Tuning tries it with --also ubatch-size.
+left    spec-type: What it brings depends on the computer, and it can change answers. Tuning tries it with --also spec-type.
+left    moe-cache-fit: The model is not a mixture of experts.
+left    cache-type-k: Half the memory for a conversation, but it is kept less exactly. Set it yourself, with cache-type-v, if you need the room.
+left    cache-reuse: The harness keeps the start of a prompt the same to the byte, so there is little to gain. It also turns off sharing between conversations.
+left    flash-attn: By itself, the server uses it wherever it works.
+The server would get: cache-ram 2048, ctx-size 16384
+Tuning could try: threads 6 with threads-batch 8, threads 4 with threads-batch 8, threads-batch 16, ubatch-size 1024, ubatch-size 2048, spec-type ngram-mod
+
+## dense-32b-q5, no card, 64 GB of memory
+chosen  ctx-size 32768: Part of the model is not on a card, so more would be slow to read. Without it, the server makes room for 40960 tokens and does not look at how much memory is free.
+left    cache-ram: The 8192 MB for earlier prompts are fine here. They bring a conversation back after a side task.
+left    parallel: By itself, the server keeps four that share all the room, so a side task does not push out the main one.
+left    n-gpu-layers: By itself, the server puts as many on the card as fit, and moves the experts of a mixture first.
+left    threads: What it brings depends on the computer, so tuning tries it.
+left    threads-batch: What it brings depends on the computer, so tuning tries it.
+left    ubatch-size: What it brings depends on the computer, and it can change answers. Tuning tries it with --also ubatch-size.
+left    spec-type: What it brings depends on the computer, and it can change answers. Tuning tries it with --also spec-type.
+left    moe-cache-fit: The model is not a mixture of experts.
+left    cache-type-k: Half the memory for a conversation, but it is kept less exactly. Set it yourself, with cache-type-v, if you need the room.
+left    cache-reuse: The harness keeps the start of a prompt the same to the byte, so there is little to gain. It also turns off sharing between conversations.
+left    flash-attn: By itself, the server uses it wherever it works.
+The server would get: ctx-size 32768
+Tuning could try: threads 6 with threads-batch 8, threads 4 with threads-batch 8, threads-batch 16, ubatch-size 1024, ubatch-size 2048, spec-type ngram-mod
+
+## dense-32b-q5, a card with 8 GB, 16 GB of memory
+left    ctx-size: The model and a conversation of 16384 tokens don't fit into the memory of this computer.
+chosen  cache-ram 0: The server would keep up to 8192 MB of earlier prompts, but the model, a conversation and the system leave less than 1024 MB of the 16384 MB of this computer. So after a side task, the server may need to read the conversation again.
+left    parallel: By itself, the server keeps four that share all the room, so a side task does not push out the main one.
+left    n-gpu-layers: By itself, the server puts as many on the card as fit, and moves the experts of a mixture first.
+left    threads: What it brings depends on the computer, so tuning tries it.
+left    threads-batch: What it brings depends on the computer, so tuning tries it.
+left    ubatch-size: What it brings depends on the computer, and it can change answers. Tuning tries it with --also ubatch-size.
+left    spec-type: What it brings depends on the computer, and it can change answers. Tuning tries it with --also spec-type.
+left    moe-cache-fit: The model is not a mixture of experts.
+left    cache-type-k: Half the memory for a conversation, but it is kept less exactly. Set it yourself, with cache-type-v, if you need the room.
+left    cache-reuse: The harness keeps the start of a prompt the same to the byte, so there is little to gain. It also turns off sharing between conversations.
+left    flash-attn: By itself, the server uses it wherever it works.
+The server would get: cache-ram 0
+Tuning could try: threads 6 with threads-batch 8, threads 4 with threads-batch 8, threads-batch 16, ubatch-size 1024, ubatch-size 2048, spec-type ngram-mod
+
+## dense-32b-q5, a card with 8 GB, 32 GB of memory
+chosen  ctx-size 32768: Part of the model is not on a card, so more would be slow to read. Without it, the server shrinks the conversation to as little as 4096 tokens if memory is short.
+chosen  cache-ram 3072: The server would keep up to 8192 MB of earlier prompts, but the model, a conversation and the system leave only 3450 MB of the 32768 MB of this computer.
+left    parallel: By itself, the server keeps four that share all the room, so a side task does not push out the main one.
+left    n-gpu-layers: By itself, the server puts as many on the card as fit, and moves the experts of a mixture first.
+left    threads: What it brings depends on the computer, so tuning tries it.
+left    threads-batch: What it brings depends on the computer, so tuning tries it.
+left    ubatch-size: What it brings depends on the computer, and it can change answers. Tuning tries it with --also ubatch-size.
+left    spec-type: What it brings depends on the computer, and it can change answers. Tuning tries it with --also spec-type.
+left    moe-cache-fit: The model is not a mixture of experts.
+left    cache-type-k: Half the memory for a conversation, but it is kept less exactly. Set it yourself, with cache-type-v, if you need the room.
+left    cache-reuse: The harness keeps the start of a prompt the same to the byte, so there is little to gain. It also turns off sharing between conversations.
+left    flash-attn: By itself, the server uses it wherever it works.
+The server would get: cache-ram 3072, ctx-size 32768
+Tuning could try: threads 6 with threads-batch 8, threads 4 with threads-batch 8, threads-batch 16, ubatch-size 1024, ubatch-size 2048, spec-type ngram-mod
+
+## dense-32b-q5, a card with 8 GB, 64 GB of memory
+chosen  ctx-size 32768: Part of the model is not on a card, so more would be slow to read. Without it, the server shrinks the conversation to as little as 4096 tokens if memory is short.
+left    cache-ram: The 8192 MB for earlier prompts are fine here. They bring a conversation back after a side task.
+left    parallel: By itself, the server keeps four that share all the room, so a side task does not push out the main one.
+left    n-gpu-layers: By itself, the server puts as many on the card as fit, and moves the experts of a mixture first.
+left    threads: What it brings depends on the computer, so tuning tries it.
+left    threads-batch: What it brings depends on the computer, so tuning tries it.
+left    ubatch-size: What it brings depends on the computer, and it can change answers. Tuning tries it with --also ubatch-size.
+left    spec-type: What it brings depends on the computer, and it can change answers. Tuning tries it with --also spec-type.
+left    moe-cache-fit: The model is not a mixture of experts.
+left    cache-type-k: Half the memory for a conversation, but it is kept less exactly. Set it yourself, with cache-type-v, if you need the room.
+left    cache-reuse: The harness keeps the start of a prompt the same to the byte, so there is little to gain. It also turns off sharing between conversations.
+left    flash-attn: By itself, the server uses it wherever it works.
+The server would get: ctx-size 32768
+Tuning could try: threads 6 with threads-batch 8, threads 4 with threads-batch 8, threads-batch 16, ubatch-size 1024, ubatch-size 2048, spec-type ngram-mod
+
+## dense-32b-q5, a card with 12 GB, 16 GB of memory
+left    ctx-size: The model and a conversation of 16384 tokens don't fit into the memory of this computer.
+chosen  cache-ram 0: The server would keep up to 8192 MB of earlier prompts, but the model, a conversation and the system leave less than 1024 MB of the 16384 MB of this computer. So after a side task, the server may need to read the conversation again.
+left    parallel: By itself, the server keeps four that share all the room, so a side task does not push out the main one.
+left    n-gpu-layers: By itself, the server puts as many on the card as fit, and moves the experts of a mixture first.
+left    threads: What it brings depends on the computer, so tuning tries it.
+left    threads-batch: What it brings depends on the computer, so tuning tries it.
+left    ubatch-size: What it brings depends on the computer, and it can change answers. Tuning tries it with --also ubatch-size.
+left    spec-type: What it brings depends on the computer, and it can change answers. Tuning tries it with --also spec-type.
+left    moe-cache-fit: The model is not a mixture of experts.
+left    cache-type-k: Half the memory for a conversation, but it is kept less exactly. Set it yourself, with cache-type-v, if you need the room.
+left    cache-reuse: The harness keeps the start of a prompt the same to the byte, so there is little to gain. It also turns off sharing between conversations.
+left    flash-attn: By itself, the server uses it wherever it works.
+The server would get: cache-ram 0
+Tuning could try: threads 6 with threads-batch 8, threads 4 with threads-batch 8, threads-batch 16, ubatch-size 1024, ubatch-size 2048, spec-type ngram-mod
+
+## dense-32b-q5, a card with 12 GB, 32 GB of memory
+chosen  ctx-size 32768: Part of the model is not on a card, so more would be slow to read. Without it, the server shrinks the conversation to as little as 4096 tokens if memory is short.
+chosen  cache-ram 7168: The server would keep up to 8192 MB of earlier prompts, but the model, a conversation and the system leave only 7546 MB of the 32768 MB of this computer.
+left    parallel: By itself, the server keeps four that share all the room, so a side task does not push out the main one.
+left    n-gpu-layers: By itself, the server puts as many on the card as fit, and moves the experts of a mixture first.
+left    threads: What it brings depends on the computer, so tuning tries it.
+left    threads-batch: What it brings depends on the computer, so tuning tries it.
+left    ubatch-size: What it brings depends on the computer, and it can change answers. Tuning tries it with --also ubatch-size.
+left    spec-type: What it brings depends on the computer, and it can change answers. Tuning tries it with --also spec-type.
+left    moe-cache-fit: The model is not a mixture of experts.
+left    cache-type-k: Half the memory for a conversation, but it is kept less exactly. Set it yourself, with cache-type-v, if you need the room.
+left    cache-reuse: The harness keeps the start of a prompt the same to the byte, so there is little to gain. It also turns off sharing between conversations.
+left    flash-attn: By itself, the server uses it wherever it works.
+The server would get: cache-ram 7168, ctx-size 32768
+Tuning could try: threads 6 with threads-batch 8, threads 4 with threads-batch 8, threads-batch 16, ubatch-size 1024, ubatch-size 2048, spec-type ngram-mod
+
+## dense-32b-q5, a card with 12 GB, 64 GB of memory
+chosen  ctx-size 32768: Part of the model is not on a card, so more would be slow to read. Without it, the server shrinks the conversation to as little as 4096 tokens if memory is short.
+left    cache-ram: The 8192 MB for earlier prompts are fine here. They bring a conversation back after a side task.
+left    parallel: By itself, the server keeps four that share all the room, so a side task does not push out the main one.
+left    n-gpu-layers: By itself, the server puts as many on the card as fit, and moves the experts of a mixture first.
+left    threads: What it brings depends on the computer, so tuning tries it.
+left    threads-batch: What it brings depends on the computer, so tuning tries it.
+left    ubatch-size: What it brings depends on the computer, and it can change answers. Tuning tries it with --also ubatch-size.
+left    spec-type: What it brings depends on the computer, and it can change answers. Tuning tries it with --also spec-type.
+left    moe-cache-fit: The model is not a mixture of experts.
+left    cache-type-k: Half the memory for a conversation, but it is kept less exactly. Set it yourself, with cache-type-v, if you need the room.
+left    cache-reuse: The harness keeps the start of a prompt the same to the byte, so there is little to gain. It also turns off sharing between conversations.
+left    flash-attn: By itself, the server uses it wherever it works.
+The server would get: ctx-size 32768
+Tuning could try: threads 6 with threads-batch 8, threads 4 with threads-batch 8, threads-batch 16, ubatch-size 1024, ubatch-size 2048, spec-type ngram-mod
+
+## dense-32b-q5, a card with 16 GB, 16 GB of memory
+left    ctx-size: The model and a conversation of 16384 tokens don't fit into the memory of this computer.
+chosen  cache-ram 0: The server would keep up to 8192 MB of earlier prompts, but the model, a conversation and the system leave less than 1024 MB of the 16384 MB of this computer. So after a side task, the server may need to read the conversation again.
+left    parallel: By itself, the server keeps four that share all the room, so a side task does not push out the main one.
+left    n-gpu-layers: By itself, the server puts as many on the card as fit, and moves the experts of a mixture first.
+left    threads: What it brings depends on the computer, so tuning tries it.
+left    threads-batch: What it brings depends on the computer, so tuning tries it.
+left    ubatch-size: What it brings depends on the computer, and it can change answers. Tuning tries it with --also ubatch-size.
+left    spec-type: What it brings depends on the computer, and it can change answers. Tuning tries it with --also spec-type.
+left    moe-cache-fit: The model is not a mixture of experts.
+left    cache-type-k: Half the memory for a conversation, but it is kept less exactly. Set it yourself, with cache-type-v, if you need the room.
+left    cache-reuse: The harness keeps the start of a prompt the same to the byte, so there is little to gain. It also turns off sharing between conversations.
+left    flash-attn: By itself, the server uses it wherever it works.
+The server would get: cache-ram 0
+Tuning could try: threads 6 with threads-batch 8, threads 4 with threads-batch 8, threads-batch 16, ubatch-size 1024, ubatch-size 2048, spec-type ngram-mod
+
+## dense-32b-q5, a card with 16 GB, 32 GB of memory
+chosen  ctx-size 32768: Part of the model is not on a card, so more would be slow to read. Without it, the server shrinks the conversation to as little as 4096 tokens if memory is short.
+left    cache-ram: The 8192 MB for earlier prompts are fine here. They bring a conversation back after a side task.
+left    parallel: By itself, the server keeps four that share all the room, so a side task does not push out the main one.
+left    n-gpu-layers: By itself, the server puts as many on the card as fit, and moves the experts of a mixture first.
+left    threads: What it brings depends on the computer, so tuning tries it.
+left    threads-batch: What it brings depends on the computer, so tuning tries it.
+left    ubatch-size: What it brings depends on the computer, and it can change answers. Tuning tries it with --also ubatch-size.
+left    spec-type: What it brings depends on the computer, and it can change answers. Tuning tries it with --also spec-type.
+left    moe-cache-fit: The model is not a mixture of experts.
+left    cache-type-k: Half the memory for a conversation, but it is kept less exactly. Set it yourself, with cache-type-v, if you need the room.
+left    cache-reuse: The harness keeps the start of a prompt the same to the byte, so there is little to gain. It also turns off sharing between conversations.
+left    flash-attn: By itself, the server uses it wherever it works.
+The server would get: ctx-size 32768
+Tuning could try: threads 6 with threads-batch 8, threads 4 with threads-batch 8, threads-batch 16, ubatch-size 1024, ubatch-size 2048, spec-type ngram-mod
+
+## dense-32b-q5, a card with 16 GB, 64 GB of memory
+chosen  ctx-size 32768: Part of the model is not on a card, so more would be slow to read. Without it, the server shrinks the conversation to as little as 4096 tokens if memory is short.
+left    cache-ram: The 8192 MB for earlier prompts are fine here. They bring a conversation back after a side task.
+left    parallel: By itself, the server keeps four that share all the room, so a side task does not push out the main one.
+left    n-gpu-layers: By itself, the server puts as many on the card as fit, and moves the experts of a mixture first.
+left    threads: What it brings depends on the computer, so tuning tries it.
+left    threads-batch: What it brings depends on the computer, so tuning tries it.
+left    ubatch-size: What it brings depends on the computer, and it can change answers. Tuning tries it with --also ubatch-size.
+left    spec-type: What it brings depends on the computer, and it can change answers. Tuning tries it with --also spec-type.
+left    moe-cache-fit: The model is not a mixture of experts.
+left    cache-type-k: Half the memory for a conversation, but it is kept less exactly. Set it yourself, with cache-type-v, if you need the room.
+left    cache-reuse: The harness keeps the start of a prompt the same to the byte, so there is little to gain. It also turns off sharing between conversations.
+left    flash-attn: By itself, the server uses it wherever it works.
+The server would get: ctx-size 32768
+Tuning could try: threads 6 with threads-batch 8, threads 4 with threads-batch 8, threads-batch 16, ubatch-size 1024, ubatch-size 2048, spec-type ngram-mod
+
+## dense-32b-q5, a card with 24 GB, 16 GB of memory
+chosen  ctx-size 32768: Part of the model is not on a card, so more would be slow to read. Without it, the server shrinks the conversation to as little as 4096 tokens if memory is short.
+chosen  cache-ram 2048: The server would keep up to 8192 MB of earlier prompts, which is too much for a computer with 16384 MB.
+left    parallel: By itself, the server keeps four that share all the room, so a side task does not push out the main one.
+left    n-gpu-layers: By itself, the server puts as many on the card as fit, and moves the experts of a mixture first.
+left    threads: What it brings depends on the computer, so tuning tries it.
+left    threads-batch: What it brings depends on the computer, so tuning tries it.
+left    ubatch-size: What it brings depends on the computer, and it can change answers. Tuning tries it with --also ubatch-size.
+left    spec-type: What it brings depends on the computer, and it can change answers. Tuning tries it with --also spec-type.
+left    moe-cache-fit: The model is not a mixture of experts.
+left    cache-type-k: Half the memory for a conversation, but it is kept less exactly. Set it yourself, with cache-type-v, if you need the room.
+left    cache-reuse: The harness keeps the start of a prompt the same to the byte, so there is little to gain. It also turns off sharing between conversations.
+left    flash-attn: By itself, the server uses it wherever it works.
+The server would get: cache-ram 2048, ctx-size 32768
+Tuning could try: threads 6 with threads-batch 8, threads 4 with threads-batch 8, threads-batch 16, ubatch-size 1024, ubatch-size 2048, spec-type ngram-mod
+
+## dense-32b-q5, a card with 24 GB, 32 GB of memory
+chosen  ctx-size 32768: Part of the model is not on a card, so more would be slow to read. Without it, the server shrinks the conversation to as little as 4096 tokens if memory is short.
+left    cache-ram: The 8192 MB for earlier prompts are fine here. They bring a conversation back after a side task.
+left    parallel: By itself, the server keeps four that share all the room, so a side task does not push out the main one.
+left    n-gpu-layers: By itself, the server puts as many on the card as fit, and moves the experts of a mixture first.
+left    threads: What it brings depends on the computer, so tuning tries it.
+left    threads-batch: What it brings depends on the computer, so tuning tries it.
+left    ubatch-size: What it brings depends on the computer, and it can change answers. Tuning tries it with --also ubatch-size.
+left    spec-type: What it brings depends on the computer, and it can change answers. Tuning tries it with --also spec-type.
+left    moe-cache-fit: The model is not a mixture of experts.
+left    cache-type-k: Half the memory for a conversation, but it is kept less exactly. Set it yourself, with cache-type-v, if you need the room.
+left    cache-reuse: The harness keeps the start of a prompt the same to the byte, so there is little to gain. It also turns off sharing between conversations.
+left    flash-attn: By itself, the server uses it wherever it works.
+The server would get: ctx-size 32768
+Tuning could try: threads 6 with threads-batch 8, threads 4 with threads-batch 8, threads-batch 16, ubatch-size 1024, ubatch-size 2048, spec-type ngram-mod
+
+## dense-32b-q5, a card with 24 GB, 64 GB of memory
+chosen  ctx-size 32768: Part of the model is not on a card, so more would be slow to read. Without it, the server shrinks the conversation to as little as 4096 tokens if memory is short.
+left    cache-ram: The 8192 MB for earlier prompts are fine here. They bring a conversation back after a side task.
+left    parallel: By itself, the server keeps four that share all the room, so a side task does not push out the main one.
+left    n-gpu-layers: By itself, the server puts as many on the card as fit, and moves the experts of a mixture first.
+left    threads: What it brings depends on the computer, so tuning tries it.
+left    threads-batch: What it brings depends on the computer, so tuning tries it.
+left    ubatch-size: What it brings depends on the computer, and it can change answers. Tuning tries it with --also ubatch-size.
+left    spec-type: What it brings depends on the computer, and it can change answers. Tuning tries it with --also spec-type.
+left    moe-cache-fit: The model is not a mixture of experts.
+left    cache-type-k: Half the memory for a conversation, but it is kept less exactly. Set it yourself, with cache-type-v, if you need the room.
+left    cache-reuse: The harness keeps the start of a prompt the same to the byte, so there is little to gain. It also turns off sharing between conversations.
+left    flash-attn: By itself, the server uses it wherever it works.
+The server would get: ctx-size 32768
+Tuning could try: threads 6 with threads-batch 8, threads 4 with threads-batch 8, threads-batch 16, ubatch-size 1024, ubatch-size 2048, spec-type ngram-mod
+
+## dense-32b-q5, a card with 48 GB, 16 GB of memory
+chosen  ctx-size 40960: This is the most that fits on the card beside the model. Without it, the server shrinks the conversation to as little as 4096 tokens if memory is short.
+chosen  cache-ram 2048: The server would keep up to 8192 MB of earlier prompts, which is too much for a computer with 16384 MB.
+left    parallel: By itself, the server keeps four that share all the room, so a side task does not push out the main one.
+left    n-gpu-layers: By itself, the server puts as many on the card as fit, and moves the experts of a mixture first.
+left    threads: The whole model is on the card, so the processor has little to do.
+left    threads-batch: The whole model is on the card, so the processor has little to do.
+left    ubatch-size: What it brings depends on the computer, and it can change answers. Tuning tries it with --also ubatch-size.
+left    spec-type: What it brings depends on the computer, and it can change answers. Tuning tries it with --also spec-type.
+left    moe-cache-fit: The model is not a mixture of experts.
+left    cache-type-k: Half the memory for a conversation, but it is kept less exactly. Set it yourself, with cache-type-v, if you need the room.
+left    cache-reuse: The harness keeps the start of a prompt the same to the byte, so there is little to gain. It also turns off sharing between conversations.
+left    flash-attn: By itself, the server uses it wherever it works.
+The server would get: cache-ram 2048, ctx-size 40960
+Tuning could try: ubatch-size 1024, ubatch-size 2048, spec-type ngram-mod
+
+## dense-32b-q5, a card with 48 GB, 32 GB of memory
+chosen  ctx-size 40960: This is the most that fits on the card beside the model. Without it, the server shrinks the conversation to as little as 4096 tokens if memory is short.
+left    cache-ram: The 8192 MB for earlier prompts are fine here. They bring a conversation back after a side task.
+left    parallel: By itself, the server keeps four that share all the room, so a side task does not push out the main one.
+left    n-gpu-layers: By itself, the server puts as many on the card as fit, and moves the experts of a mixture first.
+left    threads: The whole model is on the card, so the processor has little to do.
+left    threads-batch: The whole model is on the card, so the processor has little to do.
+left    ubatch-size: What it brings depends on the computer, and it can change answers. Tuning tries it with --also ubatch-size.
+left    spec-type: What it brings depends on the computer, and it can change answers. Tuning tries it with --also spec-type.
+left    moe-cache-fit: The model is not a mixture of experts.
+left    cache-type-k: Half the memory for a conversation, but it is kept less exactly. Set it yourself, with cache-type-v, if you need the room.
+left    cache-reuse: The harness keeps the start of a prompt the same to the byte, so there is little to gain. It also turns off sharing between conversations.
+left    flash-attn: By itself, the server uses it wherever it works.
+The server would get: ctx-size 40960
+Tuning could try: ubatch-size 1024, ubatch-size 2048, spec-type ngram-mod
+
+## dense-32b-q5, a card with 48 GB, 64 GB of memory
+chosen  ctx-size 40960: This is the most that fits on the card beside the model. Without it, the server shrinks the conversation to as little as 4096 tokens if memory is short.
+left    cache-ram: The 8192 MB for earlier prompts are fine here. They bring a conversation back after a side task.
+left    parallel: By itself, the server keeps four that share all the room, so a side task does not push out the main one.
+left    n-gpu-layers: By itself, the server puts as many on the card as fit, and moves the experts of a mixture first.
+left    threads: The whole model is on the card, so the processor has little to do.
+left    threads-batch: The whole model is on the card, so the processor has little to do.
+left    ubatch-size: What it brings depends on the computer, and it can change answers. Tuning tries it with --also ubatch-size.
+left    spec-type: What it brings depends on the computer, and it can change answers. Tuning tries it with --also spec-type.
+left    moe-cache-fit: The model is not a mixture of experts.
+left    cache-type-k: Half the memory for a conversation, but it is kept less exactly. Set it yourself, with cache-type-v, if you need the room.
+left    cache-reuse: The harness keeps the start of a prompt the same to the byte, so there is little to gain. It also turns off sharing between conversations.
+left    flash-attn: By itself, the server uses it wherever it works.
+The server would get: ctx-size 40960
+Tuning could try: ubatch-size 1024, ubatch-size 2048, spec-type ngram-mod
+
+## dense-70b-q4, no card, 16 GB of memory
+left    ctx-size: The model and a conversation of 16384 tokens don't fit into the memory of this computer.
+chosen  cache-ram 0: The server would keep up to 8192 MB of earlier prompts, but the model, a conversation and the system leave less than 1024 MB of the 16384 MB of this computer. So after a side task, the server may need to read the conversation again.
+left    parallel: By itself, the server keeps four that share all the room, so a side task does not push out the main one.
+left    n-gpu-layers: By itself, the server puts as many on the card as fit, and moves the experts of a mixture first.
+left    threads: What it brings depends on the computer, so tuning tries it.
+left    threads-batch: What it brings depends on the computer, so tuning tries it.
+left    ubatch-size: What it brings depends on the computer, and it can change answers. Tuning tries it with --also ubatch-size.
+left    spec-type: What it brings depends on the computer, and it can change answers. Tuning tries it with --also spec-type.
+left    moe-cache-fit: The model is not a mixture of experts.
+left    cache-type-k: Half the memory for a conversation, but it is kept less exactly. Set it yourself, with cache-type-v, if you need the room.
+left    cache-reuse: The harness keeps the start of a prompt the same to the byte, so there is little to gain. It also turns off sharing between conversations.
+left    flash-attn: By itself, the server uses it wherever it works.
+The server would get: cache-ram 0
+Tuning could try: threads 6 with threads-batch 8, threads 4 with threads-batch 8, threads-batch 16, ubatch-size 1024, ubatch-size 2048, spec-type ngram-mod
+
+## dense-70b-q4, no card, 32 GB of memory
+left    ctx-size: The model and a conversation of 16384 tokens don't fit into the memory of this computer.
+chosen  cache-ram 0: The server would keep up to 8192 MB of earlier prompts, but the model, a conversation and the system leave less than 1024 MB of the 32768 MB of this computer. So after a side task, the server may need to read the conversation again.
+left    parallel: By itself, the server keeps four that share all the room, so a side task does not push out the main one.
+left    n-gpu-layers: By itself, the server puts as many on the card as fit, and moves the experts of a mixture first.
+left    threads: What it brings depends on the computer, so tuning tries it.
+left    threads-batch: What it brings depends on the computer, so tuning tries it.
+left    ubatch-size: What it brings depends on the computer, and it can change answers. Tuning tries it with --also ubatch-size.
+left    spec-type: What it brings depends on the computer, and it can change answers. Tuning tries it with --also spec-type.
+left    moe-cache-fit: The model is not a mixture of experts.
+left    cache-type-k: Half the memory for a conversation, but it is kept less exactly. Set it yourself, with cache-type-v, if you need the room.
+left    cache-reuse: The harness keeps the start of a prompt the same to the byte, so there is little to gain. It also turns off sharing between conversations.
+left    flash-attn: By itself, the server uses it wherever it works.
+The server would get: cache-ram 0
+Tuning could try: threads 6 with threads-batch 8, threads 4 with threads-batch 8, threads-batch 16, ubatch-size 1024, ubatch-size 2048, spec-type ngram-mod
+
+## dense-70b-q4, no card, 64 GB of memory
+chosen  ctx-size 32768: Part of the model is not on a card, so more would be slow to read. Without it, the server makes room for 75008 tokens and does not look at how much memory is free.
+left    cache-ram: The 8192 MB for earlier prompts are fine here. They bring a conversation back after a side task.
+left    parallel: By itself, the server keeps four that share all the room, so a side task does not push out the main one.
+left    n-gpu-layers: By itself, the server puts as many on the card as fit, and moves the experts of a mixture first.
+left    threads: What it brings depends on the computer, so tuning tries it.
+left    threads-batch: What it brings depends on the computer, so tuning tries it.
+left    ubatch-size: What it brings depends on the computer, and it can change answers. Tuning tries it with --also ubatch-size.
+left    spec-type: What it brings depends on the computer, and it can change answers. Tuning tries it with --also spec-type.
+left    moe-cache-fit: The model is not a mixture of experts.
+left    cache-type-k: Half the memory for a conversation, but it is kept less exactly. Set it yourself, with cache-type-v, if you need the room.
+left    cache-reuse: The harness keeps the start of a prompt the same to the byte, so there is little to gain. It also turns off sharing between conversations.
+left    flash-attn: By itself, the server uses it wherever it works.
+The server would get: ctx-size 32768
+Tuning could try: threads 6 with threads-batch 8, threads 4 with threads-batch 8, threads-batch 16, ubatch-size 1024, ubatch-size 2048, spec-type ngram-mod
+
+## dense-70b-q4, a card with 8 GB, 16 GB of memory
+left    ctx-size: The model and a conversation of 16384 tokens don't fit into the memory of this computer.
+chosen  cache-ram 0: The server would keep up to 8192 MB of earlier prompts, but the model, a conversation and the system leave less than 1024 MB of the 16384 MB of this computer. So after a side task, the server may need to read the conversation again.
+left    parallel: By itself, the server keeps four that share all the room, so a side task does not push out the main one.
+left    n-gpu-layers: By itself, the server puts as many on the card as fit, and moves the experts of a mixture first.
+left    threads: What it brings depends on the computer, so tuning tries it.
+left    threads-batch: What it brings depends on the computer, so tuning tries it.
+left    ubatch-size: What it brings depends on the computer, and it can change answers. Tuning tries it with --also ubatch-size.
+left    spec-type: What it brings depends on the computer, and it can change answers. Tuning tries it with --also spec-type.
+left    moe-cache-fit: The model is not a mixture of experts.
+left    cache-type-k: Half the memory for a conversation, but it is kept less exactly. Set it yourself, with cache-type-v, if you need the room.
+left    cache-reuse: The harness keeps the start of a prompt the same to the byte, so there is little to gain. It also turns off sharing between conversations.
+left    flash-attn: By itself, the server uses it wherever it works.
+The server would get: cache-ram 0
+Tuning could try: threads 6 with threads-batch 8, threads 4 with threads-batch 8, threads-batch 16, ubatch-size 1024, ubatch-size 2048, spec-type ngram-mod
+
+## dense-70b-q4, a card with 8 GB, 32 GB of memory
+left    ctx-size: The model and a conversation of 16384 tokens don't fit into the memory of this computer.
+chosen  cache-ram 0: The server would keep up to 8192 MB of earlier prompts, but the model, a conversation and the system leave less than 1024 MB of the 32768 MB of this computer. So after a side task, the server may need to read the conversation again.
+left    parallel: By itself, the server keeps four that share all the room, so a side task does not push out the main one.
+left    n-gpu-layers: By itself, the server puts as many on the card as fit, and moves the experts of a mixture first.
+left    threads: What it brings depends on the computer, so tuning tries it.
+left    threads-batch: What it brings depends on the computer, so tuning tries it.
+left    ubatch-size: What it brings depends on the computer, and it can change answers. Tuning tries it with --also ubatch-size.
+left    spec-type: What it brings depends on the computer, and it can change answers. Tuning tries it with --also spec-type.
+left    moe-cache-fit: The model is not a mixture of experts.
+left    cache-type-k: Half the memory for a conversation, but it is kept less exactly. Set it yourself, with cache-type-v, if you need the room.
+left    cache-reuse: The harness keeps the start of a prompt the same to the byte, so there is little to gain. It also turns off sharing between conversations.
+left    flash-attn: By itself, the server uses it wherever it works.
+The server would get: cache-ram 0
+Tuning could try: threads 6 with threads-batch 8, threads 4 with threads-batch 8, threads-batch 16, ubatch-size 1024, ubatch-size 2048, spec-type ngram-mod
+
+## dense-70b-q4, a card with 8 GB, 64 GB of memory
+chosen  ctx-size 32768: Part of the model is not on a card, so more would be slow to read. Without it, the server shrinks the conversation to as little as 4096 tokens if memory is short.
+left    cache-ram: The 8192 MB for earlier prompts are fine here. They bring a conversation back after a side task.
+left    parallel: By itself, the server keeps four that share all the room, so a side task does not push out the main one.
+left    n-gpu-layers: By itself, the server puts as many on the card as fit, and moves the experts of a mixture first.
+left    threads: What it brings depends on the computer, so tuning tries it.
+left    threads-batch: What it brings depends on the computer, so tuning tries it.
+left    ubatch-size: What it brings depends on the computer, and it can change answers. Tuning tries it with --also ubatch-size.
+left    spec-type: What it brings depends on the computer, and it can change answers. Tuning tries it with --also spec-type.
+left    moe-cache-fit: The model is not a mixture of experts.
+left    cache-type-k: Half the memory for a conversation, but it is kept less exactly. Set it yourself, with cache-type-v, if you need the room.
+left    cache-reuse: The harness keeps the start of a prompt the same to the byte, so there is little to gain. It also turns off sharing between conversations.
+left    flash-attn: By itself, the server uses it wherever it works.
+The server would get: ctx-size 32768
+Tuning could try: threads 6 with threads-batch 8, threads 4 with threads-batch 8, threads-batch 16, ubatch-size 1024, ubatch-size 2048, spec-type ngram-mod
+
+## dense-70b-q4, a card with 12 GB, 16 GB of memory
+left    ctx-size: The model and a conversation of 16384 tokens don't fit into the memory of this computer.
+chosen  cache-ram 0: The server would keep up to 8192 MB of earlier prompts, but the model, a conversation and the system leave less than 1024 MB of the 16384 MB of this computer. So after a side task, the server may need to read the conversation again.
+left    parallel: By itself, the server keeps four that share all the room, so a side task does not push out the main one.
+left    n-gpu-layers: By itself, the server puts as many on the card as fit, and moves the experts of a mixture first.
+left    threads: What it brings depends on the computer, so tuning tries it.
+left    threads-batch: What it brings depends on the computer, so tuning tries it.
+left    ubatch-size: What it brings depends on the computer, and it can change answers. Tuning tries it with --also ubatch-size.
+left    spec-type: What it brings depends on the computer, and it can change answers. Tuning tries it with --also spec-type.
+left    moe-cache-fit: The model is not a mixture of experts.
+left    cache-type-k: Half the memory for a conversation, but it is kept less exactly. Set it yourself, with cache-type-v, if you need the room.
+left    cache-reuse: The harness keeps the start of a prompt the same to the byte, so there is little to gain. It also turns off sharing between conversations.
+left    flash-attn: By itself, the server uses it wherever it works.
+The server would get: cache-ram 0
+Tuning could try: threads 6 with threads-batch 8, threads 4 with threads-batch 8, threads-batch 16, ubatch-size 1024, ubatch-size 2048, spec-type ngram-mod
+
+## dense-70b-q4, a card with 12 GB, 32 GB of memory
+left    ctx-size: The model and a conversation of 16384 tokens don't fit into the memory of this computer.
+chosen  cache-ram 0: The server would keep up to 8192 MB of earlier prompts, but the model, a conversation and the system leave less than 1024 MB of the 32768 MB of this computer. So after a side task, the server may need to read the conversation again.
+left    parallel: By itself, the server keeps four that share all the room, so a side task does not push out the main one.
+left    n-gpu-layers: By itself, the server puts as many on the card as fit, and moves the experts of a mixture first.
+left    threads: What it brings depends on the computer, so tuning tries it.
+left    threads-batch: What it brings depends on the computer, so tuning tries it.
+left    ubatch-size: What it brings depends on the computer, and it can change answers. Tuning tries it with --also ubatch-size.
+left    spec-type: What it brings depends on the computer, and it can change answers. Tuning tries it with --also spec-type.
+left    moe-cache-fit: The model is not a mixture of experts.
+left    cache-type-k: Half the memory for a conversation, but it is kept less exactly. Set it yourself, with cache-type-v, if you need the room.
+left    cache-reuse: The harness keeps the start of a prompt the same to the byte, so there is little to gain. It also turns off sharing between conversations.
+left    flash-attn: By itself, the server uses it wherever it works.
+The server would get: cache-ram 0
+Tuning could try: threads 6 with threads-batch 8, threads 4 with threads-batch 8, threads-batch 16, ubatch-size 1024, ubatch-size 2048, spec-type ngram-mod
+
+## dense-70b-q4, a card with 12 GB, 64 GB of memory
+chosen  ctx-size 32768: Part of the model is not on a card, so more would be slow to read. Without it, the server shrinks the conversation to as little as 4096 tokens if memory is short.
+left    cache-ram: The 8192 MB for earlier prompts are fine here. They bring a conversation back after a side task.
+left    parallel: By itself, the server keeps four that share all the room, so a side task does not push out the main one.
+left    n-gpu-layers: By itself, the server puts as many on the card as fit, and moves the experts of a mixture first.
+left    threads: What it brings depends on the computer, so tuning tries it.
+left    threads-batch: What it brings depends on the computer, so tuning tries it.
+left    ubatch-size: What it brings depends on the computer, and it can change answers. Tuning tries it with --also ubatch-size.
+left    spec-type: What it brings depends on the computer, and it can change answers. Tuning tries it with --also spec-type.
+left    moe-cache-fit: The model is not a mixture of experts.
+left    cache-type-k: Half the memory for a conversation, but it is kept less exactly. Set it yourself, with cache-type-v, if you need the room.
+left    cache-reuse: The harness keeps the start of a prompt the same to the byte, so there is little to gain. It also turns off sharing between conversations.
+left    flash-attn: By itself, the server uses it wherever it works.
+The server would get: ctx-size 32768
+Tuning could try: threads 6 with threads-batch 8, threads 4 with threads-batch 8, threads-batch 16, ubatch-size 1024, ubatch-size 2048, spec-type ngram-mod
+
+## dense-70b-q4, a card with 16 GB, 16 GB of memory
+left    ctx-size: The model and a conversation of 16384 tokens don't fit into the memory of this computer.
+chosen  cache-ram 0: The server would keep up to 8192 MB of earlier prompts, but the model, a conversation and the system leave less than 1024 MB of the 16384 MB of this computer. So after a side task, the server may need to read the conversation again.
+left    parallel: By itself, the server keeps four that share all the room, so a side task does not push out the main one.
+left    n-gpu-layers: By itself, the server puts as many on the card as fit, and moves the experts of a mixture first.
+left    threads: What it brings depends on the computer, so tuning tries it.
+left    threads-batch: What it brings depends on the computer, so tuning tries it.
+left    ubatch-size: What it brings depends on the computer, and it can change answers. Tuning tries it with --also ubatch-size.
+left    spec-type: What it brings depends on the computer, and it can change answers. Tuning tries it with --also spec-type.
+left    moe-cache-fit: The model is not a mixture of experts.
+left    cache-type-k: Half the memory for a conversation, but it is kept less exactly. Set it yourself, with cache-type-v, if you need the room.
+left    cache-reuse: The harness keeps the start of a prompt the same to the byte, so there is little to gain. It also turns off sharing between conversations.
+left    flash-attn: By itself, the server uses it wherever it works.
+The server would get: cache-ram 0
+Tuning could try: threads 6 with threads-batch 8, threads 4 with threads-batch 8, threads-batch 16, ubatch-size 1024, ubatch-size 2048, spec-type ngram-mod
+
+## dense-70b-q4, a card with 16 GB, 32 GB of memory
+left    ctx-size: The model and a conversation of 16384 tokens don't fit into the memory of this computer.
+chosen  cache-ram 0: The server would keep up to 8192 MB of earlier prompts, but the model, a conversation and the system leave less than 1024 MB of the 32768 MB of this computer. So after a side task, the server may need to read the conversation again.
+left    parallel: By itself, the server keeps four that share all the room, so a side task does not push out the main one.
+left    n-gpu-layers: By itself, the server puts as many on the card as fit, and moves the experts of a mixture first.
+left    threads: What it brings depends on the computer, so tuning tries it.
+left    threads-batch: What it brings depends on the computer, so tuning tries it.
+left    ubatch-size: What it brings depends on the computer, and it can change answers. Tuning tries it with --also ubatch-size.
+left    spec-type: What it brings depends on the computer, and it can change answers. Tuning tries it with --also spec-type.
+left    moe-cache-fit: The model is not a mixture of experts.
+left    cache-type-k: Half the memory for a conversation, but it is kept less exactly. Set it yourself, with cache-type-v, if you need the room.
+left    cache-reuse: The harness keeps the start of a prompt the same to the byte, so there is little to gain. It also turns off sharing between conversations.
+left    flash-attn: By itself, the server uses it wherever it works.
+The server would get: cache-ram 0
+Tuning could try: threads 6 with threads-batch 8, threads 4 with threads-batch 8, threads-batch 16, ubatch-size 1024, ubatch-size 2048, spec-type ngram-mod
+
+## dense-70b-q4, a card with 16 GB, 64 GB of memory
+chosen  ctx-size 32768: Part of the model is not on a card, so more would be slow to read. Without it, the server shrinks the conversation to as little as 4096 tokens if memory is short.
+left    cache-ram: The 8192 MB for earlier prompts are fine here. They bring a conversation back after a side task.
+left    parallel: By itself, the server keeps four that share all the room, so a side task does not push out the main one.
+left    n-gpu-layers: By itself, the server puts as many on the card as fit, and moves the experts of a mixture first.
+left    threads: What it brings depends on the computer, so tuning tries it.
+left    threads-batch: What it brings depends on the computer, so tuning tries it.
+left    ubatch-size: What it brings depends on the computer, and it can change answers. Tuning tries it with --also ubatch-size.
+left    spec-type: What it brings depends on the computer, and it can change answers. Tuning tries it with --also spec-type.
+left    moe-cache-fit: The model is not a mixture of experts.
+left    cache-type-k: Half the memory for a conversation, but it is kept less exactly. Set it yourself, with cache-type-v, if you need the room.
+left    cache-reuse: The harness keeps the start of a prompt the same to the byte, so there is little to gain. It also turns off sharing between conversations.
+left    flash-attn: By itself, the server uses it wherever it works.
+The server would get: ctx-size 32768
+Tuning could try: threads 6 with threads-batch 8, threads 4 with threads-batch 8, threads-batch 16, ubatch-size 1024, ubatch-size 2048, spec-type ngram-mod
+
+## dense-70b-q4, a card with 24 GB, 16 GB of memory
+left    ctx-size: The model and a conversation of 16384 tokens don't fit into the memory of this computer.
+chosen  cache-ram 0: The server would keep up to 8192 MB of earlier prompts, but the model, a conversation and the system leave less than 1024 MB of the 16384 MB of this computer. So after a side task, the server may need to read the conversation again.
+left    parallel: By itself, the server keeps four that share all the room, so a side task does not push out the main one.
+left    n-gpu-layers: By itself, the server puts as many on the card as fit, and moves the experts of a mixture first.
+left    threads: What it brings depends on the computer, so tuning tries it.
+left    threads-batch: What it brings depends on the computer, so tuning tries it.
+left    ubatch-size: What it brings depends on the computer, and it can change answers. Tuning tries it with --also ubatch-size.
+left    spec-type: What it brings depends on the computer, and it can change answers. Tuning tries it with --also spec-type.
+left    moe-cache-fit: The model is not a mixture of experts.
+left    cache-type-k: Half the memory for a conversation, but it is kept less exactly. Set it yourself, with cache-type-v, if you need the room.
+left    cache-reuse: The harness keeps the start of a prompt the same to the byte, so there is little to gain. It also turns off sharing between conversations.
+left    flash-attn: By itself, the server uses it wherever it works.
+The server would get: cache-ram 0
+Tuning could try: threads 6 with threads-batch 8, threads 4 with threads-batch 8, threads-batch 16, ubatch-size 1024, ubatch-size 2048, spec-type ngram-mod
+
+## dense-70b-q4, a card with 24 GB, 32 GB of memory
+chosen  ctx-size 16384: Part of the model is not on a card, so more would be slow to read. Without it, the server shrinks the conversation to as little as 4096 tokens if memory is short.
+chosen  cache-ram 4096: The server would keep up to 8192 MB of earlier prompts, but the model, a conversation and the system leave only 4504 MB of the 32768 MB of this computer.
+left    parallel: By itself, the server keeps four that share all the room, so a side task does not push out the main one.
+left    n-gpu-layers: By itself, the server puts as many on the card as fit, and moves the experts of a mixture first.
+left    threads: What it brings depends on the computer, so tuning tries it.
+left    threads-batch: What it brings depends on the computer, so tuning tries it.
+left    ubatch-size: What it brings depends on the computer, and it can change answers. Tuning tries it with --also ubatch-size.
+left    spec-type: What it brings depends on the computer, and it can change answers. Tuning tries it with --also spec-type.
+left    moe-cache-fit: The model is not a mixture of experts.
+left    cache-type-k: Half the memory for a conversation, but it is kept less exactly. Set it yourself, with cache-type-v, if you need the room.
+left    cache-reuse: The harness keeps the start of a prompt the same to the byte, so there is little to gain. It also turns off sharing between conversations.
+left    flash-attn: By itself, the server uses it wherever it works.
+The server would get: cache-ram 4096, ctx-size 16384
+Tuning could try: threads 6 with threads-batch 8, threads 4 with threads-batch 8, threads-batch 16, ubatch-size 1024, ubatch-size 2048, spec-type ngram-mod
+
+## dense-70b-q4, a card with 24 GB, 64 GB of memory
+chosen  ctx-size 32768: Part of the model is not on a card, so more would be slow to read. Without it, the server shrinks the conversation to as little as 4096 tokens if memory is short.
+left    cache-ram: The 8192 MB for earlier prompts are fine here. They bring a conversation back after a side task.
+left    parallel: By itself, the server keeps four that share all the room, so a side task does not push out the main one.
+left    n-gpu-layers: By itself, the server puts as many on the card as fit, and moves the experts of a mixture first.
+left    threads: What it brings depends on the computer, so tuning tries it.
+left    threads-batch: What it brings depends on the computer, so tuning tries it.
+left    ubatch-size: What it brings depends on the computer, and it can change answers. Tuning tries it with --also ubatch-size.
+left    spec-type: What it brings depends on the computer, and it can change answers. Tuning tries it with --also spec-type.
+left    moe-cache-fit: The model is not a mixture of experts.
+left    cache-type-k: Half the memory for a conversation, but it is kept less exactly. Set it yourself, with cache-type-v, if you need the room.
+left    cache-reuse: The harness keeps the start of a prompt the same to the byte, so there is little to gain. It also turns off sharing between conversations.
+left    flash-attn: By itself, the server uses it wherever it works.
+The server would get: ctx-size 32768
+Tuning could try: threads 6 with threads-batch 8, threads 4 with threads-batch 8, threads-batch 16, ubatch-size 1024, ubatch-size 2048, spec-type ngram-mod
+
+## dense-70b-q4, a card with 48 GB, 16 GB of memory
+chosen  ctx-size 16384: This is the most that fits on the card beside the model. Without it, the server shrinks the conversation to as little as 4096 tokens if memory is short.
+chosen  cache-ram 2048: The server would keep up to 8192 MB of earlier prompts, which is too much for a computer with 16384 MB.
+left    parallel: By itself, the server keeps four that share all the room, so a side task does not push out the main one.
+left    n-gpu-layers: By itself, the server puts as many on the card as fit, and moves the experts of a mixture first.
+left    threads: The whole model is on the card, so the processor has little to do.
+left    threads-batch: The whole model is on the card, so the processor has little to do.
+left    ubatch-size: What it brings depends on the computer, and it can change answers. Tuning tries it with --also ubatch-size.
+left    spec-type: What it brings depends on the computer, and it can change answers. Tuning tries it with --also spec-type.
+left    moe-cache-fit: The model is not a mixture of experts.
+left    cache-type-k: Half the memory for a conversation, but it is kept less exactly. Set it yourself, with cache-type-v, if you need the room.
+left    cache-reuse: The harness keeps the start of a prompt the same to the byte, so there is little to gain. It also turns off sharing between conversations.
+left    flash-attn: By itself, the server uses it wherever it works.
+The server would get: cache-ram 2048, ctx-size 16384
+Tuning could try: ubatch-size 1024, ubatch-size 2048, spec-type ngram-mod
+
+## dense-70b-q4, a card with 48 GB, 32 GB of memory
+chosen  ctx-size 16384: This is the most that fits on the card beside the model. Without it, the server shrinks the conversation to as little as 4096 tokens if memory is short.
+left    cache-ram: The 8192 MB for earlier prompts are fine here. They bring a conversation back after a side task.
+left    parallel: By itself, the server keeps four that share all the room, so a side task does not push out the main one.
+left    n-gpu-layers: By itself, the server puts as many on the card as fit, and moves the experts of a mixture first.
+left    threads: The whole model is on the card, so the processor has little to do.
+left    threads-batch: The whole model is on the card, so the processor has little to do.
+left    ubatch-size: What it brings depends on the computer, and it can change answers. Tuning tries it with --also ubatch-size.
+left    spec-type: What it brings depends on the computer, and it can change answers. Tuning tries it with --also spec-type.
+left    moe-cache-fit: The model is not a mixture of experts.
+left    cache-type-k: Half the memory for a conversation, but it is kept less exactly. Set it yourself, with cache-type-v, if you need the room.
+left    cache-reuse: The harness keeps the start of a prompt the same to the byte, so there is little to gain. It also turns off sharing between conversations.
+left    flash-attn: By itself, the server uses it wherever it works.
+The server would get: ctx-size 16384
+Tuning could try: ubatch-size 1024, ubatch-size 2048, spec-type ngram-mod
+
+## dense-70b-q4, a card with 48 GB, 64 GB of memory
+chosen  ctx-size 16384: This is the most that fits on the card beside the model. Without it, the server shrinks the conversation to as little as 4096 tokens if memory is short.
+left    cache-ram: The 8192 MB for earlier prompts are fine here. They bring a conversation back after a side task.
+left    parallel: By itself, the server keeps four that share all the room, so a side task does not push out the main one.
+left    n-gpu-layers: By itself, the server puts as many on the card as fit, and moves the experts of a mixture first.
+left    threads: The whole model is on the card, so the processor has little to do.
+left    threads-batch: The whole model is on the card, so the processor has little to do.
+left    ubatch-size: What it brings depends on the computer, and it can change answers. Tuning tries it with --also ubatch-size.
+left    spec-type: What it brings depends on the computer, and it can change answers. Tuning tries it with --also spec-type.
+left    moe-cache-fit: The model is not a mixture of experts.
+left    cache-type-k: Half the memory for a conversation, but it is kept less exactly. Set it yourself, with cache-type-v, if you need the room.
+left    cache-reuse: The harness keeps the start of a prompt the same to the byte, so there is little to gain. It also turns off sharing between conversations.
+left    flash-attn: By itself, the server uses it wherever it works.
+The server would get: ctx-size 16384
+Tuning could try: ubatch-size 1024, ubatch-size 2048, spec-type ngram-mod
+
+## nothing is known
+left    ctx-size: The model file does not say how much the model can hold.
+left    cache-ram: How much memory this computer has could not be found out.
+left    parallel: By itself, the server keeps four that share all the room, so a side task does not push out the main one.
+left    n-gpu-layers: By itself, the server puts as many on the card as fit, and moves the experts of a mixture first.
+left    threads: What it brings depends on the computer, and no value is known that could be better on this one.
+left    threads-batch: What it brings depends on the computer, and no value is known that could be better on this one.
+left    ubatch-size: What it brings depends on the computer, and it can change answers. Tuning tries it with --also ubatch-size.
+left    spec-type: What it brings depends on the computer, and it can change answers. Tuning tries it with --also spec-type.
+left    moe-cache-fit: The model is not a mixture of experts.
+left    cache-type-k: Half the memory for a conversation, but it is kept less exactly. Set it yourself, with cache-type-v, if you need the room.
+left    cache-reuse: The harness keeps the start of a prompt the same to the byte, so there is little to gain. It also turns off sharing between conversations.
+left    flash-attn: By itself, the server uses it wherever it works.
+The server would get: nothing but its defaults
+Tuning could try: ubatch-size 1024, ubatch-size 2048, spec-type ngram-mod
+

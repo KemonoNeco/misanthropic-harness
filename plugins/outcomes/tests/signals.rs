@@ -143,7 +143,7 @@ async fn a_task_has_its_model_size_tokens_and_time() {
     s.say("Fix the crash", replies(&[Edit, Edit])).await;
     let t = s.kept().tasks[&1].clone();
     assert_eq!((t.model.as_deref(), t.version.as_deref(), t.replies, t.calls, t.files), (Some("m-1"), Some("v7"), 3, 2, 2));
-    assert_eq!((t.input, t.cached, t.output, t.messages), (300, 150, 30, 1));
+    assert_eq!((t.input, t.cached, t.output, t.messages), (300, Some(150), 30, 1));
     assert_eq!(t.kind, misan_plugin_outcomes::words::Kind::Fix);
 }
 

@@ -1,6 +1,7 @@
 //! What a session sends to the model and leaves on the disk is the same with a plugin that adds nothing as without any, in all
 //! kinds of set-ups. Without plugins it is also the same as before the base had anything for agents that learn: `before` holds that
-//! state, written by this file from commit 6fdd090.
+//! state, written by this file from commit 6fdd090. Since then, on purpose: what came from the cache is not known instead of 0 where the
+//! service did not say, a reply has a speed, and the record says what each request was for and which try it was.
 
 mod common;
 use common::*;
@@ -215,6 +216,7 @@ mod before {
 
     /// Writes the files anew. They were made by putting this file into an archive of commit 6fdd090 and starting this there. If the
     /// base changes on purpose what it sends, start it here, and look at each difference in the files before you keep it.
+    /// Leave the decisions out of `record.txt`, which are looked at by themselves.
     #[tokio::test]
     #[ignore = "writes the files that the others compare with"]
     async fn write_what_there_is_now() {

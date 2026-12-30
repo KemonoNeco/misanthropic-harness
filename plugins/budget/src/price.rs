@@ -61,8 +61,9 @@ pub struct Price {
 }
 
 impl Price {
+    /// What this costs. If it is not known how much came from the cache, none did, so that it never looks like less.
     pub fn of(&self, u: Usage) -> Money {
-        let cached = u.cached.min(u.input);
+        let cached = u.cached.unwrap_or(0).min(u.input);
         let one = |tokens: u64, price: u64| Money(tokens.saturating_mul(price));
         one(u.input - cached, self.input).plus(one(cached, self.cached)).plus(one(u.output, self.output))
     }
@@ -70,6 +71,6 @@ impl Price {
     /// The most that a request with these tokens can cost.
     pub(crate) fn highest(&self, input: u64, output: u64) -> Money {
         let dearer = self.input.max(self.cached);
-        Price { input: dearer, cached: dearer, output: self.output }.of(Usage { input, cached: 0, output })
+        Price { input: dearer, cached: dearer, output: self.output }.of(Usage { input, cached: None, output })
     }
 }
