@@ -56,27 +56,8 @@ Each has a test that failed before.
 "Built as plugins/terminal (`Terminals`), checked on Linux. Windows and macOS were never run. No program registers the plugin yet, and none can show
 the password prompt yet."
 
-## Lines for spec/COVERAGE.md
-"N60, 5.5: plugins/terminal/tests/terminal.rs `a_program_with_questions_runs_to_its_end`, `a_forbidden_command_runs_in_no_way`,
-`a_typed_password_is_in_no_record`, `a_typed_password_is_in_no_kept_request`, `nothing_is_left_after_the_harness_was_killed`; attacks.rs; crates/harness/tests/typed.rs.
-Not covered: Windows and macOS."
-
-## Text for the documentation of tools and plugins
-"**Terminals.** The plugin `terminal` gives the main agent a shell that stays open, for programs that ask questions. Its tools are held back until the model looks for them: TerminalOpen, TerminalSend, TerminalRead, TerminalPassword, TerminalList, TerminalClose. Up to 8 can be open.
-- Each line that is sent is asked about like a command, together with what the shell remembers. With `answers`, one question covers a command and the answers to it; those that the program did not ask for are not typed, and the agent is told so. To open, read, list, close and press Ctrl-C needs no question.
-- Your deny and ask rules for Bash (on Windows: PowerShell) hold here too. Allow rules for Bash don't, since an open shell has other folders and variables. To allow lines without a question, write rules for TerminalSend. A rule that denies all of Bash closes terminals as well.
-- Passwords are typed by you, never by the model. The question shows what runs, all that was sent to that terminal and which files it may run that the agent wrote or could have written. The password is taken out of what the terminal shows and is not saved. Without a program that can ask you, nobody types one.
-- Closing a terminal ends all that was started in it, and so do the end of the session and a crash. A resumed session has no terminals, and the agent is told so.
-Limits:
-- A program that you let run can do anything, as with Bash. What a line does is a guess from its text. A command that is put together in ways that the guard doesn't
-  follow, such as from pieces that `read` took in, leads to a question like all others, but a deny rule may not see it.
-- A program outlives the terminal if it leaves the session, and clears its environment or writes over it, and has no parent in the terminal any more. So
-  may one that runs as root. If the harness still runs, it must also have let go of the terminal.
-- A password of less than 8 characters is only hidden in the terminals. Any password that a program changes, for example by encoding it, is shown.
-- No more than 4050 bytes can wait for a program that doesn't read (macOS: 1010).
-- Keys that commands don't get are missing here too. On Windows, Ctrl-C can end the shell."
-
-For plugin authors: "A tool that types into an open shell sets `Plan::typed`, with all that the shell remembers in the text of `Access::Shell`. A program that can show a hidden prompt implements `Approver::secret`; it must not record what is typed, and no model and no chat service may answer it."
+## Documents
+The texts are in README, `docs/architecture.md`, `docs/plugins.md` and `spec/COVERAGE.md`.
 
 ## Known limits beside these
 - A short password that is the name of a folder can stand in what a reviewer or the list of refused calls gets.

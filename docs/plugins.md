@@ -135,6 +135,8 @@ outside, the output of commands that get something from another computer (such a
 files that hold such text, and what an MCP tool says about itself. If it returns a reason, the user is asked with that reason. Without a yes the text is held back, and
 the model only hears that. The call itself has run by then. An MCP tool whose own description was held back is not in the session.
 
+A tool that types into an open shell sets `Plan::typed`, with all that the shell remembers in the text of `Access::Shell`. A program that can show a hidden prompt implements `Approver::secret`; it must not record what is typed, and no model and no chat service may answer it.
+
 `Access::Within` is for a tool that runs something in a fence. It needs no question in folders where files may be changed without one, so
 it has to make sure that nothing else is reached, no key file either.
 
