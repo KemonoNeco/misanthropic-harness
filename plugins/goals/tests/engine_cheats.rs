@@ -398,7 +398,7 @@ async fn reason_of_a_criterion_is_kept_from_a_planner_elsewhere() {
 async fn names_of_the_map_from_a_private_folder_stay_there() {
     let t = T::new(&[("Make it", Proof::Judged)], Budget::default());
     let (dir, task) = (private(&t), t.task());
-    let thing = |name: &str, from: Option<&str>| NewThing { thing: Pointer { what: "page".into(), name: name.into(), sum: None },
+    let thing = |name: &str, from: Option<&str>| Lead { thing: Pointer { what: "page".into(), name: name.into(), sum: None },
         ties: from.into_iter().map(|f| (Tie::FoundBy, "page".into(), f.into())).collect(), outside: false };
     let closed = task.add(&NewNode { folders: vec![dir], ..node("a", Kind::Fact, "closed") }).unwrap();
     let open = task.add(&NewNode { folders: vec![t.project()], ..node("b", Kind::Fact, "open") }).unwrap();
@@ -417,7 +417,7 @@ async fn the_plan_does_not_tell_whether_a_held_back_name_is_there() {
     let t = T::new(&[("Make it", Proof::Judged)], Budget::default());
     let (dir, task) = (private(&t), t.task());
     let closed = task.add(&NewNode { folders: vec![dir], ..node("a", Kind::Fact, "closed") }).unwrap();
-    task.finds(closed, &[NewThing { thing: Pointer { what: "page".into(), name: SECRET.into(), sum: None }, ties: vec![], outside: true }]).unwrap();
+    task.finds(closed, &[Lead { thing: Pointer { what: "page".into(), name: SECRET.into(), sum: None }, ties: vec![], outside: true }]).unwrap();
     let planner = Does::new(|r, _| Ok(match replies(r) {
         0 => one("GoalPlan", json!({"action": "item", "text": "a", "about": [SECRET]})),
         1 => one("GoalPlan", json!({"action": "item", "text": "a", "about": ["ZEBRA-4712"]})),

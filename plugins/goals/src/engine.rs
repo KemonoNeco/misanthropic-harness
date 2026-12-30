@@ -398,7 +398,8 @@ impl Plugin for Sits {
             proofs = looks.shows.clone().into_iter().fold(proofs, Proofs::shows);
         }
         let prover = Arc::new(proofs.watch(to)?);
-        if self.looks.is_some() {
+        if let Some(looks) = &self.looks {
+            prover.hears(&looks.said);
             // What the prover has leads to the slot again, so this must not keep it.
             let prover = Arc::downgrade(&prover);
             let _ = self.slot.reads.set(Box::new(move || prover.upgrade().map_or(vec![crate::graph::ANYWHERE.into()], |p| p.read())));
@@ -423,6 +424,8 @@ pub(crate) struct AtLook {
     needs: Option<String>,
     /// It is about this item and not about the goals.
     item: Option<HandedIn>,
+    /// What the planner said, for where that is from.
+    said: Words,
     shows: Option<Shows>,
     found: Mutex<Option<Looked>>,
     verdict: Mutex<Option<Result<Verdict, No>>>,
@@ -430,7 +433,7 @@ pub(crate) struct AtLook {
 
 impl AtLook {
     fn new(shows: Option<Shows>) -> AtLook {
-        AtLook { needs: None, item: None, shows, found: Mutex::default(), verdict: Mutex::default() }
+        AtLook { needs: None, item: None, said: Words::default(), shows, found: Mutex::default(), verdict: Mutex::default() }
     }
 }
 
@@ -1252,6 +1255,7 @@ async fn looks(hall: &Arc<Hall>, said: &Words) -> Looked {
         let tools = h.goals.tools(h.task().id(), Role::Checks, model)?;
         Ok(shows.into_iter().fold(tools, Tools::shows).may_see(&folders))
     });
+    let words = said;
     let said = match sees.await {
         Ok(true) => said.text.clone(),
         // The user hears the words themselves. That it says to need them has to be judged all the same.
@@ -1260,7 +1264,7 @@ async fn looks(hall: &Arc<Hall>, said: &Words) -> Looked {
         Err(e) => return Looked::Unknown(e.to_string()),
     };
     let said = said.as_str();
-    let looks = Arc::new(AtLook { needs: mode::needs(said).map(String::from), ..AtLook::new(ready.prepared.shows.clone()) });
+    let looks = Arc::new(AtLook { needs: mode::needs(said).map(String::from), said: words.clone(), ..AtLook::new(ready.prepared.shows.clone()) });
     if let Err(fault) = sits(hall, ready, "The look at the goals".into(), said, &looks).await {
         return Looked::Unknown(format!("The look came to no end: {fault:?}"));
     }

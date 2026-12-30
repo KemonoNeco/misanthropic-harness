@@ -445,7 +445,9 @@ async fn agents_that_ask_at_the_same_time_do_not_pass_the_budget_together() {
     });
     let r = s.work(model.clone(), User::new(Answer::Yes)).await;
     assert_eq!(r.task.state, TaskState::OutOfBudget, "{r}");
-    assert_eq!(r.task.used.tokens, model.took.load(SeqCst));
+    // Each token counts, once. What a helper was cut off from at the end counts with what it may have taken.
+    let (used, took, cut) = (r.task.used.tokens, model.took.load(SeqCst), model.cut.load(SeqCst));
+    assert!(if cut == 0 { used == took } else { used > took }, "{used} {took} {cut}");
     assert!(r.task.used.tokens <= budget.tokens + wrap_up_tokens(&budget), "{r}");
 }
 

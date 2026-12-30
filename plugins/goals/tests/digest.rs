@@ -450,7 +450,7 @@ async fn a_digest_that_a_session_does_not_get_hides_nothing_and_text_by_others_s
 async fn a_lead_that_nobody_followed_stays_in_sight_however_old_it_is() {
     let w = Work::new();
     let done = w.done(40);
-    let find = |name: String, outside| NewThing { thing: Pointer { what: "page".into(), name, sum: None }, ties: vec![], outside };
+    let find = |name: String, outside| Lead { thing: Pointer { what: "page".into(), name, sum: None }, ties: vec![], outside };
     let task = w.task();
     // What an item is about counts as followed, so an item can't be where a lead is from.
     assert!(task.finds(done[3], &[find("lead-one".into(), false)]).is_err());

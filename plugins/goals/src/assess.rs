@@ -260,7 +260,7 @@ fn text(case: &Case, tools: &Tools, seen: &Seen, most: usize, form: &str, others
             let how = match (is_asked(&n.id), case.tests.iter().find(|(id, _)| *id == n.id)) {
                 (_, Some((_, why))) => format!("Tested by the harness, and not as it should be: {}", without_middle(&hide(why), of_test)),
                 (asked, None) => {
-                    let test = match shown(view, n)? {
+                    let test = match shown(view, n, tools, others)? {
                         Some(said) => format!("The harness tested it: {}", without_middle(&hide(&said), of_test)),
                         None => String::new(),
                     };
@@ -359,14 +359,18 @@ fn item(h: &HandedIn, tools: &Tools, seen: &Seen, most: usize, form: &str, other
 }
 
 /// What the last test of this goal said, and the end of its output.
-fn shown(view: &View, n: &Node) -> Result<Option<String>, Error> {
-    let sql = "SELECT r.said, c.output FROM goal_results r JOIN goal_proofs p ON p.task = r.task AND p.id = r.proof
+fn shown(view: &View, n: &Node, tools: &Tools, others: &AtomicBool) -> Result<Option<String>, Error> {
+    let sql = "SELECT r.said, c.output, r.from_others OR coalesce(c.from_others, FALSE), r.folders || coalesce(c.folders, '{}') FROM goal_results r JOIN goal_proofs p ON p.task = r.task AND p.id = r.proof
                LEFT JOIN goal_calls c ON c.task = r.task AND c.id = r.call
                WHERE r.task = $1 AND p.node = $2 AND r.who = 'harness' AND r.passed ORDER BY r.id DESC LIMIT 1";
     let found = view.db().look(|w| w.rows(sql, &[&view.id().0, &n.id.0]))?;
     Ok(found.first().map(|r| {
         let output = r.get::<_, Option<&str>>(1).unwrap_or_default().trim();
         let how = n.proof.as_ref().map(overview::proof).unwrap_or_default();
+        if !tools.may_see(&crate::graph::paths(r, 3)) {
+            return format!("{how}. It passed. What it printed rests on folders that you may not see.");
+        }
+        others.fetch_or(r.get(2), Ordering::SeqCst);
         if output.is_empty() { format!("{how}. {}", r.get::<_, &str>(0)) } else { format!("{how}. {} It printed:\n{output}", r.get::<_, &str>(0)) }
     }))
 }
@@ -414,7 +418,10 @@ fn facts(view: &View, tools: &Tools, graph: &crate::Graph, most: usize, others: 
         let line = |r: &misan_database::Row| {
             format!("\n    call {}, {}: {} -> {}", r.get::<_, i64>(0), r.get::<_, &str>(1), in_one_line(r.get(2)), in_one_line(r.get(3)))
         };
-        let one = format!("Fact {}: {}{}\n", n.id, cut(n.text.trim(), 600), calls.iter().map(line).collect::<String>());
+        // Looked at anew, so that nobody believes what is different by now.
+        let brought = graph.brought.iter().filter(|(id, _)| *id == n.id).map(|(_, b)| format!("\n    {}", view.stands(b)));
+        let rests: String = calls.iter().map(line).chain(brought).collect();
+        let one = format!("Fact {}: {}{rests}\n", n.id, cut(n.text.trim(), 600));
         if out.len() + one.len() > most || !tools.may_see(&n.folders) {
             left += 1;
         } else {
