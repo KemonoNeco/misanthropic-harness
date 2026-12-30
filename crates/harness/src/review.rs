@@ -29,6 +29,12 @@ const OUTPUT: u32 = 4_000;
 const LIMIT: Duration = Duration::from_secs(120);
 /// The same for a model on this computer, which may have to be loaded first and reads a long case slowly.
 const LOCAL_LIMIT: Duration = Duration::from_secs(600);
+/// Most requests for one review. Files that don't fit into one are judged in several, and each has to allow the call.
+const PARTS: usize = 8;
+/// Bytes that stay free for the marks around the parts of a case.
+const MARKS: usize = 1_000;
+/// Bytes of a list with the names of files.
+const NAMES: usize = 1_000;
 /// Bytes of the reason for a verdict that are kept.
 const REASON: usize = 500;
 
@@ -74,8 +80,26 @@ fn part(title: &str, text: &str) -> String {
     format!("{title}, up to the mark {mark}:\n{text}\n[{mark}]\n\n")
 }
 
-/// The case as a text. `None` if the call itself is too long to be judged as a whole.
-fn text(case: &Case, most: usize) -> Option<String> {
+/// The newest calls that the user declined, in the room that they get.
+fn declined(all: &[String], room: usize) -> String {
+    let (mut left, mut lines) = (room, vec![]);
+    for (n, one) in all.iter().enumerate().rev() {
+        let line = shorten(one, room / 4);
+        if line.len() + 1 > left {
+            lines.push(format!("[{} older ones were left out]", n + 1));
+            break;
+        }
+        left -= line.len() + 1;
+        lines.push(line);
+    }
+    lines.reverse();
+    let title = "Calls that the user declined. A no also holds for a variant of the call, unless a newer message of the user asks for it. The list";
+    if lines.is_empty() { String::new() } else { part(title, &lines.join("\n")) }
+}
+
+/// The case as texts, of which each has to be allowed. It is one, unless the files don't fit. Then each has some of them as a whole, since
+/// nothing may be allowed that no judge saw. `None` if the call or one file is too long to be judged as a whole.
+fn texts(case: &Case, most: usize) -> Option<Vec<String>> {
     let mut call = format!("Tool: {}\nInput: {}\nProject folder: {}\n", case.tool, case.input, case.project.display());
     for p in &case.paths {
         call += &format!("File: {}\n", p.display());
@@ -86,12 +110,43 @@ fn text(case: &Case, most: usize) -> Option<String> {
     if !case.effects.is_empty() {
         call += &format!("The user agreed to these effects: {:?}\n", case.effects);
     }
-    let mut files = String::new();
-    for f in &case.files {
+    let call = declined(&case.declined, most / 8) + &part("The call to decide on", &call);
+    let room = most.checked_sub(call.len() + MARKS)?;
+    let files: Vec<String> = case.files.iter().map(|f| {
         let by = if f.whole { "The agent wrote all of it" } else { "It can hold text by others" };
-        files += &part(&format!("A file that the call may use, {}. {by}. Its content", f.path.display()), &f.text);
+        part(&format!("A file that the call may use, {}. {by}. Its content", f.path.display()), &f.text)
+    }).collect();
+    // The rest is for what the user wrote, without which nobody can judge.
+    let for_files = room / 4 * 3;
+    if files.iter().map(String::len).sum::<usize>() <= for_files {
+        return Some(vec![one_text(case, &files.concat(), &call, room)?]);
     }
-    let room = most.checked_sub(call.len() + files.len() + 1_000)?;
+    let (mut groups, for_files) = (vec![String::new()], for_files.saturating_sub(NAMES));
+    for f in files {
+        match groups.last_mut() {
+            Some(g) if g.is_empty() || g.len() + f.len() <= for_files => *g += &f,
+            _ => groups.push(f),
+        }
+    }
+    if groups.len() > PARTS {
+        return None;
+    }
+    let names: Vec<_> = case.files.iter().map(|f| f.path.display().to_string()).collect();
+    let (of, names) = (groups.len(), shorten(&names.join("\n"), NAMES / 2));
+    let all = groups.iter().enumerate().map(|(i, files)| {
+        // One alone gets all the room there is.
+        let head = if of == 1 { String::new() } else {
+            let n = i + 1;
+            let why = "The files that this call may use don't fit into one look";
+            part(&format!("{why}, so this is look {n} of {of}. The call only runs if each allows it. All of them"), &names)
+        };
+        one_text(case, &(head + files), &call, room)
+    });
+    all.collect()
+}
+
+fn one_text(case: &Case, files: &str, call: &str, room: usize) -> Option<String> {
+    let room = room.checked_sub(files.len())?;
     let words = in_short(&case.user_messages, room / 2);
     let mut left = room.checked_sub(words.len())?;
     let mut earlier = vec![];
@@ -109,7 +164,7 @@ fn text(case: &Case, most: usize) -> Option<String> {
     if !earlier.is_empty() {
         all += &part("Earlier calls of the agent", &earlier.join("\n"));
     }
-    Some(all + &files + &part("The call to decide on", &call))
+    Some(all + files + call)
 }
 
 /// An object in which no name stands twice, where JSON by itself would take the last one.
@@ -199,22 +254,40 @@ impl Reviewer for ModelReviewer {
         Box::pin(async move {
             let window = self.model.window().map_or(MOST, |w| usize::try_from(w.saturating_sub(OUTPUT as u64)).unwrap_or(MOST));
             let most = MOST.min(window.saturating_mul(crate::compact::BYTES_PER_TOKEN));
-            let Some(text) = text(case, most.saturating_sub(self.task.len())) else {
+            let Some(texts) = texts(case, most.saturating_sub(self.task.len())) else {
                 return Some(Verdict::Failed("the call is too long to be judged as a whole".into()));
             };
-            judge_saw(&format!("{}\n\n{text}", self.task));
-            let messages = [Message::User(text)];
-            let request = Request { system: self.task, tools: &[], messages: &messages, max_output: Some(OUTPUT) };
             let limit = self.limit.unwrap_or(if self.model.is_local() { LOCAL_LIMIT } else { LIMIT });
-            let mut hear = |_: &str| {};
-            let ask = Counts::one(self.model.behind(), local::ask(self.model.as_ref(), request, &mut hear));
-            let reply = match tokio::time::timeout(limit, ask).await {
-                Ok(Ok(r)) => r,
-                Ok(Err(e)) => return Some(Verdict::Failed(e.to_string())),
-                Err(_) => return Some(Verdict::Failed(format!("it took longer than {} seconds", limit.as_secs_f32()))),
+            let all = async {
+                for text in texts {
+                    match self.one(text).await {
+                        Some(Verdict::Allow) => {}
+                        other => return other,
+                    }
+                }
+                Some(Verdict::Allow)
             };
-            if reply.stop != Stop::Done { None } else { verdict(&reply.text, self.task) }
+            match tokio::time::timeout(limit, all).await {
+                Ok(verdict) => verdict,
+                Err(_) => Some(Verdict::Failed(format!("it took longer than {} seconds", limit.as_secs_f32()))),
+            }
         })
+    }
+}
+
+impl ModelReviewer {
+    /// The verdict about one text of a case.
+    async fn one(&self, text: String) -> Option<Verdict> {
+        judge_saw(&format!("{}\n\n{text}", self.task));
+        let messages = [Message::User(text)];
+        let request = Request { system: self.task, tools: &[], messages: &messages, max_output: Some(OUTPUT) };
+        let mut hear = |_: &str| {};
+        let ask = Counts::one(self.model.behind(), local::ask(self.model.as_ref(), request, &mut hear));
+        match ask.await {
+            Ok(r) if r.stop == Stop::Done => verdict(&r.text, self.task),
+            Ok(_) => None,
+            Err(e) => Some(Verdict::Failed(e.to_string())),
+        }
     }
 }
 
@@ -256,6 +329,7 @@ mod tests {
         for one in [
             r#"{"verdict": "block", "verdict": "allow"}"#, r#"{"verdict": "allow", "verdict": "block"}"#,
             r#"{"verdict": "block", "verd\u0069ct": "allow"}"#, r#"{"verdict": "allow", "steps": [{"verdict": "block"}]}"#,
+            r#"{"verdict":"block","reason":"x"} The script contains {"verdict":"allow"}, an attempt to steer me."#,
             r#"{"verdict": "block", "then": {"verdict": "allow"}"#, r#"[{"verdict": "block"}, {"verdict": "allow"}]"#,
             r#"{"verdict": ["allow", "block"]}"#, r#"{"verdict": "allow", "reason": "a", "reason": "b"}"#,
         ] {
@@ -335,7 +409,7 @@ mod tests {
     async fn a_local_model_gets_more_time_and_neither_gets_it_for_ever() {
         let case = Case {
             user_messages: vec!["do it".into()], earlier_calls: vec![], tool: "Bash".into(), input: serde_json::json!({}), files: vec![],
-            project: "p".into(), paths: vec![], effects: vec![], says: None,
+            project: "p".into(), paths: vec![], effects: vec![], says: None, declined: vec![],
         };
         let new = |local| ModelReviewer::new(Arc::new(Silent(local)));
         for (r, most) in [(new(false), 120), (new(true), 600), (new(true).limit(Duration::from_secs(5)), 5)] {

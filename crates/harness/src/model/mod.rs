@@ -169,7 +169,8 @@ pub enum ErrorKind {
     Rejected,
     Connection,
     Service,
-    /// The user does not want this model to be asked, see [`LocalOnly`]. Nothing was sent.
+    /// The user does not want this model to be asked, see [`LocalOnly`], or not about this. Nothing was sent, so it says nothing about
+    /// the request itself.
     NotAllowed,
 }
 
@@ -228,7 +229,22 @@ pub trait Model: Send + Sync {
         None
     }
 
+    /// The same model for this part, if that makes a difference to it. A session asks it when an `agent.toml` names a model for one, since
+    /// whoever put it into [`Config::models`](crate::session::Config::models) could not know what it will do.
+    fn taking(&self, _part: Part) -> Option<Arc<dyn Model>> {
+        None
+    }
+
     fn reply<'a>(&'a self, r: Request<'a>, heard: &'a mut Heard<'a>) -> BoxFuture<'a, Result<Reply, ModelError>>;
+}
+
+/// What a model does in a session.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Part {
+    /// It talks to the user.
+    Talks,
+    /// It judges calls before they run.
+    Reviews,
 }
 
 tokio::task_local! {

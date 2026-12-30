@@ -635,7 +635,7 @@ impl Tool for Computer {
         let names = std::iter::once(name).chain(click).chain(shows.then(|| "screenshot".into())).collect();
         // Nobody knows where typed text ends up, so it counts as leaving this computer.
         let sends = if let Act::Type { text } = act { Some(text) } else { None };
-        Ok(Plan { says, sends, names, ..Access::Outside.into() })
+        Ok(Plan { says, in_full: true, sends, names, ..Access::Outside.into() })
     }
     fn run(&self, job: Job) -> BoxFuture<'static, Output> {
         let (desk, user, settle) = (self.desk.clone(), self.user.clone(), self.settle);

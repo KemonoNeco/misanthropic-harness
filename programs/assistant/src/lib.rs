@@ -23,7 +23,7 @@ use misan_database::Database;
 use misan_harness::agent::Ended;
 use misan_harness::features::Feature;
 use misan_harness::guard::{Answer, Approver, Question};
-use misan_harness::local::{on_this_computer as is_local, LocalOnly, Reach};
+use misan_harness::local::{is_cloud_name, on_this_computer as is_local, LocalOnly, Reach};
 use misan_harness::model::http::Sizes;
 use misan_harness::model::Model;
 use misan_harness::record::Recorder;
@@ -197,6 +197,10 @@ impl Choices {
             return None;
         }
         let Some(url) = &self.url else { return Some("Anthropic".into()) };
+        if is_local(url) {
+            // Ollama here passes the model on to there.
+            return Some("ollama.com".into());
+        }
         let rest = url.split_once("://").map_or(url.as_str(), |(_, r)| r);
         Some(rest.split(['/', '?', '#']).next().unwrap_or_default().rsplit('@').next().unwrap_or_default().to_lowercase())
     }
@@ -237,14 +241,19 @@ impl Choices {
         }
     }
 
-    /// The model as it is asked under that switch, also where no session holds it, such as in a proof.
-    fn held(&self, model: Arc<dyn Model>) -> Arc<dyn Model> {
-        self.local_only().map_or(model.clone(), |l| l.model(model))
+    /// The model as it is asked under that switch, also where no session holds it, such as in a proof. One that counts as being on this
+    /// computer is always held to that: Ollama can pass on one whose name doesn't say so, and nobody was asked about its service.
+    pub fn held(&self, model: Arc<dyn Model>) -> Arc<dyn Model> {
+        match self.local_only() {
+            Some(l) => l.model(model),
+            None if self.is_local() => LocalOnly::default().model(model),
+            None => model,
+        }
     }
 
     /// Whether the model runs on this computer, so that nothing leaves it.
     pub fn is_local(&self) -> bool {
-        self.url.as_deref().is_some_and(is_local)
+        self.url.as_deref().is_some_and(is_local) && !self.model.as_deref().is_some_and(is_cloud_name)
     }
 
     /// The project folders that the model may see. Nothing if that is all of them.
@@ -255,6 +264,9 @@ impl Choices {
     /// The model with this name, or the chosen one.
     pub fn model(&self, name: Option<&str>, key: Option<&str>) -> Result<Arc<dyn Model>, String> {
         let name = name.or(self.model.as_deref()).ok_or("Say with --model which model to use. The assistant remembers it.")?;
+        if self.is_local() && is_cloud_name(name) {
+            return Err(format!("{name} does not run on this computer, so its service has to be cleared first. Start with --model {name} for that."));
+        }
         let Some(service) = self.connection(name, key) else { return claude(name, self.window, key).map(|m| self.held(m)) };
         Ok(self.held(service.model()))
     }
@@ -339,6 +351,8 @@ struct Parts {
     cloud: OnceLock<cloud::Cloud>,
     /// The same for searching the web.
     search: OnceLock<misan_search::Service>,
+    /// The folder of the program around it, which keeps more there, such as the homes of others.
+    around: OnceLock<PathBuf>,
 }
 
 /// What keeps the state of files, and the fence for scripts.
@@ -448,12 +462,19 @@ impl Assistant {
         };
         let requests = requests::open(home).map_err(io::Error::other)?;
         let has_jobs = choices.has(Part::Reviews) || heartbeat.is_some();
-        let parts = Arc::new(Parts { home: home.clone(), shared: db.clone(), _used: base.used.clone(), secret: base.secret.clone(), choices, key, model, store: base.store.clone(), growth, reviews, clearance, folders, requests, heartbeat, project: project.clone(), scripts: OnceLock::new(), cloud: OnceLock::new(), search: OnceLock::new() });
+        let parts = Arc::new(Parts { home: home.clone(), shared: db.clone(), _used: base.used.clone(), secret: base.secret.clone(), choices, key, model, store: base.store.clone(), growth, reviews, clearance, folders, requests, heartbeat, project: project.clone(), scripts: OnceLock::new(), cloud: OnceLock::new(), search: OnceLock::new(), around: OnceLock::new() });
         let upkeep = match has_jobs {
             true => Some(Upkeep::open(db, &home.join("upkeep"), jobs::all(&parts), now, Arc::new(ThisComputer))?),
             false => None,
         };
         Ok(Assistant { parts, upkeep, project, log: Arc::default(), session: Arc::default(), apart: false, reviewers: None, habits: Arc::default() })
+    }
+
+    /// Says that the home lies in this folder, where a program keeps all that it knows. Work by itself that can load web pages reads
+    /// nothing in there.
+    pub fn within(&self, data: &Path) -> io::Result<()> {
+        let _ = self.parts.around.set(data.canonicalize()?);
+        Ok(())
     }
 
     /// The long tasks. Nothing if they are off.
@@ -782,14 +803,24 @@ impl Parts {
         c.missing(&service, folder, true).is_ok_and(|m| m.is_empty()) && c.withheld(&service).is_ok_and(|w| w.is_empty())
     }
 
-    /// All that the assistant keeps, such as memories and conversations, but for where this folder lies.
+    /// All that the assistant and the program around it keep, such as memories and conversations, but for where this folder lies.
     fn own_files(&self, but: &Path) -> std::io::Result<Vec<PathBuf>> {
         let home = self.home.canonicalize()?;
-        if !but.starts_with(&home) {
-            return Ok(vec![home]);
+        let mut at = self.around.get().filter(|a| home.starts_with(a)).unwrap_or(&home).clone();
+        if !but.starts_with(&at) {
+            return Ok(vec![at]);
         }
-        let all = std::fs::read_dir(&home)?.map(|e| Ok(e?.path())).collect::<std::io::Result<Vec<_>>>()?;
-        Ok(all.into_iter().filter(|p| !but.starts_with(p)).collect())
+        let mut closed = vec![];
+        loop {
+            let all = std::fs::read_dir(&at)?.map(|e| Ok(e?.path())).collect::<std::io::Result<Vec<_>>>()?;
+            let (around, others): (Vec<_>, Vec<_>) = all.into_iter().partition(|p| but.starts_with(p));
+            closed.extend(others);
+            // Down to the home, if the folder lies in that.
+            match around.into_iter().find(|p| home.starts_with(p)) {
+                Some(next) => at = next,
+                None => return Ok(closed),
+            }
+        }
     }
 
     fn kept(&self) -> Result<Kept, String> {
@@ -836,6 +867,41 @@ impl Parts {
 
 #[cfg(test)]
 mod tests {
+    /// Issue 166. Without this, all that was read went there unasked, and nothing limited how much.
+    #[test]
+    fn a_model_that_ollama_passes_on_belongs_to_a_service() {
+        let new = |url: &str, name: &str| super::Choices { model: Some(name.into()), url: Some(url.into()), ..Default::default() };
+        let here = "http://127.0.0.1:11434/v1";
+        for name in ["kimi-k2:cloud", "gpt-oss:120b-cloud", "some/one:Cloud"] {
+            let c = new(here, name);
+            assert!(!c.is_local() && c.service().as_deref() == Some("ollama.com") && c.folders().is_some(), "{name}");
+            assert!(!c.model(None, None).unwrap().is_local());
+            // Nor does one take the place of a model here in a conversation where nothing was asked.
+            assert!(new(here, "qwen3:8b").model(Some(name), None).is_err());
+        }
+        for name in ["qwen3:8b", "cloud", "cloudy:1b", "my-cloud"] {
+            let c = new(here, name);
+            assert!(c.is_local() && c.service().is_none() && c.model(None, None).unwrap().is_local(), "{name}");
+        }
+        assert_eq!(new("https://api.example.com/v1", "a:cloud").service().as_deref(), Some("api.example.com"));
+    }
+
+    /// Issue 184. A write that was cut off made each later start fail.
+    #[test]
+    fn the_choices_stay_whole_if_they_can_not_be_written() {
+        let home = tempfile::tempdir().unwrap();
+        let named = |name: &str| super::Choices { model: Some(name.into()), ..Default::default() };
+        named("one").save(home.path()).unwrap();
+        // In the way of the new file, which takes the place of the old one only once it is whole.
+        let way = home.path().join(format!("choices.{}.new", std::process::id()));
+        std::fs::create_dir(&way).unwrap();
+        named("two").save(home.path()).unwrap_err();
+        assert!(super::Choices::read(home.path()).unwrap() == named("one"));
+        std::fs::remove_dir(&way).unwrap();
+        named("two").save(home.path()).unwrap();
+        assert!(super::Choices::read(home.path()).unwrap() == named("two") && std::fs::read_dir(home.path()).unwrap().count() == 1);
+    }
+
     #[test]
     fn only_this_computer_is_local() {
         for url in ["http://127.0.0.1:8080/v1", "http://localhost:1234", "http://[::1]:80/v1"] {

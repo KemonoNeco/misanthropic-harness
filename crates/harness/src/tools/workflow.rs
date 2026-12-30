@@ -311,6 +311,7 @@ impl Tool for Workflow {
         let says = format!("run the workflow {}{from}{given}\nThe script:\n{script}", meta.name);
         Ok(Plan {
             says: Some(says),
+            in_full: true,
             effects: vec![XEffect::OnRequestOnly],
             // Nobody knows who wrote a script file, so it counts as the agent's own.
             writes_script: true,

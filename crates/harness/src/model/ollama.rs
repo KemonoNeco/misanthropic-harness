@@ -5,7 +5,7 @@
 //!
 //! What it takes and sends is described in `docs/api.md` and `api/types.go` of <https://github.com/ollama/ollama>.
 
-use super::http::{push_user, stop_for, Parts, Service, Silence, Sizes, LISTS, SIZE, START};
+use super::http::{is_whole, push_user, stop_for, Parts, Service, Silence, Sizes, LISTS, SIZE, START};
 use super::*;
 use crate::local::{self, on_this_computer, LocalOnly};
 use crate::requests::Note;
@@ -73,7 +73,7 @@ impl Ollama {
 
     /// For a server behind a gateway that asks for a key.
     pub fn key(mut self, key: &str) -> Ollama {
-        self.service.key = Some(key.into());
+        self.service.key(key);
         self
     }
 
@@ -359,7 +359,7 @@ impl State {
     fn finish(self, model: &str, most: u64) -> Option<Reply> {
         let end = self.end?;
         let n = |f: &str| end[f].as_u64();
-        let cut = end["done_reason"] == "length";
+        let reason = end["done_reason"].as_str();
         let (input, cached, wrote) = (n("prompt_eval_count").unwrap_or(0), n("prompt_eval_cached_count"), n("eval_count"));
         let ms = |f: &str| Some(n(f)? as f64 / 1e6);
         let speed = || {
@@ -367,9 +367,10 @@ impl State {
             Some(Speed { read, read_ms: ms("prompt_eval_duration")?, wrote: wrote?, wrote_ms: ms("eval_duration")?, ..Speed::default() })
         };
         Some(Reply {
-            stop: if cut { Stop::MaxTokens } else { stop_for(&self.calls) },
+            // Older servers give no reason.
+            stop: if reason.is_none_or(is_whole) { stop_for(&self.calls) } else { Stop::MaxTokens },
             // It ended before the limit that it was given, so the context was at its end.
-            full: cut && wrote.is_some_and(|n| n < most),
+            full: reason == Some("length") && wrote.is_some_and(|n| n < most),
             usage: Usage { input, cached, output: wrote.unwrap_or(0) },
             speed: speed(),
             native: (!self.thinking.is_empty()).then(|| Native { format: FORMAT.into(), model: model.into(), value: self.thinking.into() }),
@@ -390,7 +391,7 @@ impl Model for Ollama {
     }
 
     fn is_local(&self) -> bool {
-        on_this_computer(&self.base)
+        on_this_computer(&self.base) && !local::is_cloud_name(&self.model)
     }
 
     fn address(&self) -> Option<String> {

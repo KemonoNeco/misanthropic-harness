@@ -225,7 +225,13 @@ impl Args {
         if self.claude {
             return claude(self.model.as_deref().unwrap_or_default(), self.window, effort);
         }
-        Ok(Connection { effort, ..self.service(key) }.model())
+        Ok(self.choices().held(Connection { effort, ..self.service(key) }.model()))
+    }
+
+    /// What decides which service the model belongs to.
+    fn choices(&self) -> Choices {
+        let (url, api) = ((!self.claude).then(|| self.url().into()), (!self.claude).then(|| self.api()));
+        Choices { model: self.model.clone(), url, api, reach: self.reach.clone(), ..Choices::default() }
     }
 
     fn api(&self) -> Kind {
@@ -385,8 +391,8 @@ async fn run(mut args: Args, taken: Taken) -> Result<(), Failed> {
     let server_tools = (args.work.is_some() && !args.no_server_tools).then(|| Rest::new(&token.1)).transpose()?;
     let servers_api = server_tools.map(|r| Arc::new(r) as Arc<dyn misan_plugin_discord_server::Api>);
     let keys = [Some(token), key].into_iter().flatten().collect();
-    let (url, api) = ((!args.claude).then(|| args.url().into()), (!args.claude).then(|| args.api()));
-    let choices = Choices { model: args.model.clone(), url, api, window: args.window, sizes: args.sizes, off: args.off, passed: args.trust_reviews, quiet: args.quiet, reach: args.reach, ..Choices::default() };
+    let choices = args.choices();
+    let choices = Choices { window: args.window, sizes: args.sizes, off: args.off, passed: args.trust_reviews, quiet: args.quiet, ..choices };
     let channels_file = data.join("channels.json");
     let channels = match std::fs::read(&channels_file) {
         Ok(b) => serde_json::from_slice(&b)?,
@@ -394,7 +400,7 @@ async fn run(mut args: Args, taken: Taken) -> Result<(), Failed> {
     };
     let pause = Pause::default();
     let discord = Discord::new(desk.clone(), owner, data.clone(), args.media, servers_api, about, pause.clone())?;
-    let setup = Setup { owner, model, data, database, project: args.project, work: args.work, mcp: args.mcp.as_ref().map(|f| servers(f)).transpose()?.unwrap_or_default(), choices, allow: args.allow, web: args.web, keys, thinks: Some(thinks), efforts, pause: pause.clone() };
+    let setup = Setup { owner, model, data, database, project: args.project, work: args.work, mcp: args.mcp.as_ref().map(|f| servers(f)).transpose()?.unwrap_or_default(), choices, key: secret_key, allow: args.allow, web: args.web, keys, thinks: Some(thinks), efforts, pause: pause.clone() };
     // Before the bot is there for anyone, since the first time takes a while.
     let tell = |t: &str| eprintln!("{t}");
     let base = if args.accept_database { setup.accept(&tell) } else { setup.start(&tell) }.map_err(|e| match e.kind() {

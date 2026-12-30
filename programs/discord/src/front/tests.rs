@@ -154,6 +154,7 @@ fn open_with(dir: tempfile::TempDir, owner: u64, change: impl FnOnce(&mut Setup,
         mcp: vec![],
         allow: vec![],
         choices: Choices { url: Some("http://127.0.0.1:1/v1".into()), model: Some("m".into()), ..Choices::default() },
+        key: None,
         web: true,
         keys: vec![("DISCORD_TOKEN".into(), "a-token-that-nobody-sees".into())],
         thinks: None,
@@ -621,6 +622,7 @@ async fn a_long_call_is_asked_about_with_a_file() {
 fn a_question_hides_nothing() {
     let q = |command: &str| Question {
         tool: "Bash".into(), input: json!({"command": command}), effects: vec![], why: misan_harness::guard::Why::NoReviewer, paths: vec![], says: None, heard_others: false,
+        ..Question::new("", json!({}), misan_harness::guard::Why::NoReviewer)
     };
     assert!(crate::ask::plain(&q("ls -la\necho hi")).unwrap().contains("ls -la\necho hi"));
     for bad in ["ls\n```\nrm x", "ls \u{202e}x", "ls\rrm", &"x".repeat(3_000)] {
@@ -1061,4 +1063,37 @@ async fn the_end_of_the_work_loses_nothing_that_is_on_its_way() {
     tokio::time::sleep(Duration::from_secs(5)).await;
     let drafts = lock(&fake.0.drafts).clone();
     assert!(drafts.len() == 2 && drafts[1] == "deleted 99", "{drafts:?}");
+}
+
+/// Issue 159: the terminal showed these, and Discord did not.
+#[test]
+fn a_question_shows_where_a_call_leads_and_why_it_is_asked() {
+    use misan_harness::guard::Why;
+    use misan_harness::plugin::XEffect;
+    let input = json!({"file_path": "docs/a.md", "content": "x"});
+    let q = Question { paths: vec!["/elsewhere/a`b.md".into()], effects: vec![XEffect::PermanentDelete], ..Question::new("Write", input, Why::DeclinedBefore) };
+    for text in [crate::ask::plain(&q).unwrap(), crate::ask::shown(&q).unwrap()] {
+        assert!(text.contains("It really leads to: `/elsewhere/a\\u0060b.md`") && text.contains("PermanentDelete") && text.contains("declined this same call before"), "{text}");
+    }
+    // Nothing is said twice.
+    let same = Question { paths: vec!["/w/a.md".into()], ..Question::new("Read", json!({"file_path": "/w/a.md"}), Why::NoReviewer) };
+    assert_eq!(crate::ask::plain(&same).unwrap(), "May I run **Read**?\nfile_path:\n```\n/w/a.md\n```");
+}
+
+/// The same for one that is too long for a message.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_long_call_through_a_link_shows_where_it_leads() {
+    let t = at_work();
+    std::fs::create_dir(t.dir.path().join("real")).unwrap();
+    std::os::unix::fs::symlink(t.dir.path().join("real"), t.dir.path().join("work/link")).unwrap();
+    let long = "line\n".repeat(1_000);
+    t.replies([call("Write", json!({"file_path": t.dir.path().join("work/link/a.txt"), "content": long}))]);
+    let answer = async {
+        let (id, text) = t.question().await;
+        assert!(text.contains("call.txt") && text.contains("It really leads to:") && text.contains("/real/a.txt"), "{text}");
+        assert!(lock(&t.channel.sent)[0].contains("where it really leads"));
+        t.desk.click(OWNER, &id, false);
+    };
+    tokio::join!(t.hear(OWNER, "Write it"), answer);
 }

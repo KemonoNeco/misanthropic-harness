@@ -82,10 +82,11 @@ pub(super) fn speaks_of_it(said: &VecDeque<String>) -> bool {
 }
 
 /// Whether a judge may answer this question. Some calls always ask: those that can send something once the conversation knows a private folder, such
-/// as each web page, and a tool of an MCP server after it changed. `says` tells why. Other tools that do so are themselves a question to the owner.
+/// as each web page. `says` tells why. Other tools that do so are themselves a question to the owner. A yes that lasts beyond the one call is
+/// never a judge's to give, such as to a service that wants to see a folder, or to what a changed MCP server says.
 pub(super) fn is_for_judge(q: &Question, up_to_owner: &[&str]) -> bool {
     // The harness also asks about these for their effects, such as before something is deleted.
-    if up_to_owner.contains(&q.tool.as_str()) {
+    if q.lasts || up_to_owner.contains(&q.tool.as_str()) {
         return false;
     }
     match q.why {
@@ -210,7 +211,7 @@ impl Approver for Judged {
                     earlier_calls: known.calls.iter().cloned().collect(),
                     tool: q.tool.clone(),
                     input: q.input.clone(),
-                    files: vec![],
+                    files: q.files.clone(),
                     project: self.project.clone(),
                     paths: q.paths.clone(),
                     // The user did not agree to them yet.
@@ -219,6 +220,7 @@ impl Approver for Judged {
                         (Some(says), true) => says.clone(),
                         (says, _) => format!("{}\nThe harness takes it for one with these effects, which it guesses from the text: {:?}", says.as_deref().unwrap_or_default(), q.effects),
                     }),
+                    declined: q.declined.clone(),
                 })
             };
             let verdict = match &case {
@@ -232,7 +234,8 @@ impl Approver for Judged {
             let answer = match verdict {
                 Some(Verdict::Allow) => {
                     eprintln!("Auto mode said yes to {} with {:?}.", q.tool, q.effects);
-                    Answer::Yes
+                    // Named, since it is not the owner's own word.
+                    Answer::YesBy(self.auto.model())
                 }
                 Some(Verdict::Block(why)) => self.owner.ask(&says(format!("Auto mode takes this for dangerous: {why}"))).await,
                 Some(Verdict::Ask(why)) => self.owner.ask(&says(format!("Auto mode leaves this to you: {why}"))).await,

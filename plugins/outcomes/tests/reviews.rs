@@ -231,6 +231,7 @@ async fn by_default_a_small_sample_is_taken_and_only_of_what_was_allowed() {
             paths: vec![],
             effects: vec![],
             says: None,
+            declined: vec![],
         };
         for _ in 0..40 {
             assert!(matches!(reviewer.as_ref().unwrap().review(&case).await, Some(Verdict::Allow | Verdict::Block(_))));

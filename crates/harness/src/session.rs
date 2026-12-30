@@ -2,8 +2,8 @@
 
 use crate::agent::{Agent, Event, Keep, Options, Renew, Slot, Summaries};
 use crate::features::Feature;
-use crate::guard::{self, Approver, Case, Guard, Job, OneAtATime, Reviewer, Shared, Verdict};
-use crate::model::{Asker, Heard, Model, ModelError, Reply, Request};
+use crate::guard::{self, Approver, Case, Guard, Job, Offers, OneAtATime, Reviewer, Shared, Verdict};
+use crate::model::{Asker, Heard, Model, ModelError, Part, Reply, Request};
 use crate::history::History;
 use crate::layers::{self, Around, Piece, Prompt, Role};
 use crate::local::{self, LocalOnly, Reach};
@@ -286,6 +286,11 @@ fn damaged(e: serde_json::Error) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, format!("The saved session can't be read: {e}"))
 }
 
+/// A named model for what it is to do here.
+fn taking(model: Arc<dyn Model>, part: Part) -> Arc<dyn Model> {
+    model.taking(part).unwrap_or(model)
+}
+
 /// The model of this name, for an agent that names one.
 fn named(models: &HashMap<String, Arc<dyn Model>>, name: Option<&String>) -> io::Result<Option<Arc<dyn Model>>> {
     let find = |n: &String| models.get(n).cloned().ok_or_else(|| wrong(format!("An agent names the model {n:?}, but there is none.")));
@@ -487,12 +492,12 @@ pub async fn start(mut c: Config) -> io::Result<Agent> {
     };
     // The limits of this agent are not those of the ones it starts.
     let plain_options = c.options.clone();
-    c.model = named(&c.models, role.model.as_ref())?.unwrap_or(c.model);
+    c.model = named(&c.models, role.model.as_ref())?.map_or(c.model, |m| taking(m, Part::Talks));
     c.summaries = summaries_of(&role, &c.models)?.or(c.summaries);
     c.page_reader = named(&c.models, role.page_reader.as_ref())?.or(c.page_reader);
     c.judge = named(&c.models, role.judge.as_ref())?.or(c.judge);
     if let Some(m) = named(&c.models, role.reviewer.as_ref())? {
-        (c.reviewer, c.review) = (None, Some(Review::By(m)));
+        (c.reviewer, c.review) = (None, Some(Review::By(taking(m, Part::Reviews))));
     }
     with_limits(&mut c.options, &role);
     if let Some(a) = &me {
@@ -568,6 +573,7 @@ pub async fn start(mut c: Config) -> io::Result<Agent> {
         session: shared.session().into(),
         utc_offset: c.utc_offset.unwrap_or(0),
         memory: memory.clone(),
+        offers: Offers::of(&questions),
     });
     let tasks = todo::Tasks::default();
     if !off.contains(&Feature::Tasks) {
@@ -701,7 +707,7 @@ pub async fn start(mut c: Config) -> io::Result<Agent> {
         let kind = SubAgent {
             model,
             summaries: summaries_of(&role, &c.models)?.or_else(|| c.summaries.clone()),
-            reviewer: named(&c.models, role.reviewer.as_ref())?.map(|m| by_model(Review::By(m))).or_else(|| reviewer.clone()),
+            reviewer: named(&c.models, role.reviewer.as_ref())?.map(|m| by_model(Review::By(taking(m, Part::Reviews)))).or_else(|| reviewer.clone()),
             options,
             prompt,
             look: hold_back(tools.iter().filter(|t| !changes(t)).cloned().collect(), &c.hold_back),

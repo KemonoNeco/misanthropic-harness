@@ -32,6 +32,7 @@ fn setup(dir: &Path, model: &Ollama, works: bool, database: Wanted) -> Setup {
         model: Arc::new(Scripted::default()),
         data: dir.join("data"),
         database,
+        key: None,
         project: None,
         work: works.then_some(work),
         mcp: vec![],
