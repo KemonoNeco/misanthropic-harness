@@ -377,7 +377,7 @@ async fn the_server_keeps_no_samples_of_what_was_decided() {
     let p = place();
     p.store();
     let sql = "SELECT count(*)::text FROM pg_attribute a JOIN pg_class c ON c.oid = attrelid WHERE relnamespace = 'misan'::regnamespace
-               AND relname ~ '^decisions(_[0-9]+)?$' AND attstattarget IS DISTINCT FROM 0 AND attname IN ('tool', 'input', 'who', 'why', 'agent', 'part_of', 'says')";
+               AND relname ~ '^decisions(_[0-9]+)?$' AND attstattarget IS DISTINCT FROM 0 AND attname IN ('tool', 'input', 'who', 'why', 'agent', 'part_of', 'says', 'asked_by')";
     assert_eq!(stores::ask(&p.folder, sql), "0");
 }
 
@@ -398,7 +398,9 @@ impl Tool for Says {
     }
 }
 
-struct Adds(Vec<(&'static str, fn() -> Plan)>);
+type Planned = (&'static str, fn() -> Plan);
+
+struct Adds(Vec<Planned>);
 
 impl Plugin for Adds {
     fn name(&self) -> &str {
@@ -406,7 +408,7 @@ impl Plugin for Adds {
     }
     fn register(&self, to: &mut Registry) -> std::io::Result<()> {
         self.0.iter().for_each(|(name, plan)| {
-            to.tool(Says(Spec::new(*name, "Says what it touches.", json!({"type": "object"})), *plan));
+            to.tool(Says(Spec::new(name, "Says what it touches.", json!({"type": "object"})), *plan));
         });
         Ok(())
     }
@@ -418,7 +420,7 @@ async fn an_earlier_yes_counts_as_the_users_and_allows_nothing() {
     let p = place();
     p.user.answers.lock().unwrap().extend([Answer::No, Answer::No]);
     let agreed = || Some("version 2 of the tool x".to_string());
-    let tools: Vec<(&str, fn() -> Plan)> = vec![
+    let tools: Vec<Planned> = vec![
         ("Kept", || Plan { agreed: Some("version 2 of the tool x".into()), ..Access::Own.into() }), ("Own", || Access::Own.into()),
         ("Fenced", || Access::Within(Paths::project(Path::new("/"))).into()),
         ("Out", || Plan { agreed: Some("version 2 of the tool x".into()), ..Access::Outside.into() }),
@@ -549,6 +551,19 @@ fn whoever_can_answer_for_the_user_is_known() {
     }
     // Those of the base, which are always there.
     assert!(found >= 5, "{found}");
+}
+
+/// Two workers of a goal can ask at once, so an entry has room for the name of each.
+#[tokio::test]
+async fn an_entry_can_name_the_session_that_asked() {
+    let p = place();
+    p.store();
+    stores::beside(&p.folder, "INSERT INTO misan.decisions(session, agent, at, call, tool, input, decided, decider, who, took_ms, asked_by)
+        VALUES('s', 'bob', 1, 'c', 'Bash', '{}', 'allowed', 'person', 'user', 0, 'Worker 2 of goal 7')");
+    let one = p.found(&Wanted { words: "worker bob".into(), ..Wanted::default() });
+    assert_eq!((one[0].asked_by.as_deref(), one[0].agent.as_str(), one[0].who.as_str()), (Some("Worker 2 of goal 7"), "bob", "user"));
+    assert!(p.export(&Wanted::default(), Format::JsonLines).contains("Worker 2 of goal 7"));
+    assert_eq!(cells(&p.export(&Wanted::default(), Format::Csv))[1].last().unwrap(), "Worker 2 of goal 7");
 }
 
 /// Such as a tool that the user keeps by a command that they type. No session has it, so it goes with none.

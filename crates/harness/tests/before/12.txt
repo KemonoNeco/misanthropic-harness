@@ -251,6 +251,7 @@ claims
 claims_pkey
 decisions
 decisions_by_session
+decisions_by_work
 decisions_pkey
 deleted
 deleted_pkey

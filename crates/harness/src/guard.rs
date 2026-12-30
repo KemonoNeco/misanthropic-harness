@@ -990,6 +990,7 @@ fn made(
         took_ms: took.as_millis() as i64,
         part_of: None,
         says: None,
+        asked_by: None,
     }
 }
 

@@ -23,7 +23,7 @@ pub(crate) const TABLE: &str = "
         call TEXT NOT NULL, tool TEXT NOT NULL, input TEXT NOT NULL,
         decided TEXT NOT NULL CHECK (decided IN ('allowed', 'refused', 'passed on', 'no verdict')),
         decider TEXT NOT NULL CHECK (decider IN ('person', 'rule', 'model', 'time limit', 'nobody')),
-        who TEXT NOT NULL, why TEXT, asked TEXT, took_ms BIGINT NOT NULL, part_of TEXT, says TEXT, PRIMARY KEY(id, session)
+        who TEXT NOT NULL, why TEXT, asked TEXT, took_ms BIGINT NOT NULL, part_of TEXT, says TEXT, asked_by TEXT, PRIMARY KEY(id, session)
     ) PARTITION BY HASH(session);
     CREATE INDEX decisions_by_session ON decisions(session, id);
     CREATE INDEX decisions_by_work ON decisions(part_of, id) WHERE part_of IS NOT NULL;
@@ -34,9 +34,9 @@ pub(crate) const TABLE: &str = "
     END $$;
     ALTER TABLE decisions ALTER agent SET STATISTICS 0, ALTER tool SET STATISTICS 0, ALTER input SET STATISTICS 0,
         ALTER who SET STATISTICS 0, ALTER why SET STATISTICS 0, ALTER part_of SET STATISTICS 0,
-        ALTER says SET STATISTICS 0;
+        ALTER says SET STATISTICS 0, ALTER asked_by SET STATISTICS 0;
 ";
-const COLUMNS: &str = "id, session, agent, at, call, tool, input, decided, decider, who, why, asked, took_ms, part_of, says";
+const COLUMNS: &str = "id, session, agent, at, call, tool, input, decided, decider, who, why, asked, took_ms, part_of, says, asked_by";
 /// Rows that are read at once.
 const PAGE: usize = 200;
 
@@ -146,6 +146,7 @@ pub(crate) struct Made {
     pub took_ms: i64,
     pub part_of: Option<String>,
     pub says: Option<String>,
+    pub asked_by: Option<String>,
 }
 
 /// A line of the history. Known keys, and what has the form of one, are left out.
@@ -178,6 +179,9 @@ pub struct Decision {
     pub part_of: Option<String>,
     /// What the question said beside the arguments, such as the whole text of a tool that the agent offers.
     pub says: Option<String>,
+    /// Which session asked, by the name that the question gave the user, such as a worker of a goal. Nothing if there is only one. The
+    /// sub-agent in it is [`Decision::agent`]. This is not who decided.
+    pub asked_by: Option<String>,
 }
 
 fn as_utc<S: serde::Serializer>(at: &SystemTime, to: S) -> Result<S::Ok, S::Error> {
@@ -214,13 +218,13 @@ pub(crate) fn insert(t: &mut Step, session: &str, agent: &str, data: &str) -> Re
     // A key can have the same text as one of our own words, and then it can't be read. It must not hold up all else that is saved.
     let made: Made = serde_json::from_str(data).unwrap_or_else(|_| Made {
         at: millis(SystemTime::now()), call: String::new(), tool: String::new(), input: data.into(), decided: Outcome::NoVerdict,
-        decider: Decider::Rule, who: "unreadable".into(), why: None, asked: None, took_ms: 0, part_of: None, says: None,
+        decider: Decider::Rule, who: "unreadable".into(), why: None, asked: None, took_ms: 0, part_of: None, says: None, asked_by: None,
     });
-    let sql = "INSERT INTO decisions(session, agent, at, call, tool, input, decided, decider, who, why, asked, took_ms, part_of, says)
-               VALUES($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)";
+    let sql = "INSERT INTO decisions(session, agent, at, call, tool, input, decided, decider, who, why, asked, took_ms, part_of, says, asked_by)
+               VALUES($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)";
     t.run(sql, values![session, agent, made.at, &made.call, &made.tool, &made.input.to_string(), made.decided.name(),
         made.decider.name(), &made.who, made.why.as_deref(), made.asked.as_deref(), made.took_ms, made.part_of.as_deref(),
-        made.says.as_deref()]).map(drop)
+        made.says.as_deref(), made.asked_by.as_deref()]).map(drop)
 }
 
 fn decision(r: &Row) -> Result<Decision, Wrong> {
@@ -244,6 +248,7 @@ fn decision(r: &Row) -> Result<Decision, Wrong> {
         took_ms: r.number(12)?,
         part_of: r.maybe(13)?,
         says: r.maybe(14)?,
+        asked_by: r.maybe(15)?,
     })
 }
 
@@ -252,7 +257,8 @@ fn holds(d: &Decision, wanted: &[String]) -> bool {
     if wanted.is_empty() {
         return true;
     }
-    let mut all = [&*d.tool, &d.agent, &d.call, &d.who, d.why.as_deref().unwrap_or(""), d.part_of.as_deref().unwrap_or(""), d.says.as_deref().unwrap_or(""), ""].join("\n");
+    let mut all = [&*d.tool, &d.agent, &d.call, &d.who, d.why.as_deref().unwrap_or(""), d.part_of.as_deref().unwrap_or(""), d.says.as_deref().unwrap_or(""),
+        d.asked_by.as_deref().unwrap_or(""), ""].join("\n");
     words(&d.input, &mut all);
     numbers(&d.input, &mut all);
     let all = small(&all);
@@ -349,6 +355,7 @@ impl Store {
                     &d.id.to_string(), &d.session, &d.agent, &utc(d.at), &d.call, &d.tool, &d.input.to_string(), d.decided.name(),
                     d.decider.name(), &d.who, d.why.as_deref().unwrap_or(""), d.asked.as_deref().unwrap_or(""), &d.took_ms.to_string(),
                     d.part_of.as_deref().unwrap_or(""), d.says.as_deref().unwrap_or(""),
+                    d.asked_by.as_deref().unwrap_or(""),
                 ]),
             };
             n += 1;

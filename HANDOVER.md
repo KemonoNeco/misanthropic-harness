@@ -43,7 +43,7 @@ Nothing is built for it. All of it is in `misan_harness::decisions`, on the `Sto
   the user types (step 5), or a change that the bridge refuses since a setting closes it (N61). Its `session` is empty, so it stays when sessions are deleted, as the yes
   does. For programs only. If it gives an error, the line may be there all the same.
 - `store.export_decisions(&Wanted, &mut file, Format::JsonLines | Format::Csv)` writes the oldest first, and gives their number.
-- `Decision` has `at, tool, input, decided, decider, who, why, asked, took_ms, part_of, says`. `says` is what the question told the user beside the
+- `Decision` has `at, tool, input, decided, decider, who, why, asked, took_ms, part_of, says, asked_by`. `says` is what the question told the user beside the
   arguments, such as the whole script of a tool that an agent offers (up to 30,000 bytes). `Decider::name()` and `Outcome::name()` give the words. The texts are made up by models in
   part, so show them as the questions are shown, without control characters.
 - Both block, so call them in `spawn_blocking`. It is for the user alone: never make it a tool of an agent.
@@ -81,6 +81,8 @@ Tried in a local merge with steps 5 and 3 (a238cea, 13d6da5). It builds, and the
 - **Step 3, `Proofs::watch`:** `to.part_of().set(Some(&format!("goal {}", self.task.view().id())))`. A session that goes on after its goal has to set it back to `None`.
 - **Step 3, `Reviews` in `plugins/goals/src/meter.rs`:** `decided_by(Decider::Rule, "budget of the goal")` before the verdict when the budget is used up. The test of the list demands it.
 - **Step 5, `Own::plan` in `plugins/own-tools/src/tools.rs`:** without a question, `Plan { agreed: Some(format!("version {v} of {name}")), ..Access::Own.into() }`.
+- **Who asked:** the column and field `asked_by` are there and searched and exported, but nothing fills them yet, since `Question::by` comes with step 3. In `Guard::ask_with`, beside
+  `line.says`: set `line.asked_by` from `q.by`, through the same `clean`. `Question::agent` of `claude/fix-discord` is the column `agent`, which has its name already.
 - **A yes that also covers the workers of a goal** (decided by the developer, built by step 5): set `Plan::agreed` to all of it, such as "version 2 of own_it, in session S, for goal
   7". The entry then shows the user as who decided, with the goal and the session of the yes. `part_of` has the goal beside it.
 - **MCP servers:** a proposal always asks, so it has its line. A kept server starts with the session and is no call, and each call of its tools is decided as any other.
