@@ -374,7 +374,7 @@ async fn a_paused_worker_does_not_let_the_planner_use_up_the_budget() {
     }));
     let planner = plan(&["the item"]);
     let c = t.crew(planner.clone(), worker, yes());
-    let workers = vec![elsewhere("One", Does::new(|r, n| runs(r, n))), elsewhere("Two", Does::new(runs))];
+    let workers = [elsewhere("One", Does::new(runs)), elsewhere("Two", Does::new(runs))];
     let one_and_two = |w: Arc<dyn Model>| vec![elsewhere("One", w.clone()), Hand { model: w, ..workers[1].clone() }];
     let w = c.workers[0].model.clone();
     // Quiet is 10 minutes otherwise, so these 8 rounds stand for a bit more than an hour.

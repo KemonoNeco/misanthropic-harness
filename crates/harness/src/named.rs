@@ -22,7 +22,7 @@ use globset::GlobBuilder;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::OsString;
 use std::ops::Range;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 /// How many names are looked up for one text. Beyond that, a name is only taken to go on as far as its word does.
 const LOOKS: usize = 1_000_000;

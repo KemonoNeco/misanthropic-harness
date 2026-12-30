@@ -176,7 +176,7 @@ async fn the_judge_hears_of_a_test_that_failed_or_is_older_than_the_last_change(
     let w = work(planner, worker, judge.clone());
     w.desk.command(SENTENCE).await.unwrap();
     w.over().await;
-    let text = &judge.asked.lock().unwrap()[0].text;
+    let text = judge.asked.lock().unwrap()[0].text.clone();
     assert!(text.contains("echo BAD-RUN; false # tests\nIt FAILED. Files were changed AFTER it"), "{text}");
     assert!(text.contains("echo OLD-RUN; true # test\nIt ended without an error. Files were changed AFTER it"), "{text}");
     // A command can change files too, and nobody can tell, so it is named. The user reads the same.

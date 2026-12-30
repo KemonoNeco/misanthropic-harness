@@ -213,16 +213,7 @@ impl State {
     fn add_later(&mut self) {
         let Some((sum, later)) = self.later.take() else { return };
         for (month, model, more) in later.since(&std::mem::take(&mut self.known)) {
-            let used = used(&mut self.months.entry(month.clone()).or_default().models, model, &more.at);
-            used.requests = used.requests.saturating_add(more.requests);
-            used.usage.input = used.usage.input.saturating_add(more.usage.input);
-            used.usage.output = used.usage.output.saturating_add(more.usage.output);
-            if let Some(cached) = more.usage.cached {
-                used.usage.cached = Some(used.usage.cached.unwrap_or(0).saturating_add(cached));
-            }
-            used.cache_told |= more.cache_told;
-            used.unknown = used.unknown.saturating_add(more.unknown);
-            (used.cost, used.at_most) = (used.cost.plus(more.cost), used.at_most.plus(more.at_most));
+            add_all(used(&mut self.months.entry(month.clone()).or_default().models, model, &more.at), &more);
         }
         (self.old, self.known) = (Some(sum), later);
     }

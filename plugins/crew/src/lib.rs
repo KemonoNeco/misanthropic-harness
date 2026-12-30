@@ -187,9 +187,9 @@ impl Setup {
             if name.is_empty() || name.contains(['=', '\0']) {
                 return Err(failed(&"key_env has to be only the name of the variable that holds the key"));
             }
-            if !setup.keys.contains_key(&name) {
-                let value = key(&name).map_err(|e| failed(&e))?;
-                setup.keys.insert(name, value);
+            if let std::collections::btree_map::Entry::Vacant(at) = setup.keys.entry(name) {
+                let value = key(at.key()).map_err(|e| failed(&e))?;
+                at.insert(value);
             }
         }
         Ok(setup)
@@ -271,6 +271,7 @@ pub struct Own {
 /// Makes a model of Claude: its name, how much it holds, and the key.
 pub type Claude = Arc<dyn Fn(&str, u64, Option<&str>) -> Result<Arc<dyn Model>, String> + Send + Sync>;
 type Around = Arc<dyn Fn(Arc<dyn Model>) -> Arc<dyn Model> + Send + Sync>;
+type Clears = Box<dyn Fn(&str, &Path) -> String + Send + Sync>;
 
 /// What the agents of goals have beside their own tools, as in a session of the program.
 pub struct Gear {
@@ -334,7 +335,7 @@ pub struct Parts {
     /// Which service may see what. Nothing if the user switched that off.
     pub clearance: Option<Clearance>,
     /// What the user types to clear this service for this folder.
-    pub clears: Box<dyn Fn(&str, &Path) -> String + Send + Sync>,
+    pub clears: Clears,
     pub local_only: Option<LocalOnly>,
     pub gear: Arc<Gear>,
     /// Goals that are security tests. Nothing if nobody knows where the user keeps their list, and then no session of such a goal starts.

@@ -462,7 +462,7 @@ impl Engine {
     fn fits(&self, l: &Limits) -> Limits {
         let memory_mb = self.memory_mb.map_or(l.memory_mb, |most| l.memory_mb.min(half(most))).max(LEAST_OF_SERVICE);
         let processors = if l.processors > 0.01 { l.processors.min(self.processors) } else { 0.01 };
-        Limits { memory_mb, processors, temporary_mb: l.temporary_mb.max(1), processes: l.processes.max(1), ..l.clone() }
+        Limits { memory_mb, processors, temporary_mb: l.temporary_mb.max(1), processes: l.processes.max(1) }
     }
 
     /// What all containers that are there may keep in memory between two commands, in MB.
@@ -1092,7 +1092,7 @@ mod attack_line {
             tokio::time::sleep(Duration::from_millis(rnd(60_000))).await;
             let (at, l) = (places[rnd(8) as usize], of(100 + rnd(6_000) as u32, 0.1 + rnd(50) as f32 / 10.0));
             let turn = engines[(i % 2) as usize].turn(Path::new(at), &l);
-            let patience = if i % 5 == 0 { rnd(20_000) } else { 100_000_000 };
+            let patience = if i.is_multiple_of(5) { rnd(20_000) } else { 100_000_000 };
             let Ok(turn) = tokio::time::timeout(Duration::from_millis(patience), turn).await else { return };
             let _turn = turn.unwrap();
             let f = engines[0].fits(&l);

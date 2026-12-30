@@ -1179,7 +1179,7 @@ mod claude {
         api.push_events(thinks("S3", "t3", "Glob", json!({"pattern": "*"}), size));
         api.push_events(reply("SUMMARY", "end_turn"));
         api.push_events(reply("three", "end_turn"));
-        agent.options.compact_at = Some(size as u64);
+        agent.options.compact_at = Some(size);
         agent.say("more", &mut |_| {}).await.unwrap();
 
         let sent: Vec<_> = api.requests().iter().map(|r| r.json()).collect();
