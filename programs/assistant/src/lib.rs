@@ -27,6 +27,7 @@ use misan_harness::requests::Requests;
 use misan_harness::session::Config;
 use misan_harness::settings::Settings;
 use misan_harness::store::Store;
+use misan_harness::tools::browser;
 use misan_plugin_clearance::{Clearance, Session};
 use misan_plugin_fence::Fence;
 use misan_plugin_folders::Folders;
@@ -51,6 +52,8 @@ use std::time::SystemTime;
 /// The agent's folder in `agents/`.
 pub const AGENT: &str = "assistant";
 const CHOICES: &str = "choices.json";
+/// The folder of the browser, with its profile.
+const BROWSER: &str = "browser";
 
 /// What the user chose with the options. The program keeps it, so that the next start needs none, nor the one that Windows
 /// does. Never a key, only the name of its variable.
@@ -74,6 +77,9 @@ pub struct Choices {
     pub off: Vec<Part>,
     /// The installed `claude`, if the assistant may hand tasks to it. The user is asked each time.
     pub handover: Option<PathBuf>,
+    /// Whether it has a browser in conversations, with a profile of its own. Work in the background has none, since nobody could be asked.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub browser: bool,
     /// The hours on the user's clock in which it does not work on long tasks, from the first to before the second. Default: 23 to 8.
     pub quiet: Option<(u8, u8)>,
     /// Whether only models, search services and MCP servers on this computer may be used, or on the list in it. Until the user says
@@ -585,6 +591,9 @@ impl Assistant {
         if let Some(claude) = &p.choices.handover {
             c.plugins.push(Arc::new(Handover::new(claude, p.home.join("handovers"))));
         }
+        if p.choices.browser {
+            browser::add(&mut c, &p.home.join(BROWSER))?;
+        }
         let habits = match p.choices.has(Part::Rules) {
             true => Some(Habits::open(&p.home.join("habits")).map_err(|e| format!("The rules that you agreed to can't be read: {e}. --off rules does without."))?),
             false => None,
@@ -727,6 +736,8 @@ impl Parts {
             settings = misan_plugin_engine::Engine::new(folder).keeps_from(settings)?;
         }
         settings = requests::keeps_from(settings, &self.home)?;
+        // Also work without one could reach its cookies.
+        browser::keeps_from(&mut settings, &self.home.join(BROWSER))?;
         let mut c = Config::new(self.model.clone(), settings, Arc::new(Nobody));
         c.requests = self.requests.clone();
         cloud::agent(&self.home, self.cloud.get())?;

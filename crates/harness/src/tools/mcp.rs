@@ -86,6 +86,8 @@ pub struct Server {
     /// together get up to 8,000 tokens, or a twentieth of what the model can hold if that is less, the smallest first.
     /// Default: `None`.
     pub deferred: Option<bool>,
+    /// The folder of the [browser](super::browser), if this is the server for that.
+    pub(crate) browser: Option<PathBuf>,
 }
 
 #[derive(Clone)]
@@ -99,7 +101,7 @@ pub enum At {
 impl Server {
     fn new(name: &str, at: At) -> Server {
         let (connect_time, call_time) = (Duration::from_secs(30), Duration::from_secs(600));
-        Server { name: name.into(), at, connect_time, call_time, deferred: None }
+        Server { name: name.into(), at, connect_time, call_time, deferred: None, browser: None }
     }
 
     pub fn command(name: &str, program: &str, args: impl IntoIterator<Item = impl Into<String>>) -> Server {
@@ -265,13 +267,14 @@ impl Drop for Process {
 }
 
 impl Process {
-    /// Looks for files, so it must not run on a thread that others wait for. Needs the runtime around it.
+    /// Looks for files, so it must not run on a thread that others wait for. Needs the runtime around it. `leaves` are names of
+    /// variables that it does not get.
     fn start(
         program: &str,
         args: &[String],
         env: &[(String, String)],
         project: &Path,
-        inherited: &Env,
+        (inherited, leaves): (&Env, &[std::ffi::OsString]),
     ) -> Result<(Process, (ChildStdout, ChildStdin)), String> {
         let own = env.iter().find(|(k, _)| k.eq_ignore_ascii_case("PATH")).map(|(_, v)| v.into());
         // On Windows this also finds scripts such as npx.cmd.
@@ -279,6 +282,7 @@ impl Process {
             .map_err(|_| format!("there is no program {program:?}"))?;
         let mut wrap = CommandWrap::with_new(found, |c| {
             inherited.strip(c, &[crate::effects::program_name(program)]);
+            leaves.iter().for_each(|name| _ = c.env_remove(name));
             c.args(args).envs(env.iter().map(|(k, v)| (k, v))).current_dir(project);
             c.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
             // Keeps scripts from running a program of the project instead of the one they mean.
@@ -331,6 +335,8 @@ struct Connection {
     private: Private,
     service: Service,
     process: Option<Process>,
+    /// Whether its tools open web pages, see [`super::browser`].
+    browser: bool,
 }
 
 /// What caused an error. The library's error for a failed request shows it but does not say that it is the cause.
@@ -433,8 +439,16 @@ async fn greet(
     let me = wire::ClientConfig::new(wire::ClientCapabilities::default(), me);
     let (service, process) = match s.at.clone() {
         At::Command { program, args, env } => {
-            let (project, inherited) = (project.to_path_buf(), inherited.clone());
-            let start = move || Process::start(&program, &args, &env, &project, &inherited);
+            let (project, inherited, browser) = (project.to_path_buf(), inherited.clone(), s.browser.clone());
+            let start = move || {
+                let Some(folder) = browser else { return Process::start(&program, &args, &env, &project, (&inherited, &[])) };
+                let folder = browser::prepare(&folder)?;
+                let own = env.iter().find(|(k, _)| k == "PATH").map(|(_, v)| v.into()).or_else(|| std::env::var_os("PATH"));
+                if which::which_in(&program, own, &folder).is_err() {
+                    return Err(format!("it {}", browser::needs()));
+                }
+                Process::start(&program, &args, &env, &folder, (&inherited, &browser::left_behind()))
+            };
             let started = tokio::task::spawn_blocking(start).await.map_err(|e| e.to_string())?;
             let (process, pipes) = started?;
             (serve_client_with_lifecycle(me, pipes, how).await, Some(process))
@@ -469,7 +483,7 @@ impl Connection {
             Err(old) if old.refused => greet(s, project, env, new).await.map_err(|_| old.why)?,
             other => other.map_err(|e| e.why)?,
         };
-        let c = Connection { name: s.name.clone(), call_time: s.call_time, private: s.private(), service, process };
+        let c = Connection { name: s.name.clone(), call_time: s.call_time, private: s.private(), service, process, browser: s.browser.is_some() };
         let has_tools = c.service.peer_info().is_some_and(|i| i.capabilities.tools.is_some());
         let tools = if has_tools { c.service.list_all_tools().await } else { Ok(vec![]) };
         match tools {
@@ -587,6 +601,9 @@ pub(crate) async fn connect_with(
                 continue;
             }
         };
+        if s.browser.is_some() {
+            list.retain(|t| browser::has(&t.name));
+        }
         if list.len() > TOOLS {
             notes.push(format!("The MCP server {} has {} tools. Only the first {TOOLS} are here.", s.name, list.len()));
             list.truncate(TOOLS);
@@ -875,14 +892,19 @@ impl Tool for McpTool {
         }
         let changed = self.changed.as_ref().filter(|c| c.open.load(Ordering::SeqCst));
         let says = changed.map(|c| c.says(&self.server.name));
-        Ok(Plan { always_ask: says.is_some(), says, ..outside(input) })
+        let opens = if self.server.browser { browser::opens(input)? } else { None };
+        Ok(Plan { always_ask: says.is_some(), says, opens, ..outside(input) })
     }
     fn deferred(&self) -> bool {
         self.deferred
     }
     fn run(&self, job: Job) -> BoxFuture<'static, Output> {
         let (c, keeper) = (self.server.clone(), job.keeper());
-        let args = job.input().as_object().cloned().unwrap_or_default();
+        let mut args = job.input().as_object().cloned().unwrap_or_default();
+        // As it was looked at.
+        if let Some(url) = job.opens() {
+            args.insert("url".into(), url.into());
+        }
         let call = CallToolRequestParams::new(self.real.clone()).with_arguments(args);
         // The question was about the change too.
         let accepted = self.changed.clone().filter(|_| job.says().is_some()).map(|c| (c, self.real.clone()));
