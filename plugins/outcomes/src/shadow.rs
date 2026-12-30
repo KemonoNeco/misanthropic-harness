@@ -97,7 +97,7 @@ impl Drop for Place {
 
 /// `asker` keeps and counts what this takes where the session does that, and holds it to the session's switch for local models only.
 fn judge(by: &Arc<dyn Reviewer>, case: &Case, limit: Duration, asker: Asker) -> Opinion {
-    match within(limit, asker.asks(by.review(case))) {
+    match within(limit * by.looks(case), asker.asks(by.review(case))) {
         Ok(v) => opinion(v),
         Err(why) => Opinion::Failed(why),
     }
