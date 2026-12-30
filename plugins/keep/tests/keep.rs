@@ -299,6 +299,8 @@ async fn what_an_agent_could_change_or_what_is_another_each_time_can_not_be_kept
         (json!({"name": "s", "command": own}), "an agent may change"),
         (json!({"name": "s", "command": plain, "args": [p.at("p")]}), "an agent may change"),
         (json!({"name": "s", "command": plain, "args": [option]}), "an agent may change"),
+        (json!({"name": "s", "command": plain, "args": ["server"]}), "needs whole paths"),
+        (json!({"name": "s", "command": plain, "args": ["--at=."]}), "needs whole paths"),
         (json!({"name": "s", "command": loads, "args": ["thing"]}), "another one each time"),
     ];
     for (what, why) in cases {

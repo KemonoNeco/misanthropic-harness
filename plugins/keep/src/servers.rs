@@ -68,11 +68,21 @@ impl Kept {
         Server { connect_time: CONNECT, deferred: Some(true), proposed: true, folder, ..server }
     }
 
-    /// All files and folders that it names with their whole path, also after an option, as in `--config=/a/b`.
+    /// All that can be a path in its command, also after an option, as in `--config=/a/b`.
+    fn words(&self) -> impl Iterator<Item = &str> {
+        let all = if let Where::Program(all) = &self.at { &all[..] } else { &[] };
+        all.iter().flat_map(|w| [Some(w.as_str()), w.split_once('=').map(|(_, v)| v)]).flatten()
+    }
+
+    /// All files and folders that it names with their whole path.
     fn names(&self) -> Vec<PathBuf> {
-        let Where::Program(all) = &self.at else { return vec![] };
-        let each = all.iter().flat_map(|w| [Some(w.as_str()), w.split_once('=').map(|(_, v)| v)]).flatten().map(PathBuf::from);
-        each.filter(|p| p.is_absolute() && p.exists()).collect()
+        self.words().map(PathBuf::from).filter(|p| p.is_absolute() && p.exists()).collect()
+    }
+
+    /// A path that only means something in this project. A kept server doesn't start there.
+    fn only_there(&self, project: &Path) -> Option<&str> {
+        let leads = |w: &&str| [".", ".."].contains(w) || ["./", "../", ".\\", "..\\"].iter().any(|s| w.starts_with(s));
+        self.words().filter(|w| !Path::new(w).is_absolute() && !w.is_empty()).find(|w| leads(w) || project.join(w).is_file())
     }
 
     /// Says why it must not start in a session with these settings.
@@ -213,6 +223,9 @@ impl Keep {
         }
         let (server, _, settings) = self.added().into_iter().find(|(s, ..)| s.name == name).ok_or_else(|| none(name))?;
         let kept = Kept::of(&server)?;
+        if let Some(word) = kept.only_there(settings.project()) {
+            return Err(format!("{name} can't be kept: {word} is a path in this project, and a kept server starts elsewhere. It needs whole paths."));
+        }
         if let Some(why) = kept.trouble(&self.home, &settings) {
             return Err(format!("{name} can't be kept: {why}."));
         }

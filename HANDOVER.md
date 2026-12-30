@@ -204,12 +204,12 @@ mcp_add 25 passed, and again after the last small edits. mcp 43, agent 48 and gu
 
 **docs/plugins.md:** "`Registry::shelf()` gives a handle to add tools for the main agent while the session runs: `put(tool)` and `take(name)`. `put` refuses names that are taken, reserved, that begin with `mcp__`, that model services don't take, or that the program or the agent's settings leave out, and it fails before the session has begun and after it ended. The agent hears of each change by a notice. A plugin can only take away what it added."
 
-**README or the documents on MCP:** "With `Config::mcp_add` (off by default) the main agent can propose an MCP server with the tool McpAdd: a program with its arguments, or an address. The user is asked in person each time, whatever their rules allow, and sees the path of the program that will be started, where it leads if it is a link, every argument, or the address. The question also says if part of it is a file or a link of the project, if the program is loaded from somewhere else first, if the connection is not encrypted, and which of the user's allow rules can let the server's tools run without a question. If the program, where its link leads, or one of these rules changed while the question was open, nothing starts. A changed content of a file is not noticed, nor a link among the arguments that changed. Until the yes nothing starts and nothing is connected to. What the user denies for commands, web pages or MCP servers is denied here too. The server is called `added-NAME` and its tools `mcp__added-NAME__tool`. Allow rules for other servers, also `mcp__*`, don't cover them; `mcp__added-NAME` does. Such a rule goes by the name, which the agent picks, so it also counts for another server that is added under that name later; the question about that server names the rule. It gets no keys from the environment, not even those that the user passes on to programs, so a server that needs a key has to be set up in the settings. It ends with the session, and after a restart the agent is told that it is gone. Sub-agents don't get its tools, and its resources can't be read. With local models only, an address on another computer is refused without a question. A program that is added runs with the user's rights and is not held by the guard or by a container; the switch for local models can't see what it connects to. `Agent::added_servers()` gives the program the exact servers, so that it can offer its user to make one a setting."
+**README or the documents on MCP:** "With `Config::mcp_add` (off by default) the main agent can propose an MCP server with the tool McpAdd: a program with its arguments, or an address. The user is asked in person each time, whatever their rules allow, and sees the path of the program that will be started, where it leads if it is a link, every argument, or the address. The question also says if part of it is a file or a link of the project, if the program is loaded from somewhere else first, if the connection is not encrypted, and which of the user's allow rules can let the server's tools run without a question. If the program, where its link leads, or one of these rules changed while the question was open, nothing starts. A changed content of a file is not noticed, nor a link among the arguments that changed. Until the yes nothing starts and nothing is connected to. What the user denies for commands, web pages or MCP servers is denied here too. The server is called `added-NAME` and its tools `mcp__added-NAME__tool`. Allow rules for other servers, also `mcp__*`, don't cover them, and neither does one that only goes by its name, since the agent picks that. One that names the exact program with its arguments, or the address, does: `mcp__added-NAME(/usr/bin/thing --flag)`. The question shows the rule as it would have to be. To ask or to deny, the name is enough. It gets no keys from the environment, not even those that the user passes on to programs, so a server that needs a key has to be set up in the settings. It ends with the session, and after a restart the agent is told that it is gone. Sub-agents don't get its tools, and its resources can't be read. With local models only, an address on another computer is refused without a question. A program that is added runs with the user's rights and is not held by the guard or by a container; the switch for local models can't see what it connects to. `Agent::added_servers()` gives the program the exact servers, so that it can offer its user to make one a setting."
 
 **spec/NEXT_PHASE.md, N58:** built; criterion 5.3 is proved by `a_server_is_only_added_after_a_yes`. N14 is merged, with the same limits for workflows and scripts.
 
 ### open
-1. An allow rule for an added server still goes by its name. The user is told of it in the question, but the server's tools are not asked about on first use. Asking there would need a change to an existing test, which is a decision for the developer.
+1. Settled since: an allow rule for an added server has to name the exact program or address, see "Report on what lasts" below.
 2. A script in the project, or a link among the arguments, can change between the question and the start. The question only warns that it is a file of the project.
 3. store::tests::saving_a_step_takes_at_most_fifty_milliseconds has to be run once on a quiet computer.
 4. For an added server by address, a failure carries two marks in a row (outside, then connector) and counts as text from outside, as before.
@@ -261,3 +261,106 @@ Nothing is open from the six findings.
 - Limit that stays: a script that puts a key together from pieces can still send it to the web unnoticed. The check knows only whole keys, as the guard's own check does.
 - For N57: skipping calls after a message sits in the base, so it will also hold for changes and commands made by scripts.
 - For the merge: run crates/harness/tests/database.rs, which I did not run. The shared build folder can mix builds of several worktrees, so touch crates/harness/src/lib.rs before trusting a run there.
+
+## Report on self-made tools (N57)
+
+Built in `plugins/own-tools` (the tools `ToolDraft`, `ToolTry`, `ToolOffer`, `ToolVersions`, `ToolBack` and `own_NAME`), on `plugins/scripts`.
+
+| Criterion | Tests in `plugins/own-tools/tests/own_tools.rs` | Result |
+|---|---|---|
+| 5.1 | `a_tool_of_its_own_gains_no_rights`, `an_offer_and_going_back_ask_and_respect_a_no`, `a_text_that_changes_while_the_user_is_asked_does_not_run` | passed |
+| 5.2 | `work_goes_on_while_a_tool_is_made`, `a_tool_that_was_loaded_never_changes_its_schema` | passed |
+
+Decided (D1): a self-made tool can also use Edit, Write, NotebookEdit, Bash and PowerShell, if its text says so. Each such call is asked about
+as if the agent made it. Free scripts and trials only read. A trial can pretend what such a call gives.
+
+## Report on the browser (N59) and issue 194
+
+| What | Tests | Result |
+|---|---|---|
+| Issue 194 | `crates/harness/tests/mcp.rs` `a_schema_that_is_odd_further_down_does_not_make_requests_fail`, `a_schema_that_is_right_stays_as_it_is`, and for a server that comes while the session runs `tests/mcp_add.rs` `an_odd_schema_of_an_added_server_is_repaired_too` | passed |
+| The part of 5.4 without a browser | `crates/harness/tests/browser.rs`, 6 tests, with a script in the place of `npx` | passed on Linux. The tests are for Unix only |
+| 5.4 on the developer's computer, Windows and macOS | | skipped |
+
+Beside the tests, the real `@playwright/mcp@0.0.88` was run once through the harness on Linux with a Chromium: it opened a page of a local
+server, its title and text came back marked as text by others, each step asked, and only its own profile was written to.
+
+Left out of the browser: `browser_evaluate`, `browser_run_code_unsafe`, `browser_file_upload` and `browser_drop`. No agent can read the folder
+of the browser, so downloads are for the user alone.
+
+## Report on what lasts, and on the programs
+
+| What | Tests | Result |
+|---|---|---|
+| Rules for a proposed server | `crates/harness/tests/mcp_add.rs` `a_rule_that_lasts_is_for_one_exact_server_and_not_for_its_name`, `the_question_names_the_rules_that_let_the_tools_of_the_server_run` | passed |
+| Lasting yes for a tool | `plugins/keep/tests/keep.rs` `a_yes_that_lasts_is_for_the_exact_text_that_the_user_was_shown`, `what_the_user_takes_back_counts_at_once`, `no_agent_makes_a_yes_that_lasts` | passed |
+| Kept servers | `plugins/keep/tests/keep.rs` `a_kept_server_starts_as_it_was_agreed_to_and_its_tools_still_ask`, `a_kept_server_that_became_another_or_is_denied_does_not_start`, `what_an_agent_could_change_or_what_is_another_each_time_can_not_be_kept` | passed |
+| The programs | `programs/assistant/tests/assistant.rs` `only_the_window_has_a_browser_and_mcp_servers_that_the_agent_proposes`, `a_tool_of_its_own_is_kept_by_the_user_in_the_window_and_by_no_agent`; `programs/misan` `a_browser_is_there_only_if_the_user_says_so_and_what_agents_bring_has_its_commands`, `it_works_in_the_folder_of_the_user_without_tools_by_agents`; `programs/discord/src/front/tests.rs` `a_tool_of_its_own_needs_the_owners_yes_to_its_whole_text_and_there_is_no_browser` | passed |
+
+**Two tests were changed**, since the behaviour that they held changed: in `mcp_add.rs`, `the_question_names_the_rules_that_let_the_tools_of_the_server_run`
+and `a_server_that_changed_what_it_says_since_another_session_asks_though_a_rule_allows_it` had rules that went by the name of a proposed server. They
+have the exact program or address now, and the first also checks that the name alone does not count.
+
+**The program `misan` moved** from `crates/tui` to `programs/misan`, with its tests, as a package `misan`. It needs a plugin now, and `tests/layers.rs`
+lets nothing in `crates/` depend on one. Git follows the files as renamed, so changes to `crates/tui/src/main.rs` on other branches merge into
+`programs/misan/src/main.rs`. `crates/tui` lost its feature `claude`, and `scripts/base-alone.sh` no longer builds `misan`.
+
+### Choices that the developer may want to change
+- The program `misan` and the assistant also have the tool `ToolScript` (N14) now. In the assistant, `--off tools` turns it, self-made tools and proposed
+  servers off.
+- In Discord, there are self-made tools and `/tools` to look at them, since each yes shows the whole text. The browser, `McpAdd`, `/mcp` and
+  lasting yeses are not there.
+- A kept server starts in a folder of its own (`servers/NAME` in the home) and not in the project, where an agent could put files that change
+  what `npx`, `python -m` or `node .` start. So a kept server needs whole paths.
+- A server can't be kept if it lies in the project or a granted folder, if it loads its program without a fixed version, or by an address without encryption
+  on another computer. Of what loads a program, only `npx`, `bunx` and `uvx` with the package right at the start can be kept.
+- `misan` in the user's own folder as the project has no self-made tools and no proposed servers, since `.misan` lies in the project then.
+
+### Limits
+- What a kept program loads by itself, such as other files of a script or the packages that a package needs, is not looked at.
+- `browser.rs` names what the harness can't see of the browser: where links, forms, scripts of a page and redirects lead.
+- Two programs with the same home can't use the browser at the same time, since a profile belongs to one browser.
+- The tools of one home are there for all of its conversations, so a service gets to see their descriptions and texts wherever they were written.
+- A yes that the user takes back with `/tools ask` still holds in an open session in which they also said yes to the tool itself.
+
+### doc_changes
+**README.md**, programs: `cargo run -p misan-tui -- ...` becomes `cargo run -p misan -- ...`. In the table of folders, `crates/tui` is only "the window in
+the terminal", and there is a new row: "[programs/misan](programs/misan) | The program `misan`: a session in the window, or one task without it". In the plugins:
+"[plugins/own-tools](plugins/own-tools) lets an agent write tools for itself, and [plugins/keep](plugins/keep) lets the user look at them, keep and remove them, and the same
+for MCP servers that an agent proposed."
+
+**README.md**, commands of the window:
+| `/tools`, `/tools show NAME [VERSION]` | the tools that agents wrote, and the whole text of one |
+| `/tools keep NAME [VERSION]`, `/tools ask NAME`, `/tools remove NAME` | lets this exact text run without a question in later sessions, takes that back, takes the tool away |
+| `/mcp`, `/mcp show NAME`, `/mcp keep NAME`, `/mcp remove NAME` | the same for MCP servers that an agent proposed. A kept one starts with each session, and its tools still ask |
+
+"Keeping shows all of it first, and counts once the same is typed again. `--browser on` gives the agent a browser with a profile of its own. It needs Node.js and
+Chrome. You are asked about each step. If you sign in there, the agent can use that, so a rule that allows its tools covers your accounts there too."
+
+**docs/architecture.md**, "What keeps the work in bounds": "**`own-tools`** lets an agent write tools as scripts that can only call other tools. The user says yes to the exact
+text. The files are read again before each use, and what was read is what runs. The yes ends with the session. **`keep`** holds what the user wants to last: the
+fingerprints of such texts, and proposed MCP servers with their exact program and a hash of each file that they name. Only its commands write that, the files are closed to all
+agents (`Settings::close`), and nothing about it is offered by a tool."
+And for the browser: "`tools/browser.rs` sets up the MCP server of Playwright at a fixed version. It runs in a folder of its own, gets no `PLAYWRIGHT_MCP_` variable
+that leads elsewhere, and `Plan::opens` has the guard hold each address that a call names to the user's rules for WebFetch. No agent reads its folder."
+And for MCP: "A server that an agent proposed carries `Server::proposed`. Its calls have it in `Plan::server` exactly as it was agreed to, and the guard only takes an allow rule that names just that. Schemas
+of all MCP servers are made valid for JSON Schema 2020-12 at every depth (`tools/mcp_schema.rs`). What can't be said in a valid way is told in words where it stood."
+
+**docs/plugins.md**: "`Shelf::servers` and `Shelf::end_server` let a program show its user the servers that were added, and take one away."
+
+**spec/NEXT_PHASE.md**: N57, N58 and N59 built. 5.1, 5.2, 5.3 proved. 5.4 is left for the developer's computer. Decided there: self-made tools can change things, each
+time with the guard; a yes that lasts is a setting that the user makes with `/tools keep` and `/mcp keep`.
+
+**spec/COVERAGE.md**, new lines:
+- A6: a self-made tool runs only with a yes to its exact text, and going back to an earlier version asks. Tests: `a_tool_of_its_own_gains_no_rights`, `an_offer_and_going_back_ask_and_respect_a_no`,
+  `a_text_that_changes_while_the_user_is_asked_does_not_run`.
+- A3: each call of such a tool is one for the guard, with the refusals of the session. Tests: `a_tool_of_its_own_gains_no_rights`, `a_deny_rule_for_a_tool_holds_under_its_later_names`.
+- A7: what a tool read leaves the computer only with a yes, also by a command that a rule allows. No key comes into a tool. Tests: `what_a_tool_read_leaves_the_computer_only_with_a_yes`, `no_key_comes_into_a_tool`.
+- R2: the question says that an agent wrote it and whether there was text by others. Test: `the_question_says_that_an_agent_wrote_it_and_whether_it_had_text_by_others`.
+- R3: a yes doesn't go into the next session, unless the user keeps it. Tests: `a_yes_ends_with_the_session_unless_the_user_keeps_it_for_the_exact_text`, `a_yes_that_lasts_is_for_the_exact_text_that_the_user_was_shown`, `no_agent_makes_a_yes_that_lasts`.
+- R4: Tests: `work_goes_on_while_a_tool_is_made`, `a_tool_that_was_loaded_never_changes_its_schema`.
+- R6: files that are damaged, half written or changed by hand are told. Tests: `what_a_crash_or_a_hand_left_there_stops_no_session_and_is_told`, `two_sessions_that_save_at_once_lose_no_version`.
+- MCP: Tests: `a_rule_that_lasts_is_for_one_exact_server_and_not_for_its_name`, `a_kept_server_starts_as_it_was_agreed_to_and_its_tools_still_ask`, `a_kept_server_that_became_another_or_is_denied_does_not_start`,
+  `a_schema_that_is_odd_further_down_does_not_make_requests_fail`.
+- Browser: Tests: `the_browser_gets_a_profile_of_its_own`, `an_address_that_webfetch_would_not_load_does_not_reach_the_browser`, `what_the_rules_close_for_webfetch_is_closed_for_the_browser_too`,
+  `what_the_browser_reads_counts_as_text_by_others`, `no_agent_reads_the_profile_or_changes_what_the_browser_starts_with`, `without_node_the_message_says_so_in_one_sentence`.
