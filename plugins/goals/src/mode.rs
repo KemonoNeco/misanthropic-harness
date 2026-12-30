@@ -83,7 +83,7 @@ const ITEMS: usize = 10;
 /// The tool with which an agent hands in a limit, or a proof that it has in mind.
 const SUGGEST: &str = "GoalSuggest";
 /// What the user hears if the last work can have reached the goal without anyone looking.
-const UNLOOKED: &str = "The proof was not looked at after the last work, so the goal may be reached already. It is looked at \
+pub(crate) const UNLOOKED: &str = "The proof was not looked at after the last work, so the goal may be reached already. It is looked at \
                         when the work goes on and the agent stops.";
 /// The same if a look had begun.
 const CUT_OFF: &str = "The last look at the proof was cut off, so the goal may be reached already. It is looked at again when the work goes on \
@@ -269,15 +269,20 @@ fn told(task: &TaskInfo, goals: &[Aim], most: usize) -> String {
 }
 
 /// The same text for what differs only in the time that it took.
-fn without_times(text: &str) -> String {
-    let is_time = |w: &str| {
-        let w = w.trim_matches(|c: char| !c.is_alphanumeric());
+pub(crate) fn without_times(text: &str) -> String {
+    let plain = |w: &'_ str| w.trim_matches(|c: char| !c.is_alphanumeric()).to_string();
+    let is_unit = |w: &str| matches!(w, "s" | "ms" | "us" | "ns" | "sec" | "secs" | "seconds" | "min" | "µs");
+    let is_number = |w: &str| w.starts_with(|c: char| c.is_ascii_digit()) && w.chars().all(|c| c.is_ascii_digit() || matches!(c, '.' | ',' | ':'));
+    let (mut out, mut words) = (vec![], text.split_whitespace().peekable());
+    while let Some(word) = words.next() {
+        let w = plain(word);
         let number = w.trim_end_matches(char::is_alphabetic);
-        number.starts_with(|c: char| c.is_ascii_digit())
-            && number.chars().all(|c| c.is_ascii_digit() || matches!(c, '.' | ',' | ':'))
-            && matches!(&w[number.len()..], "s" | "ms" | "us" | "ns" | "sec" | "secs" | "seconds" | "min" | "µs")
-    };
-    text.split_whitespace().filter(|w| !is_time(w)).collect::<Vec<_>>().join(" ")
+        if is_number(number) && (is_unit(&w[number.len()..]) || (number == w && words.next_if(|n| is_unit(&plain(n))).is_some())) {
+            continue;
+        }
+        out.push(word);
+    }
+    out.join(" ")
 }
 
 /// What the agent needs from the user, if it says so. Small models like to write it in bold, as a heading or as a quote.
@@ -434,7 +439,12 @@ impl Mode {
     }
 
     fn wish(&self, wish: Wish) {
-        *locked(&self.0.wish) = Some(wish);
+        let mut now = locked(&self.0.wish);
+        // A break doesn't take an end back.
+        if *now != Some(Wish::Stop) {
+            *now = Some(wish);
+        }
+        drop(now);
         self.0.wished.notify_waiters();
     }
 
@@ -1106,10 +1116,16 @@ impl Inner {
                 Err(Error::Away(_) | Error::Busy(_)) => true,
                 Err(_) => false,
             };
-            if is_ours {
-                return finish(&me.run, &said, end.as_ref(), &more, wish == Some(Wish::Pause));
+            if !is_ours {
+                return me.task().view().report();
             }
-            me.task().view().report()
+            let stopped = |wish| (wish == Some(Wish::Stop)).then_some(End::Stopped);
+            let r = finish(&me.run, &said, end.or(stopped(wish)).as_ref(), &more, wish == Some(Wish::Pause))?;
+            // The end can have come while it was being paused.
+            match stopped(*locked(&me.wish)).filter(|_| !r.task.state.has_ended()) {
+                Some(end) => finish(&me.run, "", Some(&end), "", false),
+                None => Ok(r),
+            }
         }).await?;
         Ok(Report { runs, ..report })
     }

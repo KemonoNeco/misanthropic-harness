@@ -2135,6 +2135,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "misan"
+version = "0.1.0"
+dependencies = [
+ "anthropic",
+ "futures",
+ "misan-database",
+ "misan-harness",
+ "misan-import",
+ "misan-plugin-goals",
+ "misan-testkit",
+ "misan-tui",
+ "serde_json",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "misan-assistant"
 version = "0.1.0"
 dependencies = [
@@ -2557,12 +2574,9 @@ dependencies = [
 name = "misan-tui"
 version = "0.1.0"
 dependencies = [
- "anthropic",
  "crossterm",
  "futures",
- "misan-database",
  "misan-harness",
- "misan-import",
  "misan-testkit",
  "ratatui",
  "ratatui-textarea",

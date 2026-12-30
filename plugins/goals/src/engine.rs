@@ -13,7 +13,7 @@
 use crate::care::{aside, both, finish, Care, Tells};
 use crate::claims::Claim;
 use crate::graph::CHANNEL;
-use crate::meter::{locked, questions, short, wrap_up_most, Asks, Meter, Metered, Missed, Reviews};
+use crate::meter::{is_no_room, locked, questions, short, wrap_up_most, Asks, Meter, Metered, Missed, Reviews};
 use crate::planner::{Planned, Round};
 use crate::types::*;
 use crate::worker::Worked;
@@ -24,7 +24,7 @@ use misan_database::Woken;
 use misan_harness::agent::{Agent, Ended};
 use misan_harness::features::Feature;
 use misan_harness::guard::{Answer, Approver, Choice, Question, Refusals};
-use misan_harness::model::{Heard, Model, ModelError, Reply, Request};
+use misan_harness::model::{ErrorKind, Heard, Model, ModelError, Reply, Request};
 use misan_harness::plugin::{Called, Ending, Events, Hooks, Look, Plugin, Registry, Then};
 use misan_harness::review::Review;
 use misan_harness::session::{self, Config};
@@ -73,6 +73,19 @@ pub(crate) enum Fault {
     Kept(String),
     /// It was stopped from here.
     Stopped,
+    /// The item isn't the worker's any more, since the user or the plan changed it.
+    Taken,
+}
+
+impl Fault {
+    /// With the name of the model that it is about.
+    pub fn of(self, name: &str) -> Fault {
+        match self {
+            Fault::Away(why) => Fault::Away(format!("{name}: {why}")),
+            Fault::Broken(why) => Fault::Broken(format!("{name}: {why}")),
+            f => f,
+        }
+    }
 }
 
 /// What all sessions of a task have in common.
@@ -94,6 +107,8 @@ pub(crate) struct Hall {
     next: AtomicU64,
     wish: Mutex<Option<Wish>>,
     wished: Notify,
+    /// What still waits for its place must not begin any more.
+    is_over: AtomicBool,
 }
 
 /// A session that is ready, with its way to stop it. It is taken off the list when this goes.
@@ -152,6 +167,9 @@ impl Hall {
 
     /// Starts a session whose models draw from the budget of the task, and whose questions reach the user under its name.
     pub async fn seat(self: &Arc<Self>, p: Place<'_>) -> Result<Seat, Fault> {
+        if self.is_over() {
+            return Err(Fault::Stopped);
+        }
         let mut c = p.ready.config;
         c.refused = both(&c.refused, &locked(&self.refused));
         c.approver = Arc::new(Named { user: c.approver, who: p.who.clone(), turn: self.turn.clone() });
@@ -164,8 +182,8 @@ impl Hall {
         let (notices, settings) = locked(&given).take().ok_or_else(|| Fault::Kept("The session began without its part.".into()))?;
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         locked(&self.steers).insert(id, agent.steer());
-        // The user can have stopped it while it started.
-        if locked(&self.wish).is_some() {
+        // It can have ended while this started.
+        if self.is_over() {
             agent.steer().stop();
         }
         Ok(Seat { agent, notices, settings, tools: p.tools, hall: self.clone(), id })
@@ -176,10 +194,18 @@ impl Hall {
         match seat.agent.go_on(&mut |_| {}).await {
             Ok(Ended::Stopped) => Err(Fault::Stopped),
             Ok(ended) => Ok(ended),
-            Err(e) if e.kind == misan_harness::model::ErrorKind::NotAllowed => Err(Fault::NoRoom),
+            Err(e) if is_no_room(&e) || (e.kind == ErrorKind::NotAllowed && self.has_no_money()) => Err(Fault::NoRoom),
             Err(e) if e.may_pass() => Err(Fault::Away(e.to_string())),
             Err(e) => Err(Fault::Broken(e.to_string())),
         }
+    }
+
+    fn has_no_money(&self) -> bool {
+        self.crew.money.as_ref().is_some_and(|m| m.is_used_up())
+    }
+
+    fn is_over(&self) -> bool {
+        self.is_over.load(Ordering::SeqCst) || locked(&self.wish).is_some()
     }
 
     fn stop_all(&self) {
@@ -385,6 +411,7 @@ impl Goals {
             next: AtomicU64::new(0),
             wish: Mutex::default(),
             wished: Notify::new(),
+            is_over: AtomicBool::new(false),
         })))
     }
 }
@@ -460,6 +487,8 @@ struct Now {
     /// A change that the planner doesn't know: the first and the last of them.
     changed: Option<(Instant, Instant)>,
     quiet_since: Instant,
+    /// An item was done since the last look at the proofs.
+    is_unlooked: bool,
 }
 
 /// When the work ends in whatever way, nothing of it goes on.
@@ -489,7 +518,13 @@ impl Engine {
     }
 
     fn wish(&self, wish: Wish) {
-        *locked(&self.0.wish) = Some(wish);
+        {
+            let mut now = locked(&self.0.wish);
+            // A break doesn't take an end back.
+            if *now != Some(Wish::Stop) {
+                *now = Some(wish);
+            }
+        }
         self.0.stop_all();
         self.0.wished.notify_waiters();
     }
@@ -518,17 +553,20 @@ impl Engine {
             // The first round looks at all.
             changed: Some((now, now)),
             quiet_since: now,
+            is_unlooked: false,
         };
         let mut work: FuturesUnordered<BoxFuture<'static, Came>> = FuturesUnordered::new();
         let end = loop {
             let end = self.runs(&mut now, &mut work, &mut ears).await;
             // What still runs is stopped in order, and what it has is saved.
+            hall.is_over.store(true, Ordering::SeqCst);
             hall.stop_all();
             while work.next().await.is_some() {}
             let end = end?;
             if end != Some(End::OutOfBudget) || hall.meter.has_wrapped() || locked(&hall.wish).is_some() {
                 break end;
             }
+            hall.is_over.store(false, Ordering::SeqCst);
             let end = self.wraps_up(&mut now).await?;
             // The user can have looked at the goals meanwhile, or allowed more.
             if let Some(end) = self.at().await?.and_then(|at| at.end) {
@@ -541,7 +579,7 @@ impl Engine {
         };
         hall.meter.closes();
         hall.meter.clock.runs(false);
-        self.over(end, &now.said).await
+        self.over(end, &now).await
     }
 
     /// The loop. It gives how the task ends, or nothing if it goes on elsewhere or later.
@@ -565,11 +603,15 @@ impl Engine {
                 hall.care.tell("The budget was changed in the database while the agents worked, and not by you. A command can have done it. It was put back, \
                                 so look at what they ran.", json!({}));
             }
+            let looked = Instant::now();
             let at = self.at().await?;
             if let Some(end) = at.as_ref().and_then(|at| at.end.clone()) {
                 return Ok(Some(end));
             }
-            if hall.meter.is_used_up() || hall.crew.money.as_ref().is_some_and(|m| m.is_used_up()) {
+            // Whoever works in the last round comes to an end, and what they did is looked at.
+            let is_last = hall.meter.lacks_only_rounds() && !hall.has_no_money();
+            let looks_yet = now.is_unlooked && at.as_ref().is_none_or(|at| at.open.is_empty());
+            if (hall.meter.is_used_up() || hall.has_no_money()) && !(is_last && (!work.is_empty() || looks_yet)) {
                 return Ok(Some(End::OutOfBudget));
             }
             if let Some(at) = &at {
@@ -584,7 +626,7 @@ impl Engine {
                 let is_idle = at.open.is_empty() && items.is_empty();
                 let may = !plans && now.planner.1.is_none_or(|t| time >= t);
                 let round = match () {
-                    _ if !may => None,
+                    _ if !may || is_last => None,
                     _ if settled => Some(Round::News),
                     _ if is_idle && now.changed.is_none() && now.missing.is_some() && !now.is_told => Some(Round::Missing),
                     _ if is_quiet && now.changed.is_none() && !is_idle => Some(Round::Quiet),
@@ -592,7 +634,7 @@ impl Engine {
                 };
                 if let Some(round) = round {
                     if hall.meter.begins_round().await? {
-                        (plans, now.changed, now.quiet_since) = (true, None, time);
+                        (plans, now.changed, now.quiet_since, now.planner.1) = (true, None, time, None);
                         let missing = now.missing.clone();
                         now.is_told |= missing.is_some();
                         let hall = hall.clone();
@@ -601,21 +643,23 @@ impl Engine {
                             Came::Planned(round, done)
                         }));
                     }
-                } else if may && is_idle && now.changed.is_none() {
+                } else if may && is_idle && (now.changed.is_none() || is_last) {
                     // The planner has nothing more in mind, so the proofs are looked for.
-                    if now.is_told && mode::needs(&now.said).is_none() {
+                    if now.is_told && !is_last && mode::needs(&now.said).is_none() {
                         let missing = now.missing.as_ref().map(|w| w.text.clone()).unwrap_or_default();
                         let text = format!("The planner knows of no more work, but a goal is still open. {}\n{}", short(now.said.trim(), WHY), missing);
                         return Ok(Some(End::NeedsUser(hall.reason(&text) + &self.unanswered())));
                     }
-                    (plans, now.quiet_since) = (true, time);
+                    (plans, now.quiet_since, now.planner.1) = (true, time, None);
                     let (hall, said) = (hall.clone(), now.said.clone());
                     work.push(Box::pin(async move { Came::Looked(looks(&hall, &said).await) }));
                 }
-                // Then the workers. While the planner thinks about news, no new item begins that it may be about to change.
-                let ready = at.open.iter().any(|i| now.waits.get(i).is_none_or(|(_, until)| *until <= time));
-                if !plans && now.changed.is_none() && ready && items.len() < hall.crew.at_once {
-                    let not: Vec<_> = now.waits.iter().filter(|(_, (_, until))| *until > time).map(|(i, _)| *i).collect();
+                // Then the workers. While the planner thinks about news, no new item begins that it may be about to change. If it is away,
+                // that can take long, and the plan holds. An item that was opened again while a worker is at it waits until that one is gone.
+                let ready = at.open.iter().any(|i| !items.contains(i) && now.waits.get(i).is_none_or(|(_, until)| *until <= time));
+                let is_planned = now.changed.is_none() || now.planner.1.is_some_and(|t| t > time);
+                if !plans && !is_last && is_planned && ready && items.len() < hall.crew.at_once {
+                    let not: Vec<_> = now.waits.iter().filter(|(_, (_, until))| *until > time).map(|(i, _)| *i).chain(items.iter().copied()).collect();
                     match crate::worker::takes(hall, &mut now.turn, not).await? {
                         crate::worker::Took::One(hand, claim, ready) => {
                             if hall.meter.begins_round().await? {
@@ -633,7 +677,7 @@ impl Engine {
                     }
                 }
             }
-            let next = self.next_time(now);
+            let next = self.next_time(now, looked);
             tokio::select! {
                 Some(came) = work.next(), if !work.is_empty() => {
                     match &came {
@@ -663,14 +707,14 @@ impl Engine {
         }
     }
 
-    /// When something is due without anyone saying so.
-    fn next_time(&self, now: &Now) -> Instant {
+    /// When something is due without anyone saying so. What was due at the last look was dealt with then, or waits for something else.
+    fn next_time(&self, now: &Now, looked: Instant) -> Instant {
         let time = Instant::now();
         let settles = now.changed.map(|(first, last)| (last + SETTLES).min(first + AT_MOST));
-        let waits = now.waits.values().map(|(_, until)| *until).filter(|t| *t > time);
+        let waits = now.waits.values().map(|(_, until)| *until);
         let all = waits.chain(settles).chain(now.planner.1).chain([now.quiet_since + self.0.crew.quiet, time + LOOKS]);
         // Never at once again and again.
-        all.min().unwrap_or(time).max(time + Duration::from_millis(20))
+        all.filter(|t| *t > looked).min().unwrap_or(time).max(time + Duration::from_millis(20))
     }
 
     /// How the graph stands now. Nothing while the database is away.
@@ -725,10 +769,11 @@ impl Engine {
             Came::Worked(item, Ok(worked)) => {
                 now.waits.remove(&item);
                 now.brake.without_change = 0;
+                now.is_unlooked = true;
                 // There is something new to look at.
                 (now.missing, now.is_told) = (None, false);
                 if let Worked::Lost = worked {
-                    hall.care.tell(&format!("A worker lost item {item}, since its time ran out while the database was away. Another one goes on with it."), json!({"item": item.0}));
+                    hall.care.tell(&format!("The worker at item {item} stopped, since the item was opened again, or its time ran out while the database was away. Another one goes on with it."), json!({"item": item.0}));
                 }
                 hall.care.looks_over().await;
             }
@@ -746,7 +791,7 @@ impl Engine {
         let hall = &self.0;
         match fault {
             // It is noticed at the top.
-            Fault::NoRoom | Fault::Stopped => None,
+            Fault::NoRoom | Fault::Stopped | Fault::Taken => None,
             Fault::Broken(why) => Some(End::Blocked(hall.reason(&format!("The model can't be asked. {why}")))),
             Fault::Kept(why) => Some(End::NeedsUser(hall.reason(&why))),
             Fault::Away(why) => {
@@ -771,6 +816,7 @@ impl Engine {
     /// What follows from a look at the proofs. That all is proven is seen at the top.
     fn looked(&self, now: &mut Now, looked: Looked) -> Option<End> {
         let hall = &self.0;
+        now.is_unlooked &= matches!(looked, Looked::Unknown(_));
         let (words, is_again) = match looked {
             Looked::Reached => (Words::from("The proof ran, but a goal is still open."), true),
             Looked::NeedsUser(what) => {
@@ -779,24 +825,27 @@ impl Engine {
                 return Some(End::NeedsUser(text + &self.unanswered()));
             }
             Looked::Unknown(why) => {
+                let wait = hall.crew.waits.get(now.brake.unknown as usize).copied();
                 now.brake.unknown += 1;
-                hall.care.tell(&format!("The proof of the goal could not be looked at: {}", hall.reason(&why)), json!({}));
-                if now.brake.unknown >= FAILURES {
-                    let text = format!("The proof could not be looked at {FAILURES} times in a row, so nobody knows whether the goal is reached: {why}");
+                // The planner has nothing to do with it, so only the look comes again.
+                let when = wait.map(|w| format!(" It is tried again in {}.", in_words(w))).unwrap_or_default();
+                hall.care.tell(&format!("The proof of the goal could not be looked at: {}{when}", hall.reason(&why)), json!({}));
+                let Some(wait) = wait else {
+                    let text = format!("The proof could not be looked at {} times in a row, so nobody knows whether the goal is reached: {why}", now.brake.unknown);
                     return Some(End::Blocked(hall.reason(&text)));
-                }
-                // The next one comes after a moment, and the planner has nothing to do with it.
-                now.planner.1 = Some(Instant::now() + SETTLES);
+                };
+                now.planner.1 = Some(Instant::now() + wait);
                 return None;
             }
             Looked::Not(words) => (words, false),
             Looked::NotAgain(words) => (words, true),
         };
         let b = &mut now.brake;
-        let is_same = b.times > 0 && b.failed == words.text;
+        let text = mode::without_times(&words.text);
+        let is_same = b.times > 0 && b.failed == text;
         b.times = if is_same { b.times + 1 } else { 1 };
         b.without_change = if is_same || is_again { b.without_change + 1 } else { 1 };
-        (b.failed, b.unknown) = (words.text.clone(), 0);
+        (b.failed, b.unknown) = (text, 0);
         if b.without_change >= FAILURES || b.times >= FAILURES_ALL_THE_SAME {
             let times = b.times.max(b.without_change);
             return Some(End::Blocked(hall.reason(&format!("The look at the goal failed {times} times in a row in the same way: {}", words.text))));
@@ -831,7 +880,7 @@ impl Engine {
     }
 
     /// Saves how it ended, and reads the report from what was saved.
-    async fn over(&self, end: Option<End>, said: &str) -> Result<Report, Error> {
+    async fn over(&self, end: Option<End>, now: &Now) -> Result<Report, Error> {
         let hall = self.0.clone();
         let saved = hall.meter.save().await;
         let is_ours = match &saved {
@@ -842,16 +891,23 @@ impl Engine {
         if is_ours {
             hall.care.looks_over().await;
         }
-        let (said, pauses) = (short(said, SAID), *locked(&hall.wish) == Some(Wish::Pause));
+        let (said, wish) = (short(&now.said, SAID), *locked(&hall.wish));
         let more = match (&end, &hall.crew.money) {
             (Some(End::OutOfBudget), Some(m)) if m.is_used_up() => format!("The money for this goal is used up: {}.", m.say()),
+            (Some(End::OutOfBudget | End::Blocked(_)), _) if now.is_unlooked => mode::UNLOOKED.into(),
             _ => String::new(),
         };
         aside(move || {
-            if is_ours {
-                return finish(&hall.run, &said, end.as_ref(), &more, pauses);
+            if !is_ours {
+                return hall.task().view().report();
             }
-            hall.task().view().report()
+            let stopped = |wish| (wish == Some(Wish::Stop)).then_some(End::Stopped);
+            let r = finish(&hall.run, &said, end.or(stopped(wish)).as_ref(), &more, wish == Some(Wish::Pause))?;
+            // The end can have come while it was being paused.
+            match stopped(*locked(&hall.wish)).filter(|_| !r.task.state.has_ended()) {
+                Some(end) => finish(&hall.run, "", Some(&end), "", false),
+                None => Ok(r),
+            }
         })
         .await
     }

@@ -155,7 +155,7 @@ pub(crate) async fn plans(hall: &Arc<Hall>, round: Round, missing: Option<Words>
         Round::Last => "The budget for this task is used up. This is your last turn, and only for saving: put where the work stands and what is still open \
                         into your to-do list, then say it to the user in a few sentences.",
     });
-    let ended = hall.turn(&mut seat).await;
+    let ended = hall.turn(&mut seat).await.map_err(|f| f.of(&hand.name));
     let answer = match ended {
         Ok(Ended::Answer(text)) => text,
         Ok(Ended::StepLimit) if round == Round::Quiet => String::new(),
@@ -177,6 +177,7 @@ pub(crate) async fn plans(hall: &Arc<Hall>, round: Round, missing: Option<Words>
 pub(crate) fn fault(e: Error) -> Fault {
     match e {
         e @ (Error::Away(_) | Error::Busy(_)) => Fault::Away(e.to_string()),
+        Error::Taken(_) => Fault::Taken,
         e => Fault::Kept(e.to_string()),
     }
 }

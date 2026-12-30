@@ -89,7 +89,7 @@ pub struct Side {
 pub fn connect(config: &mut Config, program: Option<Arc<dyn Program>>) -> (Side, UnboundedReceiver<News>) {
     let (to, news) = unbounded_channel();
     let beside = program.as_ref().map(|p| p.beside());
-    let user: Arc<dyn Approver> = Arc::new(User(to.clone()));
+    let user: Arc<dyn Approver> = Arc::new(User(to.clone(), tokio::sync::Mutex::new(())));
     config.approver = if let Some(b) = &beside { b.user(user) } else { user };
     let (events, before) = (to.clone(), config.options.events.take());
     config.options.events = Some(Listener::new(move |e| {
@@ -102,13 +102,15 @@ pub fn connect(config: &mut Config, program: Option<Arc<dyn Program>>) -> (Side,
     (Side { to, program, beside, store, project }, news)
 }
 
-struct User(UnboundedSender<News>);
+/// The window shows one question at a time. Another session of the program, such as one that works on a goal, can ask at the same time as this one.
+struct User(UnboundedSender<News>, tokio::sync::Mutex<()>);
 
 impl Approver for User {
     fn ask<'a>(&'a self, q: &'a Question) -> BoxFuture<'a, Answer> {
-        let (to, answer) = oneshot::channel();
-        let _ = self.0.send(News::Ask(Box::new(q.clone()), to));
         Box::pin(async {
+            let _turn = self.1.lock().await;
+            let (to, answer) = oneshot::channel();
+            let _ = self.0.send(News::Ask(Box::new(q.clone()), to));
             let Ok(Answered { answer, stops }) = answer.await else { return Answer::Nobody };
             // Nothing is awaited from here until the guard has noted the answer, so the stop can't get ahead of it.
             drop(stops);
@@ -116,9 +118,12 @@ impl Approver for User {
         })
     }
     fn choose<'a>(&'a self, questions: &'a [Choice]) -> BoxFuture<'a, Option<Vec<String>>> {
-        let (to, answers) = oneshot::channel();
-        let _ = self.0.send(News::Choose(questions.to_vec(), to));
-        Box::pin(async { answers.await.ok().flatten() })
+        Box::pin(async {
+            let _turn = self.1.lock().await;
+            let (to, answers) = oneshot::channel();
+            let _ = self.0.send(News::Choose(questions.to_vec(), to));
+            answers.await.ok().flatten()
+        })
     }
 }
 

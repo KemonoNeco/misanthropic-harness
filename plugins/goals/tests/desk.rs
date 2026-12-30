@@ -247,7 +247,7 @@ async fn a_message_says_what_can_be_done_about_it_and_that_works() {
 
 #[test]
 fn what_is_typed_is_read_as_it_is_meant() {
-    let read = |t: &str| Order::read(t).unwrap();
+    let read = |t: &str| Order::of(t, &[]).unwrap();
     assert_eq!(read(" "), Order::List);
     assert_eq!(read("show"), Order::Show(None));
     assert_eq!(read("pause #3"), Order::Pause(Some(TaskId(3))));
@@ -259,8 +259,14 @@ fn what_is_typed_is_read_as_it_is_meant() {
     // A time in an answer is no budget.
     assert_eq!(read("go 4 at time 5"), Order::Go(Some(TaskId(4)), More::default(), "at time 5".into()));
     for bad in ["stop using unwrap", "sett x", "budget 3", "budget 3 more", "budget rounds: 0", "budget time: 5", "budget tokens: 99999999999999999m", "no", "tell 3", "drop it", "start 0 1", "start one"] {
-        assert!(Order::read(bad).is_err(), "{bad}");
+        assert!(Order::of(bad, &[]).is_err(), "{bad}");
     }
+    // The same on a command line.
+    let parts = |all: &[(&str, &str)]| all.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect::<Vec<_>>();
+    let Order::Set(w) = Order::of("set Make it", &parts(&[("check", "make -s\nmake test"), ("rounds", "4")])).unwrap() else { panic!() };
+    assert!(matches!(w.proof, Some(Proof::Check { command, .. }) if command == "make -s\nmake test") && w.budget.rounds == Some(4));
+    assert_eq!(Order::of("budget 3", &parts(&[("rounds", "4")])).unwrap(), Order::Budget(Some(TaskId(3)), More { rounds: Some(4), ..More::default() }));
+    assert!(Order::of("show 3", &parts(&[("rounds", "4")])).is_err() && Order::of("go 3", &parts(&[("check", "true")])).is_err());
 
     let Order::Set(w) = read("set check: this is the goal\nIt has two lines\nlook at the sky\ncriterion: Fast\ncheck: ./bench 5\ncheck: cargo test\nfiles: 80% docs/*.md\nfreeze: tests\nreads: 2") else { panic!() };
     assert_eq!(w.goal, "check: this is the goal\nIt has two lines\nlook at the sky");

@@ -41,7 +41,7 @@ pub(crate) enum Took {
 }
 
 /// How an item went, for the engine. What came out is in the graph.
-#[derive(Debug)]
+#[derive(Debug, PartialEq)]
 pub(crate) enum Worked {
     Over,
     /// Somebody else has it now.
@@ -167,8 +167,12 @@ pub(crate) async fn works(hall: &Arc<Hall>, hand: &Hand, claim: Arc<Claim>, read
     // Dropping the work stopped it, before any call that had not begun.
     let Some(done) = done else {
         // One that is handed in is nobody's any more, though its worker went on. What it handed in counts.
-        return Ok(if counts(hall, claim.item()).await? { Worked::Over } else { Worked::Lost });
+        return if counts(hall, claim.item()).await? { Ok(Worked::Over) } else { gone(hall, claim.item()).await };
     };
+    if done == Err(Fault::Taken) {
+        return gone(hall, claim.item()).await;
+    }
+    let done = done.map_err(|f| f.of(&hand.name));
     if let Err(fault) = &done {
         let (claim, how) = (claim.clone(), match fault {
             // Whoever stopped it will say when it goes on.
@@ -179,6 +183,13 @@ pub(crate) async fn works(hall: &Arc<Hall>, hand: &Hand, claim: Arc<Claim>, read
         let _ = aside(move || claim.end(how.0, how.1)).await;
     }
     done
+}
+
+/// The item isn't the worker's any more. If somebody still has to do it, that is worth a word.
+async fn gone(hall: &Arc<Hall>, item: NodeId) -> Result<Worked, Fault> {
+    let h = hall.clone();
+    let state = aside(move || h.task().view().node(item)).await.map_err(fault)?.map(|n| n.state);
+    Ok(if matches!(state, Some(State::Open | State::Claimed)) { Worked::Lost } else { Worked::Over })
 }
 
 /// Takes an item as done that was handed in, with what the worker said. Nobody looks over the work of a worker yet. False if it wasn't.

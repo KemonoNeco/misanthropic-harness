@@ -290,7 +290,7 @@ impl Order {
                 Order::Go(id, more, said)
             }
             "budget" => match more(said)? {
-                (more, left) if left.is_empty() && !more.is_nothing() => Order::Budget(id, more),
+                (more, left) if left.is_empty() => Order::Budget(id, more),
                 _ => return Err("After budget comes how much it can use in all, such as rounds: 60 tokens: 4m time: 5h.".into()),
             },
             "tell" if said.is_empty() => return Err("After tell comes what it should know.".into()),
@@ -303,6 +303,26 @@ impl Order {
             "let-run" => Order::LetRun,
             _ => return Err(format!("There is no {word:?} for goals. A new one begins with set.\n{}", Order::help(""))),
         })
+    }
+
+    /// The same from a command line, where the parts of a goal are options of their own: `parts` are their names without what stands before
+    /// them, with their values, in the order in which they were given.
+    pub fn of(text: &str, parts: &[(String, String)]) -> Result<Order, String> {
+        let mut order = Order::read(text)?;
+        for (name, value) in parts {
+            let fits = match &mut order {
+                Order::Set(w) | Order::Suggest(w) => w.takes(name, value)?,
+                Order::Go(_, more, _) | Order::Budget(_, more) => more.takes(name, value)?,
+                _ => false,
+            };
+            if !fits {
+                return Err(format!("--{name} does not go with this."));
+            }
+        }
+        if matches!(&order, Order::Budget(_, more) if more.is_nothing()) {
+            return Err("Say how much it can use in all: rounds, tokens or time.".into());
+        }
+        Ok(order)
     }
 
     /// All of them in lines. `before` is what stands in front, such as `/goal `.
@@ -318,6 +338,9 @@ struct Draft {
     suggested: usize,
 }
 
+/// Processes that stopped a check of this goal, as [`Task::let_run`] takes them.
+type Left = (TaskId, Vec<String>);
+
 struct Inner {
     goals: Goals,
     project: String,
@@ -325,13 +348,17 @@ struct Inner {
     /// What stands before a command here, such as `/goal `.
     before: String,
     draft: Mutex<Option<Draft>>,
+    /// The last answer showed something that begins only with another word of the user.
+    asks: AtomicBool,
+    /// How the last goal that was worked on here stands.
+    last: Mutex<Option<TaskState>>,
     /// What the user saw of each goal that would run or be asked without a question.
     shown: Mutex<HashMap<TaskId, String>>,
     /// The goals that the user started here, and that are not over.
     mine: watch::Sender<BTreeSet<TaskId>>,
     at_work: Mutex<Option<Engine>>,
     /// The processes that stopped a check last.
-    left: Arc<Mutex<Option<(TaskId, Vec<String>)>>>,
+    left: Arc<Mutex<Option<Left>>>,
     woken: Notify,
     closes: AtomicBool,
     runner: Mutex<Option<tokio::task::JoinHandle<()>>>,
@@ -355,6 +382,8 @@ impl Desk {
             house,
             before: before.into(),
             draft: Mutex::default(),
+            asks: AtomicBool::new(false),
+            last: Mutex::default(),
             shown: Mutex::default(),
             mine: watch::Sender::new(BTreeSet::new()),
             at_work: Mutex::default(),
@@ -370,7 +399,7 @@ impl Desk {
         if ["help", "?"].contains(&text.trim()) {
             return Ok(Order::help(&self.0.before));
         }
-        self.does(Order::read(text)?).await
+        self.does(Order::of(text, &[])?).await
     }
 
     pub async fn does(&self, order: Order) -> Result<String, String> {
@@ -379,6 +408,7 @@ impl Desk {
             return Err("Here goals can only be shown, paused and stopped. All else is for the window or the command line on your computer.".into());
         }
         let me = self.clone();
+        self.0.asks.store(false, Ordering::SeqCst);
         match order {
             Order::Set(wanted) => self.sets(wanted, 0).await,
             Order::Suggest(wanted) => self.suggests(wanted).await,
@@ -554,6 +584,7 @@ impl Desk {
             return self.adds(wanted).await;
         }
         let text = self.draft(&wanted, suggested, &services);
+        self.0.asks.store(true, Ordering::SeqCst);
         *locked(&self.0.draft) = Some(Draft { wanted, suggested });
         Ok(text)
     }
@@ -699,6 +730,7 @@ impl Desk {
             if !text.is_empty() && locked(&me.0.shown).get(&id) != Some(&text) {
                 let says = format!("{}\nSay it once more to go on with goal {id}.", text.trim_end());
                 locked(&me.0.shown).insert(id, text);
+                me.0.asks.store(true, Ordering::SeqCst);
                 return Ok(Some(says));
             }
             me.0.goals.agree(id, &checks)?;
@@ -752,6 +784,29 @@ impl Desk {
             (false, true) => format!("Goal {id} is open again, and goes on with what you said."),
             (false, false) => format!("Noted. Goal {id} is not reached until something was done about it."),
         })
+    }
+
+    /// The same as [`Desk::does`] for a program without a window: it asks what still has to be asked, and returns once the work is over.
+    /// `asks` gives a line of the user, or nothing if nobody is there. Gives whether all that was worked on is reached.
+    pub async fn alone(&self, order: Order, asks: impl AsyncFn(&str) -> Option<String>, says: impl Fn(&str)) -> Result<bool, String> {
+        let text = self.does(order.clone()).await?;
+        if self.0.asks.load(Ordering::SeqCst) {
+            let is_new = matches!(order, Order::Set(_) | Order::Suggest(_));
+            let how = if is_new { "Begin with that? y for all of it, the numbers that you want or 0 for none of them, or Enter to leave it:" } else { "Go on with that? y for yes, or Enter to leave it:" };
+            let line = asks(&format!("{text}\n\n{how}")).await.ok_or(format!("{text}\nNobody is there to say yes to that, so nothing began."))?;
+            let is_yes = ["y", "yes"].contains(&line.trim().to_lowercase().as_str());
+            let order = match () {
+                () if is_yes && is_new => Order::Start(None),
+                () if is_yes => order,
+                () if is_new && line.starts_with(|c: char| c.is_ascii_digit()) => Order::read(&format!("start {line}"))?,
+                () => return Err("Nothing began.".into()),
+            };
+            says(&self.does(order).await?);
+        } else {
+            says(&text);
+        }
+        self.rests().await;
+        Ok(locked(&self.0.last).is_none_or(|s| s == TaskState::Done))
     }
 
     /// What waits for the user when a program starts, for them to read. Nothing if there is nothing.
@@ -866,6 +921,7 @@ impl Desk {
             Ok(engine) => engine,
             Err(why) => {
                 let text = why.clone();
+                *locked(&self.0.last) = Some(TaskState::Paused);
                 let _ = aside(move || task.pause(&text)).await;
                 return self.tell(&format!("The work on goal {id} could not begin: {why}\n{}go {id} tries again.", self.0.before));
             }
@@ -878,7 +934,8 @@ impl Desk {
         let done = engine.work().await;
         *locked(&self.0.at_work) = None;
         drop(engine);
-        let me = self.clone();
+        let (me, t) = (self.clone(), task.clone());
+        *locked(&self.0.last) = aside(move || t.view().info()).await.ok().map(|i| i.state).or(Some(TaskState::Paused));
         let text = match done {
             Ok(_) => aside(move || Ok(me.report(&task))).await.map_err(failed).and_then(|r| r),
             Err(e) => Err(format!("The work on goal {id} broke off: {e}\n{}go {id} goes on with it.", self.0.before)),
