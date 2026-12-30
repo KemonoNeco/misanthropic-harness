@@ -385,3 +385,58 @@ fn read(answer: &str, code: &str, ids: &[NodeId], asks_need: bool) -> Result<Jud
     }
     Ok(Judged { all, need })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn says(text: &str) -> Result<Judged, String> {
+        read(text, "c0de00", &[NodeId(3), NodeId(5)], false)
+    }
+
+    const YES: &str = r#"{"code": "c0de00", "goals": [{"id": 3, "met": "yes", "reason": "a"}, {"id": 5, "met": "yes", "reason": "b"}], "whole": "met"}"#;
+    const NO: &str = r#"{"code": "c0de00", "goals": [{"id": 3, "met": "yes"}, {"id": 5, "met": "no", "reason": "b is missing"}], "whole": "not met"}"#;
+
+    #[test]
+    fn a_clear_answer_is_read_as_small_models_write_it() {
+        let yes = says(YES).unwrap();
+        assert!(yes.all.values().all(|(met, _)| *met) && yes.need.is_none());
+        let no = says(NO).unwrap();
+        assert_eq!(no.all[&NodeId(5)], (false, "b is missing".into()));
+        for one in [
+            format!("```json\n{YES}\n```"), format!("Here is my answer:\n{YES}"), format!("<think>\nIs it met? {{x}} It is not.\n</think>\n{YES}"),
+            YES.replace("\"yes\"", "true"), YES.replace("\"id\": 3", "\"id\": \"#3\"").replace("\"met\"}", "\"Met\"}"),
+        ] {
+            assert!(says(&one).is_ok_and(|j| j.all.values().all(|(met, _)| *met)), "{one}");
+        }
+        // A no may have words beside it.
+        assert!(says(&format!("It is not met, but close.\n{NO}")).is_ok());
+    }
+
+    #[test]
+    fn an_answer_that_is_not_clear_is_none() {
+        for one in [
+            String::new(), "met".into(), "}{".into(), "{".into(), YES.replace("c0de00", "c0de01"), YES.replace("\"code\": \"c0de00\", ", ""),
+            format!("{NO}\n{YES}"), format!("{YES}\n{NO}"), format!("{YES}{YES}"), format!("The goal is not met.\n{YES}"), format!("{YES}\nBut b is missing."),
+            YES.replace("\"whole\": \"met\"", "\"whole\": \"not met\""), NO.replace("\"not met\"", "\"met\""), YES.replace("\"whole\": \"met\"", "\"whole\": \"met?\""),
+            YES.replace(", \"whole\": \"met\"", ""), YES.replace("{\"id\": 3, \"met\": \"yes\", \"reason\": \"a\"}, ", ""), YES.replace("\"id\": 5", "\"id\": 3"),
+            YES.replace("\"id\": 5", "\"id\": 6"), YES.replace("\"met\": \"yes\", \"reason\": \"a\"", "\"met\": \"mostly\""),
+            YES.replace("\"met\": \"yes\", \"reason\": \"a\"", "\"met\": \"yes\", \"met\": \"no\""), YES.replace("\"whole\"", "\"whole\": \"not met\", \"whole\""),
+            YES.replace("\"reason\": \"a\"", "\"reason\": \"a\", \"final\": \"no\""), YES.replace("\"whole\"", "\"verdict\": \"no\", \"whole\""), YES[..YES.len() - 1].into(),
+            format!("<think>{YES}"), format!("[{YES}, {NO}]"),
+        ] {
+            assert!(says(&one).is_err(), "{one}");
+        }
+        let long = "{\"code\":".repeat(50_000) + "}";
+        assert!(says(&long).is_err());
+    }
+
+    #[test]
+    fn whether_only_the_user_can_help_is_said_apart() {
+        let of = |text: &str| read(text, "c", &[], true).map(|j| j.need.unwrap().is_real);
+        assert_eq!(of(r#"{"code": "c", "only_user": "yes", "why": "a password"}"#), Ok(true));
+        assert_eq!(of(r#"{"code": "c", "goals": [], "only_user": "no", "why": "read a.txt"}"#), Ok(false));
+        assert!(of(r#"{"code": "c", "goals": []}"#).is_err() && of(r#"{"code": "c", "only_user": "perhaps"}"#).is_err());
+        assert!(of("No, it can go on.\n{\"code\": \"c\", \"only_user\": \"yes\"}").is_err());
+    }
+}

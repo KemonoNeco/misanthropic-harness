@@ -29,6 +29,7 @@ mod planner;
 mod proof;
 mod queue;
 mod report;
+mod suggest;
 mod tables;
 mod tools;
 mod types;
@@ -43,6 +44,7 @@ pub use meter::{wrap_up_most, wrap_up_tokens};
 pub use mode::{Looked, Mode, Proves};
 pub use queue::Running;
 pub use report::Report;
+pub use suggest::{suggest_criteria, Suggested};
 pub use tools::Tools;
 pub use types::*;
 

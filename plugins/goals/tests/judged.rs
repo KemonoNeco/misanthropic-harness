@@ -463,3 +463,31 @@ async fn without_a_model_of_its_own_the_one_of_the_session_judges() {
     let roles = agent.used().by_role();
     assert_eq!((roles.get("judge"), roles.get("talk")), (Some(&110), Some(&110)), "{roles:?}");
 }
+
+/// A model only suggests. Nothing of it is in a task before the program adds what the user agreed to.
+#[tokio::test(flavor = "multi_thread")]
+async fn suggested_criteria_count_only_once_the_user_agreed() {
+    let j = J::plain("Make it");
+    std::fs::write(j.file("Makefile"), "test:\n").unwrap();
+    let model = Does::new(|_, _| Ok(says(r#"{"criteria": [{"text": "The tests pass", "command": "make test"}, {"text": "It is short"}]}"#)));
+    let settings = Settings::new(&j.dir.path().join("p")).unwrap();
+    let got = suggest_criteria(model.as_ref(), &settings, "Make the tests pass").await.unwrap();
+    assert_eq!((got.criteria.len(), got.criteria[1].proof.clone(), got.notes.len()), (2, Proof::Judged, 0), "{got:?}");
+    assert!(model.last().contains("Make the tests pass") && model.last().contains("Makefile"));
+    assert!(model.sent.lock().unwrap()[0].1.is_empty(), "it has no tools");
+    assert_eq!(j.ids().len(), 1);
+    let bad = Does::new(|_, _| Err(ModelError::new(ErrorKind::Connection, "no line")));
+    assert!(suggest_criteria(bad.as_ref(), &settings, "x").await.unwrap_err().contains("no line"));
+
+    // As it was agreed to, it is a part of the task, and adding the same again adds nothing.
+    let project = j.dir.path().join("p").to_str().unwrap().to_string();
+    let criteria = got.criteria.into_iter().map(|c| (0, c)).collect();
+    let new = NewTask { by: "2".into(), project, goals: vec![("Make the tests pass".into(), Proof::Judged)], criteria, ..new("n") };
+    let id = j.goals.add(&new).unwrap();
+    assert_eq!(j.goals.add(&new).unwrap(), id);
+    let other = NewTask { criteria: new.criteria[..1].to_vec(), ..new.clone() };
+    assert!(j.goals.add(&other).is_err(), "one with other criteria is another task");
+    assert!(j.goals.add(&NewTask { by: "3".into(), criteria: vec![(1, new.criteria[0].1.clone())], ..new.clone() }).is_err());
+    let report = j.goals.task(id, "u").unwrap().unwrap().view().report().unwrap();
+    assert!(report.to_string().contains("Bash runs without an error within 5 min: make test"), "{report}");
+}
