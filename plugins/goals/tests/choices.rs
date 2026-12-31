@@ -81,6 +81,26 @@ async fn who_could_not_have_an_item_stands_there_with_the_reason() {
     assert_eq!((others, &*all[1].why, all[1].chance), (vec![("Broken", "can't be asked")], "only", 1.0));
 }
 
+/// If one that may not have the item was drawn first, the other would seem to have had half a chance only.
+#[tokio::test(flavor = "multi_thread")]
+async fn one_that_may_not_have_an_item_takes_no_chance_from_the_others() {
+    // Whichever place chance picks.
+    for place in 0..3 {
+        let t = T::new(&[("Make it", check("true"))], Budget::default()).with_log();
+        let c = t.crew(Does::new(plans(&["make it"])), quick(), yes());
+        let may_not = |name: &str| Hand { prepare: Arc::new(|_, _| Err("not this one".into())), ..Hand::local(name, quick()) };
+        let workers = vec![may_not("First"), Hand::local("May", quick()), elsewhere("Too", quick()), may_not("Last")];
+        let r = t.engine(Crew { workers, picks: Arc::new(move |n| place.min(n - 1)), ..c }).work().await.unwrap();
+        assert_eq!(r.items, (1, 1), "{r}");
+        let all = t.noted();
+        assert_eq!(all.len(), 1, "{all:#?}");
+        let could: Vec<_> = all[0].could.iter().map(|c| (&*c.name, c.chance)).collect();
+        let others: Vec<_> = all[0].others.iter().map(|o| (&*o.name, &*o.why)).collect();
+        assert_eq!((could, others), (vec![("May", 0.5), ("Too", 0.5)], vec![("First", "may not"), ("Last", "may not")]));
+        assert_eq!((&*all[0].chosen, all[0].chance), (["May", "Too", "Too"][place], 0.5));
+    }
+}
+
 /// Without the turns of before, each still gets about its share.
 #[tokio::test(flavor = "multi_thread")]
 async fn chance_gives_each_worker_its_share() {

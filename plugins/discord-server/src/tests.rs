@@ -39,7 +39,7 @@ struct Set {
 fn set() -> Set {
     let (fake, owner) = (Arc::new(Fake::default()), Arc::new(AtomicBool::new(true)));
     let asks = owner.clone();
-    let access = Access { api: fake.clone(), owner: 1, owner_asks: Arc::new(move || asks.load(Ordering::SeqCst)), here: Arc::new(|| (5, 0)) };
+    let access = Access { api: fake.clone(), owner: 1, owner_asks: Arc::new(move || asks.load(Ordering::SeqCst)), here: Arc::new(|| (5, 0)), answers_in: 5 };
     Set { fake, owner, access }
 }
 

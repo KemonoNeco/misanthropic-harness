@@ -264,7 +264,7 @@ pub(crate) fn overview(view: &View, most: usize, own: Option<NodeId>, sight: &mu
     let place = |t: &Thing| {
         // One that the session may not hear of is not named by another either.
         let is_told = |(_, what, name): &&(Tie, String, String)| graph.things.iter().any(|o| (&o.what, &o.name) == (what, name) && is_seen(&o));
-        let from = t.ties.iter().filter(is_told).map(|(tie, _, name)| format!("{} {name}", if *tie == Tie::PartOf { "of" } else { "found by" }));
+        let from = t.ties.iter().filter(is_told).map(|(tie, _, name)| format!("{} {name}", if *tie == Tie::PartOf { "of" } else { tie.words() }));
         let from = from.take(3).collect::<Vec<_>>().join(", ");
         within(&format!("{} {}{}", t.what, t.name, if from.is_empty() { from } else { format!(" ({from})") }))
     };
