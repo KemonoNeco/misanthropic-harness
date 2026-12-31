@@ -100,6 +100,11 @@ struct Agreed {
 }
 
 impl Goals {
+    /// Where it is kept, for a plugin that has tables of its own beside.
+    pub fn database(&self) -> &Database {
+        &self.db
+    }
+
     /// Makes the tables if they aren't there. Tasks of a program that is gone are paused, since they go on only when the user
     /// says so.
     pub fn open(db: &Database) -> Result<Goals, Error> {

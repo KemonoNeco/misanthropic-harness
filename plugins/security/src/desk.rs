@@ -13,7 +13,7 @@ use misan_database::Database;
 use misan_harness::evidence::{Evidence, Shown};
 use misan_harness::guard::Approver;
 use misan_plugin_containers::{Containers, Room};
-use misan_plugin_goals::{Goals, Prepare, TaskId};
+use misan_plugin_goals::{Goals, Prepare, TaskId, Thing, Tie};
 use std::collections::HashMap;
 use std::sync::{Arc, PoisonError};
 
@@ -172,11 +172,14 @@ fn offers(goals: &Goals, goal: TaskId) -> Result<String, String> {
     let task = goals.task(goal, "user").map_err(|e| e.to_string())?.ok_or_else(|| format!("There is no goal {goal}."))?;
     let graph = task.view().graph().map_err(|e| e.to_string())?;
     let all: Vec<_> = graph.things.iter().filter(|t| t.outside && [assets::NAME, assets::ADDRESS, assets::SERVICE].contains(&t.what.as_str())).collect();
+    // A domain that is only there for the names below it was not found itself.
+    let derived = Records::open(goals.database().clone()).and_then(|r| r.derived(goal)).map_err(|e| e.to_string())?;
+    let all: Vec<_> = all.into_iter().filter(|t| t.what != assets::NAME || !derived.contains(&t.name)).collect();
     if all.is_empty() {
         return Ok(format!("Goal {goal} found nothing outside of the list."));
     }
-    let line = |t: &&misan_plugin_goals::Thing| {
-        let from = t.ties.first().map(|(_, _, name)| format!(", from {name}")).unwrap_or_default();
+    let line = |t: &&Thing| {
+        let from = t.ties.iter().find(|(tie, ..)| *tie == Tie::FoundBy).or(t.ties.first()).map(|(_, _, name)| format!(", from {name}")).unwrap_or_default();
         format!("- {}{from}", t.name)
     };
     let more = if all.len() > OFFERS { format!("\n- and {} more", all.len() - OFFERS) } else { String::new() };

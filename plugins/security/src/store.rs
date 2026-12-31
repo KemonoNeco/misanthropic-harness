@@ -1,12 +1,12 @@
 //! What tests found, in the database. It holds to the rule that counts here by itself: nothing is confirmed without evidence.
 
-use crate::assets::Asset;
+use crate::assets::{Asset, NAME};
 use crate::findings::{hash, Check, Saved, Tried, Verdict};
 use crate::targets::Frozen;
 use misan_database::{random, Database, Error};
 use misan_harness::evidence::{Evidence, Shown};
 use misan_plugin_goals::{Kind, NewNode, NodeId, Pointer, State, Task, TaskId, What, Words};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
 
 /// The steps never change once they were in use.
@@ -114,6 +114,9 @@ fn plain(text: &str) -> String {
     text.replace('\0', "\u{fffd}")
 }
 
+/// Who found a domain that nobody named.
+const BELOW: &str = "a name below it";
+
 const FINDING: &str = "id, title, severity, about, request, looks_for, changes, state";
 
 impl Records {
@@ -138,20 +141,30 @@ impl Records {
         Ok((id, Map { task, node, folder }))
     }
 
-    /// Puts these into the map of the goal, parents first. Gives those that are new.
+    /// Puts these into the map of the goal, parents first. Gives those that are new, also a domain that was only there for a name below it so far.
     pub fn assets(&self, map: &Map, all: &[Asset], by: &str) -> Result<Vec<Asset>, Error> {
         let all: Vec<Asset> = all.iter().map(|a| Asset { name: plain(&a.name), parent: a.parent.as_ref().map(|(k, n)| (*k, plain(n))), ..a.clone() }).collect();
         let new = map.task.finds(map.node, &all.iter().map(Asset::find).collect::<Vec<_>>())?;
-        let id = map.task.id().0;
+        let (id, mut named) = (map.task.id().0, BTreeSet::new());
         self.db.work(|w| {
+            let only: BTreeSet<String> = w.rows("SELECT name FROM security_notes WHERE task = $1 AND by = $2", &[&id, &BELOW])?.iter().map(|r| r.get(0)).collect();
+            named = (0..all.len()).filter(|n| all[*n].kind == NAME && !all[*n].is_derived && only.contains(&all[*n].name)).collect();
             for a in &all {
                 let sql = "INSERT INTO security_notes AS n (task, kind, name, by, about) VALUES ($1, $2, $3, $4, $5)
-                           ON CONFLICT (task, kind, name) DO UPDATE SET about = excluded.about WHERE n.about = ''";
-                w.run(sql, &[&id, &a.kind, &a.name, &by, &plain(&a.about)])?;
+                           ON CONFLICT (task, kind, name) DO UPDATE SET about = CASE WHEN n.about = '' THEN excluded.about ELSE n.about END,
+                               by = CASE WHEN n.by = $6 THEN excluded.by ELSE n.by END WHERE n.about = '' OR n.by = $6";
+                w.run(sql, &[&id, &a.kind, &a.name, &if a.is_derived { BELOW } else { by }, &plain(&a.about), &BELOW])?;
             }
             Ok(())
         })?;
-        Ok(new.into_iter().map(|n| all[n].clone()).collect())
+        named.extend(new);
+        Ok(named.into_iter().map(|n| all[n].clone()).collect())
+    }
+
+    /// The domains that nobody named, and that are only there to hold the names below them.
+    pub fn derived(&self, task: TaskId) -> Result<BTreeSet<String>, Error> {
+        let all = self.notes(task)?.into_iter().filter(|((kind, _), (by, _))| kind == NAME && by == BELOW);
+        Ok(all.map(|((_, name), _)| name).collect())
     }
 
     /// What was said of the things of a goal, by kind and name: who found it, and the words.

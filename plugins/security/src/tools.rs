@@ -108,7 +108,7 @@ impl Shared {
         // None of them can be the parent of another, since those are hosts and services.
         all.retain(|a| a.name.len() <= ASSET);
         let new = self.records(move |s| s.records.assets(&s.map, &all, by)).await?;
-        let others: BTreeSet<_> = new.iter().filter(|a| !a.is_target && matches!(a.kind, assets::NAME | assets::ADDRESS)).map(|a| &a.name).collect();
+        let others: BTreeSet<_> = new.iter().filter(|a| !a.is_target && !a.is_derived && matches!(a.kind, assets::NAME | assets::ADDRESS)).map(|a| &a.name).collect();
         if !others.is_empty() {
             let some: Vec<_> = others.iter().take(20).map(|n| n.as_str()).collect();
             let more = others.len() - some.len();
@@ -120,7 +120,7 @@ impl Shared {
             );
             self.gate.tell(&text, "new names");
         }
-        Ok(new.len())
+        Ok(new.iter().filter(|a| !a.is_derived).count())
     }
 }
 
@@ -244,6 +244,9 @@ fn sends(s: &Sending) -> String {
     let headers: String = s.headers.iter().map(|(n, v)| format!("\n{n}: {v}")).collect();
     format!("{}{headers}\n{}", s.url, String::from_utf8_lossy(&s.body))
 }
+
+/// Ports of one command that get into the map. Some hosts say that all are open.
+const OPEN: usize = 200;
 
 const CHANGES: &str = "This can change something on the target. The agent says so itself.";
 
@@ -719,6 +722,7 @@ async fn api(shared: &Arc<Shared>, job: &Job) -> Result<String, String> {
         let with = found.parameters.get(e).map(|p| clean(job.settings(), &format!(", with {}", p.join(", ")))).unwrap_or_default();
         if let Ok(u) = Url::parse(&url) {
             assets.url(&shared.gate, &u, Some(&e.method), None, &format!("{}{with}", from.join(", ")));
+            assets.store(&shared.gate, &u, &base);
         }
         if i < LINES {
             let is_target = Url::parse(&e.url).is_ok_and(|u| shared.gate.is_target(&u));
@@ -765,13 +769,34 @@ async fn request(shared: &Arc<Shared>, job: &Job) -> Result<String, String> {
     Ok(out)
 }
 
+/// Puts the ports into the map that a command connected to. That goes by what the harness saw, and not by what the command printed.
+async fn opened(shared: &Arc<Shared>) -> Option<String> {
+    let all = shared.gate.opened();
+    if all.is_empty() {
+        return None;
+    }
+    let mut assets = Assets::default();
+    all.iter().take(OPEN).for_each(|p| assets.open(&shared.gate, p));
+    let more = if all.len() > OPEN { format!(" So many are open that only the first {OPEN} are in the map.") } else { String::new() };
+    Some(match shared.keep(assets.all, RUN).await {
+        Ok(_) => format!("[{} ports were open for this command.{more} The map has them.]", all.len()),
+        Err(e) => format!("[{} ports were open for this command, but the map could not take them: {e}]", all.len()),
+    })
+}
+
 async fn run(shared: &Arc<Shared>, job: &Job) -> Output {
     let a: RunArgs = match args(RUN, job.input()) {
         Ok(a) => a,
         Err(e) => return Output::error(e),
     };
     match &shared.way {
-        Ok(way) => way.command(&shared.gate, &job.shared_settings(), &a.command, a.seconds.unwrap_or(Way::SECONDS.0), a.changes, a.raw).await,
+        Ok(way) => {
+            let mut out = way.command(&shared.gate, &job.shared_settings(), &a.command, a.seconds.unwrap_or(Way::SECONDS.0), a.changes, a.raw).await;
+            if let Some(said) = opened(shared).await {
+                let _ = write!(out.text, "\n{said}");
+            }
+            out
+        }
         Err(why) => Output::error(format!("Nothing was run: {why}")),
     }
 }
@@ -891,7 +916,8 @@ async fn import(shared: &Arc<Shared>, job: &Job) -> Result<String, String> {
     // One without its parent could not be kept, and that would lose all of them. Each comes after its parent.
     let (mut all, mut gone) = (vec![], std::collections::HashSet::new());
     for a in assets.all {
-        let is_kept = a.name.len() <= ASSET && is_clean(&a.name) && a.parent.as_ref().is_none_or(|p| !gone.contains(p));
+        let is_kept = a.name.len() <= ASSET && is_clean(&a.name) && a.parent.as_ref().is_none_or(|p| !gone.contains(p))
+            && a.root.as_ref().is_none_or(|r| !gone.contains(&(assets::NAME, r.clone())));
         if is_kept {
             all.push(a);
         } else {
@@ -900,9 +926,9 @@ async fn import(shared: &Arc<Shared>, job: &Job) -> Result<String, String> {
     }
     odd += gone.len();
     let all: Vec<_> = all.into_iter().map(|a| Asset { about: clean(job.settings(), &a.about), ..a }).collect();
-    let (count, targets) = (all.len(), all.iter().filter(|a| a.is_target).count());
+    let (count, targets) = (all.iter().filter(|a| !a.is_derived).count(), all.iter().filter(|a| a.is_target && !a.is_derived).count());
     // Only what can be nothing but a name or an address, since the words are by others.
-    let list: Vec<_> = all.iter().filter(|a| a.kind != assets::ENDPOINT).take(LINES).map(|a| (a.name.clone(), a.is_target)).collect();
+    let list: Vec<_> = all.iter().filter(|a| !matches!(a.kind, assets::ENDPOINT | assets::APP) && !a.is_derived).take(LINES).map(|a| (a.name.clone(), a.is_target)).collect();
     let new = shared.keep(all, IMPORT).await?;
     let mut out = format!("{count} assets, {new} of them new. {targets} belong to targets of this test. The others are noted and not contacted.\n");
     for (name, is_target) in &list {

@@ -6,6 +6,7 @@
 mod common;
 
 use common::*;
+use misan_database::testing;
 use misan_harness::guard::Answer;
 use misan_plugin_containers::Containers;
 use misan_plugin_security::Security;
@@ -107,6 +108,11 @@ async fn plain_connections_reach_only_listed_ports_after_a_yes() {
     let bad: Vec<_> = said.lines().filter(|l| l.starts_with("bad")).collect();
     assert!(bad.len() == 17 && bad.iter().all(|l| l.contains(" 403")), "{said}");
     assert_eq!((count.load(Ordering::SeqCst), others.load(Ordering::SeqCst)), (2, 0), "{said}");
+    // What was open is in the map, and nothing else.
+    let sql = "SELECT concat_ws(' ', t.name, e.what, o.name) FROM goal_things t JOIN goal_ties e ON e.thing = t.id JOIN goal_things o ON o.id = e.other
+               JOIN security_notes n ON (n.task, n.kind, n.name) = (t.task, t.what, t.name) WHERE n.about = 'open port' ORDER BY t.name";
+    let open = testing::ask(h.db.place(), sql);
+    assert_eq!(open, [format!("tcp://127.0.0.1:{good} part_of 127.0.0.1"), format!("tcp://shop.example:{good} part_of shop.example")], "{said}");
     // Without a yes, and without saying so, there is no such way at all.
     h.names.lead("moves.example", &["192.0.2.1"]);
     assert!(kit.run(call(true), [Answer::No]).await.results[0].error);
