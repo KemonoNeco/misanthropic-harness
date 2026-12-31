@@ -291,4 +291,7 @@ pub(crate) const STEPS: &[&str] = &["
 ", "
     -- How long a call ran until it was saved, in milliseconds, so that what happened meanwhile is known. Nothing if nobody saw it begin.
     ALTER TABLE goal_calls ADD COLUMN took BIGINT;
+", "
+    -- A task that shares its map with no other goal of the project.
+    ALTER TABLE goal_tasks ADD COLUMN apart BOOLEAN NOT NULL DEFAULT FALSE;
 "];

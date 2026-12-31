@@ -42,7 +42,7 @@ fn a_lead_stays_one_until_somebody_follows_it() {
     task.about(found, &[looked]).unwrap();
     let item = task.add(&NewNode { things: vec![find("b", None, false).thing], ..node("i", Kind::Item, "look at b") }).unwrap();
     assert!(names(&graph()).is_empty());
-    let covered = |looked, planned, all| vec![Covered { what: "page".into(), looked, planned, all }];
+    let covered = |looked, planned, all| vec![Covered { what: "page".into(), looked, before: 0, planned, all }];
     assert_eq!(graph().coverage(), covered(1, 1, 2));
     task.set(item, State::Dropped, "no").unwrap();
     assert_eq!(names(&graph()), ["b"]);
@@ -160,6 +160,41 @@ async fn workers_explore_by_the_leads_of_others_until_all_is_covered() {
     assert_eq!((r.task.state, r.items), (TaskState::Done, (5, 5)), "{r}");
     assert_eq!(r.covered.iter().map(Covered::to_string).collect::<Vec<_>>(), ["room: 4 of 4 looked at"]);
     assert!(t.task().view().graph().unwrap().leads().is_empty());
+}
+
+/// The planner of a goal begins with what other goals of the project left open, and its worker hears what they noted.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_goal_goes_on_where_another_one_stopped() {
+    let t = T::new(&[("Open the attic", check("test -f attic"))], Budget::default());
+    let other = t.goals.add(&NewTask { project: t.project().to_str().unwrap().into(), ..new("Look around") }).unwrap();
+    let other = t.goals.task(other, "user").unwrap().unwrap();
+    let vault = Pointer { what: "room".into(), name: "vault".into(), sum: Some("ab".repeat(32)) };
+    let fact = other.add(&NewNode { things: vec![vault], ..node("v", Kind::Fact, "The vault holds the key to the attic") }).unwrap();
+    let attic = Pointer { what: "room".into(), name: "attic".into(), sum: None };
+    other.finds(fact, &[Lead { thing: attic, ties: vec![], outside: false }]).unwrap();
+
+    let planner = Does::new(|r, _| {
+        let told = all(r);
+        let is_first = !told.contains("Fetch what opens it");
+        Ok(match replies(r) {
+            0 if is_first => {
+                assert!(told.contains("room: 1 of 2 looked at") && told.contains("- room attic (goal "), "{told}");
+                one("GoalPlan", json!({"action": "item", "text": "Fetch what opens it", "about": ["attic", "vault"]}))
+            }
+            _ => says("Planned."),
+        })
+    });
+    let worker = Does::new(|r, _| Ok(match replies(r) {
+        0 => bash("touch attic"),
+        1 => hand_in("open"),
+        _ => says("ok"),
+    }));
+    let r = t.work(planner, worker.clone()).await;
+    assert_eq!(r.task.state, TaskState::Done, "{r}");
+    let told = format!("{:?}", worker.sent.lock().unwrap()[0].2);
+    assert!(told.contains("noted:\\n- vault, goal ") && told.contains("The vault holds the key to the attic"), "{told}");
+    // Its item was done without a look at the attic, so that is only planned in its map, and the other goal has it from there.
+    assert_eq!(r.covered.iter().map(Covered::to_string).collect::<Vec<_>>(), ["room: 1 of 2 looked at (1 by other goals), 1 planned or set aside"]);
 }
 
 /// 4.8. A page or a service gets into the map by the call that opened it, so that one that was found counts as looked at then.

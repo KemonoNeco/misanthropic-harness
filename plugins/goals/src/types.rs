@@ -597,6 +597,8 @@ pub struct Thing {
     pub outside: bool,
     /// Whether it was found, to be looked at. A file that only a call or a number was about is no lead.
     pub is_lead: bool,
+    /// The facts of other goals of the project that looked at it as it is now. Only for leads.
+    pub before: Vec<(TaskId, NodeId)>,
 }
 
 /// See [`Graph::coverage`].
@@ -604,6 +606,8 @@ pub struct Thing {
 pub struct Covered {
     pub what: String,
     pub looked: usize,
+    /// Those of them that only another goal of the project looked at.
+    pub before: usize,
     pub planned: usize,
     pub all: usize,
 }
@@ -611,6 +615,9 @@ pub struct Covered {
 impl Display for Covered {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         write!(f, "{}: {} of {} looked at", self.what, self.looked, self.all)?;
+        if self.before > 0 {
+            write!(f, " ({} by other goals)", self.before)?;
+        }
         if self.planned > 0 { write!(f, ", {} planned or set aside", self.planned) } else { Ok(()) }
     }
 }
@@ -649,22 +656,24 @@ impl Graph {
         let leads = self.leads();
         for t in self.things.iter().filter(|t| t.is_lead && !t.outside) {
             let at = all.iter().position(|c| c.what == t.what).unwrap_or_else(|| {
-                all.push(Covered { what: t.what.clone(), looked: 0, planned: 0, all: 0 });
+                all.push(Covered { what: t.what.clone(), looked: 0, before: 0, planned: 0, all: 0 });
                 all.len() - 1
             });
             let is_looked = t.by.iter().any(|(id, sum)| sum.is_some() && self.counting(*id).is_some());
             all[at].all += 1;
-            all[at].looked += usize::from(is_looked);
-            all[at].planned += usize::from(!is_looked && !leads.iter().any(|l| std::ptr::eq(*l, t)));
+            let is_before = !is_looked && !t.before.is_empty();
+            all[at].looked += usize::from(is_looked || is_before);
+            all[at].before += usize::from(is_before);
+            all[at].planned += usize::from(!is_looked && !is_before && !leads.iter().any(|l| std::ptr::eq(*l, t)));
         }
         all
     }
 
-    /// What was found and may be followed, but nobody looked at yet, and neither an item nor a hint is about. A hint sets it aside. A file is
+    /// What was found and may be followed, but nobody looked at yet, also no other goal of the project, and neither an item nor a hint is about. A hint sets it aside. A file is
     /// one if an agent named it as such, and not if a call only was about it.
     pub fn leads(&self) -> Vec<&Thing> {
         let is_followed = |t: &Thing| t.by.iter().any(|(id, sum)| self.counting(*id).is_some_and(|n| sum.is_some() || matches!(n.kind, Kind::Item | Kind::Hint)));
-        self.things.iter().filter(|t| t.is_lead && !t.outside && !is_followed(t)).collect()
+        self.things.iter().filter(|t| t.is_lead && !t.outside && t.before.is_empty() && !is_followed(t)).collect()
     }
 }
 

@@ -287,6 +287,10 @@ impl Seen {
     }
 }
 
+fn outside(name: &str) -> String {
+    format!("{name} lies outside of what the user allowed, so nobody can follow it. It waits for them.")
+}
+
 pub(crate) fn folder_of(path: &Path) -> PathBuf {
     if path.is_dir() { path.into() } else { path.parent().unwrap_or(path).into() }
 }
@@ -796,7 +800,7 @@ impl Tools {
 
     /// The only open goal, or else none.
     fn only_goal(&self) -> Result<Result<NodeId, String>, String> {
-        let mut goals = self.view().graph().map_err(say)?.nodes;
+        let mut goals = self.view().own_graph().map_err(say)?.nodes;
         goals.retain(|n| n.kind == Kind::Goal && n.state == State::Open);
         Ok(match goals.as_slice() {
             [one] => Ok(one.id),
@@ -814,16 +818,32 @@ impl Tools {
         if names.is_empty() {
             return Ok(vec![]);
         }
-        let (graph, mut out) = (self.view().graph().map_err(say)?, vec![]);
+        let (graph, mut out) = (self.view().own_graph().map_err(say)?, vec![]);
         let told: BTreeSet<NodeId> = graph.nodes.iter().filter(|n| self.seen.may(&n.folders).is_ok()).map(|n| n.id).collect();
-        let all = graph.things;
+        let all = graph.things.clone();
+        let mut others = None;
         for name in names {
             // One that only stands where the session may not look is as good as not there.
             let is_told = |t: &&crate::Thing| t.name == name.trim() && t.by.iter().any(|(id, _)| told.contains(id));
             let mut found = all.iter().filter(is_told).peekable();
             match found.peek() {
-                None => return Err(format!("The map has nothing with the name {name:?}. Take it exactly as the record has it, without what it is.")),
-                Some(t) if t.outside => return Err(format!("{name} lies outside of what the user allowed, so nobody can follow it. It waits for them.")),
+                None => {
+                    // What another goal of the project found can be followed here too.
+                    let others = match &mut others {
+                        Some(o) => o,
+                        none => none.insert(self.view().elsewhere(&graph).map_err(say)?),
+                    };
+                    let is_told = |e: &&crate::elsewhere::Elsewhere| e.name == name.trim() && e.by.iter().any(|b| self.seen.may(&b.folders).is_ok());
+                    let found: Vec<_> = others.iter().filter(is_told).collect();
+                    if found.iter().any(|e| e.outside) {
+                        return Err(outside(name));
+                    }
+                    if found.is_empty() {
+                        return Err(format!("The map has nothing with the name {name:?}. Take it exactly as the record has it, without what it is."));
+                    }
+                    out.extend(found.into_iter().map(|e| Pointer { what: e.what.clone(), name: e.name.clone(), sum: None }));
+                }
+                Some(t) if t.outside => return Err(outside(name)),
                 Some(_) => out.extend(found.cloned().map(pointer)),
             }
         }
@@ -872,7 +892,7 @@ impl Tools {
                     self.things(&a.about)?
                 } else {
                     let of = |t: &crate::Thing| t.is_lead && t.by.iter().any(|(n, _)| *n == old.id);
-                    self.view().graph().map_err(say)?.things.into_iter().filter(of).map(pointer).collect()
+                    self.view().own_graph().map_err(say)?.things.into_iter().filter(of).map(pointer).collect()
                 };
                 let new = NewNode { things, ..self.node(old.kind, &a.text, job)? };
                 let id = self.task.replace(old.id, &new, self.words(&a.why, job)).map_err(say)?;
@@ -1044,7 +1064,7 @@ impl Tools {
         }
         let project = job.settings().project();
         let (path, rule) = place(project, a.path.as_deref().unwrap_or_default())?;
-        let (info, graph) = (self.view().info().map_err(say)?, self.view().graph().map_err(say)?);
+        let (info, graph) = (self.view().info().map_err(say)?, self.view().own_graph().map_err(say)?);
         let goals = graph.nodes.iter().filter(|n| n.kind == Kind::Goal).map(|n| n.text.as_str());
         let talk = job.talk();
         let said = talk.parts().iter().filter_map(|p| if let Part::User(t) = &p.what { Some(t.as_str()) } else { None });

@@ -9,7 +9,7 @@ use crate::types::*;
 use crate::{Error, View};
 use misan_harness::settings::display;
 use misan_harness::tools::cut;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 
 /// As the base counts it.
@@ -24,6 +24,8 @@ const LEAST: usize = 1_200;
 const PART: usize = 200;
 /// How many leads are named at once. The others come once these have items.
 const LEADS: usize = 60;
+/// The same for those of other goals of the project.
+const ELSEWHERE: usize = 20;
 /// Of what a node is about, when it is shown whole.
 const ABOUT: usize = 300;
 /// Kept free for what is said at the end.
@@ -172,7 +174,9 @@ impl<'a> Sight<'a> {
 ///
 /// A worker, who is at `own`, only hears how many other items there are: what they say is for whoever does them.
 pub(crate) fn overview(view: &View, most: usize, own: Option<NodeId>, sight: &mut Sight) -> Result<Words, Error> {
-    let (info, mut graph, limits) = (view.info()?, view.graph()?, view.in_force()?);
+    let (info, limits) = (view.info()?, view.in_force()?);
+    // A worker hears of no leads.
+    let mut graph = if own.is_some() { view.own_graph()? } else { view.graph_for(&mut |folders| sight.sees(folders))? };
     graph.nodes.iter_mut().for_each(|n| sight.of_aim(n));
     let mut p = Page { out: Words::default(), left: most.saturating_sub(END), left_out: vec![] };
     let title = within(&info.title);
@@ -272,6 +276,9 @@ pub(crate) fn overview(view: &View, most: usize, own: Option<NodeId>, sight: &mu
             p.left_out.push((format!("{} more of what was found and {}", all.len() - shown, if all[0].outside { "waits for the user" } else { "nobody looked at" }), String::new()));
         }
     }
+    if own.is_none() && !info.state.has_ended() {
+        elsewhere(view, &graph, &mut p, sight)?;
+    }
     if !info.todo.text.trim().is_empty() {
         if !sight.sees_texts(&info.todo.folders, &[&info.todo.text]) {
             p.left_out.push(("the to-do list, from a folder that you may not see".into(), String::new()));
@@ -340,6 +347,44 @@ pub(crate) fn overview(view: &View, most: usize, own: Option<NodeId>, sight: &mu
     Ok(p.out)
 }
 
+/// What other goals of the project found: how far they went through it, and what is still open there.
+fn elsewhere(view: &View, graph: &Graph, p: &mut Page, sight: &mut Sight) -> Result<(), Error> {
+    let mut all = view.elsewhere(graph)?;
+    // Only by those that the session may hear of.
+    all.iter_mut().for_each(|e| e.by.retain(|b| sight.sees(&b.folders)));
+    all.retain(|e| !e.by.is_empty());
+    let may: Vec<_> = all.iter().filter(|e| !e.outside).collect();
+    if may.is_empty() {
+        return Ok(());
+    }
+    let mut kinds: BTreeMap<&str, (usize, usize)> = BTreeMap::new();
+    for e in &may {
+        let k = kinds.entry(&e.what).or_default();
+        (k.0, k.1) = (k.0 + usize::from(e.is_looked), k.1 + 1);
+    }
+    let kinds: Vec<_> = kinds.iter().map(|(what, (looked, all))| within(&format!("{what}: {looked} of {all} looked at"))).collect();
+    p.out.from_others = true;
+    p.line(&format!("\nOther goals of this project found more than that: {}.", kinds.join("; ")));
+    let open: Vec<_> = may.into_iter().filter(|e| e.is_open()).collect();
+    if open.is_empty() || !p.line("\nStill open there. Add an item about one only if it serves this goal:") {
+        return Ok(());
+    }
+    let mut shown = 0;
+    for e in open.iter().take(if sight.whole { usize::MAX } else { ELSEWHERE }) {
+        let aside = e.aside().iter().map(ToString::to_string).collect::<Vec<_>>().join(", ");
+        let aside = if aside.is_empty() { aside } else { format!(", set aside by goal {aside}") };
+        if !p.line(&within(&format!("- {} {} (goal {}{aside})", e.what, e.name, e.by[0].task))) {
+            break;
+        }
+        shown += 1;
+        e.by[0].folders.iter().for_each(|f| if !p.out.folders.contains(f) { p.out.folders.push(f.clone()) });
+    }
+    if shown < open.len() {
+        p.left_out.push((format!("{} more that other goals left open", open.len() - shown), String::new()));
+    }
+    Ok(())
+}
+
 /// All of the to-do list. `Err` says for the model why it can't have it.
 pub(crate) fn todo(view: &View, sight: &mut Sight) -> Result<Result<Words, String>, Error> {
     let todo = view.info()?.todo;
@@ -373,7 +418,7 @@ pub(crate) fn limits(view: &View, sight: &mut Sight) -> Result<Words, Error> {
 
 /// All of a node. `Err` says for the model why it can't have it.
 pub(crate) fn one(view: &View, id: NodeId, sight: &mut Sight) -> Result<Result<Words, String>, Error> {
-    let mut graph = view.graph()?;
+    let mut graph = view.own_graph()?;
     graph.nodes.iter_mut().filter(|n| n.id == id).for_each(|n| sight.of_aim(n));
     let Some(n) = graph.nodes.iter().find(|n| n.id == id) else {
         return Ok(Err(format!("There is nothing with the number {id} in task {}. Without a number, GoalLook shows what there is.", view.id())));

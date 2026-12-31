@@ -253,7 +253,7 @@ fn part(mark: &str, title: &str, text: &str) -> String {
 /// What it is told, within about this many bytes.
 fn text(case: &Case, tools: &Tools, seen: &Seen, most: usize, form: &str, others: &AtomicBool) -> Result<String, Error> {
     let view = seen.task.view();
-    let (info, graph, mark) = (view.info()?, view.graph()?, crate::mark()?[..8].to_string());
+    let (info, graph, mark) = (view.info()?, view.graph_for(&mut |folders| tools.may_see(folders))?, crate::mark()?[..8].to_string());
     let hide = |t: &str| seen.settings.for_saving(t);
     let mut out = format!("The work is in the folder {}.\n\n", info.project);
     let mut wanted = vec![];
@@ -334,7 +334,7 @@ fn text(case: &Case, tools: &Tools, seen: &Seen, most: usize, form: &str, others
 /// What it is told of an item that was handed in, within about this many bytes.
 fn item(h: &HandedIn, tools: &Tools, seen: &Seen, most: usize, form: &str, others: &AtomicBool) -> Result<String, Error> {
     let view = seen.task.view();
-    let (info, graph, mark) = (view.info()?, view.graph()?, crate::mark()?[..8].to_string());
+    let (info, graph, mark) = (view.info()?, view.own_graph()?, crate::mark()?[..8].to_string());
     let hide = |t: &str| seen.settings.for_saving(t);
     others.fetch_or(h.item.from_others, Ordering::SeqCst);
     let mut out = format!("The work is in the folder {}.\n\n", info.project);

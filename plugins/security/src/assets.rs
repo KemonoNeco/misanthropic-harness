@@ -77,6 +77,8 @@ pub fn begins(records: &Records, map: &Map, gate: &Gate) -> Result<(), misan_dat
             all.name(gate, name);
         }
     }
+    // What other goals found is no target, and what was looked at in another test has to be looked at again.
+    map.task.keeps_apart()?;
     records.assets(map, &all.all, "the user")?;
     let known = map.task.view().graph()?.things;
     let ours = known.into_iter().filter(|t| [NAME, ADDRESS, SERVICE, ENDPOINT].contains(&t.what.as_str()));
