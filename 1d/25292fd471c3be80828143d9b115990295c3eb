@@ -1,0 +1,22 @@
+plugins/goals/src/assess.rs
+  s_007301b4ffd0cc::t_bd342a7866a929 58-59,76
+plugins/goals/src/planner.rs
+  s_007301b4ffd0cc::t_bd342a7866a929 56-57
+  s_007301b4ffd0cc::t_8849e4d7b638c3 58
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "1d25292fd471c3be80828143d9b115990295c3eb",
+  "prompts": {},
+  "sessions": {
+    "s_007301b4ffd0cc": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "8173afb7-f326-4e40-8a70-fa64d6cf8282",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "KemonoNeco <71939623+KemonoNeco@users.noreply.github.com>"
+    }
+  }
+}
