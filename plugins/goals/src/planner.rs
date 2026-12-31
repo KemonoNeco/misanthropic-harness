@@ -89,7 +89,7 @@ fn wakes(c: &Change) -> bool {
         "added" | "linked" | "map" => is_users,
         // An item that was given back is no news, and has no reason.
         "open" => is_users || !c.words.is_empty(),
-        "proven" | "claimed" | "reported" | "counts" | "used" => false,
+        "proven" | "claimed" | crate::claims::BEGUN | "reported" | "counts" | "used" => false,
         _ => true,
     }
 }
