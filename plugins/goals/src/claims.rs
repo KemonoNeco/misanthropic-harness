@@ -9,6 +9,9 @@ use std::time::Duration;
 /// After this many workers who began an item and were not heard of again, it is blocked. It could be what crashes them.
 const TRIES: i64 = 3;
 
+/// The change that a session began at an item. Its words are the session. It is news for nobody.
+pub(crate) const BEGUN: &str = "begun";
+
 /// One who works on items, one at a time.
 pub struct Worker {
     task: Task,
@@ -164,7 +167,9 @@ impl Claim {
         let session = clean(session);
         self.task.db().work(|w| {
             self.is_ours(w)?;
-            w.run("UPDATE goal_claims SET session = $2 WHERE item = $1", &[&self.item.0, &session]).map(|_| ())
+            w.run("UPDATE goal_claims SET session = $2 WHERE item = $1", &[&self.item.0, &session])?;
+            // The next try takes its place there, and who does that wants to know what this one did.
+            note(w, self.task.id(), self.task.who(), BEGUN, Some(self.item), &session)
         })
     }
 

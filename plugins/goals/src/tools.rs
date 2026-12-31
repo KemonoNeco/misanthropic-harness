@@ -142,7 +142,7 @@ impl Plugin for Tools {
         // What the session begins with counts too.
         marks.save().map_err(io::Error::other)?;
         to.hooks(marks.clone());
-        to.main_tool(Search::new(self.task.clone(), self.seen.clone(), marks.clone()));
+        to.main_tool(Search::new(self.task.clone(), self.seen.clone(), marks.clone(), matches!(self.who, Role::Worker(_))));
         let whats: Vec<_> = self.view().brings.iter().map(|e| e.what().to_string()).collect();
         for which in Which::ALL {
             if which.is_for(self.who) {
