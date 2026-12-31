@@ -485,7 +485,8 @@ The engine in `tools/workflow/script.rs` runs two kinds of scripts. Those of a w
 `print` and `console.log`, and the plugin has to make each call with `Job::caller`. If one call brought text by others, all that the script gives back is marked as theirs.
 
 **`programs/bridge`** shows goals to Claude Code and Codex over MCP, on its standard input and output. It joins the database of the home, asks no
-model and starts no work. For each text, it asks the clearance about the folders that this came from, and once more right before the answer goes
+model and starts no work. What it says of leads and coverage is counted by `Graph::leads` and `Graph::coverage` of the goals, over a copy of the map that
+only has what the client may see. For each text, it asks the clearance about the folders that this came from, and once more right before the answer goes
 out. A text of unknown origin is held back. Which service it is says the command line, never the client. A hint from there is saved as a text by
 others, from the folder `bridge/from-claude` or `bridge/from-codex` in the home, so no other service gets it unless you clear that folder. It lets
 go of the database two seconds after a call, since Claude Code kills its servers half a second after it asks them to end.

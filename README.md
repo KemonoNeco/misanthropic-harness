@@ -472,6 +472,9 @@ codex mcp add misan -- /path/to/misan-bridge --home /home/me/.misan-assistant --
   What was saved under `--local-only` stays hidden until you lift that.
 - **It only reads.** To let them add hints and withdraw work items too, write `{"changes": true}` into `bridge/settings.json` in the home. They
   can never set or close a goal, and no agent of the harness can write that file. What they add counts as a text by others.
+- **What agents found and nobody looked at yet** they get with `list_leads`, for goals that have not ended or for one that they name, and `read_coverage` says how far the map of a goal was gone through, counted as the harness does it.
+  Only what they may see is in the lists and in the counts.
+- **To follow a goal that is worked on**, `list_changes` gives what happened, and with the number that it names at its end only what came since.
 - **What was asked and shown** is in the record in the home.
 
 ## Features of the crate

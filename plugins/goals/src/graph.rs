@@ -380,10 +380,13 @@ impl View {
             for r in w.rows(sql, &[&self.id.0])? {
                 if last.replace(r.get::<_, i64>(0)) != Some(r.get(0)) {
                     let ties = ties.remove(&r.get(0)).unwrap_or_default();
-                    things.push(Thing { what: r.get(1), name: r.get(2), by: vec![], ties, outside: r.get(5), is_lead: false, before: vec![] });
+                    things.push(Thing { what: r.get(1), name: r.get(2), by: vec![], ties, outside: r.get(5), is_lead: false, found_by: vec![], before: vec![] });
                 }
                 if let Some(t) = things.last_mut() {
-                    t.is_lead |= r.get::<_, bool>(6);
+                    if r.get(6) {
+                        t.is_lead = true;
+                        t.found_by.push(NodeId(r.get(3)));
+                    }
                     t.by.push((NodeId(r.get(3)), r.get(4)));
                 }
             }
