@@ -127,6 +127,18 @@ fn the_variable_of_a_server_from_before_is_kept_from_commands_too() {
     run(&[]);
 }
 
+/// On Windows, the first thread of a program has 1 MiB, and a session needs more.
+#[cfg(unix)]
+#[test]
+fn a_session_needs_little_room_on_the_first_stack() {
+    let (home, model) = (home(), Ollama::new());
+    std::fs::create_dir(home.path().join("project")).unwrap();
+    let mut c = Command::new("sh");
+    c.args(["-c", "ulimit -s 900; exec \"$0\" \"$@\"", env!("CARGO_BIN_EXE_misan"), "--model", "m", "--api", "ollama", "--window", "9000", "--url", &model.url]);
+    let out = c.args(["--sessions", "../sessions", "-p", "go"]).current_dir(home.path().join("project")).env("HOME", home.path()).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+}
+
 /// Criteria 2.9 and 2.10 for the search. Without the file, nothing about the tools changes.
 #[test]
 fn it_searches_with_the_service_that_the_user_set_and_only_there() {
