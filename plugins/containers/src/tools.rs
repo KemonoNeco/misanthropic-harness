@@ -11,7 +11,7 @@ use misan_gate::XTool;
 use misan_harness::guard::{stamp, Job};
 use misan_harness::plugin::Registry;
 use misan_harness::settings::Paths;
-use misan_harness::tools::{args, cut, picture, Access, Output, Plan, Spec, Tool};
+use misan_harness::tools::{args, cut, files, picture, Access, Output, Plan, Spec, Tool};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::fmt::Write as _;
@@ -384,9 +384,12 @@ async fn read(room: &Inner, job: &Job) -> Result<Output, String> {
         let (image, said) = picture::show(&bytes, format)?;
         return Ok(Output { read, images: vec![image], ..Output::ok(said) });
     }
-    let text = text(bytes, &shown)?;
+    let (text, count) = match files::damaged(&bytes) {
+        Some((text, count)) => (text, Some(count)),
+        None => (text(bytes, &shown)?, None),
+    };
     let (start, limit) = (a.offset.unwrap_or(1).max(1), a.limit.unwrap_or(LINES).min(LINES));
-    let mut out = String::new();
+    let mut out = count.map(files::says_damaged).unwrap_or_default();
     let mut lines = text.lines().enumerate().skip(start - 1).peekable();
     let mut count = 0;
     while let Some((i, line)) = lines.next_if(|_| count < limit && out.len() < TOTAL_BYTES) {

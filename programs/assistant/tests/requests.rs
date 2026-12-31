@@ -89,7 +89,7 @@ async fn requests_are_only_kept_while_the_user_wants_it() {
     assert!(requests::status(home).unwrap().contains("for 2 days"));
     // The model gets the same as before, apart from what differs in each session.
     let on = say(home, &s, "hello").await;
-    let tools = |t: &str| serde_json::from_str::<Value>(t).unwrap()["tools"].clone();
+    let tools = |t: &str| misan_testkit::of_any_session(&serde_json::from_str::<Value>(t).unwrap()["tools"]);
     let (now, before) = (tools(&on), tools(&sent));
     // One by one, since all of them are too long to see what differs.
     now.as_array().unwrap().iter().zip(before.as_array().unwrap()).for_each(|(a, b)| assert_eq!(a, b));

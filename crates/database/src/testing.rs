@@ -169,17 +169,16 @@ pub fn kill(pid: u32) {
 /// The same with all processes that it started.
 fn kill_all(pid: u32) {
     if cfg!(windows) {
-        // It fails if one of them ended by itself in this moment, so only whether the server is gone counts.
-        let done = std::process::Command::new("taskkill").args(["/F", "/T", "/PID", &pid.to_string()]).output().unwrap();
-        let is_there = || {
-            let all = std::process::Command::new("tasklist").args(["/NH", "/FO", "CSV", "/FI", &format!("PID eq {pid}")]).output().unwrap();
-            String::from_utf8_lossy(&all.stdout).contains(&format!("\"{pid}\""))
-        };
-        let start = std::time::Instant::now();
-        while is_there() {
-            assert!(start.elapsed() < std::time::Duration::from_secs(10), "{}", String::from_utf8_lossy(&done.stderr));
-            std::thread::sleep(std::time::Duration::from_millis(50));
-        }
+        // The server first: it starts others in the place of those that end, and one that it had just made when it is killed would never
+        // run nor end, and keep its port and the file of its messages.
+        let children = format!("Get-CimInstance Win32_Process -Filter \"ParentProcessId={pid} AND Name='postgres.exe'\"");
+        let end = format!(
+            "$ErrorActionPreference = 'SilentlyContinue'; Stop-Process -Id {pid} -Force; \
+             foreach ($i in 1..100) {{ $all = @({children}); if ($all.Count -eq 0 -and -not (Get-Process -Id {pid})) {{ exit 0 }}; \
+             $all | ForEach-Object {{ Stop-Process -Id $_.ProcessId -Force }}; Start-Sleep -Milliseconds 50 }}; exit 1"
+        );
+        let done = std::process::Command::new("powershell").args(["-NoProfile", "-NonInteractive", "-Command", &end]).output().unwrap();
+        assert!(done.status.success(), "the server {pid} still runs: {}", String::from_utf8_lossy(&done.stderr));
         return;
     }
     // An option for each column, since on macOS all after the first `=` is the heading.
