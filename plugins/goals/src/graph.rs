@@ -451,7 +451,6 @@ impl View {
         Ok(told)
     }
 
-    /// The last session of its one agent, what that said last, and the tests that it changed, if there are any.
     /// Whether it shares its map with no other goal, as [`Task::keeps_apart`] has it.
     pub fn is_apart(&self) -> Result<bool, Error> {
         let rows = self.db.look(|w| w.rows("SELECT apart FROM goal_tasks WHERE id = $1", &[&self.id.0]))?;
@@ -475,6 +474,7 @@ impl View {
         Ok(Words { text: String::new(), from_others: rows[0].get(0), folders: paths(&rows[0], 1) })
     }
 
+    /// The last session of its one agent, what that said last, and the tests that it changed, if there are any.
     pub(crate) fn last_words(&self) -> Result<HashMap<String, String>, Error> {
         let sql = "SELECT DISTINCT ON (what) what, words FROM goal_events WHERE task = $1 AND what IN ('session', 'said', 'tests')
                    ORDER BY what, id DESC";
