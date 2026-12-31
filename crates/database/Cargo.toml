@@ -19,6 +19,9 @@ tar = { version = "0.4", default-features = false }
 tokio = { version = "1.55.0", features = ["rt", "time", "net"] }
 tokio-postgres = "0.7.19"
 
+[target.'cfg(windows)'.dependencies]
+misan-apart = { path = "../apart" }
+
 [dev-dependencies]
 misan-database = { path = ".", features = ["testing"] }
 tempfile = "3.27.0"

@@ -1,0 +1,12 @@
+[package]
+name = "misan-apart"
+version = "0.1.0"
+edition.workspace = true
+publish.workspace = true
+description = "Starts a program on Windows that gets none of our handles, so that one that goes on after us keeps no file of ours open."
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Security", "Win32_System_Threading"] }
+
+[dev-dependencies]
+tempfile = "3.27.0"

@@ -41,7 +41,7 @@ Code outside the guard can't make a `Job`, so no other path compiles. What is pr
 
 ## The base
 
-The base is `crates/gate`, `crates/database` and `crates/harness`: what a session needs whatever it is used for. It never depends on a
+The base is `crates/gate`, `crates/database` with `crates/apart`, and `crates/harness`: what a session needs whatever it is used for. It never depends on a
 plugin, which `crates/harness/tests/layers.rs` checks.
 
 | Module | What it does |
@@ -201,7 +201,8 @@ gone learns nothing. A copy of the folder names the same port and has the same p
 `postmaster.pid` a random time, and only goes on if the server sees that time. A copy gets a server of its own. If another PostgreSQL has the
 old port after a crash, a new server is started on another one. The programs of the server get only the few variables of the environment that
 they need. The first program starts the server, others join, and the last one stops it, also if its own start failed. If a program
-is killed, the server goes on until the next one ends. The program files can also lie in another folder
+is killed, the server goes on until the next one ends. On Windows it is started with none of the program's handles (`crates/apart`), so
+it keeps no file open that the program's output went to, and a supervisor can move that log and start the program again. The program files can also lie in another folder
 that several servers share (`Server::start_with_programs`). The programs of the user don't use that. The measure in eval/growth does. The last program that uses a server stops it. A thread can have the last copy of the
 database when a program ends, so misan, the assistant and Discord wait up to 5 seconds for that at their end (`all_let_go`). On Linux
 and macOS, the windows and Discord also end in good order if they get SIGTERM or their terminal is closed. After `nohup`, a closed

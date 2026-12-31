@@ -20,9 +20,9 @@ fn wrong(metadata: &Value) -> Vec<String> {
             let (name, to) = (text(&d["name"]), place(&d["path"]));
             let is_plugin = name.starts_with("misan-plugin-") || to.as_ref().is_some_and(|t| t.starts_with("plugins/"));
             let allowed = match (from.trim_end_matches("/Cargo.toml"), &to) {
-                ("crates/gate", Some(_)) => false,
+                ("crates/apart" | "crates/gate", Some(_)) => false,
                 // Its own tests use it with one more feature.
-                ("crates/database", Some(t)) => t == "crates/database",
+                ("crates/database", Some(t)) => t == "crates/database" || t == "crates/apart",
                 ("crates/harness", Some(t)) => t == "crates/gate" || t == "crates/database",
                 _ => true,
             };

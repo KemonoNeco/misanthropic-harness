@@ -31,6 +31,7 @@ still changing.
 | [crates/gate](crates/gate) | The rule check, proven with [Verus](https://github.com/verus-lang/verus) |
 | [crates/harness](crates/harness) | The base harness: core loop, guard, tools, model connections, record |
 | [crates/database](crates/database) | PostgreSQL for the harness, with a private server that needs [nothing installed](docs/architecture.md#the-database) |
+| [crates/apart](crates/apart) | Starts a program on Windows that gets none of the handles of the one that starts it, as the database server needs |
 | [crates/import](crates/import) | How programs open their saved sessions, and the takeover of those that earlier versions saved with SQLite |
 | [crates/testkit](crates/testkit) | Runs what you build in a real session with a scripted model and user, for tests |
 | [crates/tui](crates/tui) | Optional: the window in the terminal |
