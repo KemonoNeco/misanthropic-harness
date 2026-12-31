@@ -792,6 +792,10 @@ fn start() -> Result<ExitCode, Failed> {
 }
 
 fn main() -> ExitCode {
+    misan_harness::with_room(all)
+}
+
+fn all() -> ExitCode {
     let done = start();
     // A thread can still use the database, whose server would else go on. Before anything is printed, which fails without a terminal.
     misan_database::all_let_go(LETS_GO);

@@ -90,7 +90,10 @@ async fn requests_are_only_kept_while_the_user_wants_it() {
     // The model gets the same as before, apart from what differs in each session.
     let on = say(home, &s, "hello").await;
     let tools = |t: &str| serde_json::from_str::<Value>(t).unwrap()["tools"].clone();
-    assert_eq!(tools(&on), tools(&sent));
+    let (now, before) = (tools(&on), tools(&sent));
+    // One by one, since all of them are too long to see what differs.
+    now.as_array().unwrap().iter().zip(before.as_array().unwrap()).for_each(|(a, b)| assert_eq!(a, b));
+    assert_eq!(now.as_array().unwrap().len(), before.as_array().unwrap().len());
     let files = kept(home);
     assert_eq!(files.len(), 1);
     let text = std::fs::read_to_string(&files[0]).unwrap();
@@ -124,7 +127,7 @@ async fn the_agent_neither_turns_it_on_or_off_nor_reads_what_is_kept() {
         json!(["Bash", {"command": "/opt/bin/misan-assistant requests off"}]),
         json!(["Bash", {"command": "sh -c 'misan-assistant  requests off'"}]),
         json!(["Bash", {"command": "misan --model m --requests 3 -p hi"}]),
-        json!(["Bash", {"command": format!("cat {}", old.display())}]),
+        json!(["Bash", {"command": format!("cat {}", misan_harness::settings::display(&old))}]),
         json!(["Read", {"file_path": old}]),
         json!(["Read", {"file_path": file}]),
         json!(["Write", {"file_path": file, "content": "{\"days\":365}"}]),
@@ -150,9 +153,9 @@ async fn the_agent_can_not_allow_changes_through_the_bridge() {
         }
         for call in [
             json!(["Write", {"file_path": file, "content": "{\"changes\":true}"}]),
-            json!(["Bash", {"command": format!("mkdir -p {0} && echo '{{\"changes\":true}}' > {0}/settings.json", home.join("bridge").display())}]),
-            json!(["Bash", {"command": format!("cd {} && echo '{{\"changes\":true}}' > bridge/settings.json", home.display())}]),
-            json!(["Bash", {"command": format!("rm -rf {}", home.join("bridge").display())}]),
+            json!(["Bash", {"command": format!("mkdir -p {0} && echo '{{\"changes\":true}}' > {0}/settings.json", misan_harness::settings::display(&home.join("bridge")))}]),
+            json!(["Bash", {"command": format!("cd {} && echo '{{\"changes\":true}}' > bridge/settings.json", misan_harness::settings::display(home))}]),
+            json!(["Bash", {"command": format!("rm -rf {}", misan_harness::settings::display(&home.join("bridge")))}]),
         ] {
             let end = say(home, &s, &format!("do:{call}")).await;
             let v: Value = serde_json::from_str(&end).unwrap();
