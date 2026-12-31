@@ -13,7 +13,10 @@ In the window of `misan` or the assistant:
 ```
 
 The last line sets a goal, which `/goal` shows, pauses and stops like any other. It asks you once, with the whole list. After that it runs by
-itself, and only asks before something that can change a target. `/targets help` shows the rest.
+itself, and only asks before something that can change a target.
+
+Agents can begin tests too: ask your assistant for one, also in a chat, and it proposes it as a goal. Only you change the list, at your
+computer. `/targets help` shows the rest.
 
 ## What holds
 
@@ -22,7 +25,8 @@ itself, and only asks before something that can change a target. `/targets help`
 - **An area** is a domain with all below it, or a range of addresses (at most a /16, or a /32 for IPv6). What is found in it is tested without
   another question. A name in it may lead to any public address, but never into a private network that you didn't name. Exceptions go first.
 - **What is found outside** is noted and left alone. `/targets offers 3` shows what goal 3 found there.
-- **Your yes** is kept with the goal. It asks again if the list, an address or the limit of requests changed, or after testing was off.
+- **Your yes** is for the list as it is, and holds for later tests of it. It asks again if the list, an address or the limit of requests
+  changed, or after testing was off. The limit counts for each test.
 - **A finding** counts once the harness itself sent its request and saw it. The evidence is kept with a checksum.
 - **A proxy** in your variables is not used, since nobody could then say which address a request went to. The question says so.
 

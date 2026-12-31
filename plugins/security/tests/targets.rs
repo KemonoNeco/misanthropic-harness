@@ -241,13 +241,18 @@ async fn a_fresh_installation_has_none_of_it() {
     let why = security.begin(&user, &goals, goal(&goals)).await.err().unwrap();
     assert!(why.contains("off") && user.1.lock().unwrap().is_empty(), "{why}");
     // The plugin for all sessions adds no tool and no text.
-    let (with, without) = (Kit::new(move || targets.keeper()), Kit::new(|| Arc::new(Nothing)));
-    let (with, without) = (with.run([], []).await, without.run([], []).await);
+    let (told, off) = (targets.clone(), targets.clone());
+    let (with, told, without) = (Kit::new(move || targets.keeper()), Kit::new(move || told.told()), Kit::new(|| Arc::new(Nothing)));
+    let (with, told, without) = (with.run([], []).await, told.run([], []).await, without.run([], []).await);
+    assert_eq!((told.tools.len(), told.system.len()), (without.tools.len(), without.system.len()));
     assert_eq!(with.tools, without.tools);
     assert!(!with.tools.iter().any(|t| TOOLS.contains(&t.as_str())), "{:?}", with.tools);
     assert_eq!(with.system.len(), without.system.len());
     // And it left nothing behind: no file and no table.
     assert!(!dir.path().join("security").exists());
+    off.turn(true).unwrap();
+    let on = Kit::new(move || off.told()).run([], []).await;
+    assert!(on.system.contains("propose a goal that begins with \"Security test:\""), "{}", on.system);
     assert!(testing::ask(db.place(), "SELECT tablename::text FROM pg_tables WHERE tablename LIKE 'security%'").is_empty());
 }
 
@@ -268,7 +273,8 @@ async fn a_test_begins_only_with_the_users_yes_and_ends_with_its_goal() {
     let has_proxy = names.iter().any(|n| std::env::var(n).is_ok_and(|v| !v.is_empty()));
     assert_eq!(says.contains("goes around it"), has_proxy, "{says}");
     for no in [Answer::No, Answer::Nobody, Answer::NoBecause("later".into()), Answer::YesBy("a judge".into())] {
-        assert!(h.security().begin(&Window::says(no), &h.goals(), h.goal()).await.is_err());
+        // Another list, since they said yes to this one.
+        assert!(h.security().most(Some(9_999)).begin(&Window::says(no), &h.goals(), h.goal()).await.is_err());
     }
     let tests = testing::ask(h.db.place(), "SELECT id FROM security_tests");
     assert_eq!(tests, [test.id()], "a test without a yes was noted");
@@ -285,18 +291,17 @@ async fn a_test_begins_only_with_the_users_yes_and_ends_with_its_goal() {
     start(test.clone()).await.unwrap();
     h.goals().task(of, "user").unwrap().unwrap().stop().unwrap();
     assert!(start(test).await.unwrap_err().contains("has ended"));
-    // Going on with a goal asks again only if something is not as they saw it.
-    let (goals, of) = (h.goals(), h.goal());
+    // The yes is for the list, so whoever begins another test of it, or goes on with one, asks again only if something is not as they saw it.
+    let goals = h.goals();
     let asks = async || {
         let user = Window::says(Answer::Yes);
-        h.security().begin(&user, &goals, of).await.unwrap();
+        h.security().begin(&user, &goals, h.goal()).await.unwrap();
         let n = user.1.lock().unwrap().len();
         n
     };
-    assert_eq!((asks().await, asks().await), (1, 0));
+    assert_eq!((asks().await, asks().await), (0, 0));
     let user = Window::says(Answer::No);
-    assert!(h.security().begin(&user, &goals, h.goal()).await.is_err(), "the yes for one goal counted for another");
-    assert!(h.security().most(Some(9_999)).begin(&user, &goals, of).await.is_err(), "it counted for more requests");
+    assert!(h.security().most(Some(9_999)).begin(&user, &goals, h.goal()).await.is_err(), "it counted for more requests");
     h.names.lead("shop.example", &["192.0.2.9"]);
     assert_eq!((asks().await, asks().await), (1, 0));
     h.targets.add("http://127.0.0.1:82".parse().unwrap()).unwrap();

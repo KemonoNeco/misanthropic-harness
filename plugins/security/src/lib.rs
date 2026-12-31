@@ -209,19 +209,14 @@ impl Security {
     }
 
     /// Begins a test: freezes the list as it is now, looks up where its names lead, and asks the user in person. `user` has to be the way
-    /// to them, never a model that decides for them. The yes is for the sessions that work on this goal, all together: they share one gate, with
-    /// its limits. It ends with the goal. Going on with the goal later calls this again, and asks only if the list, an address or the limit is not
-    /// what they said yes to.
+    /// to them, never a model that decides for them. The yes is for the list as it is, so later tests of just that begin without a question,
+    /// whoever sets their goal, until the list, an address or the limit is not what they said yes to. All sessions of one goal share one gate,
+    /// with its limits, and it ends with the goal.
     pub async fn begin(&self, user: &dyn Approver, goals: &Goals, goal: TaskId) -> Result<Test, String> {
         if !self.targets.is_on() {
-            return Err("Security testing is off. Only the user can turn it on, in the window.".into());
+            return Err("Security testing is off. Only the user can turn it on, in the window at their computer.".into());
         }
-        let (of, at) = (goals.clone(), goal);
-        let which = tokio::task::spawn_blocking(move || of.task(at, "security test")?.map(|t| t.view().info()).transpose());
-        let which = which.await.map_err(|e| e.to_string())?.map_err(|e| format!("The goal can't be read: {e}."))?;
-        let which = which.ok_or_else(|| format!("There is no goal {goal}."))?;
-        let which = format!("{goal} {} {:?}", which.title, which.made);
-        let list = targets::freeze(&self.targets, &*self.resolver, self.most, &which, user).await?;
+        let list = targets::freeze(&self.targets, &*self.resolver, self.most, user).await?;
         let gate = Arc::new(Gate::new(list.clone(), self.scan, self.resolver.clone(), self.roots.clone(), self.most, self.pace));
         let (db, kept, goals, by) = (self.db.clone(), list.clone(), goals.clone(), gate.clone());
         let noted = tokio::task::spawn_blocking(move || {

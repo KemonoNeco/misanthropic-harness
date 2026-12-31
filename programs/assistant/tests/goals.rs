@@ -538,7 +538,7 @@ async fn the_agent_proposes_a_goal_and_learns_from_it_once_it_ended() {
     let asked = user.0.lock().unwrap().join("\n");
     assert!(asked.contains("Your agent proposes a goal") && asked.contains("test -f made") && asked.contains("at most $3.00") && asked.contains("models.example") && !asked.contains("my shop"), "{asked}");
     let sent = model.0 .0.lock().unwrap().join("\n");
-    assert!(!sent.contains("my shop") || sent.contains("Only the user begins a security test"), "{sent}");
+    assert!(!sent.contains("my shop") || sent.contains("Security tests are off"), "{sent}");
     tokio::time::timeout(Duration::from_secs(60), desk.rests()).await.unwrap();
     assert!(home.path().join("workspace/made").exists());
     drop(agent);
@@ -731,17 +731,13 @@ async fn wherever_the_owner_talks_the_agent_proposes_goals_and_others_get_nothin
     }
 }
 
-/// What the owner types does the same as in the window, but for what only they may begin at their computer.
+/// What the owner types does the same as in the window.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_goal_that_is_typed_elsewhere_begins_pauses_and_waits_after_a_restart() {
     let (dir, town) = (tempfile::tempdir().unwrap(), Arc::new(Town::default()));
     let model = Arc::new(Talker(Friend::default(), Mutex::default()));
     let host = in_town(dir.path(), &model, &town);
     assert!(host.goal(host::Readers::Owner, "help").await.contains("!goal set TEXT"));
-    for typed in ["set Security test: my shop", "suggest security test: my shop", "Security test: my own shop"] {
-        assert!(host.goal(host::Readers::Owner, typed).await.contains("only begins at your computer"), "{typed}");
-    }
-    assert!(!host.goal(host::Readers::Owner, "").await.contains("shop"));
     let text = host.goal(host::Readers::Owner, "set Have a file\ncheck: test -f made").await;
     assert!(text.contains("Goal 1"), "{text}");
     // Where others read, a goal can only be paused and stopped, and nothing else of the home is told, whichever program asks.
@@ -763,11 +759,11 @@ async fn a_goal_that_is_typed_elsewhere_begins_pauses_and_waits_after_a_restart(
     host.close().await;
 }
 
-/// One that was begun at the computer goes on only there, whatever the owner types elsewhere.
+/// One that was begun at the computer goes on elsewhere too, by the same rules: with such tests off, it does nothing.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_security_test_from_the_computer_does_not_go_on_elsewhere() {
+async fn a_security_test_goes_on_elsewhere_by_the_same_rules() {
     if misan_plugin_security::Targets::of_user().is_some_and(|t| t.is_on()) {
-        eprintln!("SKIPPED a_security_test_from_the_computer_does_not_go_on_elsewhere: whoever runs this has turned security tests on");
+        eprintln!("SKIPPED a_security_test_goes_on_elsewhere_by_the_same_rules: whoever runs this has turned security tests on");
         return;
     }
     let (dir, town) = (tempfile::tempdir().unwrap(), Arc::new(Town::default()));
@@ -779,10 +775,15 @@ async fn a_security_test_from_the_computer_does_not_go_on_elsewhere() {
     drop(desk);
 
     let host = in_town(dir.path(), &Arc::new(Talker(Friend::default(), Mutex::default())), &town);
-    for no in ["go 1", "budget 1 rounds: 99", "no 1 look again", "tell 1 look at all"] {
-        let said = host.goal(host::Readers::Owner, no).await;
-        assert!(said.contains("only begins at your computer"), "{no}: {said}");
+    assert!(host.goal(host::Readers::Owner, "go 1").await.contains("Goal 1 goes on"));
+    let since = std::time::Instant::now();
+    loop {
+        host.tell_owner().await;
+        if town.posted.lock().unwrap().iter().any(|(at, t)| *at == DIRECT && t.contains("those are off")) {
+            break;
+        }
+        assert!(since.elapsed() < Duration::from_secs(60), "{:?}", town.posted.lock().unwrap());
+        tokio::time::sleep(Duration::from_millis(200)).await;
     }
-    assert!(host.goal(host::Readers::Owner, "show 1").await.contains("my shop"));
     host.close().await;
 }
