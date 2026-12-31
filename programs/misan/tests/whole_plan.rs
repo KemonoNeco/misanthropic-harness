@@ -589,7 +589,7 @@ fn a_key_that_the_work_meets_is_left_nowhere() {
     all.extend(more);
     let mut program = w.command(&all);
     // With a proxy that is there already, no request of a command is recorded.
-    ["http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY", "all_proxy", "ALL_PROXY"].iter().for_each(|n| drop(program.env_remove(n)));
+    ["http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY", "all_proxy", "ALL_PROXY"].iter().for_each(|n| _ = program.env_remove(n));
     let out = program.env("SERVICE_KEY", KEY).env("SOME_API_KEY", KEY).env("SHOP", &url).output().unwrap();
     let said = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
     assert!(out.status.success(), "{said}");
