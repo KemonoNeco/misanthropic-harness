@@ -62,6 +62,7 @@ impl T {
             clears: Box::new(|service, folder| format!("clears {service} {}", folder.display())),
             local_only: None,
             gear: Arc::new(misan_plugin_crew::Gear { keep: None, may_keep: Box::new(|_| true), scripts: false, terminals: false, browser: None }),
+            knows: None,
             tests: None,
             month: "Say another one.".into(),
             budget: Box::new(move || Budget::open(&db, &folder, Budget::DEFAULT, 0).map_err(|e| e.to_string())),

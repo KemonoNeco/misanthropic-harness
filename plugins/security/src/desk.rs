@@ -43,7 +43,8 @@ pub fn as_goal(typed: &str) -> Option<String> {
     (word == "test" && !rest.trim().is_empty()).then(|| format!("set {TEST} {}", rest.trim()))
 }
 
-fn is_test(title: &str) -> bool {
+/// Whether a goal that begins with this line is a test.
+pub fn is_test(title: &str) -> bool {
     title.trim_start().get(..TEST.len()).is_some_and(|t| t.eq_ignore_ascii_case(TEST))
 }
 

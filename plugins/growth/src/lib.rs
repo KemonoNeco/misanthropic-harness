@@ -8,7 +8,9 @@
 
 mod digest;
 mod drafts;
+mod goal;
 mod kinds;
+mod known;
 pub mod learned;
 mod overdue;
 mod program;
@@ -22,6 +24,8 @@ mod topics;
 mod voice;
 
 pub use drafts::{of as drafts, Draft};
+pub use goal::{learn, went_over, Past};
+pub use known::Known;
 pub use program::{proof_failed, proof_had_failed, proof_passed, recent, take_back, Recent, Tried};
 pub use review::{due, review, Done, Failed, Reviews};
 pub use skills::proven;
@@ -103,19 +107,26 @@ pub(crate) enum Mode {
         others: bool,
     },
     TidyUp { batch: String, drafts: bool, projects: Vec<String> },
+    /// The agent goes over what other agents did for a goal of the user. All that comes of it has to wait, since nothing in it is the user's word.
+    Goal { name: String, projects: Vec<String>, others: bool },
 }
 
 impl Mode {
     pub(crate) fn by(&self) -> By {
         match self {
             Mode::Talk => By::Talk,
-            Mode::Review { .. } => By::Review,
+            Mode::Review { .. } | Mode::Goal { .. } => By::Review,
             Mode::TidyUp { .. } => By::TidyUp,
         }
     }
 
     pub(crate) fn drafts(&self) -> bool {
-        matches!(self, Mode::Review { drafts: true, .. } | Mode::TidyUp { drafts: true, .. })
+        matches!(self, Mode::Review { drafts: true, .. } | Mode::TidyUp { drafts: true, .. } | Mode::Goal { .. })
+    }
+
+    /// What it goes over can hold text by others, though that stands in its task and is nothing that the session heard.
+    pub(crate) fn has_others(&self) -> bool {
+        matches!(self, Mode::Goal { others: true, .. })
     }
 
     /// Where all that the model of a review or a tidy-up gets to read was said.
@@ -123,8 +134,13 @@ impl Mode {
         match self {
             Mode::Talk => None,
             Mode::Review { project, .. } => Some(vec![project.clone()]),
-            Mode::TidyUp { projects, .. } => Some(projects.clone()),
+            Mode::TidyUp { projects, .. } | Mode::Goal { projects, .. } => Some(projects.clone()),
         }
+    }
+
+    /// The goal that it goes over.
+    pub(crate) fn name(&self) -> Option<String> {
+        if let Mode::Goal { name, .. } = self { Some(name.clone()) } else { None }
     }
 
     pub(crate) fn batch(&self) -> Option<String> {
@@ -274,7 +290,7 @@ impl Growth {
         if let (Mode::Talk, Some(folder)) = (mode, to.agent_folder()) {
             review::begin(&Learned::new(folder, to.utc_offset()));
         }
-        if let (Mode::Review { .. } | Mode::TidyUp { .. }, Some(folder)) = (mode, to.agent_folder()) {
+        if let (Mode::Review { .. } | Mode::TidyUp { .. } | Mode::Goal { .. }, Some(folder)) = (mode, to.agent_folder()) {
             // Its prompt has none of the files of the agent.
             let learned = Learned::new(folder, offset);
             let from = "These files are the user's, and stay as they are. The agent has them in its prompt too, so don't repeat what they say.";
@@ -306,7 +322,7 @@ impl Growth {
         to.guard(&folder.join("learned"));
         let talks = matches!(mode, Mode::Talk);
         // A tidy-up has the card and all notes in its task.
-        let reviews = matches!(mode, Mode::Review { .. });
+        let reviews = matches!(mode, Mode::Review { .. } | Mode::Goal { .. });
         if self.character && reviews {
             let h = here.clone();
             let from = "This is the text that what=self changes, as it is now. It says how the agent talks with its user, and not how you work here.";

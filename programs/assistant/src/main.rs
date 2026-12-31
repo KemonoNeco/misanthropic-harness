@@ -497,7 +497,11 @@ impl Approver for Nobody {
 
 impl Program for Window {
     fn config(&self, resume: Option<&str>) -> Result<Config, String> {
-        self.0.conversation(resume)
+        let mut c = self.0.conversation(resume)?;
+        if let Some(OwnGoals(desk, apart)) = &self.3 {
+            self.0.talks_of_goals(&mut c, desk, apart.clone());
+        }
+        Ok(c)
     }
     fn model(&self, name: &str, _: Option<&str>) -> Result<Arc<dyn Model>, String> {
         self.0.model(name)
@@ -646,7 +650,7 @@ async fn talk(assistant: Assistant, choices: Choices, key: Option<String>, newes
         false => None,
     };
     let assistant = cleared(assistant, resume.as_deref())?;
-    let config = assistant.conversation(resume.as_deref())?;
+    let mut config = assistant.conversation(resume.as_deref())?;
     if let Some(why) = assistant.no_fence() {
         println!("Scripts can't run in a fence here, so commands ask as they always do: {why}.");
     }
@@ -666,6 +670,7 @@ async fn talk(assistant: Assistant, choices: Choices, key: Option<String>, newes
     let apart = Arc::<Apart>::default();
     let to = apart.clone();
     let desk = assistant.goals("/goal ", apart.clone(), move |t| to.say(t)).await?;
+    assistant.talks_of_goals(&mut config, &desk, apart.clone());
     let waits = desk.clone();
     if let Some(text) = tokio::task::spawn_blocking(move || waits.waits()).await?? {
         apart.say(&text);

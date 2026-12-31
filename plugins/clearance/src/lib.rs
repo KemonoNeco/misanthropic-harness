@@ -162,6 +162,18 @@ impl Session {
         self.note(&all.into_iter().collect::<Vec<_>>())
     }
 
+    /// Whether the session may be given a text from these folders, for the service of its model or for one on this computer. If so, they count as
+    /// read here ([`Session::counts`]). The error is for the model, and names no folder. It waits for the database.
+    pub fn hands(&self, service: Option<&str>, folders: &[PathBuf]) -> Result<(), String> {
+        for f in folders {
+            let missing = service.map_or(Ok(vec![]), |s| self.clearance.missing(s, f, false)).map_err(|e| e.to_string())?;
+            if !missing.is_empty() {
+                return Err("the user has not cleared its folder for this service".into());
+            }
+        }
+        self.counts(folders).map_err(|e| e.to_string())
+    }
+
     fn now(&self) -> std::sync::MutexGuard<'_, Now> {
         self.now.lock().unwrap_or_else(PoisonError::into_inner)
     }

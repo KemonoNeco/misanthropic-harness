@@ -248,6 +248,7 @@ async fn does(hall: &Arc<Hall>, post: &Post, hand: &Hand, claim: &Arc<Claim>, re
     let h = hall.clone();
     let folders = aside(move || Ok(h.task().view().node(item)?.map(|n| n.folders).unwrap_or_default())).await.map_err(fault)?;
     let (h, c, model, shows) = (hall.clone(), claim.clone(), ready.model.clone(), ready.prepared.shows.clone());
+    let knows = ready.prepared.knows.clone();
     let before = claim.session().map(String::from);
     let most = overview::room(ready.model.window()) * 2;
     let look = move || {
@@ -255,6 +256,7 @@ async fn does(hall: &Arc<Hall>, post: &Post, hand: &Hand, claim: &Arc<Claim>, re
         let tools = shows.into_iter().fold(tools, Tools::shows).holds(c);
         // What it is told of counts as read by it.
         tools.knows(&folders);
+        tools.knows(&knows);
         let told = told(&h, &tools, item, most)?;
         let is_down = h.task().view().times_down(item)? > 0;
         // The whole conversation of the one before comes with its session. If this model may not see where that read, it begins anew.

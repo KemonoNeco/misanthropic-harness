@@ -285,6 +285,8 @@ pub struct Prepared {
     pub config: Config,
     /// Who decides which folders it may hear of. Without that, a model that is not on this computer only gets texts from the project.
     pub shows: Option<Shows>,
+    /// The folders that its memory is from, if it has one. All that it writes counts as from there, too.
+    pub knows: Vec<PathBuf>,
     /// For the models that can take over, see [`Hand::then`].
     pub others: Option<Others>,
 }
@@ -333,7 +335,7 @@ impl Hand {
 
     /// One on this computer, with nothing that the program adds.
     pub fn local(name: &str, model: Arc<dyn Model>) -> Hand {
-        let prepare: Prepare = Arc::new(|config, _| Ok(Prepared { config, shows: None, others: None }));
+        let prepare: Prepare = Arc::new(|config, _| Ok(Prepared { config, shows: None, knows: vec![], others: None }));
         Hand { name: name.into(), local: true, service: None, paid: false, model, prepare, money: None, then: vec![] }
     }
 }

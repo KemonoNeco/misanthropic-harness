@@ -1,7 +1,8 @@
 //! What a program offers its user for their goals, in one place: set one, see how it stands, pause it, end it and go on, agree to what a model
 //! suggests, and answer what the work asks. The window, the command line and a chat only pass on what the user typed ([`Desk::command`]).
 //!
-//! - **Only the user types here.** No tool of a model may lead here, since much of it is a yes: to a goal, to its checks, or to more budget.
+//! - **Only the user types here.** No tool of a model may lead here, since much of it is a yes: to a goal, to its checks, or to more budget. An agent
+//!   can only suggest a goal ([`Talks`](crate::Talks)), which the user reads in full and says yes to in person.
 //! - **What runs without a question is shown.** The user's own command counts as they typed it, and to go on with a goal is a yes to its checks
 //!   again. They stand in the answer, so that the user can stop it. What a model suggested, a service on another computer, a goal of another
 //!   folder and a command with signs that nobody sees are shown first, and nothing begins before the user says so after that.
@@ -290,6 +291,13 @@ impl Wanted {
         Ok(out)
     }
 
+    /// One alone works outside of the containers.
+    pub(crate) fn fits(&mut self, crew: &Crew) {
+        if crew.inside.is_some() && !self.alone && !self.outside {
+            self.for_containers();
+        }
+    }
+
     /// In a container there is only a shell for what Bash takes, whatever this computer has.
     fn for_containers(&mut self) {
         for proof in self.proof.iter_mut().chain(self.criteria.iter_mut().map(|c| &mut c.proof)) {
@@ -510,9 +518,9 @@ impl AtWork {
     }
 }
 
-struct Inner {
-    goals: Goals,
-    project: String,
+pub(crate) struct Inner {
+    pub goals: Goals,
+    pub project: String,
     house: Option<Arc<dyn House>>,
     /// What stands before a command here, such as `/goal `.
     before: String,
@@ -541,7 +549,7 @@ struct Inner {
 
 /// The goals of a user in one program. Copies are the same.
 #[derive(Clone)]
-pub struct Desk(Arc<Inner>);
+pub struct Desk(pub(crate) Arc<Inner>);
 
 fn failed(e: impl ToString) -> String {
     e.to_string()
@@ -824,7 +832,7 @@ impl Desk {
     }
 
     /// Who would work on a new goal with this limit in money, before it is there.
-    async fn crew_for(&self, money: Option<Limited>) -> Result<Crew, String> {
+    pub(crate) async fn crew_for(&self, money: Option<Limited>) -> Result<Crew, String> {
         let house = self.0.house.clone().ok_or("This program can't work on goals.")?;
         let project = PathBuf::from(&self.0.project);
         let made = tokio::task::spawn_blocking(move || house.crew(&project, None).map(|c| (c, house)));
@@ -846,10 +854,7 @@ impl Desk {
             return Err(format!("Say what the goal is: {}set TEXT", self.0.before));
         }
         let crew = self.crew_for(wanted.budget.money).await?;
-        // One alone works outside.
-        if crew.inside.is_some() && !wanted.alone && !wanted.outside {
-            wanted.for_containers();
-        }
+        wanted.fits(&crew);
         let services = services(&crew);
         if suggested == 0 && services.is_empty() {
             *locked(&self.0.draft) = None;
@@ -863,20 +868,7 @@ impl Desk {
 
     fn draft(&self, w: &Wanted, suggested: usize, services: &str, asks: bool) -> String {
         let before = &self.0.before;
-        let mut out = format!("Nothing has begun yet. The goal:\n{}\n", w.goal);
-        if let Some(p) = &w.proof {
-            out += &format!("  {}\n", how(p));
-        }
-        let own = w.criteria.len() - suggested;
-        for (i, c) in w.criteria.iter().enumerate() {
-            let mark = if i < own { "  -".to_string() } else { format!("{:>3}.", i - own + 1) };
-            out += &format!("{mark} {}\n     {}\n", c.text, how(&c.proof));
-        }
-        out += &format!("Budget: {}{}.\n", w.budget.on(Budget::default()), w.budget.money.map(|m| format!(", {m}")).unwrap_or_default());
-        if !services.is_empty() {
-            out += &format!("{services}\n");
-        }
-        out += if asks { "Its commands ask each time, since there are no containers.\n" } else { "Its commands run in the project without a question each time.\n" };
+        let mut out = format!("Nothing has begun yet. The goal:\n{}", described(w, suggested, services, asks));
         out += &match suggested {
             0 => format!("{before}start begins."),
             _ => format!("A model suggested what has a number. {before}start takes all of it, {before}start 1 only that one, and {before}start 0 none of them."),
@@ -940,7 +932,7 @@ impl Desk {
         self.adds(wanted, crew, held).await
     }
 
-    async fn adds(&self, wanted: Wanted, crew: Crew, held: Option<String>) -> Result<String, String> {
+    pub(crate) async fn adds(&self, wanted: Wanted, crew: Crew, held: Option<String>) -> Result<String, String> {
         let (me, money) = (self.clone(), wanted.budget.money);
         let added = aside(move || {
             let new = wanted.task(&me.0.project)?;
@@ -1385,6 +1377,7 @@ async fn alone(goals: &Goals, run: Running, crew: &Crew, tells: Tells) -> Result
         if let Some(shows) = &ready.shows {
             mode = mode.shows(shows.clone());
         }
+        mode = mode.knows(ready.knows);
         if let Some(money) = hand.money.as_ref().or(crew.money.as_ref()).filter(|_| hand.paid) {
             mode = mode.pays(money.clone());
         }
@@ -1422,7 +1415,7 @@ fn has_room(t: &TaskInfo) -> bool {
     t.used.rounds < t.budget.rounds && t.used.time < t.budget.time && t.used.tokens.saturating_add(t.budget.tokens / 2) < t.budget.tokens
 }
 
-fn state(s: TaskState) -> &'static str {
+pub(crate) fn state(s: TaskState) -> &'static str {
     match s {
         TaskState::Waiting => "waits",
         TaskState::Running => "is worked on",
@@ -1433,6 +1426,26 @@ fn state(s: TaskState) -> &'static str {
         TaskState::OutOfBudget => "out of budget",
         TaskState::Stopped => "was stopped",
     }
+}
+
+/// A goal that didn't begin yet, with all that the user agrees to. What an agent wrote stands in it as it is, but for signs that nobody sees, and
+/// no line of a goal can look like one of the harness.
+pub(crate) fn described(w: &Wanted, suggested: usize, services: &str, asks: bool) -> String {
+    let mut out: String = w.goal.lines().map(|l| format!("  | {}\n", plain(l))).collect();
+    if let Some(p) = &w.proof {
+        out += &format!("  {}\n", how(p));
+    }
+    let own = w.criteria.len() - suggested;
+    for (i, c) in w.criteria.iter().enumerate() {
+        let mark = if i < own { "  -".to_string() } else { format!("{:>3}.", i - own + 1) };
+        out += &format!("{mark} {}\n     {}\n", plain(&c.text), how(&c.proof));
+    }
+    out += &format!("Budget: {}{}.\n", w.budget.on(Budget::default()), w.budget.money.map(|m| format!(", {m}")).unwrap_or_default());
+    if !services.is_empty() {
+        out += &format!("{services}\n");
+    }
+    out += if asks { "Its commands ask each time, since there are no containers.\n" } else { "Its commands run in the project without a question each time.\n" };
+    out
 }
 
 /// In one line, and with the signs written out that nobody would see.
@@ -1452,7 +1465,7 @@ fn how(p: &Proof) -> String {
 }
 
 /// Which services on other computers get what the goal needs. Nothing if there are none.
-fn services(crew: &Crew) -> String {
+pub(crate) fn services(crew: &Crew) -> String {
     let all: BTreeSet<String> = crew.models().filter_map(|h| Some(format!("{} at {}", h.name, h.service.as_ref()?))).collect();
     if all.is_empty() {
         return String::new();
