@@ -827,7 +827,10 @@ impl Tools {
         let mut others = None;
         for name in names {
             // One that only stands where the session may not look is as good as not there.
-            let is_told = |t: &&crate::Thing| t.name == name.trim() && t.by.iter().any(|(id, _)| told.contains(id));
+            // The record shows it behind what it is, and agents often take that along. A name of its own that looks the same comes first.
+            let is_exact = all.iter().any(|t| t.name == name.trim());
+            let is_it = |what: &str, called: &str| called == name.trim() || !is_exact && name.trim().strip_prefix(what).and_then(|n| n.strip_prefix(' ')) == Some(called);
+            let is_told = |t: &&crate::Thing| is_it(&t.what, &t.name) && t.by.iter().any(|(id, _)| told.contains(id));
             let mut found = all.iter().filter(is_told).peekable();
             match found.peek() {
                 None => {
@@ -836,13 +839,13 @@ impl Tools {
                         Some(o) => o,
                         none => none.insert(self.view().elsewhere(&graph).map_err(say)?),
                     };
-                    let is_told = |e: &&crate::elsewhere::Elsewhere| e.name == name.trim() && e.by.iter().any(|b| self.seen.may(&b.folders).is_ok());
+                    let is_told = |e: &&crate::elsewhere::Elsewhere| is_it(&e.what, &e.name) && e.by.iter().any(|b| self.seen.may(&b.folders).is_ok());
                     let found: Vec<_> = others.iter().filter(is_told).collect();
                     if found.iter().any(|e| e.outside) {
                         return Err(outside(name));
                     }
                     if found.is_empty() {
-                        return Err(format!("The map has nothing with the name {name:?}. Take it exactly as the record has it, without what it is."));
+                        return Err(format!("The map has nothing with the name {name:?}. Take it exactly as the record has it, or leave it out if it is no lead there."));
                     }
                     out.extend(found.into_iter().map(|e| Pointer { what: e.what.clone(), name: e.name.clone(), sum: None }));
                 }

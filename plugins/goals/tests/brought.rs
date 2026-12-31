@@ -147,6 +147,8 @@ async fn it_takes_no_place_of_a_call_and_a_wrong_one_gets_the_list_of_those_ther
     let (said, error) = w.note(&[], &["request 1a2b"]).await;
     assert!(error && said.contains("a fact needs the numbers of the calls") && w.requests.kept.lock().unwrap().is_empty(), "{said}");
     let call = w.saved();
+    let (said, error) = w.note(&[call], &["fact #13"]).await;
+    assert!(error && said.contains("Leave it out of brought"), "{said}");
     for wrong in ["request 1a2", "request 99", "page 1a2b", "77", ""] {
         let (said, error) = w.note(&[call], &[wrong]).await;
         // With one kind of thing, its id alone is enough.
