@@ -465,7 +465,8 @@ pub(crate) struct AtLook {
     said: Words,
     shows: Option<Shows>,
     found: Mutex<Option<Looked>>,
-    verdict: Mutex<Option<Result<Verdict, No>>>,
+    /// With the model that gave it.
+    verdict: Mutex<Option<Result<(Verdict, Option<String>), No>>>,
 }
 
 impl AtLook {
@@ -1352,7 +1353,7 @@ async fn looks(hall: &Arc<Hall>, said: &Words) -> Looked {
 }
 
 /// Has the manager look at an item that was handed in, in a session of its own.
-pub(crate) async fn looks_at(hall: &Arc<Hall>, item: HandedIn) -> Result<Verdict, Fault> {
+pub(crate) async fn looks_at(hall: &Arc<Hall>, item: HandedIn) -> Result<(Verdict, Option<String>), Fault> {
     let hand = &hall.crew.planner;
     let ready = hall.ready_for(hand, item.item.folders.clone()).await?;
     let who = format!("The manager ({}, about item {})", hand.name, item.item.id);
@@ -1363,10 +1364,10 @@ pub(crate) async fn looks_at(hall: &Arc<Hall>, item: HandedIn) -> Result<Verdict
         Some(Ok(verdict)) => Ok(verdict),
         Some(Err(No::Model(e))) => Err(hall.fault(e).await.of(&hand.name)),
         Some(Err(No::Database(e))) => Err(crate::planner::fault(e)),
-        Some(Err(No::Unclear(why))) => Ok(Verdict::Unclear(why)),
+        Some(Err(No::Unclear(why))) => Ok((Verdict::Unclear(why), None)),
         None if hall.is_over() => Err(Fault::Stopped),
         // Else it would begin at once again and again.
-        None => Ok(Verdict::Unclear("The look ended without an answer.".into())),
+        None => Ok((Verdict::Unclear("The look ended without an answer.".into()), None)),
     }
 }
 

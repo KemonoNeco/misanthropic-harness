@@ -121,6 +121,9 @@ async fn a_result_that_was_turned_down_goes_back_with_the_reason_and_does_not_co
     let events = ask(&t.place, "SELECT who || ' ' || what FROM goal_events WHERE node = 2 ORDER BY id");
     let own: Vec<_> = events.iter().filter(|e| e.starts_with("manager ") || e.ends_with(" reported")).map(|e| e.as_str()).collect();
     assert_eq!(own, ["Worker reported", "manager turned down", "manager open", "Worker reported", "manager done"]);
+    // Each verdict says which model gave it, and what the worker did has none.
+    let by = ask(&t.place, "SELECT DISTINCT who || ' ' || coalesce(model, 'none') FROM goal_events WHERE node = 2 AND who IN ('manager', 'Worker') ORDER BY 1");
+    assert_eq!(by, ["Worker none".to_string(), format!("manager {}", m.name())]);
     // The same session did both, and nothing ran twice.
     assert_eq!(ask(&t.place, "SELECT count(DISTINCT session)::text || ' ' || count(*) FROM goal_calls WHERE tool = 'Bash' AND NOT by_harness"), ["1 2"]);
 }

@@ -14,7 +14,7 @@ use crate::effects;
 use crate::local::LocalOnly;
 use crate::schema;
 use crate::secrets::{has_secret, unescaped, without_keys, LEFT_OUT};
-use crate::model::{Asker, Message, ToolCall};
+use crate::model::{Asker, Giver, Message, ToolCall};
 use crate::origin::{self, Foreign};
 use crate::plugin::{hooks, Agreed, Caller, Incoming, Look as Seen, Say, Who};
 use crate::record::{hide_each, ms, By, Counts, Decided, Entry, Recorder};
@@ -339,6 +339,8 @@ pub struct Shared {
     local: Option<LocalOnly>,
     /// Who hears of its web requests.
     wire: Option<Arc<dyn Wire>>,
+    /// Who gave the last reply of the main agent.
+    answered: Mutex<Option<Giver>>,
     book: Mutex<Book>,
 }
 
@@ -466,6 +468,14 @@ impl Shared {
     /// Holds all that the session asks a model to this.
     pub(crate) fn only_local(self, local: Option<LocalOnly>) -> Shared {
         Shared { local, ..self }
+    }
+
+    pub(crate) fn answers(&self, by: Option<Giver>) {
+        *self.answered.lock().unwrap_or_else(PoisonError::into_inner) = by;
+    }
+
+    pub(crate) fn answered_by(&self) -> Option<Giver> {
+        self.answered.lock().unwrap_or_else(PoisonError::into_inner).clone()
     }
 
     pub(crate) fn heard_by(self, wire: Option<Arc<dyn Wire>>) -> Shared {

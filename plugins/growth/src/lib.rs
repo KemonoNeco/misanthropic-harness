@@ -41,6 +41,7 @@ use misan_harness::layers::day;
 use misan_harness::place::{with_labels, Place, BEFORE};
 use misan_harness::plugin::{Called, Hooks, Plugin, Registry, Section, Skills, Then, Told};
 use misan_harness::settings::{display, Decision, Paths, Settings, Subject};
+use misan_harness::steer::Address;
 use misan_harness::talk::Talk;
 use misan_harness::tools::{Access, Output, Plan, Spec, Tool};
 use serde::{Deserialize, Serialize};
@@ -210,6 +211,7 @@ pub(crate) struct Here {
     pub turned: Arc<AtomicBool>,
     pub settings: Arc<Settings>,
     pub place: Option<Place>,
+    pub address: Address,
 }
 
 impl Here {
@@ -252,7 +254,7 @@ impl Here {
 
     pub fn why(&self, reason: &str, evidence: String, others: bool) -> Why {
         let (by, session, batch) = (self.mode.by(), self.session.clone(), self.mode.batch());
-        Why { by, reason: reason.trim().into(), evidence, session, others, batch, draft: None, places: Some(self.places()) }
+        Why { by, reason: reason.trim().into(), evidence, session, others, batch, draft: None, places: Some(self.places()), model: self.address.answered_by().map(|b| b.model) }
     }
 
     /// Tells the program about changes, without the model's help. Working notes are no news for the user, and it can tell them apart.
@@ -363,6 +365,7 @@ impl Growth {
             turned: Arc::default(),
             settings: to.settings().clone(),
             place: to.place().cloned(),
+            address: to.address(),
         });
         if shared {
             elsewhere::closed(&here.learned, |f| here.may_recall(f)).iter().for_each(|f| to.lock_away(&folder.join(f)));

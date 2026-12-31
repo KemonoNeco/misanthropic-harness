@@ -391,7 +391,7 @@ impl Model for Claude {
             }
             let value = json!({"after": after, "message": message});
             let native = Some(Native { format: FORMAT.into(), model: self.model.clone(), value });
-            Ok(Reply { text, calls, stop, usage, speed: None, first, native, full })
+            Ok(Reply { text, calls, stop, usage, speed: None, first, native, full, by: None })
         }))
     }
 }

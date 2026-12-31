@@ -12,7 +12,7 @@ use crate::origin::LETTER;
 use crate::retry::{self, Retries, Tries, Try};
 use crate::layers::{self, Source};
 use crate::steer::{Address, Steer, Word};
-use crate::store::{self, json, Line, Old, Saved, Saver, States, Trouble, LONGEST_PAUSE, PAUSE};
+use crate::store::{self, json, new_id, Line, Old, Saved, Saver, States, Trouble, LONGEST_PAUSE, PAUSE};
 use crate::tools::jobs::Jobs;
 use crate::tools::mcp;
 use crate::tools::shelf::Shelves;
@@ -401,6 +401,13 @@ pub(crate) fn shorten(text: &str, most: usize) -> String {
     format!("{start}\n[{} bytes were left out here]\n{end}", text.len() - start.len() - end.len())
 }
 
+/// The instructions and tools of a model, as they were last saved.
+struct Given {
+    number: String,
+    system: String,
+    tools: Vec<Spec>,
+}
+
 pub struct Agent {
     model: Arc<dyn Model>,
     /// Where the rest of the session looks for its model, and the worktree it is in. Only the main agent has these.
@@ -430,6 +437,8 @@ pub struct Agent {
     /// Calls that ended while the guard decided about another one. They stay here if the turn is dropped then.
     ended: Vec<Ran>,
     replies: u64,
+    /// What the model had with its last reply that is saved.
+    given: Option<Given>,
     /// The size of the last request with its reply, as the service counted it, and how many messages that request had.
     tokens: u64,
     counted: usize,
@@ -560,6 +569,7 @@ impl Agent {
             open: vec![],
             ended: vec![],
             replies: 0,
+            given: None,
             tokens: 0,
             counted: 0,
             asked: None,
@@ -1870,14 +1880,38 @@ impl Agent {
         let since = Instant::now();
         let mut tries = std::mem::take(&mut self.tries);
         let saver = self.keep.as_ref().map(|k| k.saver.as_ref());
-        let result = retry::ask(saver, model.as_ref(), request, &plan, &mut tries, &mut |t: &str| heard(t), &mut each).await;
+        let mut result = retry::ask(saver, model.as_ref(), request, &plan, &mut tries, &mut |t: &str| heard(t), &mut each).await;
         self.tries = tries;
         self.replies += 1;
+        if let (false, Ok(r)) = (side, &mut result) {
+            self.keeps_given(r);
+            if self.name.is_none() {
+                self.guard.shared().answers(r.by.clone());
+            }
+        }
         if let (About::Talk, Ok(r)) = (about, &result) {
             self.asked = Some(since);
             self.count(r);
         }
         result
+    }
+
+    /// Notes with a reply which instructions and tools the model had, and saves them when they are new.
+    fn keeps_given(&mut self, r: &mut Reply) {
+        let (Some(_), Some(by)) = (&self.keep, &mut r.by) else { return };
+        let (system, tools) = (&self.options.system, &self.specs);
+        let last = self.given.as_ref().filter(|g| g.system == *system && tools.starts_with(&g.tools));
+        if last.is_none_or(|g| g.tools.len() < tools.len()) {
+            let number = new_id();
+            // Tools come one by one as they are loaded, and all others would be written again each time.
+            let line = match last {
+                Some(g) => Line::given(&number, Some(&g.number), None, &tools[g.tools.len()..]),
+                None => Line::given(&number, None, Some(system), tools),
+            };
+            self.unsaved.push(line);
+            self.given = Some(Given { number, system: system.clone(), tools: tools.clone() });
+        }
+        by.given = self.given.as_ref().map(|g| g.number.clone());
     }
 
     /// Takes over what the service counted for the conversation and this reply.

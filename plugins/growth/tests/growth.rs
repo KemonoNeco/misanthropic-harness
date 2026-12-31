@@ -33,6 +33,7 @@ async fn it_changes_its_character_at_the_users_word_and_tells_them() {
     let (text, data) = &events[1];
     assert!(text.contains("about myself (change 2)") && text.contains("You asked for it.") && text.contains("don't be so formal"), "{text}");
     assert!(data["file"] == "SELF.md" && data["evidence"] == "\"don't be so formal\"" && data["others"] == false);
+    assert!(data["model"].is_string(), "{data}");
     let system = w.talk(&[("Hello again", vec![])]).await.system;
     assert!(system.contains("# Who you are\nYou wrote this yourself") && system.contains("I write as I talk."), "{system}");
 }

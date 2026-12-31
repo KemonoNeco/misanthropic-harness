@@ -294,4 +294,10 @@ pub(crate) const STEPS: &[&str] = &["
 ", "
     -- A task that shares its map with no other goal of the project.
     ALTER TABLE goal_tasks ADD COLUMN apart BOOLEAN NOT NULL DEFAULT FALSE;
+", "
+    -- The model that judged. Nothing for what the harness or the user found, and for what is from before this.
+    ALTER TABLE goal_results ADD COLUMN model TEXT;
+    ALTER TABLE goal_events ADD COLUMN model TEXT;
+    ALTER TABLE goal_results ALTER model SET STATISTICS 0;
+    ALTER TABLE goal_events ALTER model SET STATISTICS 0;
 "];

@@ -439,18 +439,21 @@ pub async fn start(mut c: Config) -> io::Result<Agent> {
         c.settings.lock_away(r.folder()).map_err(wrong)?;
         r.hides(&hidden);
     }
+    let file = c.record.file().map(Path::to_path_buf);
     let (saver, old) = match (&c.store, &c.resume) {
         (None, Some(_)) => return Err(wrong("To go on with a session, its store is needed.".into())),
         (None, None) => (None, None),
         (Some(s), Some(id)) => {
-            let (s, which, events) = (s.clone(), id.clone(), c.options.events.clone());
+            let (s, which, events, file) = (s.clone(), id.clone(), c.options.events.clone(), file.clone());
             let resume = move || {
                 // Its last agent may just have gone.
                 s.until_saved(&which, &|| {
                     let why = format!("This program is still saving what the session {which} did last. It opens once that is done.");
                     events.iter().for_each(|l| l.hear(&Event::NotSaved { why: why.clone() }));
                 });
-                s.resume(&which, hidden)
+                let resumed = s.resume(&which, hidden)?;
+                file.iter().try_for_each(|f| s.note_record(&which, f))?;
+                io::Result::Ok(resumed)
             };
             let (saver, old) = aside(resume).await??;
             let saver = saver.telling(c.options.events.clone());
@@ -468,8 +471,8 @@ pub async fn start(mut c: Config) -> io::Result<Agent> {
         (Some(_), None) if c.over.is_some() => (None, None),
         (Some(s), None) => {
             let (s, project, agent) = (s.clone(), c.settings.project().to_path_buf(), c.agent.clone());
-            let place = c.place.as_ref().map(|p| p.label().to_string());
-            let saver = aside(move || s.begin_at(&project, agent.as_deref(), place.as_deref(), hidden)).await??;
+            let (place, file) = (c.place.as_ref().map(|p| p.label().to_string()), file.clone());
+            let saver = aside(move || s.begin_at(&project, agent.as_deref(), place.as_deref(), file, hidden)).await??;
             (Some(Arc::new(saver.telling(c.options.events.clone()))), None)
         }
     };
@@ -480,6 +483,7 @@ pub async fn start(mut c: Config) -> io::Result<Agent> {
             let (s, which) = (s.clone(), id.clone());
             let (session, over, talk) = aside(move || {
                 let session = s.get(&which)?;
+                file.iter().try_for_each(|f| s.note_record(&which, f))?;
                 io::Result::Ok((session.clone(), s.read(session)?, s.talk(&which)?))
             }).await??;
             if session.project != project_name(c.settings.project()) {
@@ -550,7 +554,7 @@ pub async fn start(mut c: Config) -> io::Result<Agent> {
     let user: Arc<dyn Approver> = questions.clone();
     let id = over.as_ref().map(|(_, _, id)| id.clone());
     let id = id.unwrap_or_else(|| saver.as_ref().map_or_else(new_id, |s| s.session().into()));
-    let record = Arc::new(c.record.of(c.counts_as));
+    let record = Arc::new(c.record.of(c.counts_as).about(&id, c.place.clone(), c.part_of.clone()));
     let shared = Shared::of(id, saver.as_ref().map(|s| s.outputs()).unwrap_or_default());
     let shared = shared.keeping(c.requests, Counts::of(&record, "reviewer")).only_local(local.clone()).heard_by(c.wire);
     let shared = Arc::new(if over.is_some() { shared.asking_as(new_id()) } else { shared });

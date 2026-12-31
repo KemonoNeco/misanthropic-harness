@@ -12,7 +12,7 @@ use crate::claims;
 use crate::engine::{Fault, Hall};
 use crate::graph::{change, Said};
 use crate::types::*;
-use crate::{lock_graph, mark, note, Error, Task, View};
+use crate::{lock_graph, mark, note_by, Error, Task, View};
 use std::sync::Arc;
 
 /// Who takes and turns down results, in the events.
@@ -91,7 +91,7 @@ impl Task {
                 self.sets(w, fact, if is_right { State::Counts } else { State::TurnedDown }, &why, &format!("{mark} {fact}"))?;
             }
             if down.is_some() {
-                note(w, self.id(), self.who(), DOWN, Some(h.item.id), &why.text)?;
+                note_by(w, self.id(), (self.who(), self.model()), DOWN, Some(h.item.id), &why.text)?;
             }
             claims::take_away(w, h.item.id, state)?;
             change(w, self, h.item.id, state, if down.is_some() { &why } else { &own })
@@ -104,7 +104,7 @@ impl Task {
 pub(crate) async fn checks(hall: &Arc<Hall>, item: NodeId) -> Result<Option<Verdict>, Fault> {
     let h = hall.clone();
     let Some(handed) = aside(move || h.task().view().handed_in(item)).await.map_err(crate::planner::fault)? else { return Ok(None) };
-    let verdict = crate::engine::looks_at(hall, handed.clone()).await?;
+    let (verdict, model) = crate::engine::looks_at(hall, handed.clone()).await?;
     let down = match &verdict {
         Verdict::Right => None,
         Verdict::Wrong(why) => Some(why.clone()),
@@ -112,7 +112,7 @@ pub(crate) async fn checks(hall: &Arc<Hall>, item: NodeId) -> Result<Option<Verd
     };
     let (h, most) = (hall.clone(), hall.crew.times_down);
     let save = move || {
-        let task = h.goals.task(h.task().id(), NAME)?.ok_or_else(|| Error::Other("The task is gone.".into()))?;
+        let task = h.goals.task(h.task().id(), NAME)?.ok_or_else(|| Error::Other("The task is gone.".into()))?.decided_by(model.clone());
         let blocks = down.is_some() && task.view().times_down(item)? + 1 >= most.max(1);
         let down = down.map(|w| Words { text: format!("The manager turned it down: {}", w.text), ..w });
         task.looked_at(&handed, down.as_ref(), blocks)

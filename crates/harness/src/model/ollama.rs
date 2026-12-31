@@ -371,6 +371,7 @@ impl State {
             stop: if reason.is_none_or(is_whole) { stop_for(&self.calls) } else { Stop::MaxTokens },
             // It ended before the limit that it was given, so the context was at its end.
             full: reason == Some("length") && wrote.is_some_and(|n| n < most),
+            by: None,
             usage: Usage { input, cached, output: wrote.unwrap_or(0) },
             speed: speed(),
             native: (!self.thinking.is_empty()).then(|| Native { format: FORMAT.into(), model: model.into(), value: self.thinking.into() }),

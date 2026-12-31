@@ -136,6 +136,28 @@ pub struct Native {
     pub value: Value,
 }
 
+/// Which model gave a reply. Where one name stands for several models, it is the one that answered.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
+pub struct Giver {
+    pub model: String,
+    /// It ran on this computer, as far as its connection knows.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub local: bool,
+    /// Where its service is, if it ran elsewhere and the connection says so.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service: Option<String>,
+    /// The number of the instructions and tools that it had, under which the session keeps them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub given: Option<String>,
+}
+
+impl Giver {
+    pub fn of(model: &dyn Model) -> Giver {
+        let local = model.is_local();
+        Giver { model: model.behind(), local, service: model.address().filter(|_| !local), given: None }
+    }
+}
+
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct Reply {
     pub text: String,
@@ -151,6 +173,18 @@ pub struct Reply {
     /// It stopped with `MaxTokens` since the model can't hold more of this conversation.
     #[serde(default)]
     pub full: bool,
+    /// Who gave it. A connection leaves this out. Whoever chooses between several models says which one it was, and the harness says the
+    /// rest. Replies that were saved before there was this have none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub by: Option<Giver>,
+}
+
+impl Reply {
+    /// Notes that this model gave it, unless that is known already.
+    pub fn given_by(mut self, model: &dyn Model) -> Reply {
+        self.by.get_or_insert_with(|| Giver::of(model));
+        self
+    }
 }
 
 #[derive(Clone, Copy)]

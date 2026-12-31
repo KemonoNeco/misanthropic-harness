@@ -195,11 +195,13 @@ pub(crate) struct Found<'a> {
     pub said: &'a str,
     /// Whether others had a part in what is said, and the folders that it can come from.
     pub from: (bool, Vec<String>),
+    /// The model that looked, if one did.
+    pub model: Option<&'a str>,
 }
 
 impl<'a> Found<'a> {
     pub fn new(mark: &'a str, passed: bool, said: &'a str) -> Found<'a> {
-        Found { mark, by: Looks::Harness, call: None, when: None, passed, said, from: (false, vec![]) }
+        Found { mark, by: Looks::Harness, call: None, when: None, passed, said, from: (false, vec![]), model: None }
     }
 }
 
@@ -630,13 +632,13 @@ impl Prover {
     }
 
     /// Whether what a worker handed in is right.
-    pub(crate) async fn checks(&self, handed: HandedIn) -> Result<Verdict, No> {
-        let verdict = self.judge.asks_item(handed, self.seen.clone()).await?;
-        let Verdict::Wrong(words) = verdict else { return Ok(verdict) };
+    pub(crate) async fn checks(&self, handed: HandedIn) -> Result<(Verdict, Option<String>), No> {
+        let (verdict, model) = self.judge.asks_item(handed, self.seen.clone()).await?;
+        let Verdict::Wrong(words) = verdict else { return Ok((verdict, model)) };
         // Its reason can repeat what it opened with any tool.
         let (by_others, all) = self.blocking(|p| Ok(p.heard(true))).await.map_err(No::Database)?;
         let folders = words.folders.into_iter().chain(all.into_iter().map(PathBuf::from)).collect::<BTreeSet<_>>().into_iter().collect();
-        Ok(Verdict::Wrong(Words { folders, from_others: words.from_others || by_others, ..words }))
+        Ok((Verdict::Wrong(Words { folders, from_others: words.from_others || by_others, ..words }), model))
     }
 
     /// Closes it if nothing is missing. Else it says what is.
@@ -661,7 +663,7 @@ impl Prover {
                     lock_graph(w, task.id())?;
                     // Saved already, and only the answer got lost.
                     if w.rows("SELECT 1 FROM goal_results WHERE task = $1 AND by = $2", &[&task.id().0, &mark])?.is_empty() {
-                        let found = Found { by: Looks::Judge, when: Some(when), from: from.clone(), ..Found::new(&mark, *is_met, &said) };
+                        let found = Found { by: Looks::Judge, when: Some(when), from: from.clone(), model: judged.model.as_deref(), ..Found::new(&mark, *is_met, &said) };
                         result(w, task, *id, &found)?;
                     }
                     left = if *is_met { close(w, task, *id)? } else { None };
@@ -1179,10 +1181,10 @@ impl Prover {
 
 /// Puts down what came of a look at a goal, and gives its number.
 pub(crate) fn result(w: &mut Work, task: &Task, goal: NodeId, f: &Found) -> Result<i64, Error> {
-    let sql = "INSERT INTO goal_results(task, by, proof, call, passed, said, changes, done, who, from_others, folders)
-               SELECT $1, $2, id, $4, $5, $6, $7, $8, $9, $10, $11 FROM goal_proofs WHERE task = $1 AND node = $3 RETURNING id";
+    let sql = "INSERT INTO goal_results(task, by, proof, call, passed, said, changes, done, who, from_others, folders, model)
+               SELECT $1, $2, id, $4, $5, $6, $7, $8, $9, $10, $11, $12 FROM goal_proofs WHERE task = $1 AND node = $3 RETURNING id";
     let (changes, done) = f.when.map(|t| (t.changes, t.done)).unzip();
-    let added = w.rows(sql, &[&task.id().0, &f.mark, &goal.0, &f.call, &f.passed, &f.said, &changes, &done, &f.by.name(), &f.from.0, &f.from.1])?;
+    let added = w.rows(sql, &[&task.id().0, &f.mark, &goal.0, &f.call, &f.passed, &f.said, &changes, &done, &f.by.name(), &f.from.0, &f.from.1, &f.model])?;
     added.first().map_or_else(|| wrong(format!("There is no goal with the number {goal} in task {}.", task.id())), |r| Ok(r.get(0)))
 }
 
