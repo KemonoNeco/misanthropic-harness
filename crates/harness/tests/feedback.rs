@@ -97,12 +97,52 @@ async fn a_sign_on_a_posted_message_finds_its_reply() {
     let all = store.feedback(None).unwrap();
     assert_eq!(all.iter().map(|f| f.good).collect::<Vec<_>>(), [true, false]);
     assert!(all[0].reply < all[1].reply);
-    // What they typed about it stays with the same sign. Taking the other sign back changes nothing.
+    // A sign taken back leaves nothing.
+    assert!(rate("Yes.", None, false));
+    assert_eq!(store.feedback(None).unwrap().len(), 1);
+    // What they typed about it stays, whatever they do with the same sign.
     store.feedback_command(&all[1].session, false, "/bad", "style too short").unwrap();
     assert!(rate("Yes.", Some(false), false) && rate("Yes.", None, true));
     assert_eq!(store.feedback(None).unwrap()[1].about, Some(About::Style));
     assert!(rate("Yes.", None, false));
-    assert_eq!(store.feedback(None).unwrap().len(), 1);
+    assert_eq!(store.feedback(None).unwrap()[1].why.as_deref(), Some("too short"));
+}
+
+/// A few words are often in another answer too.
+#[tokio::test]
+async fn a_sign_on_a_few_words_goes_to_the_answer_that_is_just_those() {
+    let p = place();
+    let mut c = p.config(vec![says("Done."), says("I abandoned the second file. It is not done.")]);
+    c.place = Some(place::Place::private("discord:1"));
+    let mut a = session::start(c).await.unwrap();
+    a.say("one", &mut |_| {}).await.unwrap();
+    a.say("two", &mut |_| {}).await.unwrap();
+    saved(&a).await;
+    let store = p.store();
+    let rate = |text: &str| store.rate_posted("discord:1", None, text, SystemTime::now(), Some(true), true).unwrap();
+    assert!(rate("Done.") && !rate("second file") && !rate("not done."));
+    let first = store.feedback(None).unwrap().remove(0).reply;
+    assert!(rate("I abandoned the second file. It is not done."));
+    assert!(store.feedback(None).unwrap()[1].reply > first);
+}
+
+/// What the user sees last is that the service stopped it, so that is what they mean.
+#[tokio::test]
+async fn a_word_after_a_refusal_of_the_service_is_about_that_one() {
+    for (text, shown) in [("I will not", "\"I will not\""), ("", "the answer that the service refused")] {
+        let p = place();
+        let store = p.store();
+        let mut a = session::start(p.config(vec![says("The capital of France is Paris."), stopped(text)])).await.unwrap();
+        a.say("one", &mut |_| {}).await.unwrap();
+        assert_eq!(a.say("two", &mut |_| {}).await.unwrap(), Ended::Refused("policy".into()));
+        saved(&a).await;
+        let id = p.ids().remove(0);
+        assert_eq!(store.feedback_command(&id, false, "/bad", "refused").unwrap(), format!("Noted as bad (refused): {shown}"));
+        let all = store.refusals(&id).unwrap();
+        assert_eq!(all.iter().map(|r| (&r.how, r.text.as_str())).collect::<Vec<_>>(), [(&How::Service("policy".into()), text)]);
+        assert_eq!(store.feedback(None).unwrap()[0].reply, all[0].event);
+        assert!(store.feedback_command(&id, false, "/bad", "undo").unwrap().contains(shown));
+    }
 }
 
 #[tokio::test]

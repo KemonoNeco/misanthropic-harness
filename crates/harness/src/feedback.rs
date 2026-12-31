@@ -36,6 +36,10 @@ const SHOWN: usize = 80;
 const WHY: usize = 4_000;
 /// How many replies are looked through for the one that was posted, the newest first.
 const LOOKED: i64 = 300;
+/// Letters and digits of a message below which it is only a few words.
+const FEW: usize = 30;
+/// A reply of at most as many characters is posted as one message everywhere.
+const WHOLE: usize = 1_000;
 /// How far the clock of the place where it was posted can be behind the one here.
 const SKEW: Duration = Duration::from_secs(120);
 
@@ -129,23 +133,55 @@ fn bare(text: &str) -> String {
     text.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect()
 }
 
-/// Whether this is a part of the reply, as it was posted.
-fn is_part(reply: &str, posted: &str) -> bool {
-    let (all, part) = (bare(reply), bare(posted));
-    if part.is_empty() {
-        return reply.trim() == posted.trim();
-    }
-    // A part that goes on with a block of code begins with the name of its language, which the reply doesn't have there.
-    let from = |skip: usize| part.chars().skip(skip).take(80).collect::<String>();
-    all.contains(&from(0)) || part.chars().count() > 40 && all.contains(&from(20))
+/// How a posted message fits a reply.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+enum Fits {
+    Whole,
+    Part,
 }
 
-fn reply(r: &Row) -> Result<Option<(i64, String, String)>, Wrong> {
-    let (id, session, data) = (r.number(0)?, r.text(1)?, r.text(2)?);
-    Ok(match serde_json::from_str(&data) {
-        Ok(Message::Assistant(m)) if !m.text.trim().is_empty() => Some((id, session, m.text)),
-        _ => None,
-    })
+/// Whether this is the reply or a part of it, as it was posted. A few words are only one where such a part can be: at the end of a reply that is long enough
+/// for several messages. Else "Done." would be a part of each reply with "abandoned" in it.
+fn fits(reply: &str, posted: &str) -> Option<Fits> {
+    let (all, part) = (bare(reply), bare(posted));
+    if part.is_empty() {
+        return (reply.trim() == posted.trim()).then_some(Fits::Whole);
+    }
+    if all == part {
+        return Some(Fits::Whole);
+    }
+    if part.chars().count() >= FEW {
+        // A part that goes on with a block of code begins with the name of its language, which the reply doesn't have there.
+        let from = |skip: usize| part.chars().skip(skip).take(80).collect::<String>();
+        return (all.contains(&from(0)) || part.chars().count() > 40 && all.contains(&from(20))).then_some(Fits::Part);
+    }
+    let mut end = String::new();
+    for word in reply.split_whitespace().rev() {
+        end.insert_str(0, &bare(word));
+        if end.len() >= part.len() {
+            break;
+        }
+    }
+    (end == part && reply.chars().count() > WHOLE).then_some(Fits::Part)
+}
+
+/// A reply with its event, session and time, also one that the service stopped.
+struct Said {
+    event: i64,
+    session: String,
+    at: i64,
+    text: String,
+}
+
+/// Of the columns id, session, at and data.
+fn reply(r: &Row) -> Result<Option<Said>, Wrong> {
+    let (event, session, at, data) = (r.number(0)?, r.text(1)?, r.number(2)?, r.text(3)?);
+    let text = match serde_json::from_str(&data) {
+        Ok(Message::Assistant(m)) => Some(m.text).filter(|t| !t.trim().is_empty()),
+        // It counts without a word too, since the user saw that it was stopped.
+        _ => serde_json::from_str::<Refused>(&data).ok().map(|r| r.reply.text),
+    };
+    Ok(text.map(|text| Said { event, session, at, text }))
 }
 
 fn feedback(r: &Row) -> Result<Feedback, Wrong> {
@@ -179,8 +215,8 @@ impl Store {
         let why = Some(cut(&why, WHY)).filter(|w| !w.is_empty());
         let takes_back = first == "undo" && rest.is_empty();
         let done = self.db().work(|t| {
-            let sql = "SELECT id, session, data FROM events WHERE session = $1 AND agent = '' AND kind = 'message' ORDER BY id DESC LIMIT $2";
-            let Some((event, _, text)) = t.rows(sql, values![session, LOOKED], reply)?.into_iter().flatten().next() else { return Ok(None) };
+            let sql = "SELECT id, session, at, data FROM events WHERE session = $1 AND agent = '' AND kind IN ('message', 'refused') ORDER BY id DESC LIMIT $2";
+            let Some(Said { event, text, .. }) = t.rows(sql, values![session, LOOKED], reply)?.into_iter().flatten().next() else { return Ok(None) };
             if takes_back {
                 let gone = t.run("DELETE FROM feedback WHERE session = $1 AND event = $2", values![session, event])?;
                 return Ok(Some((text, gone > 0)));
@@ -190,7 +226,10 @@ impl Store {
         });
         let Some((text, is_new)) = done.map_err(|e| failed(e).to_string())? else { return Err("There is no answer of mine here yet.".into()) };
         let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
-        let shown = format!("\"{}{}\"", cut(&line, SHOWN), if line.len() > SHOWN { "..." } else { "" });
+        let shown = match line.is_empty() {
+            true => "the answer that the service refused".into(),
+            false => format!("\"{}{}\"", cut(&line, SHOWN), if line.len() > SHOWN { "..." } else { "" }),
+        };
         Ok(match (takes_back, is_new) {
             (true, true) => format!("I no longer note anything about {shown}."),
             (true, false) => format!("Nothing was noted about {shown}."),
@@ -205,13 +244,15 @@ impl Store {
     /// of the reply, and `posted` when it came there. The reply is looked for in the sessions of this [place](crate::place) and in this one.
     /// `good` is nothing if the user took a sign back, which was `was`. False if no reply is that message. For the user alone.
     pub fn rate_posted(&self, place: &str, session: Option<&str>, text: &str, posted: SystemTime, good: Option<bool>, was: bool) -> io::Result<bool> {
-        let until = millis(posted.checked_add(SKEW).unwrap_or(posted));
+        let (at, until) = (millis(posted), millis(posted.checked_add(SKEW).unwrap_or(posted)));
         let done = self.db().work(|t| {
-            let sql = "SELECT e.id, e.session, e.data FROM sessions s CROSS JOIN LATERAL (SELECT id, session, data FROM events
-                           WHERE session = s.id AND agent = '' AND kind = 'message' AND at <= $3 AND data LIKE '{\"Assistant\"%' ORDER BY id DESC LIMIT $4) e
+            let sql = "SELECT e.id, e.session, e.at, e.data FROM sessions s CROSS JOIN LATERAL (SELECT id, session, at, data FROM events
+                           WHERE session = s.id AND agent = '' AND at <= $3 AND (kind = 'refused' OR kind = 'message' AND data LIKE '{\"Assistant\"%') ORDER BY id DESC LIMIT $4) e
                        WHERE (s.place = $1 OR s.id = $2) AND s.created <= $3 ORDER BY e.id DESC LIMIT $4";
             let all = t.rows(sql, values![place, session.unwrap_or_default(), until, LOOKED], reply)?;
-            let Some((event, session, _)) = all.into_iter().flatten().find(|(.., reply)| is_part(reply, text)) else { return Ok(false) };
+            // A whole reply before a part of one, and then the one from about that time: the clocks can differ, and the same words can come twice.
+            let all = all.into_iter().flatten().filter_map(|s| Some((fits(&s.text, text)?, s.at.abs_diff(at), s)));
+            let Some((.., Said { event, session, .. })) = all.min_by_key(|(fits, away, _)| (*fits, *away)) else { return Ok(false) };
             match good {
                 Some(good) => {
                     // What they typed about it stays, unless they changed their mind.
@@ -220,7 +261,8 @@ impl Store {
                         save(t, &session, event, good, None, None)?;
                     }
                 }
-                None => drop(t.run("DELETE FROM feedback WHERE session = $1 AND event = $2 AND good = $3", values![&session, event, was])?),
+                // A sign has no reason, so what has one was typed.
+                None => drop(t.run("DELETE FROM feedback WHERE session = $1 AND event = $2 AND good = $3 AND about IS NULL AND why IS NULL", values![&session, event, was])?),
             }
             Ok(true)
         });
@@ -288,7 +330,10 @@ mod tests {
     #[test]
     fn a_posted_part_is_found_in_its_reply() {
         let reply = format!("Hello **there**!\n```rust\n{}```\nBye.", (0..200).map(|n| format!("let x{n} = {n};\n")).collect::<String>());
-        assert!(is_part(&reply, "Hello there!") && is_part(&reply, "```rust\nlet x90 = 90;\nlet x91 = 91;\nlet x92 = 92;\nlet x93 = 93;\nlet x94 = 94;\nlet x95 = 95;\nlet x96 = 96;\n```"));
-        assert!(!is_part(&reply, "Hello world") && !is_part(&reply, "\u{1f600}") && is_part("\u{1f600} ", "\u{1f600}"));
+        assert_eq!(fits(&reply, "Bye."), Some(Fits::Part));
+        assert!(fits(&reply, "```rust\nlet x90 = 90;\nlet x91 = 91;\nlet x92 = 92;\nlet x93 = 93;\nlet x94 = 94;\nlet x95 = 95;\nlet x96 = 96;\n```") == Some(Fits::Part));
+        assert!(fits(&reply, "Hello world").is_none() && fits(&reply, "\u{1f600}").is_none() && fits("\u{1f600} ", "\u{1f600}").is_some());
+        // A few words are no part of a reply that was posted whole, nor of a word.
+        assert!(fits("**Done.**", "Done.") == Some(Fits::Whole) && fits("I abandoned it. Done.", "Done.").is_none() && fits(&format!("{reply} abandoned"), "Done").is_none());
     }
 }

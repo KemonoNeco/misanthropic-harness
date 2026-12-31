@@ -42,6 +42,11 @@ fn thumb(sign: &ReactionType) -> Option<bool> {
     }
 }
 
+/// Whether the owner says what they think of an answer.
+fn is_feedback(text: &str) -> bool {
+    commands::read(text).is_some_and(|(c, _)| matches!(c.name, "good" | "bad"))
+}
+
 /// How long to wait each time before a message is sent again that did not get through, such as while there is no network.
 const AGAIN: [Duration; 5] = [Duration::from_secs(2), Duration::from_secs(10), Duration::from_secs(30), Duration::from_secs(120), Duration::from_secs(300)];
 
@@ -795,11 +800,11 @@ impl Bot {
         self.post(thread, &answer).await;
     }
 
-    /// What people wrote in the channel right before a message, as far as this conversation did not hear it.
+    /// What people wrote in the channel right before a message, as far as this conversation did not hear it. What the owner said about answers is for no model.
     async fn earlier(&self, ctx: &Context, m: &Message, key: u64) -> String {
         let last = newer(&self.heard, key, m.id.get()).filter(|_| !self.threads);
         let before = soon(m.channel_id.messages(&ctx.http, GetMessages::new().before(m.id).limit(EARLIER))).await.and_then(Result::ok).unwrap_or_default();
-        let by_people = before.iter().rev().filter(|m| last.is_none_or(|l| m.id.get() > l) && is_by_a_person(m) && !m.content.trim().is_empty());
+        let by_people = before.iter().rev().filter(|m| last.is_none_or(|l| m.id.get() > l) && is_by_a_person(m) && !m.content.trim().is_empty() && !(m.author.id.get() == self.owner && is_feedback(&self.me.get().map_or(m.content.clone(), |me| without_mention(&m.content, *me)))));
         // Nobody else can look like the owner by their name.
         let name = |m: &Message| if m.author.id.get() == self.owner { "[the owner]".into() } else { line(m.author.display_name(), 40).replace('[', "(") };
         by_people.map(|m| format!("{}: {}", name(m), line(&m.content, 400))).collect::<Vec<_>>().join("\n")
@@ -939,6 +944,12 @@ mod tests {
         });
         all.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
         serde_json::from_value(all).unwrap()
+    }
+
+    #[test]
+    fn what_the_owner_says_of_an_answer_is_known_among_other_messages() {
+        assert!(is_feedback("!bad style too long") && is_feedback(&without_mention("<@7> !good", UserId::new(7))));
+        assert!(!is_feedback("that is bad") && !is_feedback("!badly done") && !is_feedback("!stop"));
     }
 
     #[test]
