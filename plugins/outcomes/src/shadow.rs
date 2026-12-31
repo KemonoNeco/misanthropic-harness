@@ -99,7 +99,7 @@ fn judge(by: &Arc<dyn Reviewer>, case: &Case, limit: Duration, asker: Asker) -> 
 
 impl Shadow {
     /// Starts what happens beside the session. This only looks and hands over.
-    fn also(&self, case: &Case, first: &Option<guard::Verdict>) {
+    fn also(&self, case: &Case, first: &Option<guard::Verdict>, by: Option<String>) {
         let o = &self.to.options;
         let allowed = matches!(first, Some(guard::Verdict::Allow));
         let sampled = allowed && chosen(o.spot_share);
@@ -119,7 +119,7 @@ impl Shadow {
             tool: case.tool.clone(),
             input: String::new(),
             says: case.says.clone(),
-            first: Verdict { model: self.first.model(), opinion: opinion(first.clone()) },
+            first: Verdict { model: by.unwrap_or_else(|| self.first.model()), opinion: opinion(first.clone()) },
             second: second.map(asked),
             spot: spot.map(asked),
             sampled,
@@ -161,8 +161,12 @@ fn finish(
 impl Reviewer for Shadow {
     fn review<'a>(&'a self, case: &'a Case) -> BoxFuture<'a, Option<guard::Verdict>> {
         Box::pin(async move {
-            let verdict = self.first.review(case).await;
-            self.also(case, &verdict);
+            // Of two that judge in turn, it is the one that had the last word. The history of decisions still has to hear of it.
+            let (verdict, by) = guard::who_decided(self.first.review(case)).await;
+            if let Some((decider, who)) = &by {
+                guard::decided_by(*decider, who);
+            }
+            self.also(case, &verdict, by.map(|(_, who)| who));
             verdict
         })
     }

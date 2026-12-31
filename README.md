@@ -415,7 +415,8 @@ its place, close the assistant first.
 - **Files can be put back** as they were before a message or a script, for 7 days. That does not cover what other commands changed.
   A folder that it makes itself gets Git with a first commit, if Git is installed. Folders of yours never do.
 - **Other models can judge its calls**, once you set them in `reviewers.json` in its home, as [bounds.rs](programs/assistant/src/bounds.rs)
-  shows. One decides about calls that no rule covers, and others only judge along, so that `misan-assistant report` can compare them.
+  shows. One decides about calls that no rule covers, and can leave what it is unsure about to a second one, such as a cloud model. [Auto mode](programs/discord/README.md#commands)
+  in Discord needs the same file. Others only judge along, so that `misan-assistant report` can compare them.
 - **Files with keys or passwords** are refused, unless you name one with `--key-file`.
 - **What a model learns alone is a draft** until a trusted one or you agree. You hear of new ones at the next start, and say yes or no in the conversation. `--trust-reviews` says that yours is good enough. Your memory
   is saved either way, with your own words as proof for what is about you.

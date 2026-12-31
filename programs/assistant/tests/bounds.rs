@@ -209,6 +209,26 @@ async fn a_first_reviewer_elsewhere_gets_no_call_for_a_folder_that_was_not_clear
     }
 }
 
+/// The one elsewhere gets only what the first is unsure about, and that only from a folder that was cleared for its service.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_the_first_is_unsure_about_goes_on_to_another_if_the_folder_is_cleared_for_it() {
+    const ASK: &str = r#"{"verdict": "ask", "reason": "what does it do?"}"#;
+    let home = tempfile::tempdir().unwrap();
+    let file = json!({"first": {"model": "small", "url": "http://127.0.0.1:1/v1"}, "cloud": {"model": "far", "url": "https://judge.example/v1", "allowed": true}});
+    std::fs::write(home.path().join("reviewers.json"), file.to_string()).unwrap();
+    std::fs::create_dir_all(home.path().join("workspace")).unwrap();
+    let lists = Choices::lists(&base(home.path())).unwrap();
+    for (cleared, first, then, asked, far_asked) in [(false, ASK, ALLOW, 1, 0), (true, ASK, ALLOW, 0, 1), (true, ASK, BLOCK, 1, 1), (true, "hm", ALLOW, 0, 1), (true, ALLOW, BLOCK, 0, 0)] {
+        if cleared {
+            lists.allow("judge.example", &home.path().join("workspace")).unwrap();
+        }
+        let (small, far) = (Script::new("small", vec![], first), Script::new("far", vec![], then));
+        let r = Reviewers::read(home.path(), |_| panic!()).unwrap().unwrap().with(|name| if name == "small" { small.clone() } else { far.clone() });
+        let a = open(home.path(), Choices::default(), Script::new("main", vec![bash("echo a")], "done")).with_reviewers(r);
+        assert_eq!((say(&a).await.0, far.asked()), (asked, far_asked), "{cleared} {first} {then}");
+    }
+}
+
 #[test]
 fn a_reviewer_elsewhere_needs_a_yes_in_the_settings() {
     let home = tempfile::tempdir().unwrap();
@@ -220,6 +240,7 @@ fn a_reviewer_elsewhere_needs_a_yes_in_the_settings() {
     let far = |allowed: bool| json!({"model": "b", "url": "https://judge.example/v1", "key_env": "JUDGE_KEY", "allowed": allowed});
     for (file, says) in [
         (json!({"first": here, "spot": far(false)}), "would send calls to judge.example"),
+        (json!({"first": here, "cloud": far(false)}), "would send calls to judge.example"),
         (json!({"first": far(false)}), "would send calls to judge.example"),
         (json!({"spot": here}), "missing field `first`"),
         (json!({"first": here, "spots": here}), "unknown field"),

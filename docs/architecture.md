@@ -105,6 +105,12 @@ request, it gets several, and each has to allow the call.
 A judge answers only what holds for one call. Which service may see a folder, and what a changed MCP server says about its tool, go to the user. It
 sees the scripts that a command would run, and the calls that the user declined. Its yes stands in the record with the name of its model.
 
+`review::InTurn` puts a second judge behind the first one. It only gets what the first is unsure about or has no clear answer to, and what it doesn't allow goes to the
+user. So a small model on this computer can decide most calls. What it wrongly allows never gets to the second one. The sample in `/decisions check` is there to find that.
+
+Auto mode (`host/auto.rs`) asks those same two, with instructions of its own. The model that talks is never one of them, or one that no longer refuses would guard itself. If nobody is
+set in `reviewers.json`, auto mode says so and asks the user.
+
 ## What the guard knows of commands
 
 - A deny or ask rule can name a program as it is written, such as `Bash(./deploy.sh *)`. It then holds for `bash ./deploy.sh x` and

@@ -835,10 +835,31 @@ pub fn decided_by(decider: Decider, who: &str) {
 }
 
 /// Says that this model was asked before the user and left the call to them, such as since it takes it for dangerous, or that it had no
-/// verdict if `why` is missing. That becomes a line of its own before that of the user. Call it in the same task as [`Approver::ask`].
+/// verdict if `why` is missing. That becomes a line of its own before that of the user. The same for a model that left it to another one. Call it in the
+/// same task as [`Approver::ask`] or [`Reviewer::review`].
 pub fn passed_on_by(model: &str, why: Option<&str>) {
     let outcome = if why.is_some() { Outcome::PassedOn } else { Outcome::NoVerdict };
     let _ = HOW.try_with(|how| how.lock().unwrap_or_else(PoisonError::into_inner).steps.push((outcome, model.into(), why.map(String::from))));
+}
+
+/// Like [`passed_on_by`] for a model that had no verdict, with the reason, such as that its service may not see the folder.
+pub fn failed_by(model: &str, why: &str) {
+    let _ = HOW.try_with(|how| how.lock().unwrap_or_else(PoisonError::into_inner).steps.push((Outcome::NoVerdict, model.into(), Some(why.into()))));
+}
+
+/// Does this, such as asking a reviewer in the place of the user, and also gives who decided there as [`decided_by`] told. That then doesn't count
+/// for the question around it, since the user may still get to answer. What models saw and passed on does.
+pub async fn who_decided<T>(decides: impl Future<Output = T>) -> (T, Option<(Decider, String)>) {
+    let (done, how) = with_how(decides).await;
+    if !how.saw.is_empty() {
+        judge_saw(&how.saw);
+    }
+    let _ = HOW.try_with(|all| {
+        let mut all = all.lock().unwrap_or_else(PoisonError::into_inner);
+        all.steps.extend(how.steps);
+        all.late = how.late.or(all.late.take());
+    });
+    (done, how.by)
 }
 
 /// Says that this model took too long to judge.
@@ -2324,7 +2345,8 @@ impl Guard {
         let declined = self.shared.declined_calls();
         let case = self.case(call, plan, effects, files, declined);
         let since = Instant::now();
-        let (verdict, How { saw, by, late, .. }) = with_how(reviewer.review(&case)).await;
+        let (verdict, How { saw, by, late, steps }) = with_how(reviewer.review(&case)).await;
+        self.passed_on(call, number, steps);
         let saw = Some(saw).filter(|s| !s.is_empty());
         let decision = match &verdict {
             Some(Verdict::Allow) => (Decided::Allowed, None),
@@ -2343,11 +2365,12 @@ impl Guard {
         let by = late.or(by);
         let by = by.unwrap_or_else(|| (Decider::Model, Some(reviewer.model()).filter(|m| !m.is_empty()).unwrap_or_else(|| "reviewer".into())));
         let is_sampled = outcome == Outcome::Allowed && by.0 == Decider::Model;
+        let judge = if by.0 == Decider::Model { by.1.clone() } else { reviewer.model() };
         let noted = self.note(call, hex(number), outcome, by, (decision.1.clone(), None), since.elapsed());
         if is_sampled {
             self.samples(&case);
         }
-        self.log(Judge::Reviewer(reviewer.model()), (decision.0, decision.1, saw), call, number, since);
+        self.log(Judge::Reviewer(judge), (decision.0, decision.1, saw), call, number, since);
         match verdict {
             Some(Verdict::Allow) => {
                 self.blocks_in_a_row = 0;
@@ -2379,6 +2402,13 @@ impl Guard {
                 Err(e) if e.kind == "nobody" => refused("no verdict", "The reviewer reached no verdict, and nobody is there to ask, so this did not run. Try it once more. If that fails too, go on without it and tell the user."),
                 asked => asked.map(Passes::Asked),
             },
+        }
+    }
+
+    /// Notes the models that were asked before the one who decided.
+    fn passed_on(&mut self, call: &ToolCall, number: u64, steps: Vec<(Outcome, String, Option<String>)>) {
+        for (outcome, model, why) in steps {
+            self.note(call, hex(number), outcome, (Decider::Model, model), (why, None), Duration::ZERO);
         }
     }
 
@@ -2465,11 +2495,9 @@ impl Guard {
         // A model that stands before the user can have been too late, and then somebody else answered.
         let (answer, How { saw, by, steps, .. }) = with_how(approver.ask(&q)).await;
         let saw = Some(saw).filter(|s| !s.is_empty());
-        let by_auto = steps.iter().find(|(o, ..)| *o == Outcome::PassedOn).map(|(_, model, why)| format!("{model}: {}", why.as_deref().unwrap_or_default()));
+        let by_auto = steps.iter().rev().find(|(o, ..)| *o == Outcome::PassedOn).map(|(_, model, why)| format!("{model}: {}", why.as_deref().unwrap_or_default()));
         let warned = by_auto.or_else(|| q.says.clone().filter(|_| why == Why::ReviewerAsks));
-        for (outcome, model, why) in steps {
-            self.note(call, hex(number), outcome, (Decider::Model, model), (why, None), Duration::ZERO);
-        }
+        self.passed_on(call, number, steps);
         let (answer, by) = by_the_user(&q, answer, by);
         let (outcome, by, said) = answered(&answer, by);
         let decider = by.0;

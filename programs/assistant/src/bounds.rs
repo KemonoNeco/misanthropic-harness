@@ -6,20 +6,25 @@
 //! ```json
 //! {
 //!   "first": { "model": "qwen", "url": "http://127.0.0.1:8080/v1", "window": 65536 },
+//!   "cloud": { "model": "claude-sonnet-5-6", "allowed": true },
 //!   "second": { "model": "qwen-4b", "url": "http://127.0.0.1:8081/v1", "window": 32768 },
 //!   "spot": { "model": "claude-opus-5-6", "allowed": true },
 //!   "spot_share": 0.02
 //! }
 //! ```
 //!
-//! `first` decides about calls that no rule covers. What always asks still does. `second` judges the same calls without any effect, so
+//! `first` decides about calls that no rule covers. What always asks still does. If it is unsure or gives no clear answer, `cloud` gets the call, which can
+//! also be a larger model on this computer. If that one is against it, unsure or away, the user is asked. In [auto mode](crate::host), such as in Discord,
+//! the two decide by its rules, and only while it is on. Without `first`, auto mode asks the user, since the model that talks never judges itself.
+//!
+//! `second` judges the same calls without any effect, so
 //! that `misan-assistant report` can say how the two differ. `spot` does so for the given share of what the first one allowed. The last
-//! two can be left out, and need the part `outcomes`. An entry is as in `models.json`, with `key_env` for the variable of its key, and
+//! two need the part `outcomes`. All but `first` can be left out. An entry is as in `models.json`, with `key_env` for the variable of its key, and
 //! `"api": "ollama"` for Ollama's own interface. One at the same Ollama as the model of the assistant is asked by that anyway, so that all
 //! requests to it wait in one line. If it is the same model, it also gets the same `window` unless it has its own, since Ollama would
 //! load it anew for another one.
 //!
-//! One that is on another computer needs `"allowed": true`, so that nobody gets there by a typing mistake. `second` and `spot` then
+//! One that is on another computer needs `"allowed": true`, so that nobody gets there by a typing mistake. `cloud`, `second` and `spot` then
 //! get calls only from projects that were cleared for their service, with `misan-assistant clear SERVICE DIR`. What they all cost
 //! does not count for the limit of a month. The report shows their tokens, apart from those of the last two that are only told after the end
 //! of a conversation.
@@ -30,7 +35,7 @@ use misan_harness::decisions::{Outcome, Outside};
 use misan_harness::guard::Reviewer;
 use misan_harness::model::ollama::place;
 use misan_harness::model::Model;
-use misan_harness::review::ModelReviewer;
+use misan_harness::review::{InTurn, ModelReviewer};
 use misan_harness::settings::display;
 use misan_plugin_clearance::{Clearance, Session};
 use misan_plugin_outcomes::log::Cleared;
@@ -39,7 +44,7 @@ use serde::Deserialize;
 use serde_json::json;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, PoisonError};
 use std::time::Duration;
 
 const FILE: &str = "reviewers.json";
@@ -48,6 +53,7 @@ const FILE: &str = "reviewers.json";
 #[serde(deny_unknown_fields)]
 struct File {
     first: Entry,
+    cloud: Option<Entry>,
     second: Option<Entry>,
     spot: Option<Entry>,
     spot_share: Option<f64>,
@@ -77,6 +83,8 @@ struct Judge {
 /// The models that the user set to judge calls.
 pub struct Reviewers {
     first: Judge,
+    /// Gets what the first one is unsure about.
+    cloud: Option<Judge>,
     second: Option<Judge>,
     spot: Option<Judge>,
     spot_share: Option<f64>,
@@ -119,12 +127,28 @@ impl Judge {
         session.map_or_else(|| self.model.clone(), |s| s.reviewer(self.model.clone(), self.service.as_deref()))
     }
 
-    fn reviewer(&self, session: Option<&Session>) -> Arc<dyn Reviewer> {
-        Arc::new(ModelReviewer::new(self.model(session)))
+    /// With the usual task of a reviewer, or this one.
+    fn reviewer(&self, session: Option<&Session>, task: Option<&'static str>) -> Arc<dyn Reviewer> {
+        asks(self.model(session), task)
     }
 }
 
+fn asks(model: Arc<dyn Model>, task: Option<&'static str>) -> Arc<dyn Reviewer> {
+    let all = ModelReviewer::new(model);
+    Arc::new(match task {
+        Some(t) => all.with(t),
+        None => all,
+    })
+}
+
 impl Reviewers {
+    /// These models on this computer. For tests.
+    #[doc(hidden)]
+    pub fn of(first: Arc<dyn Model>, cloud: Option<Arc<dyn Model>>) -> Reviewers {
+        let judge = |model| Judge { model, service: None };
+        Reviewers { first: judge(first), cloud: cloud.map(judge), second: None, spot: None, spot_share: None, keys: vec![] }
+    }
+
     /// Reads what the user set, or nothing if they set none. `key` gives the value of a variable.
     pub fn read(home: &Path, key: impl FnMut(&str) -> Result<String, String>) -> Result<Option<Reviewers>, String> {
         Reviewers::beside(home, &Choices::default(), key)
@@ -142,8 +166,9 @@ impl Reviewers {
         }
         let mut keys = vec![];
         let mut judge = |e: Entry| e.judge(main, &mut keys, &mut key);
-        let (first, second, spot) = (judge(file.first)?, file.second.map(&mut judge).transpose()?, file.spot.map(&mut judge).transpose()?);
-        Ok(Some(Reviewers { first, second, spot, spot_share: file.spot_share, keys }))
+        let (first, cloud) = (judge(file.first)?, file.cloud.map(&mut judge).transpose()?);
+        let (second, spot) = (file.second.map(&mut judge).transpose()?, file.spot.map(&mut judge).transpose()?);
+        Ok(Some(Reviewers { first, cloud, second, spot, spot_share: file.spot_share, keys }))
     }
 
     /// The variables with keys that it uses.
@@ -159,7 +184,7 @@ impl Reviewers {
     }
 
     fn all(&mut self) -> impl Iterator<Item = &mut Judge> {
-        std::iter::once(&mut self.first).chain(&mut self.second).chain(&mut self.spot)
+        std::iter::once(&mut self.first).chain(&mut self.cloud).chain(&mut self.second).chain(&mut self.spot)
     }
 
     /// For the log: the spot checks, and what may leave this computer for a judgement that has no effect.
@@ -180,16 +205,34 @@ impl Reviewers {
             options = options.cleared(Cleared::new(folders)?);
         }
         if let Some(s) = &self.spot {
-            options = options.spot_checks(s.reviewer(session), s.at());
+            options = options.spot_checks(s.reviewer(session, None), s.at());
         }
         Ok(self.spot_share.into_iter().fold(options, Options::spot_share))
     }
 
     /// Who decides in a conversation, with the others in the shadow if there is a log for what they say.
-    pub(crate) fn reviewer(&self, log: Option<&Outcomes>, session: Option<&Session>) -> Arc<dyn Reviewer> {
-        let Some(log) = log else { return self.first.reviewer(session) };
-        let first = Arc::new(ModelReviewer::new(log.counts_helper(self.first.model(session))));
-        log.shadow(first, self.second.as_ref().map(|s| (s.reviewer(session), s.at())))
+    pub(crate) fn reviewer(&self, log: Option<&Outcomes>, session: Option<&Session>, task: Option<&'static str>) -> Arc<dyn Reviewer> {
+        let first = self.counts(log, session, task);
+        let Some(log) = log else { return first };
+        log.shadow(first, self.second.as_ref().map(|s| (s.reviewer(session, task), s.at())))
+    }
+
+    /// Those that count, without the others.
+    fn counts(&self, log: Option<&Outcomes>, session: Option<&Session>, task: Option<&'static str>) -> Arc<dyn Reviewer> {
+        let of = |j: &Judge| {
+            let model = j.model(session);
+            asks(log.map_or_else(|| model.clone(), |l| l.counts_helper(model.clone())), task)
+        };
+        match &self.cloud {
+            Some(cloud) => Arc::new(InTurn::new(of(&self.first), of(cloud))),
+            None => of(&self.first),
+        }
+    }
+
+    /// In words for the user.
+    fn names_of_judges(&self) -> String {
+        let more = self.cloud.as_ref().map(|c| format!(", and {} where that one is unsure", c.model.name())).unwrap_or_default();
+        format!("{}{more}", self.first.model.name())
     }
 }
 
@@ -203,6 +246,26 @@ impl Assistant {
     pub fn with_reviewers(mut self, reviewers: Reviewers) -> Assistant {
         self.reviewers = Some(Arc::new(reviewers));
         self
+    }
+
+    /// Has them judge only where auto mode asks them.
+    pub(crate) fn judged_in_auto_mode_only(self) -> Assistant {
+        Assistant { only_auto: true, ..self }
+    }
+
+    /// Who judges by these two tasks for auto mode, in the conversation that was made last: what is usual there, and what is plainly dangerous. Nothing
+    /// if the user set nobody.
+    pub(crate) fn judges(&self, usual: &'static str, dangerous: &'static str) -> Option<(Arc<dyn Reviewer>, Arc<dyn Reviewer>)> {
+        let all = self.reviewers.as_ref()?;
+        let log = self.log.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        let session = self.session.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        // Those in the shadow judge the usual ones, as in the window.
+        Some((all.reviewer(log.as_deref(), session.as_ref(), Some(usual)), all.counts(log.as_deref(), session.as_ref(), Some(dangerous))))
+    }
+
+    /// The names of those that judge for auto mode, or how to set one.
+    pub(crate) fn who_judges(&self) -> Result<String, String> {
+        self.reviewers.as_ref().map(|r| r.names_of_judges()).ok_or_else(|| format!("Name one as \"first\" in {}, and start me again.", display(&file(&self.parts.home))))
     }
 
     /// The folders where it changes files without asking now, besides the project. Nothing if there are no grants at all.

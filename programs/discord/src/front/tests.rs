@@ -179,7 +179,10 @@ fn open_with(dir: tempfile::TempDir, owner: u64, change: impl FnOnce(&mut Setup,
     discord.pause = setup.pause.clone();
     discord.check().unwrap();
     let home = if setup.work.is_some() { setup.data.join(format!("assistant-{owner}")) } else { setup.data.clone() };
-    let rooms = Rooms::open(setup, Arc::new(discord), &base_of(&home)).unwrap();
+    let mut services = misan_assistant::services::Services::default();
+    // It judges in auto mode too, so that one list has all replies.
+    services.reviewers = Some(misan_assistant::bounds::Reviewers::of(setup.model.clone(), None));
+    let rooms = Rooms::open(setup, Arc::new(discord), &base_of(&home)).unwrap().with_services(services);
     Test { dir, model, channel, desk, rooms }
 }
 
