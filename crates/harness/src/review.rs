@@ -4,7 +4,7 @@
 use crate::agent::shorten;
 use crate::compact::in_short;
 use crate::decisions::Decider;
-use crate::guard::{decided_by, judge_saw, model_was_late, passed_on_by, Case, Reviewer, Verdict};
+use crate::guard::{decided_by, failed_by, judge_saw, model_was_late, passed_on_by, Case, Reviewer, Verdict};
 use crate::local;
 use crate::model::{end_mark, Message, Model, Request, Stop};
 use crate::record::Counts;
@@ -322,24 +322,31 @@ impl Reviewer for InTurn {
     fn review<'a>(&'a self, case: &'a Case) -> BoxFuture<'a, Option<Verdict>> {
         Box::pin(async move {
             let (first, then) = (self.first.model(), self.then.model());
-            let unsure = match self.first.review(case).await {
+            let (unsure, failed) = match self.first.review(case).await {
                 clear @ Some(Verdict::Allow | Verdict::Block(_)) => {
                     decided_by(Decider::Model, &first);
                     return clear;
                 }
-                Some(Verdict::Ask(why)) => Some(why),
-                Some(Verdict::Failed(_)) | None => None,
+                Some(Verdict::Ask(why)) => (Some(why), None),
+                Some(Verdict::Failed(why)) => (None, Some(why)),
+                None => (None, None),
             };
+            let none = |model: &str, why: Option<&str>| why.map_or_else(|| passed_on_by(model, None), |why| failed_by(model, why));
             let verdict = self.then.review(case).await;
             match (verdict, unsure) {
                 // The user should know what the first one saw in it.
-                (Some(Verdict::Failed(_)) | None, Some(why)) => {
-                    passed_on_by(&then, None);
+                (verdict @ (Some(Verdict::Failed(_)) | None), Some(why)) => {
+                    let failed = if let Some(Verdict::Failed(failed)) = verdict { Some(failed) } else { None };
+                    none(&then, failed.as_deref());
                     decided_by(Decider::Model, &first);
-                    Some(Verdict::Ask(why))
+                    // And why nobody else looked at it, or each such call would come to them without a word about what to change.
+                    Some(Verdict::Ask(failed.map_or(why.clone(), |failed| format!("{why} ({then} could not judge it: {})", shorten(&failed, REASON)))))
                 }
                 (verdict, unsure) => {
-                    passed_on_by(&first, unsure.as_deref());
+                    match unsure {
+                        Some(why) => passed_on_by(&first, Some(&why)),
+                        None => none(&first, failed.as_deref()),
+                    }
                     decided_by(Decider::Model, &then);
                     match verdict {
                         Some(Verdict::Block(why)) => Some(Verdict::Ask(shorten(&format!("{then} is against it: {why}"), REASON))),

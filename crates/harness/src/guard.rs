@@ -842,6 +842,11 @@ pub fn passed_on_by(model: &str, why: Option<&str>) {
     let _ = HOW.try_with(|how| how.lock().unwrap_or_else(PoisonError::into_inner).steps.push((outcome, model.into(), why.map(String::from))));
 }
 
+/// Like [`passed_on_by`] for a model that had no verdict, with the reason, such as that its service may not see the folder.
+pub fn failed_by(model: &str, why: &str) {
+    let _ = HOW.try_with(|how| how.lock().unwrap_or_else(PoisonError::into_inner).steps.push((Outcome::NoVerdict, model.into(), Some(why.into()))));
+}
+
 /// Does this, such as asking a reviewer in the place of the user, and also gives who decided there as [`decided_by`] told. That then doesn't count
 /// for the question around it, since the user may still get to answer. What models saw and passed on does.
 pub async fn who_decided<T>(decides: impl Future<Output = T>) -> (T, Option<(Decider, String)>) {
