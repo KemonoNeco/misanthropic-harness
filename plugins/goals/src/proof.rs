@@ -1,8 +1,8 @@
-//! How a goal is proven: a check that the harness runs, a number that it counts, the judgement of another agent, or the look of the user.
+//! How a goal is proven: a check that the harness runs, a number that it counts, the judgement of the planner or of another agent, or the look of the user.
 //!
 //! - **[`close`] is the only place that proves a goal.** It believes nothing but what the harness saved, and no tool of a model
 //!   leads there.
-//! - **A goal needs two things**: its own proof with that of each criterion, and that another agent judges it to be reached ([`assess`](crate::assess)).
+//! - **A goal needs two things**: its own proof with that of each criterion, and that the planner judges it to be reached by a fact, or another agent does ([`assess`](crate::assess)).
 //!   Neither stands in for the other. Only the user's own look makes the judgement needless.
 //! - **A check gains no right** but the one that the user gave it when they set the goal in person ([`Goals::agree`](crate::Goals::agree)): the guard
 //!   doesn't ask about just this command in just this folder. What a rule refuses or always asks about, it still does. A check that did not run,
@@ -20,6 +20,7 @@ use crate::Tells;
 use crate::calls::{changed_by_check, shorter, Saved, Seen, Sees};
 use crate::frozen::{self, in_one_line};
 use crate::measure::{known, Before};
+use crate::search::TRIES;
 use crate::graph::{change, nodes, Said};
 use crate::assess::{self, Judge, Judged, No};
 use crate::manager::{HandedIn, Verdict};
@@ -197,11 +198,13 @@ pub(crate) struct Found<'a> {
     pub from: (bool, Vec<String>),
     /// The model that looked, if one did.
     pub model: Option<&'a str>,
+    /// What the planner goes by.
+    pub fact: Option<NodeId>,
 }
 
 impl<'a> Found<'a> {
     pub fn new(mark: &'a str, passed: bool, said: &'a str) -> Found<'a> {
-        Found { mark, by: Looks::Harness, call: None, when: None, passed, said, from: (false, vec![]), model: None }
+        Found { mark, by: Looks::Harness, call: None, when: None, passed, said, from: (false, vec![]), model: None, fact: None }
     }
 }
 
@@ -214,7 +217,7 @@ enum Lacks {
     Criteria,
     /// The user has to look.
     Look,
-    /// Another agent has to judge it.
+    /// The planner or another agent has to judge it.
     Judge,
     /// Items came to no end, and nobody decided about them.
     Items,
@@ -280,6 +283,38 @@ fn last(w: &mut Work, task: TaskId, proof: i64, by: Looks) -> Result<Option<Pass
     Ok(r.map(|r| (r.get(2), r.get(3))))
 }
 
+/// The fact by which the planner judged this proof to be reached, as long as that fact stands and nobody changed anything since. What checks
+/// change themselves doesn't count here, since they run after its word. A later word of another agent goes before it.
+fn planned(w: &mut Work, task: TaskId, proof: i64) -> Result<Option<NodeId>, Error> {
+    let sql = "SELECT r.fact FROM (SELECT who, passed, done, fact FROM goal_results WHERE task = $1 AND proof = $2 AND who IN ('planner', 'judge', 'fact')
+                                   ORDER BY id DESC LIMIT 1) r
+               JOIN goal_nodes f ON f.task = $1 AND f.id = r.fact AND f.state IN ('reported', 'counts')
+               JOIN goal_tasks t ON t.id = $1 WHERE r.who = 'planner' AND r.passed AND r.done = t.changes - t.by_checks";
+    Ok(w.rows(sql, &[&task.0, &proof])?.first().map(|r| NodeId(r.get(0))))
+}
+
+/// Why the planner can't judge this by this fact: something changed after all that the fact rests on, or another agent said no, and no worker
+/// did anything since that the fact rests on. Both would only repeat what was known before.
+fn is_old(w: &mut Work, task: TaskId, goal: NodeId, fact: NodeId) -> Result<Option<String>, Error> {
+    // What rests on no call is as old as the last one before it.
+    let sql = "SELECT coalesce((SELECT max(c.done) FROM goal_evidence e JOIN goal_calls c ON c.task = e.task AND c.id = e.call WHERE e.task = $1 AND e.node = $2),
+                               (SELECT max(c.done) FROM goal_calls c JOIN goal_nodes f ON f.task = c.task AND f.id = $2 WHERE c.task = $1 AND c.at <= f.made), 0)
+                      < changes - by_checks FROM goal_tasks WHERE id = $1";
+    if w.rows(sql, &[&task.0, &fact.0])?.first().is_some_and(|r| r.get(0)) {
+        return Ok(Some(format!("Files may have changed after what fact #{fact} rests on, so it doesn't show how things are now. Name a fact that is newer, \
+                                or have a worker look again. If you end your turn instead, another agent judges it.")));
+    }
+    let sql = &format!(
+        "SELECT r.said FROM (SELECT r.who, r.passed, r.done, r.said, r.at FROM goal_results r JOIN goal_proofs p ON p.task = r.task AND p.id = r.proof
+                             WHERE r.task = $1 AND p.node = $2 AND r.who = 'judge' ORDER BY r.id DESC LIMIT 1) r JOIN goal_tasks t ON t.id = $1
+         WHERE NOT r.passed AND r.done = t.changes - t.by_checks AND NOT EXISTS(
+             SELECT 1 FROM goal_evidence e JOIN goal_calls c ON c.task = e.task AND c.id = e.call
+             WHERE e.task = $1 AND e.node = $3 AND c.at > r.at AND c.session IN (SELECT k.session FROM ({TRIES}) k))");
+    let found = w.rows(sql, &[&task.0, &goal.0, &fact.0])?;
+    Ok(found.first().map(|r| format!("Another agent looked at it and found it not reached, and fact #{fact} rests on nothing that a worker did since. \
+                                      Add an item for what is missing, and name what it finds. This was missing: {}", r.get::<_, &str>(0))))
+}
+
 /// The no of the user about this proof, if it is their last word and nothing was done since. No other agent overrules that.
 fn said_no(w: &mut Work, task: TaskId, proof: i64, changes: i64) -> Result<Option<String>, Error> {
     let sql = "SELECT passed, changes, said FROM goal_results WHERE task = $1 AND proof = $2 AND who = 'user' ORDER BY id DESC LIMIT 1";
@@ -302,6 +337,7 @@ fn close(w: &mut Work, task: &Task, goal: NodeId) -> Result<Option<(Lacks, Strin
     }
     let has_looked = matches!(kind, "look" | "judged") && last(w, task.id(), proof, Looks::User)?.is_some();
     let is_judged = last(w, task.id(), proof, Looks::Judge)?.is_some_and(|(at, _)| at == Some(changes));
+    let by_fact = planned(w, task.id(), proof)?;
     match kind {
         "check" => match last(w, task.id(), proof, Looks::Harness)? {
             Some((_, Some(call))) => {
@@ -332,8 +368,8 @@ fn close(w: &mut Work, task: &Task, goal: NodeId) -> Result<Option<(Lacks, Strin
     if let Some(why) = said_no(w, task.id(), proof, changes)? {
         return no(Lacks::Proof, why);
     }
-    if (is_goal || kind == "judged") && !has_looked && !is_judged {
-        return no(Lacks::Judge, "Another agent has not judged it to be reached since files last may have changed.".into());
+    if (is_goal || kind == "judged") && !has_looked && !is_judged && by_fact.is_none() {
+        return no(Lacks::Judge, "Neither the planner nor another agent has judged it to be reached since files last may have changed.".into());
     }
     if is_goal && !has_looked && state != State::Proven {
         let sql = "SELECT id FROM goal_nodes WHERE task = $1 AND kind = 'item' AND state IN ('blocked', 'out_of_steps', 'stopped') ORDER BY id";
@@ -344,13 +380,15 @@ fn close(w: &mut Work, task: &Task, goal: NodeId) -> Result<Option<(Lacks, Strin
     }
     if state != State::Proven {
         let has_test = matches!(kind, "check" | "measure") || parts.iter().any(|r| matches!(r.get(2), "check" | "measure"));
-        let why = match (has_looked, has_test) {
-            (true, _) => "The user looked at it.",
-            (_, false) => JUDGED,
-            _ if is_goal => "What can be tested was, and another agent judged that it is reached.",
-            _ => "",
+        let why = match (has_looked, has_test, by_fact) {
+            (true, ..) => "The user looked at it.".into(),
+            (_, false, Some(f)) => format!("The planner judged that it is reached, by fact #{f}. No test proved it."),
+            (_, false, None) => JUDGED.into(),
+            (.., Some(f)) if is_goal => format!("What can be tested was, and the planner judged that it is reached, by fact #{f}."),
+            (.., None) if is_goal => "What can be tested was, and another agent judged that it is reached.".into(),
+            _ => String::new(),
         };
-        change(w, task, goal, State::Proven, &Said::plain(why))?;
+        change(w, task, goal, State::Proven, &Said::plain(&why))?;
     }
     Ok(None)
 }
@@ -545,6 +583,10 @@ impl Prover {
                         criteria.push(n.id);
                     }
                 }
+                if criteria.is_empty() && p.is_planned(g.id)? && p.closes(g.id)?.is_none() {
+                    closed.push(g.id);
+                    continue;
+                }
                 if criteria.is_empty() && p.has_looked(g.id)? {
                     if p.closes(g.id)?.is_none() {
                         closed.push(g.id);
@@ -702,6 +744,15 @@ impl Prover {
         task.db().look(|w| {
             let found = w.rows("SELECT id FROM goal_proofs WHERE task = $1 AND node = $2", &[&task.id().0, &goal.0])?;
             found.first().map_or(Ok(false), |r| Ok(last(w, task.id(), r.get(0), Looks::User)?.is_some()))
+        })
+    }
+
+    /// Whether the planner judged by a fact that it is reached, and that still holds.
+    fn is_planned(&self, goal: NodeId) -> Result<bool, Error> {
+        let task = &self.seen.task;
+        task.db().look(|w| {
+            let found = w.rows("SELECT id FROM goal_proofs WHERE task = $1 AND node = $2", &[&task.id().0, &goal.0])?;
+            found.first().map_or(Ok(false), |r| Ok(planned(w, task.id(), r.get(0))?.is_some()))
         })
     }
 
@@ -1181,10 +1232,10 @@ impl Prover {
 
 /// Puts down what came of a look at a goal, and gives its number.
 pub(crate) fn result(w: &mut Work, task: &Task, goal: NodeId, f: &Found) -> Result<i64, Error> {
-    let sql = "INSERT INTO goal_results(task, by, proof, call, passed, said, changes, done, who, from_others, folders, model)
-               SELECT $1, $2, id, $4, $5, $6, $7, $8, $9, $10, $11, $12 FROM goal_proofs WHERE task = $1 AND node = $3 RETURNING id";
+    let sql = "INSERT INTO goal_results(task, by, proof, call, passed, said, changes, done, who, from_others, folders, model, fact)
+               SELECT $1, $2, id, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13 FROM goal_proofs WHERE task = $1 AND node = $3 RETURNING id";
     let (changes, done) = f.when.map(|t| (t.changes, t.done)).unzip();
-    let added = w.rows(sql, &[&task.id().0, &f.mark, &goal.0, &f.call, &f.passed, &f.said, &changes, &done, &f.by.name(), &f.from.0, &f.from.1, &f.model])?;
+    let added = w.rows(sql, &[&task.id().0, &f.mark, &goal.0, &f.call, &f.passed, &f.said, &changes, &done, &f.by.name(), &f.from.0, &f.from.1, &f.model, &f.fact.map(|n| n.0)])?;
     added.first().map_or_else(|| wrong(format!("There is no goal with the number {goal} in task {}.", task.id())), |r| Ok(r.get(0)))
 }
 
@@ -1259,6 +1310,35 @@ impl Task {
         })
     }
 
+    /// The planner judges that a goal or a criterion is reached, and names the fact that shows it. A test of the user still has to pass, and what
+    /// only the user can look at stays theirs. It says what is still missing, or nothing if it is proven now.
+    pub(crate) fn judged_by(&self, goal: NodeId, fact: NodeId, why: Words) -> Result<Option<String>, Error> {
+        let (mark, why, mut left) = (mark()?, Said::new(why)?, None);
+        self.once(|w| {
+            lock_graph(w, self.id())?;
+            let sql = "SELECT 1 FROM goal_nodes WHERE task = $1 AND id = $2 AND kind = 'fact' AND state IN ('reported', 'counts')";
+            if w.rows(sql, &[&self.id().0, &fact.0])?.is_empty() {
+                return wrong(format!("#{fact} is no fact that counts."));
+            }
+            if let Some(why) = is_old(w, self.id(), goal, fact)? {
+                return wrong(why);
+            }
+            // If the fact is withdrawn, what rested on it opens again.
+            let sql = "INSERT INTO goal_links(task, from_id, to_id, what) VALUES ($1, $2, $3, 'supports') ON CONFLICT DO NOTHING";
+            w.run(sql, &[&self.id().0, &fact.0, &goal.0])?;
+            let found = w.rows("SELECT changes, changes - by_checks FROM goal_tasks WHERE id = $1", &[&self.id().0])?;
+            let when = found.first().map(|r| When { changes: r.get(0), done: r.get(1) });
+            let (by, from) = (Looks::Planner, (why.from_others, why.folders.clone()));
+            result(w, self, goal, &Found { by, when, from, model: self.model(), fact: Some(fact), ..Found::new(&mark, true, &why.text) })?;
+            left = close(w, self, goal)?.map(|(_, why)| why);
+            // A goal that waited only for this criterion.
+            let sql = "SELECT l.to_id FROM goal_links l JOIN goal_nodes n ON n.task = l.task AND n.id = l.to_id
+                       WHERE l.task = $1 AND l.from_id = $2 AND l.what = 'part_of' AND n.kind = 'goal' AND n.state = 'open'";
+            w.rows(sql, &[&self.id().0, &goal.0])?.iter().try_for_each(|r| close(w, self, NodeId(r.get(0))).map(drop))
+        })?;
+        Ok(left)
+    }
+
     /// The user looked, and says whether a goal or a criterion is reached that no test proves. Then no other agent has to judge it. Programs
     /// call it for them, and no tool of a model may lead here. A no opens it again.
     pub fn looked(&self, goal: NodeId, is_reached: bool, why: &str) -> Result<(), Error> {
@@ -1298,9 +1378,9 @@ impl Task {
 impl View {
     /// All looks at whether this goal is reached, the oldest first.
     pub fn tries(&self, goal: NodeId) -> Result<Vec<Try>, Error> {
-        let sql = "SELECT r.passed, r.said, r.call, r.at, r.who, r.from_others, r.folders FROM goal_results r JOIN goal_proofs p ON p.task = r.task AND p.id = r.proof
+        let sql = "SELECT r.passed, r.said, r.call, r.at, r.who, r.from_others, r.folders, r.fact FROM goal_results r JOIN goal_proofs p ON p.task = r.task AND p.id = r.proof
                    WHERE r.task = $1 AND p.node = $2 ORDER BY r.id";
-        let one = |r: &Row| Ok(Try { passed: r.get(0), by: Looks::of(r.get(4))?, said: r.get(1), call: r.get(2), at: r.get(3), from_others: r.get(5), folders: crate::graph::paths(r, 6) });
+        let one = |r: &Row| Ok(Try { passed: r.get(0), by: Looks::of(r.get(4))?, said: r.get(1), call: r.get(2), at: r.get(3), from_others: r.get(5), folders: crate::graph::paths(r, 6), fact: r.get::<_, Option<i64>>(7).map(NodeId) });
         self.db().look(|w| w.rows(sql, &[&self.id().0, &goal.0]))?.iter().map(one).collect()
     }
 }

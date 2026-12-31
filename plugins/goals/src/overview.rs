@@ -222,7 +222,7 @@ pub(crate) fn overview(view: &View, most: usize, own: Option<NodeId>, sight: &mu
     let plain = |n: &Node| format!("#{} {}{}: {}{}", n.id, n.state, part_of(n), within(&n.text), why(n));
 
     let goals = of(Kind::Goal, &[State::Open]);
-    p.section("Open goals, which only their proof and the judgement of another agent close", &goals, true, |n| {
+    p.section("Open goals, which close by their proof and the judgement of the planner or another agent", &goals, true, |n| {
         let how = n.proof.as_ref().map_or(String::new(), |pr| format!("\n    Proof: {}", proof(pr)));
         let part = |c: &&Node| {
             let how = c.proof.as_ref().map_or(String::new(), |pr| format!(" (proof: {})", proof(pr)));

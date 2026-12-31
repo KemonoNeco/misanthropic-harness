@@ -119,6 +119,8 @@ Looks {
     Harness = "harness",
     /// Another agent, which judged it.
     Judge = "judge",
+    /// The agent that plans the work, which named a fact for it.
+    Planner = "planner",
     User = "user",
     /// Nobody did. A fact that it rested on was withdrawn, so what was found before counts no longer.
     Fact = "fact",
@@ -185,8 +187,8 @@ ids! {
     NodeId,
 }
 
-/// How a goal or a criterion is proven. The user says so when they set it. A goal also needs that another agent judges it to be reached,
-/// unless the user looked at it themselves.
+/// How a goal or a criterion is proven. The user says so when they set it. A goal also needs that the planner judges it to be reached, by a fact,
+/// or another agent does, unless the user looked at it themselves.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Proof {
     /// This command, with this tool, has to end without an error within this time. Kept in whole seconds.
@@ -195,7 +197,7 @@ pub enum Proof {
     Measure { pattern: String, percent: u8 },
     /// The user looks.
     Look,
-    /// No test or number shows it. Another agent looks at the work and judges, or else the user does.
+    /// No test or number shows it. The planner judges by a fact, or another agent looks at the work and judges, or else the user does.
     Judged,
 }
 
@@ -815,5 +817,7 @@ pub struct Try {
     pub folders: Vec<PathBuf>,
     /// The call of the harness, for a check.
     pub call: Option<i64>,
+    /// The fact that the planner named.
+    pub fact: Option<NodeId>,
     pub at: SystemTime,
 }
