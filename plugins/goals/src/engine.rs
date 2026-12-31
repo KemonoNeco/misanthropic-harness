@@ -596,7 +596,7 @@ impl Goals {
         // Nobody else can be at an item, since this program has the task. Those who were are gone.
         run.task().free_left_behind()?;
         // One that was handed in just before the program was gone counts as well. A manager still looks at it.
-        let all = if crew.manager { vec![] } else { run.task().view().graph()?.nodes };
+        let all = if crew.manager { vec![] } else { run.task().view().own_graph()?.nodes };
         for n in all.into_iter().filter(|n| n.state == State::Reported && n.kind == Kind::Item) {
             run.task().set(n.id, State::Done, Words { text: n.why, from_others: n.from_others, folders: n.folders })?;
         }
@@ -1016,7 +1016,7 @@ impl Engine {
         let looked = aside(move || {
             let task = hall.task();
             task.free_run_out()?;
-            let graph = task.view().graph()?;
+            let graph = task.view().own_graph()?;
             let goals = || graph.nodes.iter().filter(|n| n.kind == Kind::Goal && n.state != State::Dropped);
             let end = if goals().next().is_none() {
                 Some(End::Stopped)
