@@ -151,7 +151,7 @@ impl Entry {
                 speed: r.speed,
                 about: Some(about),
                 attempt: Some(attempt),
-                by: r.by.clone(),
+                by: r.giver().cloned(),
             },
             Err(e) => Entry::ModelError { model, error: e.to_string(), took_ms },
         }

@@ -379,9 +379,14 @@ impl Store {
         self.db().work(|t| record(t, id, file)).map_err(failed)
     }
 
+    /// The files that recorded a session.
+    fn records(&self, id: &str) -> io::Result<Vec<String>> {
+        self.db().look(|t| t.rows("SELECT file FROM records WHERE session = $1", values![id], |r| r.text(0))).map_err(failed)
+    }
+
     /// Deletes the files that recorded a session. One that can't be deleted stays noted, for the next start.
     fn delete_records(&self, id: &str) -> io::Result<()> {
-        let files = self.db().look(|t| t.rows("SELECT file FROM records WHERE session = $1", values![id], |r| r.text(0))).map_err(failed)?;
+        let files = self.records(id)?;
         let one = |file: &String| {
             gone(std::fs::remove_file(file))?;
             let sql = "DELETE FROM records WHERE session = $1 AND file = $2";

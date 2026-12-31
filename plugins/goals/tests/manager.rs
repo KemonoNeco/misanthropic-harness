@@ -306,6 +306,10 @@ async fn the_record_shows_what_each_role_took() {
         let sum = Summary::read(&t.dir.path().join("record")).unwrap();
         let roles: std::collections::BTreeMap<_, _> = sum.roles.iter().map(|(n, t)| (n.clone(), (t.replies, t.input, t.output))).collect();
         assert_eq!(roles, want);
+        // The session of the judge repeats what the planner said, and no model gave that.
+        let logs: String = std::fs::read_dir(t.dir.path().join("record")).unwrap().map(|f| std::fs::read_to_string(f.unwrap().path()).unwrap()).collect();
+        let given: std::collections::BTreeSet<_> = logs.lines().filter_map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap().pointer("/by/model")?.as_str().map(String::from)).collect();
+        assert_eq!(given, ["sized".to_string()].into());
         // The budget of the goal is of the same requests.
         assert_eq!(r.task.used.tokens, want.values().map(|w| w.1 + w.2).sum::<u64>());
     }

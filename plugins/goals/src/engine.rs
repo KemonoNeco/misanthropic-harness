@@ -31,7 +31,7 @@ use misan_harness::features::Feature;
 use misan_harness::guard::{Answer, Approver, Choice, Question, Refusals, Secret, SecretAsk};
 use misan_harness::decisions::PartOf;
 use misan_harness::local::Reach;
-use misan_harness::model::{ErrorKind, Heard, Model, ModelError, Reply, Request};
+use misan_harness::model::{ErrorKind, Giver, Heard, Model, ModelError, Reply, Request};
 use misan_harness::plugin::{Called, Ending, Hooks, Look, Plugin, Registry, Then};
 use misan_harness::record::CountsAs;
 use misan_harness::review::Review;
@@ -546,7 +546,7 @@ impl Hooks for Watch {
     }
 }
 
-/// Answers with what the planner said, for a session that only looks for the proofs. No service is asked.
+/// Answers with what the planner said, for a session that only looks for the proofs. No service is asked, and no model gave it.
 struct Repeats(String);
 
 impl Model for Repeats {
@@ -559,7 +559,7 @@ impl Model for Repeats {
     fn reply<'a>(&'a self, _: Request<'a>, _: &'a mut Heard<'a>) -> BoxFuture<'a, Result<Reply, ModelError>> {
         // An empty answer would not end the turn.
         let text = if self.0.trim().is_empty() { "The planner said nothing.".into() } else { self.0.clone() };
-        Box::pin(async { Ok(Reply { text, ..Reply::default() }) })
+        Box::pin(async { Ok(Reply { text, by: Some(Giver::default()), ..Reply::default() }) })
     }
 }
 

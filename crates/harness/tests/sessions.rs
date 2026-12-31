@@ -382,8 +382,14 @@ async fn the_records_of_a_session_are_deleted_with_it() {
     store.delete(&id).unwrap();
     assert_eq!(files().len(), 1);
     assert!(std::fs::read_to_string(&files()[0]).unwrap().contains(&other));
+    // Also from another store that the session was brought to, with its log where it was.
+    let p2 = place();
+    let new = stores::open(&p2.folder);
+    new.take_all(&store, "old", "from before").unwrap();
+    assert_eq!(files().len(), 1);
+    new.delete(&other).unwrap();
+    assert_eq!(files().len(), 0);
     // One that somebody deleted before keeps nothing from being deleted.
-    std::fs::remove_file(&files()[0]).unwrap();
     store.delete(&other).unwrap();
 }
 

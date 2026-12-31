@@ -136,7 +136,8 @@ pub struct Native {
     pub value: Value,
 }
 
-/// Which model gave a reply. Where one name stands for several models, it is the one that answered.
+/// Which model gave a reply. Where one name stands for several models, it is the one that answered. Without a name, no model gave it: the
+/// harness only repeats something, and then nothing is noted.
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
 pub struct Giver {
     pub model: String,
@@ -180,6 +181,11 @@ pub struct Reply {
 }
 
 impl Reply {
+    /// Who gave it, if a model did.
+    pub(crate) fn giver(&self) -> Option<&Giver> {
+        self.by.as_ref().filter(|b| !b.model.is_empty())
+    }
+
     /// Notes that this model gave it, unless that is known already.
     pub fn given_by(mut self, model: &dyn Model) -> Reply {
         self.by.get_or_insert_with(|| Giver::of(model));

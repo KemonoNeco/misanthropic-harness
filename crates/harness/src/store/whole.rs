@@ -7,6 +7,7 @@ use crate::store::json;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io;
+use std::path::Path;
 
 /// Under this name, the store keeps the [`Room`] of each old store.
 const ROOMS: &str = "numbers of old stores";
@@ -241,7 +242,8 @@ impl Store {
         self.db().work(|t| add_rest(t, &whole, room)).map_err(failed)
     }
 
-    /// Takes over all sessions of another store under this name, once each. Those without a label get this one. The other store stays as it is.
+    /// Takes over all sessions of another store under this name, once each. Those without a label get this one. The other store stays as it is,
+    /// but the files that recorded a session are then deleted with it here.
     /// Gives their numbers here, and how many are new.
     pub fn take_all(&self, other: &Store, name: &str, label: &str) -> io::Result<(Room, usize)> {
         let list = |archived| other.list(&super::Which { archived, ..Default::default() });
@@ -252,6 +254,10 @@ impl Store {
         let room = self.room_for(name, &numbers, highest)?;
         let mut new = 0;
         for id in &all {
+            // First, so that they go with it here, even if this breaks off now.
+            for file in other.records(id)? {
+                self.note_record(id, Path::new(&file))?;
+            }
             let mut whole = other.whole(id)?;
             whole.session.place.get_or_insert_with(|| label.into());
             new += usize::from(self.take_over(&whole, &room)? == Arrived::New);
