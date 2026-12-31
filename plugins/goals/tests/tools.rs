@@ -310,11 +310,11 @@ async fn any_agent_records_leads_and_only_a_call_covers_them() {
     assert_eq!(covered(), ["table: 0 of 1 looked at", "function: 0 of 1 looked at", "file: 0 of 2 looked at"]);
 
     // To say so covers nothing. A call does, and one that read a file covers that by itself.
-    for (calls, looked) in [(json!([]), "users"), (json!([999_999]), "users"), (json!([call]), "nobody named this")] {
+    for (calls, looked) in [(json!([]), "users"), (json!([999_999]), "users"), (json!([call]), "nobody named this"), (json!([call]), "file users")] {
         assert!(w.all.call(&tools, "GoalNote", note("x", calls, json!({"looked": [looked]}))).await.1);
     }
     assert_eq!(open().len(), 4);
-    assert!(!w.all.call(&tools, "GoalNote", note("It has 3 columns", json!([call]), json!({"looked": ["users"]}))).await.1);
+    assert!(!w.all.call(&tools, "GoalNote", note("It has 3 columns", json!([call]), json!({"looked": ["table users"]}))).await.1);
     let read = w.saved(&format!("path = 'src/b.rs', hash = '{}'", "ab".repeat(32)));
     assert!(!w.all.call(&tools, "GoalNote", note("b is fine", json!([read]), json!({}))).await.1);
     assert_eq!(open(), ["function login", "file src/c.rs"]);
