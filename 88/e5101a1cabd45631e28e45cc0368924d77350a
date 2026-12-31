@@ -1,0 +1,37 @@
+plugins/goals/src/tools.rs
+  s_007301b4ffd0cc::t_eee73a55e194cd 37-54,488-490,619-622,1103,1124-1129,1141-1143,1150,1152-1184
+  s_007301b4ffd0cc::t_26a37dc3cc4b50 28
+plugins/goals/src/types.rs
+  s_007301b4ffd0cc::t_eee73a55e194cd 103-104,825-834
+  s_007301b4ffd0cc::t_182b73b639fade 835
+plugins/goals/src/graph.rs
+  s_007301b4ffd0cc::t_eee73a55e194cd 928,940-943
+programs/bridge/src/look.rs
+  s_007301b4ffd0cc::t_eee73a55e194cd 601
+plugins/goals/src/overview.rs
+  s_007301b4ffd0cc::t_eee73a55e194cd 267
+plugins/goals/tests/tools.rs
+  s_007301b4ffd0cc::t_eee73a55e194cd 1001-1038
+plugins/goals/src/worker.rs
+  s_007301b4ffd0cc::t_eee73a55e194cd 43
+plugins/security/src/report.rs
+  s_007301b4ffd0cc::t_eee73a55e194cd 118
+plugins/goals/src/tables.rs
+  s_007301b4ffd0cc::t_eee73a55e194cd 313-316
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "88e5101a1cabd45631e28e45cc0368924d77350a",
+  "prompts": {},
+  "sessions": {
+    "s_007301b4ffd0cc": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "8173afb7-f326-4e40-8a70-fa64d6cf8282",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "KemonoNeco <71939623+KemonoNeco@users.noreply.github.com>"
+    }
+  }
+}
