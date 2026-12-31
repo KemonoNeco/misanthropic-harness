@@ -646,6 +646,16 @@ fn outer(_: &Value) -> Plan {
 }
 
 #[tokio::test]
+async fn what_is_part_of_the_answer_needs_no_yes() {
+    fn answering(_: &Value) -> Plan {
+        Plan { sends: Some("hello".into()), answers: true, ..Access::Outside.into() }
+    }
+    let mut r = Rig::new();
+    assert_eq!(kind(stub(&mut r, "mcp__a__b", answering, json!({})).await), "ran");
+    assert_eq!(r.user.count(), 0);
+}
+
+#[tokio::test]
 async fn a_question_hides_no_argument_no_content_and_no_effect() {
     let mut r = Rig::new();
     let input = json!({"command": "list", "plan": "none", "target": "production", "force": true});

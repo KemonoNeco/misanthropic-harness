@@ -5,7 +5,6 @@ use crate::assets;
 use crate::store::{Finding, Map, Records, Try};
 use crate::targets::Frozen;
 use misan_database::Error;
-use misan_plugin_goals::Tie;
 use serde_json::Value;
 use std::fmt::Write as _;
 

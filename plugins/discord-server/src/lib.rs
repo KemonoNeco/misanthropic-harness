@@ -36,6 +36,9 @@ pub struct Access {
     pub owner_asks: Arc<dyn Fn() -> bool + Send + Sync>,
     /// The channel and id of that message. The channel is meant if a call names none. The id is 0 if there is no message.
     pub here: Arc<dyn Fn() -> (u64, u64) + Send + Sync>,
+    /// Where the answer to that message is posted, which can be a thread that was begun for it. A message to send that names no
+    /// channel goes there.
+    pub answers_in: u64,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -322,11 +325,7 @@ impl Tool for ServerTool {
         let sends: Vec<_> = ["text", "name", "topic", "reason"].iter().filter_map(|n| input[*n].as_str()).collect();
         plan.sends = (!sends.is_empty()).then(|| sends.join("\n"));
         // Who reads the channel of the message reads the answer to it too.
-        plan.answers = self.kind == Kind::Message && action == "send" && id(input, "channel")?.is_none_or(|c| c.parse() == Ok((self.access.here)().0));
-        // So it needs no yes and no reviewer, as the other ways to post here. A key in the text still does.
-        if plan.answers {
-            plan.access = Touches::Own;
-        }
+        plan.answers = self.kind == Kind::Message && action == "send" && id(input, "channel")?.is_none_or(|c| c.parse() == Ok(self.access.answers_in));
         Ok(plan)
     }
 
