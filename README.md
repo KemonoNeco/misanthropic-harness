@@ -442,6 +442,7 @@ The parts are crates of their own, for use in other programs:
 | [plugins/fence](plugins/fence) | Runs scripts where they reach one folder and no network. Only on Windows so far |
 | [plugins/terminal](plugins/terminal) | A shell that stays open, for programs that ask questions. Tried on Linux only |
 | [plugins/undo](plugins/undo) | Keeps files as they were before a change, and puts them back. Can give new folders Git |
+| [plugins/git-ai](plugins/git-ai) | Tells git-ai which model changed which file, so that it notes it with your commits. Nothing of what was said goes along |
 | [plugins/habits](plugins/habits) | Offers once to make a rule of what you allowed several times |
 | [plugins/clearance](plugins/clearance) | Keeps what is in a folder from services that you have not cleared for it |
 | [plugins/engine](plugins/engine) | [`misan-engine`](#make-a-local-model-faster) for the settings of the model server, and a guard that keeps agents away from them |

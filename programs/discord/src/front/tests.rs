@@ -621,7 +621,7 @@ async fn a_background_agent_does_not_cut_the_answer_in_two() {
     let calls = async |name: Option<&str>| {
         let agent = Who { id: 1, name: name.map(Arc::from) };
         let access = misan_harness::tools::Access::Own;
-        let look = Look { agent: &agent, tool: "Glob", input: &json!({}), access: &access, effects: &[], project: Path::new("/"), leaves: false };
+        let look = Look { agent: &agent, tool: "Glob", input: &json!({}), access: &access, effects: &[], project: Path::new("/"), leaves: false, by: None };
         progress.before_run(&look).await.unwrap();
     };
     progress.begin(Show::All);

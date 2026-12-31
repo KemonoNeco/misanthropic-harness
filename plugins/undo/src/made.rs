@@ -3,12 +3,11 @@
 //! Only a folder that was not there before the call, and that lies in no repository, gets it. A folder in the project or in one that
 //! the user granted belongs to what is theirs, so it gets none, unless the program said that the place is the agent's own.
 
-use misan_harness::env::Env;
-use misan_harness::settings::{native, Below, Settings};
+use misan_harness::settings::{Below, Settings};
 use misan_harness::tools::Access;
 use serde_json::Value;
 use std::path::{Component, Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::{Arc, Mutex, PoisonError};
 
 /// The most entries of a new folder that are looked at for keys.
@@ -96,21 +95,18 @@ fn folder_of(command: &str) -> Option<&str> {
 
 /// Whether it went well. It does not if Git is missing.
 fn git(folder: &Path, args: &[&str]) -> bool {
-    let mut c = Command::new("git");
-    // Nothing that it starts gets keys, and nothing leads it to another repository.
+    let mut c = misan_harness::git::look(folder);
+    // Nor does anything else that the user set for their own commits count.
     let leads = std::env::vars_os().map(|(n, _)| n).filter(|n| n.to_string_lossy().to_uppercase().starts_with("GIT_"));
     let settings = |n: &std::ffi::OsString| n.to_string_lossy().to_uppercase().starts_with("GIT_CONFIG");
-    for name in leads.filter(|n| !settings(n)).chain(Env::default().left_out(&[]).into_iter().map(Into::into)) {
+    for name in leads.filter(|n| !settings(n)) {
         c.env_remove(name);
     }
     // No hooks or signatures of the user, since this is no commit of theirs.
-    for set in ["core.hooksPath=/dev/null", "commit.gpgSign=false", "core.fsmonitor=false", "core.longpaths=true", "core.safecrlf=false", "user.name=misanthropic", "user.email=agent@localhost"] {
+    for set in ["core.hooksPath=/dev/null", "commit.gpgSign=false", "core.safecrlf=false", "user.name=misanthropic", "user.email=agent@localhost"] {
         c.args(["-c", set]);
     }
-    c.args(args).current_dir(native(folder)).env("GIT_TERMINAL_PROMPT", "0");
-    c.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
-    #[cfg(windows)]
-    std::os::windows::process::CommandExt::creation_flags(&mut c, 0x0800_0000); // no console window
+    c.args(args).env("GIT_TERMINAL_PROMPT", "0").stdout(Stdio::null()).stderr(Stdio::null());
     c.status().is_ok_and(|s| s.success())
 }
 

@@ -51,6 +51,7 @@ pub use misan_plugin_keep::Keep;
 use misan_plugin_outcomes::{Options, Outcomes};
 use misan_plugin_scripts::Scripts;
 use misan_plugin_terminal::Terminals;
+use misan_plugin_git_ai::GitAi;
 use misan_plugin_traffic::Recording;
 use misan_plugin_undo::Undo;
 use misan_plugin_upkeep::hourly::Hourly;
@@ -395,6 +396,7 @@ struct Parts {
     requests: Option<Requests>,
     /// The web requests that are recorded, or were before.
     traffic: Recording,
+    git_ai: GitAi,
     /// Nothing if that is switched off.
     heartbeat: Option<Heartbeat>,
     /// Where it works without a folder of its own.
@@ -519,7 +521,7 @@ impl Assistant {
         let requests = requests::open(home).map_err(io::Error::other)?;
         let traffic = Recording::open(db, &home.join(TRAFFIC))?;
         let has_jobs = choices.has(Part::Reviews) || heartbeat.is_some();
-        let parts = Arc::new(Parts { home: home.clone(), shared: db.clone(), _used: base.used.clone(), secret: base.secret.clone(), choices, key, model, store: base.store.clone(), growth, reviews, clearance, folders, keep: Keep::new(home), requests, traffic, heartbeat, project: project.clone(), scripts: OnceLock::new(), cloud: OnceLock::new(), search: OnceLock::new(), around: OnceLock::new(), crew: OnceLock::new() });
+        let parts = Arc::new(Parts { home: home.clone(), shared: db.clone(), _used: base.used.clone(), secret: base.secret.clone(), choices, key, model, store: base.store.clone(), growth, reviews, clearance, folders, keep: Keep::new(home), requests, traffic, git_ai: GitAi::new(), heartbeat, project: project.clone(), scripts: OnceLock::new(), cloud: OnceLock::new(), search: OnceLock::new(), around: OnceLock::new(), crew: OnceLock::new() });
         parts.keep.notes_in(&parts.store);
         let upkeep = match has_jobs {
             true => Some(Upkeep::open(db, &home.join("upkeep"), jobs::all(&parts), now, Arc::new(ThisComputer))?),
@@ -900,6 +902,7 @@ impl Parts {
         c.requests = self.requests.clone();
         // What may be tested is up to the user alone, in each session.
         c.plugins.extend(misan_plugin_security::Targets::of_user().map(|t| t.keeper()));
+        c.plugins.push(Arc::new(self.git_ai.clone()));
         self.traffic.offer(&mut c)?;
         cloud::agent(&self.home, self.cloud.get())?;
         (c.agents, c.agent) = (Some(self.home.join("agents")), Some(AGENT.into()));

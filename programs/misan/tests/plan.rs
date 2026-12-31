@@ -38,6 +38,7 @@ const OFFERED: &[(&str, &[&str])] = &[
     ("let a goal rest on what other plugins recorded", &[".brings("]),
     ("let a model suggest what a goal needs", &["Order::Suggest(wanted) =>"]),
     ("say what may be tested for weaknesses", &["Targets::of_user()"]),
+    ("have git-ai note which model wrote a file", &["GitAi"]),
 ];
 
 /// What the user can choose for who works on a goal, by the field that has to be filled where a crew is put together.

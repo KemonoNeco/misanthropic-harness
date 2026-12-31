@@ -1,7 +1,7 @@
 //! Points at which plugins look at the work of an agent. None of them can allow a call.
 
 use super::{Caller, Look, Who};
-use crate::model::Message;
+use crate::model::{Giver, Message};
 use futures::future::{BoxFuture, FutureExt};
 use serde_json::Value;
 use std::future::Future;
@@ -98,6 +98,8 @@ pub struct Called<'a> {
     /// The number of the model's reply that led to the call. It only grows. The model made all calls of one reply before
     /// it could read anything about any of them.
     pub step: u64,
+    /// The model that made the call. Nothing if that isn't known, such as after a pause that began with an older version.
+    pub by: Option<&'a Giver>,
 }
 
 /// What happens after a call, or after a message by the user.

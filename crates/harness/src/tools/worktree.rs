@@ -1,12 +1,12 @@
 //! Working in a separate copy of the repository. Both tools ask the user first (C02, on request only).
 
 use super::*;
-use crate::settings::{display, fold, native};
+use crate::settings::{display, fold};
 use serde::Deserialize;
 use serde_json::json;
 use std::ffi::{OsStr, OsString};
 use std::io::Read as _;
-use std::process::{Child, Command, ExitStatus, Stdio};
+use std::process::{Child, Command, ExitStatus};
 use std::sync::{MutexGuard, TryLockError};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -70,7 +70,7 @@ fn stop(git: &mut Child) {
     #[cfg(windows)]
     {
         let mut c = Command::new("taskkill");
-        c.args(["/T", "/F", "/PID", &git.id().to_string()]).stdout(Stdio::null()).stderr(Stdio::null());
+        c.args(["/T", "/F", "/PID", &git.id().to_string()]).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
         std::os::windows::process::CommandExt::creation_flags(&mut c, 0x0800_0000);
         let _ = c.status();
     }
@@ -105,12 +105,8 @@ fn git_within(dir: &Path, args: &[impl AsRef<OsStr>], limit: Duration) -> Result
     let (to_err, err) = file().map_err(|e| format!("git could not start: {e}."))?;
     let mut c = Command::new("git");
     // Hooks of the repository run too.
-    for name in crate::env::Env::default().left_out(&[]) {
-        c.env_remove(name);
-    }
-    c.args(args).current_dir(native(dir)).stdin(Stdio::null()).stdout(to_out).stderr(to_err);
-    #[cfg(windows)]
-    std::os::windows::process::CommandExt::creation_flags(&mut c, 0x0800_0000);
+    crate::git::held(&mut c, dir);
+    c.args(args).stdout(to_out).stderr(to_err);
     let mut child = c.spawn().map_err(|e| format!("git could not start: {e}."))?;
     let status = wait(&mut child, limit)?;
     let read = |f: tempfile::NamedTempFile| {

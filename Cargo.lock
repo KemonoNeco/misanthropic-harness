@@ -2247,6 +2247,7 @@ dependencies = [
  "misan-plugin-clearance",
  "misan-plugin-crew",
  "misan-plugin-failover",
+ "misan-plugin-git-ai",
  "misan-plugin-goals",
  "misan-plugin-keep",
  "misan-plugin-scripts",
@@ -2278,6 +2279,7 @@ dependencies = [
  "misan-plugin-engine",
  "misan-plugin-fence",
  "misan-plugin-folders",
+ "misan-plugin-git-ai",
  "misan-plugin-goals",
  "misan-plugin-gpu-pause",
  "misan-plugin-growth",
@@ -2569,6 +2571,19 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
+]
+
+[[package]]
+name = "misan-plugin-git-ai"
+version = "0.1.0"
+dependencies = [
+ "futures",
+ "misan-harness",
+ "misan-testkit",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "which",
 ]
 
 [[package]]

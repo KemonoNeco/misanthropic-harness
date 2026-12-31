@@ -19,6 +19,7 @@ use misan_harness::tools::browser;
 use misan_plugin_clearance::Clearance;
 use misan_plugin_crew::Setup;
 use misan_import::{has_home, option_name, Opened, Wanted};
+use misan_plugin_git_ai::GitAi;
 use misan_plugin_keep::Keep;
 use misan_plugin_scripts::Scripts;
 use misan_plugin_search::{settings, Service};
@@ -167,6 +168,8 @@ struct Args {
     /// The file that says who works on goals, and what stands in it.
     crew: Option<PathBuf>,
     setup: Setup,
+    /// What tells git-ai which model changed a file, once for the whole program.
+    git_ai: GitAi,
     /// A service and a folder that it may see, or may not any more.
     clear: Option<(String, PathBuf, bool)>,
 }
@@ -499,6 +502,7 @@ impl Args {
         let mut config = Config::new(model, settings, Arc::new(Nobody));
         // What may be tested is up to the user alone, in each session.
         config.plugins.extend(misan_plugin_security::Targets::of_user().map(|t| t.keeper()));
+        config.plugins.push(Arc::new(self.git_ai.clone()));
         config.record = recorder.unwrap_or_else(Recorder::off);
         config.reach = self.reach.clone();
         config.requests = self.kept.clone();

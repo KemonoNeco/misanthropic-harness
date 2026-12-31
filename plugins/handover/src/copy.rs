@@ -1,25 +1,13 @@
 //! The copy of the project that Claude Code works in: a worktree with a branch of its own, outside the project.
 
-use misan_harness::env::Env;
-use misan_harness::settings::{display, native};
+use misan_harness::settings::display;
 use misan_harness::tools::cut;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 
 pub fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
-    let mut c = Command::new("git");
-    // What its filters start gets no keys.
-    for name in Env::default().left_out(&[]) {
-        c.env_remove(name);
-    }
-    // Else a mere look at the state writes into the repository of the user.
-    c.arg("--no-optional-locks");
-    // The user's settings can hide new files, or leave out those with a long path on Windows. Then they would be lost.
-    // The settings of a repository can name a program that is started for a mere look.
-    c.args(["-c", "core.fsmonitor=false"]);
-    c.args(["-c", "status.showUntrackedFiles=all", "-c", "core.longpaths=true"]).args(args).current_dir(native(dir)).env("GIT_TERMINAL_PROMPT", "0").stdin(Stdio::null());
-    #[cfg(windows)]
-    std::os::windows::process::CommandExt::creation_flags(&mut c, 0x0800_0000); // no console window
+    let mut c = misan_harness::git::look(dir);
+    // The user's settings can hide new files. Then they would be lost.
+    c.args(["-c", "status.showUntrackedFiles=all"]).args(args);
     let out = c.output().map_err(|e| format!("git could not start: {e}."))?;
     let text = |b: &[u8]| String::from_utf8_lossy(b).trim_end().to_string();
     if out.status.success() { Ok(text(&out.stdout)) } else { Err(format!("git: {}", text(&out.stderr))) }

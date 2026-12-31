@@ -14,6 +14,7 @@ pub mod env;
 pub mod evidence;
 mod facts;
 pub mod features;
+pub mod git;
 pub mod guard;
 pub mod loops;
 pub mod layers;
