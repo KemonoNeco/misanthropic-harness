@@ -31,7 +31,7 @@ use misan_harness::features::Feature;
 use misan_harness::guard::{Answer, Approver, Choice, Question, Refusals, Secret, SecretAsk};
 use misan_harness::decisions::PartOf;
 use misan_harness::local::Reach;
-use misan_harness::model::{ErrorKind, Heard, Model, ModelError, Reply, Request};
+use misan_harness::model::{ErrorKind, Giver, Heard, Model, ModelError, Reply, Request};
 use misan_harness::plugin::{Called, Ending, Hooks, Look, Plugin, Registry, Then};
 use misan_harness::record::CountsAs;
 use misan_harness::review::Review;
@@ -465,7 +465,8 @@ pub(crate) struct AtLook {
     said: Words,
     shows: Option<Shows>,
     found: Mutex<Option<Looked>>,
-    verdict: Mutex<Option<Result<Verdict, No>>>,
+    /// With the model that gave it.
+    verdict: Mutex<Option<Result<(Verdict, Option<String>), No>>>,
 }
 
 impl AtLook {
@@ -545,7 +546,7 @@ impl Hooks for Watch {
     }
 }
 
-/// Answers with what the planner said, for a session that only looks for the proofs. No service is asked.
+/// Answers with what the planner said, for a session that only looks for the proofs. No service is asked, and no model gave it.
 struct Repeats(String);
 
 impl Model for Repeats {
@@ -558,7 +559,7 @@ impl Model for Repeats {
     fn reply<'a>(&'a self, _: Request<'a>, _: &'a mut Heard<'a>) -> BoxFuture<'a, Result<Reply, ModelError>> {
         // An empty answer would not end the turn.
         let text = if self.0.trim().is_empty() { "The planner said nothing.".into() } else { self.0.clone() };
-        Box::pin(async { Ok(Reply { text, ..Reply::default() }) })
+        Box::pin(async { Ok(Reply { text, by: Some(Giver::default()), ..Reply::default() }) })
     }
 }
 
@@ -1356,7 +1357,7 @@ async fn looks(hall: &Arc<Hall>, said: &Words) -> Looked {
 }
 
 /// Has the manager look at an item that was handed in, in a session of its own.
-pub(crate) async fn looks_at(hall: &Arc<Hall>, item: HandedIn) -> Result<Verdict, Fault> {
+pub(crate) async fn looks_at(hall: &Arc<Hall>, item: HandedIn) -> Result<(Verdict, Option<String>), Fault> {
     let hand = &hall.crew.planner;
     let ready = hall.ready_for(hand, item.item.folders.clone()).await?;
     let who = format!("The manager ({}, about item {})", hand.name, item.item.id);
@@ -1367,10 +1368,10 @@ pub(crate) async fn looks_at(hall: &Arc<Hall>, item: HandedIn) -> Result<Verdict
         Some(Ok(verdict)) => Ok(verdict),
         Some(Err(No::Model(e))) => Err(hall.fault(e).await.of(&hand.name)),
         Some(Err(No::Database(e))) => Err(crate::planner::fault(e)),
-        Some(Err(No::Unclear(why))) => Ok(Verdict::Unclear(why)),
+        Some(Err(No::Unclear(why))) => Ok((Verdict::Unclear(why), None)),
         None if hall.is_over() => Err(Fault::Stopped),
         // Else it would begin at once again and again.
-        None => Ok(Verdict::Unclear("The look ended without an answer.".into())),
+        None => Ok((Verdict::Unclear("The look ended without an answer.".into()), None)),
     }
 }
 

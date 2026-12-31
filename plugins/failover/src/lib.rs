@@ -571,7 +571,7 @@ impl Model for Order {
                     let health = &mut inner.state().health[at];
                     *health = Health { counted: health.counted, ..Health::default() };
                     inner.is_back(at);
-                    Ok(reply)
+                    Ok(reply.given_by(&*model))
                 }
                 Err(e) => Err(inner.ended(at, began, e).await),
             };

@@ -127,7 +127,7 @@ async fn a_plan_is_brought_to_completion_and_tested_from_one_sentence() {
 
     // 2. The planner was told to read the plan and to end with its tests, and the items are its points.
     let first = format!("{:?}", planner.sent.lock().unwrap()[0].2);
-    assert!(first.contains("find it and read it before the first item") && first.contains("the last item is to run the tests") && first.contains(SENTENCE), "{first}");
+    assert!(first.contains("find it and read it before the first item") && first.contains("the last item comes after all others: run the tests") && first.contains(SENTENCE), "{first}");
     let items: Vec<_> = w.graph().nodes.into_iter().filter(|n| n.kind == Kind::Item).map(|n| (n.text, n.state)).collect();
     let is = |t: &str, s| (t.to_string(), s);
     assert_eq!(items, [is("Write add.sh", State::Done), is("Write sub.sh", State::Done), is("Write mul.sh", State::Dropped), is("Run the tests and repair what fails", State::Done)]);

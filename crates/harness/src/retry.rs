@@ -100,7 +100,7 @@ pub(crate) async fn ask(
             Err(e) if way.still_waits() => tell(&Err(ModelError { unread: true, ..e.clone() }), None),
             r => tell(r, None),
         }));
-        let result = way.follows(local::ask(model, r, &mut hear)).await;
+        let result = way.follows(local::ask(model, r, &mut hear)).await.map(|reply| reply.given_by(model));
         // From here on it is told below.
         open.0 = None;
         drop(open);

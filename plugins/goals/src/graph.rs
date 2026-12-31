@@ -7,7 +7,7 @@ use crate::proof::LONGEST;
 use crate::types::*;
 use crate::meter::settle;
 use crate::proof::{self, Found};
-use crate::{claims, clean, measure, lock, lock_graph, mark, note, wrong};
+use crate::{claims, clean, measure, lock, lock_graph, mark, note, note_by, wrong};
 use misan_database::{Database, Error, Row, Work};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -497,11 +497,22 @@ pub type Earlier = View;
 pub struct Task {
     view: View,
     who: String,
+    /// The model that decides what is changed through this, if one does.
+    model: Option<String>,
 }
 
 impl Task {
     pub(crate) fn new(view: View, who: &str) -> Task {
-        Task { view, who: clean(who) }
+        Task { view, who: clean(who), model: None }
+    }
+
+    /// Notes with each change of a node that this model decided it.
+    pub(crate) fn decided_by(self, model: Option<String>) -> Task {
+        Task { model, ..self }
+    }
+
+    pub(crate) fn model(&self) -> Option<&str> {
+        self.model.as_deref()
     }
 
     pub fn id(&self) -> TaskId {
@@ -879,7 +890,7 @@ pub(crate) fn change(w: &mut Work, task: &Task, id: NodeId, state: State, why: &
                    folders = folders || ARRAY(SELECT new FROM unnest($6::text[]) new WHERE new <> ALL(folders))
                WHERE task = $1 AND id = $2";
     w.run(sql, &[&task.id().0, &id.0, &state.name(), &why.text, &why.from_others, &why.folders])?;
-    note(w, task.id(), &task.who, state.name(), Some(id), &why.text)
+    note_by(w, task.id(), (&task.who, task.model()), state.name(), Some(id), &why.text)
 }
 
 fn check_things(things: &[Pointer]) -> Result<(), Error> {

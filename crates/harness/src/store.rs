@@ -20,11 +20,11 @@ use crate::record::hide_in;
 use crate::secrets::{self, has_secret};
 use crate::talk::Talk;
 use crate::tools::output::private_folder;
-use crate::tools::cut;
+use crate::tools::{cut, Spec};
 use db::{values, Db, Row, Step, Wrong};
 use misan_database::{Database, Held, Place, Work};
 use serde::de::DeserializeOwned;
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
 use std::hash::{BuildHasher, RandomState};
@@ -88,6 +88,9 @@ const STEPS: &[&str] = &["
     CREATE TABLE deleted(session TEXT PRIMARY KEY);
 ", decisions::TABLE, "
     ALTER TABLE sessions ADD place TEXT;
+", "
+    -- The files in which programs keep what was said in a session and how long it took, so that they go with it.
+    CREATE TABLE records(session TEXT, file TEXT, PRIMARY KEY(session, file));
 "];
 /// The tables that hold the text of a session.
 fn texts(w: &mut Work, session: &str) -> Result<Vec<String>, misan_database::Error> {
@@ -218,6 +221,11 @@ impl Store {
         for id in gone.iter().filter(|id| is_name(id)) {
             let _ = store.delete_outputs(&store.0.folder, id);
         }
+        let sql = "SELECT DISTINCT r.session FROM records r JOIN deleted d ON d.session = r.session
+                   WHERE NOT EXISTS (SELECT 1 FROM sessions WHERE id = r.session)";
+        for id in store.db().look(|t| t.rows(sql, values![], |r| r.text(0))).map_err(failed)? {
+            let _ = store.delete_records(&id);
+        }
         Ok(store)
     }
 
@@ -336,7 +344,7 @@ impl Store {
         // One that can't be deleted keeps no other.
         let own = [self.0.folder.clone()].into_iter();
         let all = own.chain(theirs.iter().map(PathBuf::from).filter(|f| *f != self.0.folder && f.is_dir()));
-        let all: Vec<_> = all.map(|folder| self.delete_outputs(&folder, id)).collect();
+        let all: Vec<_> = all.map(|folder| self.delete_outputs(&folder, id)).chain([self.delete_records(id)]).collect();
         all.into_iter().collect()
     }
 
@@ -364,6 +372,28 @@ impl Store {
         decisions::gap::forget(folder, id)?;
         let sql = "DELETE FROM outputs WHERE session = $1 AND folder = $2";
         self.db().work(|t| t.run(sql, values![id, &*folder.to_string_lossy()])).map(drop).map_err(failed)
+    }
+
+    /// Notes that this file records what is said in a session, so that it is deleted with it.
+    pub(crate) fn note_record(&self, id: &str, file: &Path) -> io::Result<()> {
+        self.db().work(|t| record(t, id, file)).map_err(failed)
+    }
+
+    /// The files that recorded a session.
+    fn records(&self, id: &str) -> io::Result<Vec<String>> {
+        self.db().look(|t| t.rows("SELECT file FROM records WHERE session = $1", values![id], |r| r.text(0))).map_err(failed)
+    }
+
+    /// Deletes the files that recorded a session. One that can't be deleted stays noted, for the next start.
+    fn delete_records(&self, id: &str) -> io::Result<()> {
+        let files = self.records(id)?;
+        let one = |file: &String| {
+            gone(std::fs::remove_file(file))?;
+            let sql = "DELETE FROM records WHERE session = $1 AND file = $2";
+            self.db().work(|t| t.run(sql, values![id, file])).map(drop).map_err(failed)
+        };
+        let all: Vec<_> = files.iter().map(one).collect();
+        all.into_iter().collect()
     }
 
     /// Else text that was deleted would stay in the files of the tables.
@@ -395,12 +425,12 @@ impl Store {
 
     #[cfg(test)]
     pub(crate) fn begin(&self, project: &Path, agent: Option<&str>, hidden: Hidden) -> io::Result<Saver> {
-        self.begin_at(project, agent, None, hidden)
+        self.begin_at(project, agent, None, None, hidden)
     }
 
-    pub(crate) fn begin_at(&self, project: &Path, agent: Option<&str>, place: Option<&str>, hidden: Hidden) -> io::Result<Saver> {
+    pub(crate) fn begin_at(&self, project: &Path, agent: Option<&str>, place: Option<&str>, record: Option<PathBuf>, hidden: Hidden) -> io::Result<Saver> {
         let id = new_id();
-        let new = New { agent: agent.map(String::from), project: project_name(project), place: place.map(String::from) };
+        let new = New { agent: agent.map(String::from), project: project_name(project), place: place.map(String::from), record };
         let open = Open { lock: self.lock(&id)?, new: Mutex::new(Some(new)), there: Arc::default() };
         Ok(self.saver(id, open, hidden))
     }
@@ -503,6 +533,10 @@ fn kept(t: &mut Step, key: &str) -> Result<BTreeMap<String, String>, Wrong> {
 fn set(t: &mut Step, session: &str, key: &str, data: &str) -> Result<(), Wrong> {
     let sql = "INSERT INTO state(session, key, data) VALUES($1, $2, $3) ON CONFLICT(session, key) DO UPDATE SET data = excluded.data";
     t.run(sql, values![session, key, data]).map(|_| ())
+}
+
+fn record(t: &mut Step, session: &str, file: &Path) -> Result<(), Wrong> {
+    t.run("INSERT INTO records VALUES($1, $2) ON CONFLICT DO NOTHING", values![session, &*file.to_string_lossy()]).map(drop)
 }
 
 /// The name of a sub-agent as the tables have it. Models make up names of any length, and PostgreSQL's indexes take 2,700 bytes.
@@ -619,6 +653,14 @@ impl Line {
 
     pub fn is_decision(&self) -> bool {
         self.kind == DECIDED
+    }
+
+    /// The instructions and tools that the model has from here on, under the number that its [replies](crate::model::Giver::given) name.
+    /// With `after`, these tools came to what it had under that number.
+    pub fn given(number: &str, after: Option<&str>, system: Option<&str>, tools: &[Spec]) -> Line {
+        let tools: Vec<_> = tools.iter().map(|t| json!({ "name": t.name, "description": t.description, "schema": t.schema })).collect();
+        let data = json!({ "number": number, "after": after, "system": system, "tools": tools });
+        Line { kind: "given", data: data.to_string(), words: None, by_user: false }
     }
 
     /// These messages take the place of all before.
@@ -906,6 +948,8 @@ struct New {
     agent: Option<String>,
     project: String,
     place: Option<String>,
+    /// The file that records it.
+    record: Option<PathBuf>,
 }
 
 /// The text without the values of known keys, and without what has the form of one.
@@ -1316,6 +1360,7 @@ impl Saver {
                            ON CONFLICT(id) DO NOTHING";
                 t.run(sql, values![&self.session, n.agent.as_deref(), &n.project, now, n.place.as_deref()])?;
                 self.store.note_folder(t, &self.session)?;
+                n.record.iter().try_for_each(|file| record(t, &self.session, file))?;
             }
             let (mut first, mut count) = (None, 0);
             for (i, l) in lines.iter().enumerate() {

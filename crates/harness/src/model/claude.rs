@@ -13,6 +13,7 @@ use futures::StreamExt;
 use serde_json::json;
 use std::collections::HashSet;
 use std::hash::{DefaultHasher, Hash, Hasher};
+use std::sync::OnceLock;
 use std::time::Instant;
 
 const FORMAT: &str = "claude";
@@ -324,6 +325,15 @@ impl Model for Claude {
             if adds {
                 call = call.header("anthropic-beta", TOOL_CHANGES);
             }
+            // Where it really goes. This is only noted, while [`Model::address`] would let the user's list of services allow it, and the library
+            // connects without that list.
+            let went = Arc::new(OnceLock::new());
+            let to = went.clone();
+            call = call.middleware(from_fn(move |q, next| {
+                let at = q.uri().scheme_str().zip(q.uri().authority()).map(|(s, a)| format!("{s}://{a}"));
+                let _ = at.map(|a| to.set(a));
+                next.run(q)
+            }));
             if note.is_on() {
                 let note = note.clone();
                 call = call.middleware(from_fn(move |q, next| async move {
@@ -391,7 +401,7 @@ impl Model for Claude {
             }
             let value = json!({"after": after, "message": message});
             let native = Some(Native { format: FORMAT.into(), model: self.model.clone(), value });
-            Ok(Reply { text, calls, stop, usage, speed: None, first, native, full })
+            Ok(Reply { text, calls, stop, usage, speed: None, first, native, full, by: Some(Giver { model: self.model.clone(), local: false, service: went.get().cloned(), given: None }) })
         }))
     }
 }

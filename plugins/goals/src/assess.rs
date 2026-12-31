@@ -14,7 +14,7 @@ use crate::overview;
 use crate::proof::{without_middle, Need};
 use crate::{Error, Goals, Kind, Node, NodeId, Role, Shows, State, TaskId, Tools, View, Words};
 use misan_harness::agent::{Agent, Ended};
-use misan_harness::model::{Model, ModelError};
+use misan_harness::model::{Message, Model, ModelError};
 use misan_harness::plugin::{Onlooker, Registry};
 use misan_harness::tools::cut;
 use serde::Deserialize;
@@ -100,6 +100,8 @@ pub(crate) struct Judged {
     /// Whether each is met, and why.
     pub all: BTreeMap<NodeId, (bool, String)>,
     pub need: Option<Need>,
+    /// The model that gave it.
+    pub model: Option<String>,
 }
 
 #[derive(Clone)]
@@ -135,10 +137,10 @@ impl Judge {
     }
 
     /// Whether what a worker handed in is right.
-    pub async fn asks_item(&self, h: HandedIn, seen: Arc<Seen>) -> Result<Verdict, No> {
+    pub async fn asks_item(&self, h: HandedIn, seen: Arc<Seen>) -> Result<(Verdict, Option<String>), No> {
         let (tools, folders) = (self.tools.clone(), h.item.folders.clone());
         if !blocking(move || Ok(tools.may_see(&folders))).await? {
-            return Ok(Verdict::MayNotSee);
+            return Ok((Verdict::MayNotSee, None));
         }
         let ask = async {
             let (code, ids) = (code()?, vec![h.item.id]);
@@ -150,9 +152,9 @@ impl Judge {
             Ok(judged) => {
                 let (from_others, folders) = self.heard();
                 let wrong = judged.all.into_values().find(|(is_right, _)| !is_right);
-                Ok(wrong.map_or(Verdict::Right, |(_, text)| Verdict::Wrong(Words { text, from_others, folders })))
+                Ok((wrong.map_or(Verdict::Right, |(_, text)| Verdict::Wrong(Words { text, from_others, folders })), judged.model))
             }
-            Err(No::Unclear(why)) => Ok(Verdict::Unclear(why)),
+            Err(No::Unclear(why)) => Ok((Verdict::Unclear(why), None)),
             Err(no) => Err(no),
         }
     }
@@ -178,7 +180,7 @@ impl Judge {
         for tries in 0.. {
             self.others.fetch_or(agent.address().heard_others(), Ordering::SeqCst);
             match read(&answer, code, ids, asks_need) {
-                Ok(judged) => return Ok(judged),
+                Ok(judged) => return Ok(Judged { model: answered_by(&agent), ..judged }),
                 Err(why) if tries == AGAIN => return Err(No::Unclear(format!("It gave no clear answer: {why}"))),
                 Err(why) => {
                     let text = format!("Your answer can't be used: {why} Answer once more, with this one JSON object and no other text:\n{form}");
@@ -230,6 +232,11 @@ fn said(ended: Result<Ended, ModelError>, agent: &Agent) -> Result<String, No> {
         Ok(Ended::Stopped) => no("It was stopped.".into()),
         Err(e) => Err(No::Model(e)),
     }
+}
+
+/// The model that gave its last answer.
+fn answered_by(agent: &Agent) -> Option<String> {
+    agent.messages().iter().rev().find_map(|m| if let Message::Assistant(r) = m { r.by.as_ref().map(|b| b.model.clone()) } else { None })
 }
 
 fn room(window: Option<u64>) -> usize {
@@ -632,7 +639,7 @@ fn read(answer: &str, code: &str, ids: &[NodeId], asks_need: bool) -> Result<Jud
     if (is_all || need.as_ref().is_some_and(|n| n.is_real)) && !beside.trim().is_empty() {
         return Err("there is text beside the object that may say something else.".into());
     }
-    Ok(Judged { all, need })
+    Ok(Judged { all, need, model: None })
 }
 
 #[cfg(test)]

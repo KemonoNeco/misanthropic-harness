@@ -113,6 +113,8 @@ holders
 holders_pkey
 outputs
 outputs_pkey
+records
+records_pkey
 sessions
 sessions_by_time
 sessions_pkey

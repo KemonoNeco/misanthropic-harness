@@ -6,7 +6,9 @@
 
 use crate::env::Hidden;
 use crate::secrets::{is_key, without_keys};
-use crate::model::{Asker, ErrorKind, ModelError, Reply, Request, Speed, Stop};
+use crate::model::{Asker, ErrorKind, Giver, ModelError, Reply, Request, Speed, Stop};
+use crate::decisions::PartOf;
+use crate::place::Place;
 use crate::plugin::JUDGE;
 use crate::used;
 use serde::{Deserialize, Serialize};
@@ -16,7 +18,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::future::Future;
 use std::io::{self, BufRead, BufReader, BufWriter, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{sync_channel, SyncSender};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
@@ -26,6 +28,12 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Entry {
+    /// The first line: which session this file is about, and the label of the [place](crate::place) where it was held.
+    Session {
+        id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        place: Option<String>,
+    },
     Prompt { text: String },
     /// A message from the harness to the model.
     Notice { text: String },
@@ -50,6 +58,9 @@ pub enum Entry {
         about: Option<About>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         attempt: Option<u32>,
+        /// The model that answered, and where. `model` is the name by which it was asked, which can stand for several.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        by: Option<Giver>,
     },
     ModelError { model: String, error: String, took_ms: f64 },
     Tool { name: String, input: Value, output: String, error: bool, took_ms: f64 },
@@ -140,6 +151,7 @@ impl Entry {
                 speed: r.speed,
                 about: Some(about),
                 attempt: Some(attempt),
+                by: r.giver().cloned(),
             },
             Err(e) => Entry::ModelError { model, error: e.to_string(), took_ms },
         }
@@ -149,11 +161,18 @@ impl Entry {
     fn hide(&mut self, hide: &dyn Fn(String) -> String) {
         let text = |t: &mut String| *t = hide(std::mem::take(t));
         match self {
+            // The harness made the id, and an id with a gap would be of no use. The label has a rule of its own for what stands in it.
+            Entry::Session { id: _, place } => place.iter_mut().for_each(text),
             Entry::Prompt { text: t } | Entry::Notice { text: t } | Entry::Compacted { summary: t } => text(t),
             Entry::Reply {
                 model, text: said, stop, calls: _, refused: _, input: _, cached: _, output: _, first_ms: _, took_ms: _,
-                speed: _, about: _, attempt: _,
-            } => [model, said, stop].into_iter().for_each(text),
+                speed: _, about: _, attempt: _, by,
+            } => {
+                [model, said, stop].into_iter().for_each(text);
+                if let Some(Giver { model, local: _, service, given: _ }) = by {
+                    std::iter::once(model).chain(service).for_each(text);
+                }
+            }
             Entry::ModelError { model, error, took_ms: _ } => [model, error].into_iter().for_each(text),
             Entry::FailedLater { name, error } => [name, error].into_iter().for_each(text),
             Entry::Tool { name, input, output, error: _, took_ms: _ } => {
@@ -320,6 +339,12 @@ struct Line {
     /// has it too, but counts as that.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     role: Option<Arc<str>>,
+    /// The work that it belongs to, such as a goal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    part_of: Option<String>,
+    /// The labels of who speaks and of what was recalled from elsewhere, in a place that others can read.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    labels: Vec<String>,
     #[serde(flatten)]
     entry: Entry,
 }
@@ -337,6 +362,10 @@ pub struct Recorder {
     used: used::Used,
     /// What the main agent is.
     main: CountsAs,
+    /// Where it is written.
+    file: Option<PathBuf>,
+    place: Option<Place>,
+    part_of: PartOf,
 }
 
 pub fn ms(d: Duration) -> f64 {
@@ -363,7 +392,8 @@ impl Recorder {
         }
         folder.create(dir)?;
         let name = format!("{}-{}-{}.jsonl", now(), std::process::id(), N.fetch_add(1, Ordering::Relaxed));
-        let file = file.open(dir.join(name))?;
+        let path = std::path::absolute(dir.join(name))?;
+        let file = file.open(&path)?;
         let (to, from) = sync_channel::<Line>(WAITING);
         let lost = Arc::new(AtomicU64::new(0));
         let missed = lost.clone();
@@ -388,12 +418,27 @@ impl Recorder {
                 }
             }
         })?;
-        Ok(Recorder { to: Some(to), thread: Some(thread), lost, keys: Mutex::default(), used: used::Used::default(), main: CountsAs::Talk })
+        let mut new = Recorder::off();
+        (new.to, new.thread, new.lost, new.file) = (Some(to), Some(thread), lost, Some(path));
+        Ok(new)
     }
 
     /// Keeps nothing.
     pub fn off() -> Recorder {
-        Recorder { to: None, thread: None, lost: Arc::default(), keys: Mutex::default(), used: used::Used::default(), main: CountsAs::Talk }
+        let (keys, used, main) = (Mutex::default(), used::Used::default(), CountsAs::Talk);
+        Recorder { to: None, thread: None, lost: Arc::default(), keys, used, main, file: None, place: None, part_of: PartOf::default() }
+    }
+
+    /// The file that it writes to.
+    pub fn file(&self) -> Option<&Path> {
+        self.file.as_deref()
+    }
+
+    /// Says which session this is, where it is held and what it works on.
+    pub(crate) fn about(mut self, session: &str, place: Option<Place>, part_of: PartOf) -> Recorder {
+        self.write(|| Entry::Session { id: session.into(), place: place.as_ref().map(|p| p.label().into()) });
+        (self.place, self.part_of) = (place, part_of);
+        self
     }
 
     /// What the main agent is that writes here.
@@ -430,7 +475,8 @@ impl Recorder {
         let mut entry = entry();
         self.keys.lock().unwrap_or_else(PoisonError::into_inner).iter().for_each(|k| entry.hide(&|t| k.hide(t)));
         entry.hide(&without_keys);
-        if to.try_send(Line { at: now(), agent: agent.cloned(), role, entry }).is_err() {
+        let labels = self.place.as_ref().filter(|p| p.is_shared()).map(Place::labels).unwrap_or_default();
+        if to.try_send(Line { at: now(), agent: agent.cloned(), role, part_of: self.part_of.now(), labels, entry }).is_err() {
             self.lost.fetch_add(1, Ordering::Relaxed);
         }
     }
@@ -730,7 +776,7 @@ impl Summary {
                 }
                 match line.entry {
                     Entry::Reply { .. } if line.role.as_deref() == Some("") => {}
-                    Entry::Prompt { .. } | Entry::Notice { .. } => {}
+                    Entry::Session { .. } | Entry::Prompt { .. } | Entry::Notice { .. } => {}
                     Entry::Compacted { .. } => s.compactions += 1,
                     Entry::Reply { model, refused, input, cached, output, first_ms, took_ms, speed, about, attempt, .. } => {
                         // Before there were attempts, 0 was also written when the service did not say.

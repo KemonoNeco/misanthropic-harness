@@ -2,7 +2,8 @@
 //! kinds of set-ups. Without plugins it is also the same as before the base had anything for agents that learn: `before` holds that
 //! state, written by this file from commit 6fdd090. Since then, on purpose: what came from the cache is not known instead of 0 where the
 //! service did not say, a reply has a speed, and the record says what each request was for and which try it was. The sessions are in
-//! PostgreSQL instead of a file, with the same in them.
+//! PostgreSQL instead of a file, with the same in them. Who gave a reply, and with what instructions and tools, is left out here, since
+//! `each_saved_reply_says_who_gave_it_and_what_they_had` looks at that.
 
 mod common;
 use common::*;
@@ -55,6 +56,13 @@ fn masked(mut text: String) -> String {
             out += &if is_one { format!("{before}{name}{}", &p[len..]) } else { format!("{before}{p}") };
         }
         text = out;
+    }
+    // Neither has a bracket in itself.
+    for (before, end) in [(", by: Some(Giver {", "})"), (",\"by\":{", "}")] {
+        while let Some(at) = text.find(before) {
+            let to = at + before.len() + text[at + before.len()..].find(end).unwrap() + end.len();
+            text.replace_range(at..to, "");
+        }
     }
     text
 }
@@ -128,7 +136,7 @@ fn saved(place: &Place) -> String {
     let all = [
         "SELECT concat_ws(' | ', id, coalesce(parent, '-'), coalesce(agent, '-'), coalesce(name, '-'), archived::int, messages, first)
          FROM misan.sessions",
-        "SELECT concat_ws(' | ', session, agent, kind, data) FROM misan.events ORDER BY id",
+        "SELECT concat_ws(' | ', session, agent, kind, data) FROM misan.events WHERE kind <> 'given' ORDER BY id",
         "SELECT concat_ws(' | ', session, key, data) FROM misan.state ORDER BY key COLLATE \"C\"",
         "SELECT relname::text FROM pg_class WHERE relnamespace = 'misan'::regnamespace AND relkind IN ('r', 'p', 'i', 'I')
          AND NOT relispartition ORDER BY relname COLLATE \"C\"",
@@ -274,6 +282,8 @@ mod before {
     async fn the_record_only_gained_what_the_reviewer_and_the_user_decided() {
         let dir = tempfile::tempdir().unwrap();
         let now = record(&dir.path().canonicalize().unwrap().join("root")).await;
+        let (first, now) = now.split_once('\n').unwrap();
+        assert!(first.contains("\"kind\":\"session\""), "{first}");
         let (decisions, others): (Vec<_>, Vec<_>) = now.lines().partition(|l| l.contains("\"kind\":\"decision\""));
         assert_eq!(others, from_before("record.txt").lines().collect::<Vec<_>>());
         let decided = |l: &&str| {

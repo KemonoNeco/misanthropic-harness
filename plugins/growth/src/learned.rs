@@ -59,6 +59,9 @@ pub struct Change {
     /// The labels of the places where it was learned.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub places: Vec<String>,
+    /// The model that wrote it. Nothing for what the user or the harness changed, and for what is from before this.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
 }
 
 /// Why something is changed.
@@ -73,6 +76,8 @@ pub struct Why {
     pub draft: Option<String>,
     /// The labels of where it was learned. Nothing for what the harness or the user does to a text that is there, which keeps those that it has.
     pub places: Option<Vec<String>>,
+    /// The model that wants it.
+    pub model: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -136,7 +141,7 @@ fn back(journal: &[Change], id: u64, keep: bool) -> Result<(BTreeMap<String, Opt
 /// For the line about a text that no change in the journal left.
 fn outside(by: By, why: &Why) -> Why {
     let reason = if by == By::User { "Changed outside of the program." } else { "The change before this was cut off." };
-    Why { by, reason: reason.into(), evidence: String::new(), others: false, batch: None, draft: None, places: Some(vec![]), ..why.clone() }
+    Why { by, reason: reason.into(), evidence: String::new(), others: false, batch: None, draft: None, places: Some(vec![]), model: None, ..why.clone() }
 }
 
 /// The labels of the files, as the journal has them.
@@ -353,10 +358,10 @@ impl Learned {
     }
 
     fn entry(&self, id: u64, at: SystemTime, file: &str, after: Option<String>, why: &Why, undoes: Option<u64>) -> Change {
-        let Why { by, reason, evidence, session, others, batch, draft, places } = why.clone();
+        let Why { by, reason, evidence, session, others, batch, draft, places, model } = why.clone();
         let places = places.unwrap_or_else(|| self.places().of(file, self.read(file).as_deref()));
         let (at, when) = (seconds(at), clock(at, self.utc_offset));
-        Change { id, at, when, by, file: file.into(), after, reason, evidence, session, others, batch, undoes, draft, places }
+        Change { id, at, when, by, file: file.into(), after, reason, evidence, session, others, batch, undoes, draft, places, model }
     }
 
     /// Changes files, each noted in the journal first. Fails without a change if nothing would be different.
@@ -497,7 +502,7 @@ mod tests {
     use super::*;
 
     fn why(by: By, batch: Option<&str>) -> Why {
-        Why { by, reason: "r".into(), evidence: String::new(), session: "s".into(), others: false, batch: batch.map(Into::into), draft: None, places: None }
+        Why { by, reason: "r".into(), evidence: String::new(), session: "s".into(), others: false, batch: batch.map(Into::into), draft: None, places: None, model: None }
     }
 
     #[test]

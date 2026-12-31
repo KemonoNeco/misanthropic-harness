@@ -2,6 +2,7 @@
 
 use crate::guard::{Job, Refusals, Shared};
 use crate::local::LocalOnly;
+use crate::model::Giver;
 use crate::store::{json, Saver};
 use std::collections::VecDeque;
 use std::future::Future;
@@ -212,6 +213,11 @@ impl Address {
     /// Whether the session heard text from the web or another place outside so far, also in what it was told by others.
     pub fn heard_others(&self) -> bool {
         self.shared.heard_others()
+    }
+
+    /// Which model gave the last reply of the main agent, which is the one whose calls run now. Nothing before the first.
+    pub fn answered_by(&self) -> Option<Giver> {
+        self.shared.answered_by()
     }
 
     pub(crate) fn local(&self) -> Option<&LocalOnly> {

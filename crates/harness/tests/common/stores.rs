@@ -16,7 +16,12 @@ pub fn beside(folder: &Path, sql: &str) {
 
 /// The first text that this finds.
 pub fn ask(folder: &Path, sql: &str) -> String {
-    testing::ask(&testing::place(folder), sql).remove(0)
+    all(folder, sql).remove(0)
+}
+
+/// All texts that this finds.
+pub fn all(folder: &Path, sql: &str) -> Vec<String> {
+    testing::ask(&testing::place(folder), sql)
 }
 
 /// All files that hold something of the store. The log of PostgreSQL doesn't count, since deleted text can stay there for a while.

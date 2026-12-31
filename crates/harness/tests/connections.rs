@@ -397,6 +397,7 @@ async fn claude_keeps_thinking_blocks_and_caches_the_conversation() {
     let first = m.reply(ask(&hi), &mut |_: &str| {}).await.unwrap();
     assert_eq!(first.calls[0].input, json!({"file_path": "a"}));
     assert_eq!(first.usage, Usage { input: 45, cached: Some(30), output: 12 });
+    assert_eq!(first.by, Some(Giver { model: "claude-opus-5-6".into(), service: Some("https://api.anthropic.com".into()), ..Giver::default() }));
     let result = ToolResult { id: "t1".into(), text: "gone".into(), error: true, images: vec![], loaded: vec![] };
     let talk = [Message::User("hi".into()), Message::Assistant(first), Message::Results(vec![result])];
     m.reply(ask(&talk), &mut |_: &str| {}).await.unwrap();

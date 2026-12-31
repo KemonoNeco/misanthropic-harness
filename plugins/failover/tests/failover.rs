@@ -195,7 +195,9 @@ async fn a_service_that_is_not_cleared_is_skipped() {
     let cleared = Arc::new(Mutex::new(BTreeSet::from(["a".to_string(), "c".into()])));
     let list = cleared.clone();
     let order = order(&[&a, &b, &c], move |s| list.lock().unwrap().contains(s));
-    assert_eq!(patiently(&order, "hello").await.unwrap().text, "c");
+    let reply = patiently(&order, "hello").await.unwrap();
+    // The order itself has the name of the first.
+    assert_eq!((reply.text.as_str(), reply.by.unwrap().model.as_str()), ("c", "c"));
     assert_eq!((a.asked(), b.asked(), c.asked()), (1, 0, 1));
     // It is asked again before each request, since the conversation goes on reading.
     cleared.lock().unwrap().remove("c");

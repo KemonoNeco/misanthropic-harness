@@ -83,6 +83,7 @@ pub fn bring(from: &Path, to: &Path, label: &str, ending: &str, utc_offset: i32,
             batch: Some(format!("brought-{ending}")),
             draft: None,
             places: Some(labels),
+            model: None,
         };
         new.change(vec![(at, Some(text))], &why)?;
         done.files += 1;

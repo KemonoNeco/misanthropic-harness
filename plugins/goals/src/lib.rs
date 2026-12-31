@@ -230,7 +230,12 @@ fn lock_graph(w: &mut Work, task: TaskId) -> Result<TaskState, Error> {
 
 /// Notes a change, and wakes others once it is saved.
 fn note(w: &mut Work, task: TaskId, who: &str, what: &str, node: Option<NodeId>, words: &str) -> Result<(), Error> {
-    let sql = "INSERT INTO goal_events(task, who, what, node, words) VALUES($1, $2, $3, $4, $5)";
-    w.run(sql, &[&task.0, &who, &what, &node.map(|n| n.0), &words])?;
+    note_by(w, task, (who, None), what, node, words)
+}
+
+/// The same with the model that decided it.
+fn note_by(w: &mut Work, task: TaskId, (who, model): (&str, Option<&str>), what: &str, node: Option<NodeId>, words: &str) -> Result<(), Error> {
+    let sql = "INSERT INTO goal_events(task, who, what, node, words, model) VALUES($1, $2, $3, $4, $5, $6)";
+    w.run(sql, &[&task.0, &who, &what, &node.map(|n| n.0), &words, &model])?;
     w.wake(CHANNEL, &task.to_string())
 }

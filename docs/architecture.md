@@ -70,7 +70,7 @@ plugin, which `crates/harness/tests/layers.rs` checks.
 | `tools` | The tools, one file or folder each |
 | `plugin` | The interface for what is built on the base, with sections of the prompt, skills and kinds of memory that plugins add |
 | `talk` | What was said in a conversation and by whom, in this session or a saved one |
-| `record` | A local log for measuring, with the speed of each reply as the server measured it, what the request was for, and each decision of the reviewer and the user. The same call has the same number, so a call that the reviewer blocked and the user later allowed can be found |
+| `record` | A local log for measuring, with the speed of each reply as the server measured it, what the request was for, and each decision of the reviewer and the user. Each session begins with a line that names it, and each reply says which model gave it, at which service. With a store, the files are deleted with their session. The same call has the same number, so a call that the reviewer blocked and the user later allowed can be found |
 
 ## The window
 

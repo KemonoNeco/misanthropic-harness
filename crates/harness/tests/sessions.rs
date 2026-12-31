@@ -312,6 +312,87 @@ async fn sessions_are_listed_named_found_branched_archived_and_deleted() {
     nowhere_in(&p.folder, "marzipan");
 }
 
+/// Which model said something, with what instructions and tools, stays known though the user changes models. Tools that come later are saved alone.
+#[tokio::test]
+async fn each_saved_reply_says_who_gave_it_and_what_they_had() {
+    let p = place();
+    let load = || calls(&[("ToolSearch", json!({"query": "select:NotebookEdit"}))]);
+    let (mut a, _) = p.start(vec![says("one"), says("two"), load(), says("three")], None).await;
+    for text in ["1", "2", "3"] {
+        say(&mut a, text).await;
+    }
+    drop(a);
+    let id = p.only();
+    let ask = |sql: &str| stores::all(&p.folder, sql).into_iter().map(|t| serde_json::from_str::<Value>(&t).unwrap()).collect::<Vec<_>>();
+    let by = || ask("SELECT data FROM events WHERE kind = 'message' AND data LIKE '{\"Assistant\":%' ORDER BY id").into_iter().map(|m| m["Assistant"]["by"].clone()).collect::<Vec<_>>();
+    let given = || ask("SELECT data FROM events WHERE kind = 'given' ORDER BY id");
+    let (all, had) = (by(), given());
+    assert_eq!((all.len(), had.len()), (4, 2), "{all:?}");
+    assert!(all.iter().all(|b| b["model"] == "fake"), "{all:?}");
+    assert_eq!(all.iter().map(|b| b["given"] == had[0]["number"]).collect::<Vec<_>>(), [true, true, true, false]);
+    assert!(all[3]["given"] == had[1]["number"] && had[1]["after"] == had[0]["number"] && had[1]["system"].is_null(), "{}", had[1]);
+    let names = |g: &Value| g["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+    assert!(!had[0]["system"].as_str().unwrap().is_empty() && names(&had[0]).contains(&"Read".into()));
+    assert_eq!(names(&had[1]), ["NotebookEdit"]);
+
+    // A copy has all of it too, and goes on with its own.
+    let branch = stores::open(&p.folder).branch(&id).unwrap();
+    let (mut b, _) = p.start(vec![says("four")], Some(&branch)).await;
+    say(&mut b, "4").await;
+    drop(b);
+    let (last, had) = (by().pop().unwrap(), given());
+    assert!(had.iter().any(|g| g["number"] == last["given"] && !g["system"].is_null()), "{last}");
+    // Whoever deletes it leaves none of that behind.
+    let store = stores::open(&p.folder);
+    store.delete(&id).unwrap();
+    store.delete(&branch).unwrap();
+    assert!(given().is_empty());
+}
+
+/// What was said is also in the record. It says which session it is of, and goes with it, also what later runs wrote and one that went over it.
+#[tokio::test]
+async fn the_records_of_a_session_are_deleted_with_it() {
+    let p = place();
+    let log = p.root.parent().unwrap().join("log");
+    let files = || std::fs::read_dir(&log).unwrap().map(|f| f.unwrap().path()).collect::<Vec<_>>();
+    let run = async |resume: Option<&str>, over: Option<&str>, text: &str| {
+        let mut c = p.config(Arc::new(Fake { replies: Mutex::new(vec![says("walnut")]), ..Fake::default() }), resume);
+        (c.record, c.over) = (Recorder::to(&log).unwrap(), over.map(String::from));
+        c.part_of = misan_harness::decisions::PartOf::new("goal 7", "Ann");
+        c.place = Some(misan_harness::place::Place::shared("chat:7", || Some("5".into()), || true));
+        let mut a = session::start(c).await.unwrap();
+        say(&mut a, text).await;
+    };
+    run(None, None, "one").await;
+    let id = p.only();
+    let text = std::fs::read_to_string(&files()[0]).unwrap();
+    let lines: Vec<Value> = text.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    assert!(lines[0]["kind"] == "session" && lines[0]["id"] == id && lines[0]["place"] == "chat:7", "{text}");
+    let reply = lines.iter().find(|l| l["kind"] == "reply").unwrap();
+    assert!(reply["part_of"] == "goal 7" && reply["labels"] == json!(["chat:7:5"]) && reply["by"]["model"] == "fake", "{reply}");
+    assert_eq!(Summary::read(&log).unwrap().unreadable, 0);
+
+    run(Some(&id), None, "two").await;
+    run(None, Some(&id), "look").await;
+    // Another one stays.
+    run(None, None, "mine").await;
+    assert_eq!(files().len(), 4);
+    let store = stores::open(&p.folder);
+    let other = store.list(&Which::default()).unwrap().into_iter().find(|s| s.id != id).unwrap().id;
+    store.delete(&id).unwrap();
+    assert_eq!(files().len(), 1);
+    assert!(std::fs::read_to_string(&files()[0]).unwrap().contains(&other));
+    // Also from another store that the session was brought to, with its log where it was.
+    let p2 = place();
+    let new = stores::open(&p2.folder);
+    new.take_all(&store, "old", "from before").unwrap();
+    assert_eq!(files().len(), 1);
+    new.delete(&other).unwrap();
+    assert_eq!(files().len(), 0);
+    // One that somebody deleted before keeps nothing from being deleted.
+    store.delete(&other).unwrap();
+}
+
 #[tokio::test]
 async fn a_session_that_can_not_be_saved_says_so_and_catches_up() {
     let p = place();

@@ -293,6 +293,8 @@ async fn a_lost_answer_at_any_moment_of_a_run_changes_no_sum_and_no_end() {
         assert_eq!((model.count(), judge.count(), end.task.used.tokens), (4, 2, 4 * 1_010 + 2 * 2_020), "{at} {end}");
         let of = |who: &str| count(&r.place, &format!("SELECT count(*) FROM goal_results WHERE who = '{who}' AND task = {}", r.id.0));
         assert_eq!((of("judge"), of("harness")), (4, 2), "{at}: each look is saved once");
+        let unnamed = "SELECT count(*) FROM goal_results WHERE (who = 'judge') <> (model IS NOT NULL)";
+        assert_eq!(count(&r.place, unnamed), 0, "only a judge has a model");
         assert_eq!(count(&r.place, "SELECT count(*) FROM goal_meters WHERE held > 0 OR foreseen > 0"), 0);
     }
     assert!(lost >= 15, "only {lost} answers got lost");

@@ -462,5 +462,5 @@ pub(crate) fn against(look: &Look, talk: &Talk, from: i64, profile: &str, others
 /// Notes a change that no model asked for.
 pub(crate) fn by_itself(mode: &Mode, reason: &str) -> Why {
     let (reason, evidence, session) = (reason.into(), String::new(), String::new());
-    Why { by: mode.by(), reason, evidence, session, others: false, batch: mode.batch(), draft: None, places: None }
+    Why { by: mode.by(), reason, evidence, session, others: false, batch: mode.batch(), draft: None, places: None, model: None }
 }

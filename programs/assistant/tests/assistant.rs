@@ -1088,7 +1088,7 @@ async fn a_learned_skill_is_listed_as_proven_once_it_passed_a_proof_and_goes_if_
     let name = "learned/skills/mails/SKILL.md";
     let text = |way: &str| format!("---\ndescription: mails to clients\n---\n{way}");
     let write = |way: &str| {
-        let why = Why { by: By::Talk, reason: "r".into(), evidence: String::new(), session: "s".into(), others: false, batch: None, draft: None, places: None };
+        let why = Why { by: By::Talk, reason: "r".into(), evidence: String::new(), session: "s".into(), others: false, batch: None, draft: None, places: None, model: None };
         learned.change(vec![(name.into(), Some(text(way)))], &why).unwrap()
     };
     write("OLD WAY");
@@ -1138,7 +1138,7 @@ fn a_failed_proof_that_was_decided_elsewhere_is_noted_in_the_journal_once() {
     let learned = Learned::new(&at("home/agents/assistant"), 0);
     let name = "learned/skills/mails/SKILL.md";
     let write = |text: &str| {
-        let why = Why { by: By::Talk, reason: "r".into(), evidence: String::new(), session: "s".into(), others: false, batch: None, draft: None, places: None };
+        let why = Why { by: By::Talk, reason: "r".into(), evidence: String::new(), session: "s".into(), others: false, batch: None, draft: None, places: None, model: None };
         learned.change(vec![(name.into(), Some(text.into()))], &why).unwrap()[0].id
     };
     write("OLD WAY");

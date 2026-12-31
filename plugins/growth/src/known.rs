@@ -60,6 +60,7 @@ impl Plugin for Known {
             turned: Arc::default(),
             place: None,
             settings: to.settings().clone(),
+            address: to.address(),
         });
         let h = here.clone();
         let from = "The agent that talks with the user wrote these notes in earlier work. They can be out of date.";

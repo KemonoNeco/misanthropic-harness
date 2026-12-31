@@ -298,4 +298,10 @@ pub(crate) const STEPS: &[&str] = &["
     -- An item can come after others that have to be done first, and after facts that it follows from.
     ALTER TABLE goal_links DROP CONSTRAINT goal_links_what_check,
         ADD CONSTRAINT goal_links_what_check CHECK (what IN ('part_of', 'supports', 'about', 'replaces', 'digests', 'after'));
+", "
+    -- The model that judged. Nothing for what the harness or the user found, and for what is from before this.
+    ALTER TABLE goal_results ADD COLUMN model TEXT;
+    ALTER TABLE goal_events ADD COLUMN model TEXT;
+    ALTER TABLE goal_results ALTER model SET STATISTICS 0;
+    ALTER TABLE goal_events ALTER model SET STATISTICS 0;
 "];
