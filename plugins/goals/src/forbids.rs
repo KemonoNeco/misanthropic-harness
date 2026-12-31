@@ -52,7 +52,8 @@ pub(crate) fn place(project: &Path, given: &str) -> Result<(String, String), Str
     // A slash in front of a path in a rule stands for the project folder, and two for the root.
     Ok(match real.strip_prefix(project) {
         Ok(p) if p.as_os_str().is_empty() => (".".into(), "Edit(/**)".into()),
-        Ok(p) => (display(p), format!("Edit({}/**)", as_rule(p))),
+        // Whole paths in a rule begin with a slash only outside Windows, but this one always counts from the project.
+        Ok(p) => (display(p), format!("Edit(/{}/**)", as_rule(p).trim_start_matches('/'))),
         Err(_) if real.parent().is_none() => (display(&real), format!("Edit({}**)", as_rule(&real))),
         Err(_) => (display(&real), format!("Edit({}/**)", as_rule(&real))),
     })

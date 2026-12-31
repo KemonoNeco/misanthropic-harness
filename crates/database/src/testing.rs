@@ -169,8 +169,17 @@ pub fn kill(pid: u32) {
 /// The same with all processes that it started.
 fn kill_all(pid: u32) {
     if cfg!(windows) {
+        // It fails if one of them ended by itself in this moment, so only whether the server is gone counts.
         let done = std::process::Command::new("taskkill").args(["/F", "/T", "/PID", &pid.to_string()]).output().unwrap();
-        assert!(done.status.success(), "{}", String::from_utf8_lossy(&done.stderr));
+        let is_there = || {
+            let all = std::process::Command::new("tasklist").args(["/NH", "/FO", "CSV", "/FI", &format!("PID eq {pid}")]).output().unwrap();
+            String::from_utf8_lossy(&all.stdout).contains(&format!("\"{pid}\""))
+        };
+        let start = std::time::Instant::now();
+        while is_there() {
+            assert!(start.elapsed() < std::time::Duration::from_secs(10), "{}", String::from_utf8_lossy(&done.stderr));
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
         return;
     }
     // An option for each column, since on macOS all after the first `=` is the heading.
