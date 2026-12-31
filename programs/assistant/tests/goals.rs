@@ -708,12 +708,12 @@ async fn wherever_the_owner_talks_the_agent_proposes_goals_and_others_get_nothin
     host.hear(CHANNEL, said(OWNER, "Make a goal of it")).await;
     assert!(last().contains("The user agreed"), "{}", last());
     for _ in 0..1_200 {
-        if host.goal("show 1").await.contains("is done") {
+        if host.goal(host::Readers::Owner, "show 1").await.contains("is done") {
             break;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    let shown = host.goal("show 1").await;
+    let shown = host.goal(host::Readers::Owner, "show 1").await;
     assert!(shown.contains("is done") && dir.path().join("work/made").exists(), "{shown}");
     let asked = town.asked.lock().unwrap().clone();
     let (proposed, worked) = (&asked[0], &asked[1..]);
@@ -737,14 +737,21 @@ async fn a_goal_that_is_typed_elsewhere_begins_pauses_and_waits_after_a_restart(
     let (dir, town) = (tempfile::tempdir().unwrap(), Arc::new(Town::default()));
     let model = Arc::new(Talker(Friend::default(), Mutex::default()));
     let host = in_town(dir.path(), &model, &town);
-    assert!(host.goal("help").await.contains("!goal set TEXT"));
+    assert!(host.goal(host::Readers::Owner, "help").await.contains("!goal set TEXT"));
     for typed in ["set Security test: my shop", "suggest security test: my shop", "Security test: my own shop"] {
-        assert!(host.goal(typed).await.contains("only begins at your computer"), "{typed}");
+        assert!(host.goal(host::Readers::Owner, typed).await.contains("only begins at your computer"), "{typed}");
     }
-    assert!(!host.goal("").await.contains("shop"));
-    let text = host.goal("set Have a file\ncheck: test -f made").await;
+    assert!(!host.goal(host::Readers::Owner, "").await.contains("shop"));
+    let text = host.goal(host::Readers::Owner, "set Have a file\ncheck: test -f made").await;
     assert!(text.contains("Goal 1"), "{text}");
-    host.goal("pause 1").await;
+    // Where others read, a goal can only be paused and stopped, and nothing else of the home is told, whichever program asks.
+    let others = host::Readers::Others;
+    for typed in ["", "show 1", "help", "go 1", "tell 1 x", "set Another one"] {
+        assert_eq!(host.goal(others, typed).await, "I only show that in our direct messages.", "{typed}");
+    }
+    let told = [host.learned(others, None), host.learned(others, Some("1")), host.tasks(others, ""), host.traffic(others, ""), host.decisions(others, ""), host.brought(others).err().unwrap()];
+    assert!(told.iter().all(|t| t == "I only show that in our direct messages."), "{told:?}");
+    assert!(host.goal(others, "pause 1").await.contains("Goal 1 is paused"));
     host.close().await;
     drop(host);
 
@@ -773,9 +780,9 @@ async fn a_security_test_from_the_computer_does_not_go_on_elsewhere() {
 
     let host = in_town(dir.path(), &Arc::new(Talker(Friend::default(), Mutex::default())), &town);
     for no in ["go 1", "budget 1 rounds: 99", "no 1 look again", "tell 1 look at all"] {
-        let said = host.goal(no).await;
+        let said = host.goal(host::Readers::Owner, no).await;
         assert!(said.contains("only begins at your computer"), "{no}: {said}");
     }
-    assert!(host.goal("show 1").await.contains("my shop"));
+    assert!(host.goal(host::Readers::Owner, "show 1").await.contains("my shop"));
     host.close().await;
 }

@@ -147,6 +147,21 @@ async fn a_change_never_opens_a_memory_to_more_places() {
     assert!(!first.contains("About raid") && !first.contains("About old"), "{first}");
 }
 
+/// A program without a place, such as one from before there were any, can have heard it anywhere.
+#[tokio::test]
+async fn a_change_from_nowhere_never_opens_a_memory_either() {
+    let h = home();
+    h.at(server("7", "5"), &[save("trip", "to the sea")]).await;
+    let (_, first) = h.at(server("7", "6"), &[]).await;
+    assert!(first.contains("About trip"), "{first}");
+    h.go(None, "go on", &[read("trip"), save("trip", "to the clinic, says Mia in private")], |_| {}).await;
+    assert!(h.file("trip").contains("clinic") && h.file("trip").contains("before"), "{}", h.file("trip"));
+    let (r, first) = h.at(server("7", "6"), &[read("trip")]).await;
+    assert!(!first.contains("About trip") && r[0].error && !r[0].text.contains("clinic"), "{r:?} {first}");
+    let (r, _) = h.at(window(), &[read("trip")]).await;
+    assert!(r[0].text.contains("clinic"), "{r:?}");
+}
+
 #[tokio::test]
 async fn the_files_of_the_memory_can_not_be_read_around_the_tools_where_others_read() {
     let h = home();

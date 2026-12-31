@@ -1035,6 +1035,8 @@ impl Memory {
         // One that had no label was learned somewhere, and the one that it gets now must not open it to others.
         let unlabelled = before.iter().any(|n| n.places.is_empty()).then(|| BEFORE.to_string());
         let places = self.place.as_ref().map(|p| p.labels()).unwrap_or_default();
+        // Nobody can say where this was learned, so what has a label must not carry it to those who read the rest.
+        let places = if places.is_empty() && before.iter().any(|n| !n.places.is_empty()) { vec![BEFORE.to_string()] } else { places };
         let old = before.iter().flat_map(|n| n.places.clone()).chain(unlabelled.filter(|_| !places.is_empty()));
         let places = with_labels(old.collect(), places);
         let note = Note {

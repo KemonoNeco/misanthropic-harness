@@ -432,6 +432,20 @@ pub(crate) fn book_in(data: &Path) -> PathBuf {
     data.join("threads.json")
 }
 
+/// Who reads the answer to a command of the owner. Only the front knows that, and has to say it each time.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Readers {
+    Owner,
+    /// Others read there too, so nothing is said that comes from elsewhere.
+    Others,
+}
+
+impl Readers {
+    fn only_owner(self) -> Result<(), String> {
+        if self == Readers::Owner { Ok(()) } else { Err("I only show that in our direct messages.".into()) }
+    }
+}
+
 impl<F: Front> Host<F> {
     /// `base` is what [`Setup::start`] gave.
     pub fn open(setup: Setup, front: Arc<F>, base: &Base) -> io::Result<Host<F>> {
@@ -660,13 +674,23 @@ impl<F: Front> Host<F> {
         }
     }
 
-    /// The tools and MCP servers of agents, to look at them, keep and remove them. Nothing if that is switched off. Only for the owner.
-    pub fn brought(&self) -> Option<&Keep> {
-        self.assistant.as_ref().and_then(|a| a.keep())
+    /// Whether agents bring tools and MCP servers.
+    pub fn has_brought(&self) -> bool {
+        self.assistant.as_ref().is_some_and(|a| a.keep().is_some())
     }
 
-    /// Who decided about calls, or a file with that in the folder `exports` of the home. Only for the owner, in private. Asks the database.
-    pub fn decisions(&self, rest: &str) -> String {
+    /// The tools and MCP servers of agents, to look at them, keep and remove them.
+    pub fn brought(&self, readers: Readers) -> Result<&Keep, String> {
+        readers.only_owner()?;
+        self.assistant.as_ref().and_then(|a| a.keep()).ok_or("Agents bring no tools here.".into())
+    }
+
+    /// Who decided about calls, or a file with that in the folder `exports` of the home. Asks the database.
+    pub fn decisions(&self, readers: Readers, rest: &str) -> String {
+        // It says what the owner did, and what the calls held.
+        if let Err(why) = readers.only_owner() {
+            return why;
+        }
         let Some(a) = &self.assistant else { return "I only keep that with a folder for work.".into() };
         let folder = a.home().join("exports");
         // It stands in a block in which signs for a style show.
@@ -684,7 +708,10 @@ impl<F: Front> Host<F> {
     }
 
     /// The newest web requests, or one of them. Asks the database.
-    pub fn traffic(&self, rest: &str) -> String {
+    pub fn traffic(&self, readers: Readers, rest: &str) -> String {
+        if let Err(why) = readers.only_owner() {
+            return why;
+        }
         let Some(a) = &self.assistant else { return "I only record web requests with a folder for work.".into() };
         a.show_traffic(rest).unwrap_or_else(|e| e).replace("/traffic", &self.front.command("traffic"))
     }
@@ -693,8 +720,11 @@ impl<F: Front> Host<F> {
         self.heartbeat().is_some()
     }
 
-    /// Shows the long tasks, or ends one.
-    pub fn tasks(&self, rest: &str) -> String {
+    /// Shows the long tasks, or ends one, which says nothing about the others.
+    pub fn tasks(&self, readers: Readers, rest: &str) -> String {
+        if let Err(why) = readers.only_owner().or_else(|e| if rest.is_empty() { Err(e) } else { Ok(()) }) {
+            return why;
+        }
         let Some(h) = self.heartbeat() else { return "I have no long tasks here.".into() };
         match rest.split_once(' ') {
             Some(("stop", name)) => h.stop(name.trim()).unwrap_or_else(|e| e),
@@ -889,7 +919,11 @@ impl<F: Front> Host<F> {
     }
 
     /// What it changed about itself, or takes one of these changes back.
-    pub fn learned(&self, undo: Option<&str>) -> String {
+    pub fn learned(&self, readers: Readers, undo: Option<&str>) -> String {
+        // It can have learned that elsewhere.
+        if let Err(why) = readers.only_owner() {
+            return why;
+        }
         let Some(a) = &self.assistant else { return "I only learn with a folder for work.".into() };
         let text = match undo {
             Some(number) => a.undo_learned(number).unwrap_or_else(|e| e),

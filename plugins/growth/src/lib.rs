@@ -365,7 +365,7 @@ impl Growth {
             place: to.place().cloned(),
         });
         if shared {
-            elsewhere::closed(&here.learned, |f| here.may_recall(f)).iter().for_each(|f| to.lock_away(&folder.join(f)));
+            elsewhere::CLOSED.iter().for_each(|f| to.lock_away(&folder.join(f)));
         }
         // Only the tools here change this unasked.
         to.guard(&folder.join(learned::SELF));
@@ -397,7 +397,8 @@ impl Growth {
             }
             let h = here.clone();
             let rank = move |name: &str| skills::rank(&h, name);
-            to.skills(Skills::new(folder.join("learned/skills"), skills::HEADING, self.limits.skill_list, rank));
+            let all = Skills::new(folder.join("learned/skills"), skills::HEADING, self.limits.skill_list, rank);
+            to.skills(if shared { all.only_as_skills() } else { all });
             to.main_tool(GrowthTool::new(skills::spec(), &here, skills::plan, skills::run));
         }
         to.main_tool(GrowthTool::new(voice::spec(&here), &here, voice::plan, voice::run));

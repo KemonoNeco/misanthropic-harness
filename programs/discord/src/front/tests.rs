@@ -1193,15 +1193,15 @@ async fn what_it_did_alone_is_told_in_direct_messages_only() {
     assert!(note.contains("text from outside"), "{note}");
     t.rooms.report().await;
     assert_eq!(lock(&t.channel.posted).len(), told, "it is told once");
-    assert_eq!(t.rooms.tasks(""), "There are no long tasks.");
-    assert!(t.rooms.tasks("stop x").contains("no long task x"));
+    assert_eq!(t.rooms.tasks(misan_assistant::host::Readers::Owner, ""), "There are no long tasks.");
+    assert!(t.rooms.tasks(misan_assistant::host::Readers::Owner, "stop x").contains("no long task x"));
 }
 
 /// The owner can only agree to what they were shown, here and for later sessions.
 #[tokio::test]
 async fn a_tool_of_its_own_needs_the_owners_yes_to_its_whole_text() {
     let t = at_work();
-    let keep = t.rooms.brought().unwrap().clone();
+    let keep = t.rooms.brought(misan_assistant::host::Readers::Owner).unwrap().clone();
     let says = async |rest: &str| crate::bot::brought(t.channel.as_ref(), THREAD, &keep, "tools", rest).await;
     assert!(says("").await.contains("no tool"));
     let load = |what: &str| call("ToolSearch", json!({"query": format!("select:{what}")}));
