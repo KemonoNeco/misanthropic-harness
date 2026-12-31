@@ -1061,13 +1061,13 @@ async fn work_belongs_to_whoever_caused_it() {
         // It can ask before its start is noted.
         assert_eq!(lock(&known).cause_of(Some(name), OWNER), by);
         let output = format!("Agent {name} works in the background as task 1. A notice will bring its report.");
-        calls.after_call(&Called { agent: &main, tool: "Agent", input: &input, project, output: &output, error: false, ran: true, wrote: &[], inner: false, step: 1 }).await;
+        calls.after_call(&Called { agent: &main, tool: "Agent", input: &input, project, output: &output, error: false, ran: true, wrote: &[], inner: false, step: 1, by: None }).await;
     }
     // Those of a workflow are known by its number.
     for (by, number) in [(OWNER, 7), (GUEST, 8)] {
         lock(&known).cause = by;
         let output = format!("The workflow runs in the background as task {number}. A notice will bring its result.");
-        calls.after_call(&Called { agent: &main, tool: "Workflow", input: &json!({}), project, output: &output, error: false, ran: true, wrote: &[], inner: false, step: 1 }).await;
+        calls.after_call(&Called { agent: &main, tool: "Workflow", input: &json!({}), project, output: &output, error: false, ran: true, wrote: &[], inner: false, step: 1, by: None }).await;
         assert_eq!(lock(&known).cause_of(Some(&format!("look {number}/x")), OWNER), by);
     }
     assert_eq!(lock(&known).cause_of(Some("look 7/x"), OWNER), OWNER);
@@ -1755,7 +1755,7 @@ async fn a_text_behind_a_message_that_could_not_be_opened_is_heard() {
 fn after(calls: &Calls, input: &Value, output: &str, error: bool) {
     use misan_harness::plugin::{Called, Hooks, Who};
     let main = Who { id: 1, name: None };
-    let _ = calls.after_call(&Called { agent: &main, tool: "Agent", input, project: Path::new("/"), output, error, ran: true, wrote: &[], inner: false, step: 1 }).now_or_never();
+    let _ = calls.after_call(&Called { agent: &main, tool: "Agent", input, project: Path::new("/"), output, error, ran: true, wrote: &[], inner: false, step: 1, by: None }).now_or_never();
 }
 
 fn before(calls: &Calls, tool: &str, input: &Value) {
@@ -2133,7 +2133,7 @@ fn what_someone_else_began_in_the_background_stays_theirs() {
         lock(&known).cause = by;
         let input = json!({});
         let call = Called {
-            agent: &main, tool, input: &input, project: Path::new("/"), output, error: false, ran: true, wrote: &[], inner: false, step: 1,
+            agent: &main, tool, input: &input, project: Path::new("/"), output, error: false, ran: true, wrote: &[], inner: false, step: 1, by: None,
         };
         let _ = calls.after_call(&call).now_or_never();
     };

@@ -2253,6 +2253,7 @@ impl Agent {
         self.settle().await;
         let over = std::mem::take(&mut self.over);
         let (plugins, who, project) = (self.guard.hooks(), self.guard.who.clone(), self.guard.project());
+        let by = self.messages.iter().rev().find_map(|m| if let Message::Assistant(r) = m { r.by.clone() } else { None });
         for o in &over {
             let call = Called {
                 agent: &who,
@@ -2265,6 +2266,7 @@ impl Agent {
                 wrote: &o.wrote,
                 inner: o.inner,
                 step: self.replies,
+                by: by.as_ref(),
             };
             for (plugin, hook) in &plugins.hooks {
                 let about = format!("about your {} call", o.tool);

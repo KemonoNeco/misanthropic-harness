@@ -437,6 +437,7 @@ async fn recording_takes_less_than_five_milliseconds_of_a_turn() {
                 wrote: &wrote,
                 inner: false,
                 step,
+                by: None,
             };
             hooks.after_call(&c).await;
         }
