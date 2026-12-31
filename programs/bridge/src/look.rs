@@ -381,6 +381,7 @@ impl<'a> Answers<'a> {
                 (Looks::Harness, false) => "The harness looked, and it did not pass",
                 (Looks::Judge, true) => "Another agent judged that it is reached",
                 (Looks::Judge, false) => "Another agent judged that it is not reached yet",
+                (Looks::Planner, _) => "The planner judged by a fact that it is reached",
                 (Looks::User, true) => "The user said that it is reached",
                 (Looks::User, false) => "The user said that it is not reached",
                 (Looks::Fact, _) => "A fact that it rested on is gone, so what was found before that counts no longer",
@@ -422,7 +423,7 @@ impl<'a> Answers<'a> {
             }
             Some(Proof::Measure { pattern, percent }) => (format!("    Proven when {percent}% of the files are checked that fit:"), pattern),
             Some(Proof::Look) => return page.line("    Proven when the user looks at it and says so."),
-            Some(Proof::Judged) => return page.line("    Proven when another agent judges it so, or the user says so."),
+            Some(Proof::Judged) => return page.line("    Proven when the planner judges it so by a fact, another agent does, or the user says so."),
             None => return,
         };
         if page.sight.sees(&of_user(&s.project, text)) {

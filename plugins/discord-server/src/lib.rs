@@ -321,6 +321,12 @@ impl Tool for ServerTool {
         // What goes to others, for the guard to look for keys and private things in it.
         let sends: Vec<_> = ["text", "name", "topic", "reason"].iter().filter_map(|n| input[*n].as_str()).collect();
         plan.sends = (!sends.is_empty()).then(|| sends.join("\n"));
+        // Who reads the channel of the message reads the answer to it too.
+        plan.answers = self.kind == Kind::Message && action == "send" && id(input, "channel")?.is_none_or(|c| c.parse() == Ok((self.access.here)().0));
+        // So it needs no yes and no reviewer, as the other ways to post here. A key in the text still does.
+        if plan.answers {
+            plan.access = Touches::Own;
+        }
         Ok(plan)
     }
 

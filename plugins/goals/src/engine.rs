@@ -123,6 +123,8 @@ pub(crate) struct Hall {
     /// The sessions that run, and the files that any of them wrote. Each has to know what another one put into a script.
     addresses: Mutex<BTreeMap<u64, Address>>,
     wrote: Mutex<BTreeSet<PathBuf>>,
+    /// The sessions of the workers, by their items.
+    at_items: Mutex<BTreeMap<NodeId, (u64, Address, Tools)>>,
     next: AtomicU64,
     wish: Mutex<Option<Wish>>,
     wished: Notify,
@@ -149,11 +151,21 @@ impl Seat {
     }
 }
 
+impl Seat {
+    /// From now on the planner can write to it as the worker of this item.
+    pub fn is_at(&self, item: NodeId) {
+        if let Some(tools) = &self.tools {
+            locked(&self.hall.at_items).insert(item, (self.id, self.agent.address(), tools.clone()));
+        }
+    }
+}
+
 impl Drop for Seat {
     fn drop(&mut self) {
         locked(&self.hall.steers).remove(&self.id);
         self.slot.ends(&self.hall.meter.clock);
         locked(&self.hall.addresses).remove(&self.id);
+        locked(&self.hall.at_items).retain(|_, (id, ..)| *id != self.id);
     }
 }
 
@@ -287,6 +299,16 @@ impl Hall {
             agent.steer().stop();
         }
         Ok(Seat { agent, notices, settings, tools: p.tools, hall: self.clone(), id, slot })
+    }
+
+    /// Hands what this call says to the worker at an item. It stays the word of another agent there.
+    pub fn tells(&self, item: NodeId, folders: &[PathBuf], job: &misan_harness::guard::Job) -> Result<(), String> {
+        let at = locked(&self.at_items).get(&item).map(|(_, a, t)| (a.clone(), t.clone()));
+        let (address, tools) = at.ok_or_else(|| format!("Nobody is at #{item} right now."))?;
+        if !tools.may_see(folders) {
+            return Err(format!("The worker at #{item} may not see all that you read, so nothing was sent."));
+        }
+        address.deliver(job, misan_harness::steer::When::Now).map(|_| ())
     }
 
     /// One turn of a session. The answer, or what the user should know if it has none.
@@ -619,6 +641,7 @@ impl Goals {
             turn: Arc::default(),
             steers: Mutex::default(),
             addresses: Mutex::default(),
+            at_items: Mutex::default(),
             wrote: Mutex::default(),
             next: AtomicU64::new(0),
             wish: Mutex::default(),
@@ -882,7 +905,7 @@ impl Engine {
                 let round = match () {
                     _ if !may || is_last => None,
                     // The others go on until there is a place for it.
-                    _ if waits_for_place => None,
+                    _ if waits_for_place && !is_quiet => None,
                     _ if settled => Some(Round::News),
                     _ if is_idle && now.changed.is_none() && now.missing.is_some() && !now.is_told => Some(Round::Missing),
                     _ if is_quiet && now.changed.is_none() && !is_idle && hall.pool.is_any_at_work() => Some(Round::Quiet),

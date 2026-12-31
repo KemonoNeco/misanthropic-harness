@@ -339,6 +339,25 @@ fn works(view: &View, most: usize, seen: &Seen) -> Result<Words, Error> {
     Ok(out)
 }
 
+/// How many of the last steps of a worker the planner is shown.
+const LAST: usize = 6;
+
+/// For each item that a worker is at and did at least so many steps for, the last of them.
+pub(crate) fn at_work(view: &View, least: i64, seen: &Seen) -> Result<Words, Error> {
+    let sql = "SELECT k.item, count(c.id) FROM goal_claims k JOIN goal_nodes n ON n.task = k.task AND n.id = k.item AND n.state = 'claimed'
+               JOIN goal_calls c ON c.task = k.task AND c.session = k.session AND c.ran
+               WHERE k.task = $1 AND k.holder IS NOT NULL GROUP BY k.item HAVING count(c.id) >= $2 ORDER BY k.item";
+    let all: Vec<(i64, i64)> = view.db().look(|w| w.rows(sql, &[&view.id().0, &least]))?.iter().map(|r| (r.get(0), r.get(1))).collect();
+    let mut out = Words::default();
+    for (item, count) in all {
+        let Ok(one) = steps(view, NodeId(item), END + LAST * LINE, seen)? else { continue };
+        out.text += &format!("\n#{item} is being worked on, with {count} steps so far. {}\n", one.text);
+        out.from_others = true;
+        one.folders.into_iter().for_each(|f| if !out.folders.contains(&f) { out.folders.push(f) });
+    }
+    Ok(out)
+}
+
 /// The steps of the last session that worked on an item, in their order. `Err` says for the model why there are none.
 fn steps(view: &View, item: NodeId, most: usize, seen: &Seen) -> Result<Result<Words, String>, Error> {
     let sql = "SELECT c.id FROM goal_claims k JOIN goal_calls c ON c.task = k.task AND c.session = k.session AND c.ran
