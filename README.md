@@ -371,7 +371,7 @@ on an older one, and taking the thumb off takes it back. Only yours count.
 | `/bad refused` | that it refused what it should have done |
 | `/good undo`, `/bad undo` | nothing any more |
 
-The newest word counts. Nothing of it goes to a model by itself, and no agent can read it. It is there so that a model for this computer can later learn how you like it to talk. It goes with its
+The newest word counts, and taking a thumb off leaves what you typed. If the service of a model just refused, `/bad` is about that refusal. Nothing of it goes to a model by itself, and no agent can read it. It is there so that a model for this computer can later learn how you like it to talk. It goes with its
 session. If the service of a model refuses, what the model had said until then is kept too, but the conversation goes on without it.
 
 ## An assistant that learns
