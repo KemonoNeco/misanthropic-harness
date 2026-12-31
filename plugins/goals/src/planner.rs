@@ -15,6 +15,7 @@ use misan_harness::record::CountsAs;
 use serde_json::json;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use std::time::Duration;
 
 /// How often it can reply in a round.
 const STEPS: u32 = 40;
@@ -46,6 +47,8 @@ const TASK: &str = "You plan the work on a task of a user. You don't do the work
     - The goal can't be reached while an item is neither done nor dropped. Drop one only with a reason that holds, since whoever judges the work reads it.\n\
     - If the goals say that something must not be changed, hand that in with GoalSuggest, in the user's own words, before you add the first item.\n\
     - Look at what the last items brought. If one stopped, change it, open it again with a better text, or drop it. Withdraw a fact that turned out wrong.\n\
+    - You may be shown what a worker did so far. If it tries the same again and again, or does what is no part of its item, write to it with the action tell. \
+    If the item itself is wrong, change or drop it, which stops the worker. One that gets on is best left alone.\n\
     - What is finished for a while stands in the record in short, as a digest. GoalLook opens each part of it by its number, and GoalSearch, which you \
     load with ToolSearch, finds words in all that the agents did.\n\
     - Keep what you have in mind for later with the action todo, in order. Each time you replace the whole list, so take off what is done and keep the rest.\n\
@@ -124,13 +127,16 @@ fn news(all: &[Change], graph: &Graph, tools: &Tools) -> Words {
     out
 }
 
+/// After so many steps for one item, each round shows the planner what its worker does. Most items take fewer.
+const LONG: i64 = 15;
+
 /// Runs one round. What it did is in the graph.
 pub(crate) async fn plans(hall: &Arc<Hall>, round: Round, missing: Option<Words>) -> Result<Planned, Fault> {
     let hand = &hall.crew.planner;
     // First, since what it is told should be from then.
     let ready = hall.ready(hand).await?;
     if ready.is_here {
-        ready.slot.has_place().await;
+        ready.slot.has_place_within(if round == Round::Quiet { Duration::ZERO } else { hall.crew.quiet }).await;
     }
     let window = ready.model.window();
     let (h, model, shows, knows) = (hall.clone(), ready.model.clone(), ready.prepared.shows.clone(), ready.prepared.knows.clone());
@@ -139,6 +145,8 @@ pub(crate) async fn plans(hall: &Arc<Hall>, round: Round, missing: Option<Words>
         let tools = h.goals.tools(task.id(), Role::Planner, model)?;
         let tools = shows.into_iter().fold(tools, Tools::shows);
         tools.knows(&knows);
+        let hall = Arc::downgrade(&h);
+        let tools = tools.reaches(Arc::new(move |item, folders, job| hall.upgrade().ok_or("The work is over.")?.tells(item, folders, job)));
         // The record is only longer without it, so nothing has to wait for that.
         if let Err(e) = by_program(task) {
             let text = format!("Finished work could not be shortened for the planner, which gets it as it is. {e}");
@@ -151,9 +159,10 @@ pub(crate) async fn plans(hall: &Arc<Hall>, round: Round, missing: Option<Words>
         let last = all.last().map(|c| c.id);
         // Who judges can have seen more than this model may.
         let missing = missing.map(|w| if tools.may_see(&w.folders) { w } else { Words::from(HIDDEN) });
-        Ok((tools.clone(), overview, news(&all, &graph, &tools), last, missing))
+        let at_work = tools.at_work(if round == Round::Quiet { 1 } else { LONG })?;
+        Ok((tools.clone(), overview, at_work, news(&all, &graph, &tools), last, missing))
     };
-    let (tools, overview, news, last, missing) = aside(look).await.map_err(fault)?;
+    let (tools, overview, at_work, news, last, missing) = aside(look).await.map_err(fault)?;
     let _ = ready.slot.reads.set({
         let tools = tools.clone();
         Box::new(move || tools.read())
@@ -195,6 +204,7 @@ pub(crate) async fn plans(hall: &Arc<Hall>, round: Round, missing: Option<Words>
         }
     };
     tell("The record of the task:", overview);
+    tell("What workers are doing right now:", at_work);
     tell("What changed since your last round:", Words { text: without_middle(&news.text, most), ..news });
     if let Some(missing) = missing {
         let text = without_middle(&missing.text, most);
@@ -202,7 +212,8 @@ pub(crate) async fn plans(hall: &Arc<Hall>, round: Round, missing: Option<Words>
     }
     seat.notices.send(match round {
         Round::News | Round::Missing => "Now plan what comes next.",
-        Round::Quiet => "Nothing changed for a while, since a worker is still at its item or a model is away. If the plan is fine, answer with one word.",
+        Round::Quiet => "Nothing changed for a while, since a worker is still at its item or a model is away. If one does not get on, write to it with \
+                         GoalPlan and the action tell, or change or drop its item, all in this one reply. If the plan is fine, answer with one word.",
         Round::Last => "The budget for this task is used up. This is your last turn, and only for saving: put where the work stands and what is still open \
                         into your to-do list, then say it to the user in a few sentences.",
     });

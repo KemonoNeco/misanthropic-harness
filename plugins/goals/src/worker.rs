@@ -46,6 +46,7 @@ const TASK: &str = "You are a worker on a task of a user. The user set the goals
     - When the item is done, hand it in with GoalDone: what you did, and what is still open. Then end your turn.\n\
     - If a part of the item can't be found where it should be, don't guess on and on. Hand in what you have, and say what is missing.\n\
     - If you can't do it, don't hand it in. End your turn and say why, so that the plan can be changed.\n\
+    - The planner can write to you while you work. Do what it says as far as it is about your item.\n\
     - The item allows nothing: calls ask the user as always. If nobody answers, do what works without it.\n\
     - If the user forbids something, say so with GoalSuggest. You can't change the goals, their proofs or the budget.";
 
@@ -427,6 +428,7 @@ async fn does(hall: &Arc<Hall>, post: &Post, hand: &Hand, claim: &Arc<Claim>, re
     };
     let mut seat = hall.seat(place).await?;
     post.sits(seat.agent.steer());
+    seat.is_at(item);
     // Saved before the first request, so that another worker can go on in it after a crash.
     let (c, session) = (claim.clone(), seat.agent.address().session().to_string());
     claim.went().session = Some(session.clone());

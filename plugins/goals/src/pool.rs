@@ -85,6 +85,8 @@ struct Places {
     used: usize,
     /// Those that go before others wait for one.
     first: usize,
+    /// So many of them don't wait until a session is over.
+    pressed: usize,
 }
 
 /// The places for models on this computer.
@@ -113,7 +115,21 @@ impl Drop for First<'_> {
     }
 }
 
+/// Somebody waits who doesn't wait until a session is over.
+struct Pressed<'a>(&'a Local);
+
+impl Drop for Pressed<'_> {
+    fn drop(&mut self) {
+        locked(&self.0.places).pressed -= 1;
+    }
+}
+
 impl Local {
+    fn presses(&self) -> Pressed<'_> {
+        locked(&self.places).pressed += 1;
+        Pressed(self)
+    }
+
     pub fn new(most: usize) -> Arc<Local> {
         Arc::new(Local { places: Mutex::new(Places { most, ..Places::default() }), freed: Notify::new() })
     }
@@ -241,6 +257,8 @@ pub(crate) struct Pool {
     hands: Vec<(String, bool)>,
     rests: Mutex<Vec<Rest>>,
     pub local: Arc<Local>,
+    /// The sessions of workers, to ask them for a place.
+    slots: Mutex<Vec<Weak<Slot>>>,
     at_once: usize,
     /// How many items were given out. The list of those who are free begins with the one after the last.
     given: Mutex<usize>,
@@ -264,7 +282,7 @@ impl Pool {
         };
         let posts = (0..hands.len().max(crew.at_once)).map(post).collect();
         let (rests, local) = (Mutex::new(vec![Rest::default(); hands.len()]), Local::new(crew.local_at_once));
-        Arc::new(Pool { posts, hands, rests, local, at_once: crew.at_once, given: Mutex::new(0), task, remembers, changed: Notify::new(), is_over: AtomicBool::new(false) })
+        Arc::new(Pool { posts, hands, rests, local, slots: Mutex::default(), at_once: crew.at_once, given: Mutex::new(0), task, remembers, changed: Notify::new(), is_over: AtomicBool::new(false) })
     }
 
     /// The work on the goal ends, or its wrap-up begins after that.
@@ -493,6 +511,10 @@ impl Drop for Using {
             let mut own = locked(&self.slot.own);
             own.is_used = false;
             own.lets_go();
+            // The planner looks after those that take long, so it must not wait for their end.
+            if self.slot.post.is_some() && locked(&self.slot.pool.local.places).pressed > 0 {
+                own.place = None;
+            }
             drop(own);
             self.slot.freed.notify_waiters();
         }
@@ -511,7 +533,13 @@ impl Own {
 impl Slot {
     pub fn new(pool: &Arc<Pool>, post: Option<Arc<Post>>) -> Arc<Slot> {
         let (own, freed, steer, reads, busy) = (Mutex::default(), Notify::new(), OnceLock::new(), OnceLock::new(), Mutex::default());
-        Arc::new(Slot { pool: pool.clone(), is_first: post.is_none(), own, freed, post, steer, reads, busy })
+        let slot = Arc::new(Slot { pool: pool.clone(), is_first: post.is_none(), own, freed, post, steer, reads, busy });
+        if slot.post.is_some() {
+            let mut all = locked(&pool.slots);
+            all.retain(|s| s.strong_count() > 0);
+            all.push(Arc::downgrade(&slot));
+        }
+        slot
     }
 
     /// A call of this agent runs, or none any more.
@@ -547,6 +575,19 @@ impl Slot {
         drop(self.uses().await);
     }
 
+    /// The same, but after this time a worker lends its place between two of its requests, and takes one again for the next.
+    pub async fn has_place_within(self: &Arc<Self>, patience: Duration) {
+        let place = self.has_place();
+        tokio::pin!(place);
+        if tokio::time::timeout(patience, &mut place).await.is_err() {
+            let _pressed = self.pool.local.presses();
+            // A worker whose command runs, and maybe never ends, needs its place only for its next request.
+            let slots: Vec<_> = locked(&self.pool.slots).iter().filter_map(Weak::upgrade).collect();
+            slots.iter().for_each(|s| s.lends());
+            place.await;
+        }
+    }
+
     /// Waits for a place for one request: that of the session if no other request runs in it, or one more.
     pub async fn uses(self: &Arc<Self>) -> Using {
         loop {
@@ -570,6 +611,13 @@ impl Slot {
             }
             (own.place, own.is_used) = (Some(taken), true);
             return Using { slot: self.clone(), extra: None };
+        }
+    }
+
+    fn lends(&self) {
+        let mut own = locked(&self.own);
+        if !own.is_used {
+            own.place = None;
         }
     }
 
