@@ -294,4 +294,8 @@ pub(crate) const STEPS: &[&str] = &["
 ", "
     -- A task that shares its map with no other goal of the project.
     ALTER TABLE goal_tasks ADD COLUMN apart BOOLEAN NOT NULL DEFAULT FALSE;
+", "
+    -- An item can come after others that have to be done first, and after facts that it follows from.
+    ALTER TABLE goal_links DROP CONSTRAINT goal_links_what_check,
+        ADD CONSTRAINT goal_links_what_check CHECK (what IN ('part_of', 'supports', 'about', 'replaces', 'digests', 'after'));
 "];

@@ -548,7 +548,7 @@ impl Task {
     }
 
     /// Puts an item or a hint in the place of an open one of the same kind, which is dropped or withdrawn. The new one keeps what the old
-    /// one was a part of. A worker who has the old item loses it.
+    /// one was a part of, and what came after the old one comes after the new one. A worker who has the old item loses it.
     pub fn replace(&self, old: NodeId, new: &NewNode, why: impl Into<Words>) -> Result<NodeId, Error> {
         let (ready, why) = (Ready::new(new)?, Said::new(why.into())?);
         let gone = match new.kind {
@@ -574,6 +574,11 @@ impl Task {
                        ON CONFLICT DO NOTHING";
             w.run(sql, &[&self.id().0, &old.0, &id.0])?;
             connect(w, self.id(), id, What::Replaces, old)?;
+            // Else these would wait for something that nobody will do.
+            let sql = "DELETE FROM goal_links WHERE task = $1 AND to_id = $2 AND what = 'after' AND from_id <> $3 RETURNING from_id";
+            for r in w.rows(sql, &[&self.id().0, &old.0, &id.0])? {
+                connect(w, self.id(), NodeId(r.get(0)), What::After, id)?;
+            }
             claims::take_away(w, old, gone)?;
             change(w, self, old, gone, &why)?;
             Ok(id)

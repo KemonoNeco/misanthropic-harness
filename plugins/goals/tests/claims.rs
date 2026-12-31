@@ -332,3 +332,67 @@ fn an_item_that_is_opened_on_purpose_has_all_its_tries_again_also_if_it_was_open
     crash();
     assert_eq!(state(task, items[0]), State::Blocked);
 }
+
+#[test]
+fn an_item_waits_for_what_it_comes_after() {
+    let (_dir, place) = place();
+    let goals = open(&place);
+    let (run, items) = running(&goals, 1);
+    let task = run.task();
+    let first = items[0];
+    let add = |by: &str, after: &[NodeId]| task.add(&NewNode { links: after.iter().map(|n| (What::After, *n)).collect(), ..node(by, Kind::Item, by) }).unwrap();
+    let second = add("second", &[first]);
+    let third = add("third", &[first, second]);
+    let apart = add("apart", &[]);
+    let waits = |item| task.view().graph().unwrap().waits_for(item).iter().map(|n| n.id).collect::<Vec<_>>();
+    assert_eq!((waits(second), waits(third), waits(apart)), (vec![first], vec![first, second], vec![]));
+    // Three ask at once, and only what needs nothing of others is given out.
+    let take = |who: &str| task.worker(who).unwrap().take(LONG, &[]).unwrap();
+    let (a, b) = (take("a").unwrap(), take("b").unwrap());
+    assert_eq!((a.item(), b.item(), take("c").is_none()), (first, apart, true));
+    // Handed in is not done yet, since a manager can still turn it down. Nor is one that stopped.
+    a.end(Left::Reported, "It is x").unwrap();
+    assert!(take("c").is_none());
+    task.set(first, State::Blocked, "It can't be done").unwrap();
+    assert!(take("c").is_none());
+    task.set(first, State::Done, "").unwrap();
+    let c = take("c").unwrap();
+    assert_eq!((c.item(), take("d").is_none()), (second, true));
+    c.end(Left::Done, "").unwrap();
+    assert_eq!(take("d").unwrap().item(), third);
+}
+
+#[test]
+fn an_item_follows_from_a_fact_as_long_as_that_holds() {
+    let (_dir, place) = place();
+    let goals = open(&place);
+    let (run, items) = running(&goals, 1);
+    let task = run.task();
+    task.set(items[0], State::Done, "").unwrap();
+    let fact = task.add(&NewNode { links: vec![(What::Supports, items[0])], ..node("f", Kind::Fact, "The key is x") }).unwrap();
+    let next = task.add(&NewNode { links: vec![(What::After, fact)], ..node("n", Kind::Item, "Look for x") }).unwrap();
+    task.set(fact, State::Withdrawn, "It was y").unwrap();
+    assert!(task.worker("a").unwrap().take(LONG, &[]).unwrap().is_none());
+    assert_eq!(task.view().graph().unwrap().waits(next).unwrap(), format!("waits for #{fact} (withdrawn)"));
+}
+
+#[test]
+fn what_came_after_an_item_comes_after_the_one_in_its_place() {
+    let (_dir, place) = place();
+    let goals = open(&place);
+    let (run, items) = running(&goals, 1);
+    let task = run.task();
+    let old = items[0];
+    let next = task.add(&NewNode { links: vec![(What::After, old)], ..node("next", Kind::Item, "Next") }).unwrap();
+    // The other way round, both would wait for each other.
+    assert!(task.link(old, What::After, next).is_err());
+    let better = NewNode { links: vec![(What::After, next)], ..node("circle", Kind::Item, "Better") };
+    assert!(task.replace(old, &better, "clearer").is_err());
+    assert_eq!(state(task, old), State::Open);
+    let new = task.replace(old, &node("better", Kind::Item, "Better"), "clearer").unwrap();
+    let claim = task.worker("a").unwrap().take(LONG, &[]).unwrap().unwrap();
+    assert_eq!(claim.item(), new);
+    assert!(task.worker("b").unwrap().take(LONG, &[]).unwrap().is_none());
+    claim.end(Left::Done, "").unwrap();
+    assert_eq!(task.worker("b").unwrap().take(LONG, &[]).unwrap().unwrap().item(), next);
+}

@@ -119,6 +119,7 @@ fn told(hall: &Hall, tools: &Tools, item: NodeId, most: usize) -> Result<Words, 
             }
         }
     }
+    before(&graph, tools, item, most / 4, &mut out);
     if !n.why.trim().is_empty() {
         out.text += &format!("\nWhat was said about it before: {}", overview::within(&without_middle(n.why.trim(), WHY)));
     }
@@ -172,6 +173,39 @@ fn told(hall: &Hall, tools: &Tools, item: NodeId, most: usize) -> Result<Words, 
         out.text += &format!("\n\nNobody may change these, since the user said so:\n{}", without_middle(&limits.join("\n"), most / 4));
     }
     Ok(out)
+}
+
+/// What the steps before this one brought: what was handed in, with the facts recorded for it, and the facts that it follows from.
+fn before(graph: &Graph, tools: &Tools, item: NodeId, most: usize, out: &mut Words) {
+    let (mut lines, mut hidden, mut told) = (String::new(), 0, vec![]);
+    for to in graph.links.iter().filter(|l| l.from == item && l.what == What::After).map(|l| l.to) {
+        let counts = |n: &&Node| n.kind == Kind::Fact && matches!(n.state, State::Reported | State::Counts);
+        let facts = graph.nodes.iter().filter(counts).filter(|n| graph.links.iter().any(|l| l.from == n.id && l.what == What::Supports && l.to == to));
+        for n in graph.nodes.iter().filter(|n| n.id == to).chain(facts) {
+            if told.contains(&n.id) {
+                continue;
+            }
+            told.push(n.id);
+            if !tools.may_see(&n.folders) {
+                hidden += 1;
+                continue;
+            }
+            let brought = if n.kind == Kind::Item && !n.why.trim().is_empty() { format!("\n    Handed in: {}", overview::within(&without_middle(n.why.trim(), WHY))) } else { String::new() };
+            lines += &format!("\n- #{} ({}, {}): {}{brought}", n.id, n.kind, n.state, overview::within(&without_middle(n.text.trim(), WHY)));
+            out.from_others |= n.from_others;
+            for f in &n.folders {
+                if !out.folders.contains(f) {
+                    out.folders.push(f.clone());
+                }
+            }
+        }
+    }
+    if !lines.is_empty() {
+        out.text += &format!("\nIt follows from this, which others did or found. GoalLook shows each whole by its number:{}", without_middle(&lines, most));
+    }
+    if hidden > 0 {
+        out.text += &format!("\n{hidden} results that it follows from are left out, since they rest on folders that you may not see.");
+    }
 }
 
 /// Keeps the item for the worker while this runs. It returns once it is lost.

@@ -937,3 +937,32 @@ impl misan_harness::model::Model for Script {
         Box::pin(async { Ok(reply) })
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_planner_says_what_an_item_comes_after() {
+    let w = work();
+    let tools = w.tools(Role::Planner);
+    let first = w.item("Find the account");
+    let plan = |input: Value| w.all.call(&tools, "GoalPlan", input);
+    let (said, error) = plan(json!({"action": "item", "text": "Find its key", "after": [first.0]})).await;
+    let second = w.last().id;
+    assert!(!error && said.contains(&format!("It waits for #{first} (open).")), "{said}");
+    let after = |id: NodeId| w.task().view().graph().unwrap().links.into_iter().filter(|l| l.from == id && l.what == What::After).map(|l| l.to).collect::<Vec<_>>();
+    // Another text changes nothing about that, and an empty list does.
+    let change = |id: NodeId| json!({"action": "change", "id": id.0, "text": "Find its keys", "why": "It can have several"});
+    assert!(!plan(change(second)).await.1);
+    let new = w.last().id;
+    assert_eq!(after(new), [first]);
+    let (said, _) = w.all.call(&tools, "GoalLook", json!({})).await;
+    assert!(said.contains(&format!("#{new} open for #{} after #{first}, waits for #{first} (open): Find its keys", w.goal)), "{said}");
+    let mut free = change(new);
+    free["after"] = json!([]);
+    assert!(!plan(free).await.1);
+    assert!(after(w.last().id).is_empty());
+    // Nothing comes after what was given up, after a goal, or after what isn't there.
+    w.task().set(first, State::Dropped, "not needed").unwrap();
+    for wrong in [first.0, w.goal.0, 4711] {
+        let (said, error) = plan(json!({"action": "item", "text": "x", "after": [wrong]})).await;
+        assert!(error && said.contains(&format!("{wrong}")), "{said}");
+    }
+}

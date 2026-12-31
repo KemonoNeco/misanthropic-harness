@@ -145,7 +145,10 @@ impl View {
             looks,
             stuck: of(Kind::Item).filter(|n| n.state == State::Blocked && !n.why.trim().is_empty()).map(|n| (n.id, n.why.trim().into())).collect(),
             items: (of(Kind::Item).filter(|n| n.state == State::Done).count(), all),
-            work: of(Kind::Item).filter(|n| n.state != State::Dropped).map(|n| (n.id, n.state, short(&in_one_line(n.text.trim()), LINE))).collect(),
+            work: of(Kind::Item).filter(|n| n.state != State::Dropped).map(|n| {
+                let waits = graph.waits(n.id).filter(|_| n.state == State::Open).map(|w| format!(" ({w})")).unwrap_or_default();
+                (n.id, n.state, short(&in_one_line(n.text.trim()), LINE) + &waits)
+            }).collect(),
             ran: if graph.nodes.iter().any(|n| n.kind.is_aim() && n.state != State::Dropped && matches!(n.proof, Some(Proof::Judged))) { self.ran()? } else { vec![] },
             covered: graph.coverage(),
             outside: graph.things.iter().filter(|t| t.outside).count(),
