@@ -1,0 +1,21 @@
+plugins/goals/src/planner.rs
+  s_f22cb6c486f619::t_697dd16319ab3d 34-35
+plugins/goals/src/tools.rs
+  s_f22cb6c486f619::t_f01d72307a4c6d 567
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "43400a3c056bda33184aa16bd48889aa4cbb34aa",
+  "prompts": {},
+  "sessions": {
+    "s_f22cb6c486f619": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "s_f22cb6c486f619",
+        "model": "unknown"
+      },
+      "human_author": "KemonoNeco <71939623+KemonoNeco@users.noreply.github.com>"
+    }
+  }
+}
