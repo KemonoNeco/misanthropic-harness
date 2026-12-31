@@ -1,0 +1,40 @@
+plugins/security/src/assets.rs
+  s_007301b4ffd0cc::t_7bbcb5f1709636 23-24,169-181,299-306,313-316,334-359
+  s_007301b4ffd0cc::t_2a3976c265ecb3 1,18-22,25-52,60-63,73-77,125,137-138,143-145,148,153-168,182-193,199,285,289-298,308,360
+plugins/security/src/gate.rs
+  s_007301b4ffd0cc::t_7bbcb5f1709636 119-120,137,178-182,285-288
+  s_007301b4ffd0cc::t_6fd030c30dbd40 416-439
+plugins/security/src/lib.rs
+  s_007301b4ffd0cc::t_2a3976c265ecb3 387
+plugins/security/src/desk.rs
+  s_007301b4ffd0cc::t_2a3976c265ecb3 175-180,184-185
+  s_007301b4ffd0cc::t_bff3f8cbc8d110 16
+plugins/security/tests/raw.rs
+  s_007301b4ffd0cc::t_7bbcb5f1709636 9,111-115
+plugins/security/src/store.rs
+  s_007301b4ffd0cc::t_2a3976c265ecb3 117-119,152-154
+plugins/security/tests/checks.rs
+  s_007301b4ffd0cc::t_7bbcb5f1709636 196-198,275,281-287
+  s_007301b4ffd0cc::t_b792c101a8526d 271
+plugins/security/src/report.rs
+  s_007301b4ffd0cc::t_2a3976c265ecb3 114
+plugins/security/src/tools.rs
+  s_007301b4ffd0cc::t_2a3976c265ecb3 111,725,919-920,929,931
+  s_007301b4ffd0cc::t_7bbcb5f1709636 123,248-250,772-786,793-799
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "d26316dca8742974a6a3583f6b76a60874ced8b9",
+  "prompts": {},
+  "sessions": {
+    "s_007301b4ffd0cc": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "8173afb7-f326-4e40-8a70-fa64d6cf8282",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "KemonoNeco <71939623+KemonoNeco@users.noreply.github.com>"
+    }
+  }
+}
