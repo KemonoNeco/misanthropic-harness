@@ -67,6 +67,7 @@ For Claude, build with `--features claude`, pass `--claude`, and set `ANTHROPIC_
 | `--only-mentions` | Only answers if it is mentioned |
 | `--threads` | Begins a thread for each message that it answers. |
 | `--work DIR` | The folder in which it works for you, see [above](#who-is-trusted) |
+| `--price IN,CACHED,OUT` | What a million tokens of the model cost in dollars. A model at a service only works on goals if this is known |
 | `--allow RULE` | What may run there without asking, such as `Bash(git status)` |
 | `--no-server-tools` | Leaves out the [tools for your servers](#looking-after-servers) |
 | `--mcp FILE` | MCP servers whose tools it gets at work, in the usual form with `mcpServers` |

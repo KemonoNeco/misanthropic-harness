@@ -443,6 +443,9 @@ and instructions of its own. `host::Stage` is the side of the front in one open 
 So another way to talk is a program with a `Front` of its own. `programs/discord/tests/layers.rs` fails if the assistant needs Discord, or if the bot takes
 in the plugins that learn. Both run in one process.
 
+What the assistant can do belongs into `host`, so that each way to talk has it at once. Goals are there too: the work on one asks and tells where only the
+owner reads (`Front::direct`), and the two tools for goals only work for a message of the owner.
+
 Messages keep the order in which they came, though the files of one may still load. `Host::line_up` gives each its place. `stop` also holds for a
 message whose files still load: the agent hears of it later, as one that asks for nothing. In auto mode, the judge answers nothing for a background
 agent that someone else caused. The owner is asked.

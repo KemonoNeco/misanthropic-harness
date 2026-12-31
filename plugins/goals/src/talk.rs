@@ -52,8 +52,8 @@ pub struct Talks {
 }
 
 impl Desk {
-    /// For a conversation with this model. `user` is whoever sits there, and is asked before anything begins. Only for one that others can't write
-    /// in, and not on a desk without a [`House`](crate::House), which works on nothing.
+    /// For a conversation with this model. `user` is whoever sits there, and is asked before anything begins. Where others can
+    /// write too, the program has to see to it that only the user is heard. Not on a desk without a [`House`](crate::House), which works on nothing.
     pub fn talks(&self, user: Arc<dyn Approver>, model: Arc<dyn Model>) -> Talks {
         Talks { desk: self.clone(), user, model, shows: None, tells: Arc::new(|_| Ok(())), takes: Arc::new(|_| Ok(())) }
     }
@@ -240,7 +240,7 @@ impl Talks {
         }
         let text = self.desk.adds(wanted, crew, None).await?;
         let first = text.lines().next().unwrap_or_default();
-        Ok(format!("The user agreed. {first}\nThey hear of it beside this conversation when it needs them or ends. GoalShow says how it stands. Don't do its work here too."))
+        Ok(format!("The user agreed. {first}\nThey are told when it needs them or ends. GoalShow says how it stands. Don't do its work here too."))
     }
 
     async fn looks(&self, number: Option<i64>, notices: &Notices) -> Result<String, String> {

@@ -1,4 +1,4 @@
-//! Goals of the user in the assistant: `/goal` in its window, `misan-assistant goal` without one, and what a chat may do with them.
+//! Goals of the user in the assistant: `/goal` in its window, `misan-assistant goal` without one, and with [`crate::host`] wherever else they talk.
 
 use crate::{cloud, Assistant, Part, AGENT, BROWSER};
 use misan_harness::features::Feature;
@@ -97,7 +97,7 @@ impl Assistant {
     /// the work asks, and `tell` shows them what it says.
     pub async fn goals(&self, before: &str, user: Arc<dyn Approver>, tell: impl Fn(&str) + Send + Sync + 'static) -> Result<Desk, String> {
         let goals = self.own_goals().await?;
-        self.desk(before, Some(Arc::new(self.rooms(goals, user, Arc::new(tell))))).await
+        self.desk(before, Arc::new(self.rooms(goals, user, Arc::new(tell)))).await
     }
 
     async fn own_goals(&self) -> Result<Goals, String> {
@@ -117,7 +117,8 @@ impl Assistant {
     }
 
     /// Lets the agent of this conversation propose goals and see how they stand. The conversation has to be the one that was made last, and `user` whoever
-    /// sits at it. Never for one in which others write, such as in a chat. One that is kept apart from all others gets nothing.
+    /// sits at it. Where others write too, the program has to refuse both tools unless the user wrote. One that is kept apart from all others gets
+    /// nothing.
     pub fn talks_of_goals(&self, c: &mut Config, goals: &Desk, user: Arc<dyn Approver>) {
         if self.apart {
             return;
@@ -138,15 +139,10 @@ impl Assistant {
         c.plugins.push(Arc::new(talks));
     }
 
-    /// The same where they can only be shown, paused and stopped, such as in a chat.
-    pub async fn goals_shown(&self, before: &str) -> Result<Desk, String> {
-        self.desk(before, None).await
-    }
-
-    async fn desk(&self, before: &str, house: Option<Arc<dyn House>>) -> Result<Desk, String> {
+    async fn desk(&self, before: &str, house: Arc<dyn House>) -> Result<Desk, String> {
         let (db, project, before) = (self.parts.shared.clone(), self.project.clone(), before.to_string());
         let brings = Findings::beside(self.traffic().evidence(), &db);
-        let made = tokio::task::spawn_blocking(move || Ok(Desk::new(Goals::open(&db).map_err(|e| e.to_string())?.brings(brings), &project, &before, house)));
+        let made = tokio::task::spawn_blocking(move || Ok(Desk::new(Goals::open(&db).map_err(|e| e.to_string())?.brings(brings), &project, &before, Some(house))));
         made.await.unwrap_or_else(|_| Err("The goals could not be opened.".into()))
     }
 }

@@ -171,6 +171,39 @@ async fn after_a_restart_a_goal_waits_until_the_user_says_so_once_and_hears_what
     assert!(desk.command("go 2").await.unwrap().starts_with("Goal 2 goes on."));
 }
 
+/// A program can leave some goals to where the user has to be for them. Whatever would have them worked on is refused there, also for one that is there
+/// already.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_goal_that_is_left_to_elsewhere_is_only_shown_paused_and_stopped_here() {
+    let d = d("touch made", |_| ());
+    d.says("set Secret thing\ncheck: test -f made").await;
+    d.over().await;
+    std::fs::remove_file(d.dir.path().join("p/made")).unwrap();
+    let begun = d.house.heard.lock().unwrap().len();
+    let chat = Desk::new(open(&d.place), &d.dir.path().join("p"), "!goal ", Some(d.house.clone())).leaves(|t| t.starts_with("Secret").then(|| "Not here.".into()));
+    for done in ["set Secret x", "suggest Secret x", "no 1 it is gone", "yes 1"] {
+        assert_eq!(chat.command(done).await.unwrap_err(), "Not here.", "{done}");
+    }
+    assert_eq!((d.state(1), d.house.heard.lock().unwrap().len()), (TaskState::Done, begun));
+
+    // One that is open.
+    let new = NewTask { project: d.dir.path().join("p").to_string_lossy().into(), goals: vec![("Secret two".into(), Proof::Look)], ..new("Secret two") };
+    let id = open(&d.place).add(&new).unwrap().0;
+    for no in ["go ID", "go ID rounds: 99", "budget ID rounds: 99", "tell ID do more", "freeze ID", "yes ID"] {
+        assert_eq!(chat.command(&no.replace("ID", &id.to_string())).await.unwrap_err(), "Not here.", "{no}");
+    }
+    let waits = chat.waits().unwrap().unwrap();
+    assert!(waits.contains("Not here.") && !waits.contains("goal go"), "{waits}");
+    assert!(chat.command(&format!("show {id}")).await.unwrap().contains("Secret two"));
+    for goes in ["pause", "stop"] {
+        assert!(chat.command(&format!("{goes} {id}")).await.is_ok(), "{goes}");
+    }
+    assert_eq!((d.state(id), d.house.heard.lock().unwrap().iter().filter(|h| h.1 && h.0 == id).count()), (TaskState::Stopped, 0));
+    // All others are as anywhere.
+    assert!(chat.command("set Open thing\ncheck: true").await.is_ok());
+    tokio::time::timeout(Duration::from_secs(60), chat.rests()).await.unwrap();
+}
+
 /// Such as in a chat that others could write in.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_program_that_brings_nobody_only_shows_pauses_and_stops() {

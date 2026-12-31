@@ -17,20 +17,22 @@ freeze: tests
 /goal suggest TEXT       a model first suggests how to tell that it is reached. /goal start 1 3 takes only these
 ```
 
-On the command line, the same without a window: `misan goal set "Make the parser twice as fast" --check ./bench.sh --freeze tests --model NAME --sessions DIR`, or `misan-assistant goal set ...`. It stays until the goal is over, and ends with an error if it was not reached. Ctrl+C pauses it. In Discord, `!goal` shows your goals, and `!goal pause 1` and `!goal stop 1` do that. All else is for your computer.
+On the command line, the same without a window: `misan goal set "Make the parser twice as fast" --check ./bench.sh --freeze tests --model NAME --sessions DIR`, or `misan-assistant goal set ...`. It stays until the goal is over, and ends with an error if it was not reached. Ctrl+C pauses it. In your direct messages with the assistant in Discord, `!goal` takes all that `/goal` takes. In a channel, only `!goal pause 1` and `!goal stop 1` work, since others can read there. A security test begins only at your computer.
 
 You set a goal, and if you want, criteria and the command that proves each. Setting it is your yes to these runs of exactly this command. When the agent stops, the harness runs them, and then another agent looks at the work and judges whether it is complete. Both have to say yes, else the agent is sent back with what is missing. If one check changes files that another goal rests on, that goal's check runs again. After a pause or a crash the checks run again too, and after a restart nothing runs before you go on with the goal. If the agent left a server or another process running, no check runs until it is stopped, and you are told which one it is. You can let one run that has to stay. On Windows and macOS the harness only sees its own background tasks, and says so. If a check writes files into a folder that you froze, it doesn't count, and you are told how to set the goal so that it does.
 
 ### In the conversations of the assistant
 
-In its window, the assistant can propose a goal while you talk (`GoalPropose`), such as when something is too much for the conversation. You read the whole goal, each command that proves it, its budget, and which services get something. It begins only if you say yes, and no rule and no other model can say that for you. The commands that you read then run without a question, as with a goal that you type. It can also look how your goals stand (`GoalShow`).
+Wherever you talk with it, in its window or in Discord, the assistant can propose a goal (`GoalPropose`), such as when something is too much for the conversation. You read the whole goal, each command that proves it, its budget, and which services get something. It begins only if you say yes, and no rule and no other model can say that for you. The commands that you read then run without a question, as with a goal that you type. It can also look how your goals stand (`GoalShow`).
 
 Goals and the assistant learn from each other:
 
 - **Those who work on a goal can read what the assistant learned**: its notes on what works, its skills, and its memory, also what that says about you. They change nothing there, and get nothing of its character. The agent that judges and security tests get none of it. If one of the models is at a service, all of them only get it if that service is cleared for every folder that your conversations read in. `--off skills` leaves out notes and skills. What they note from then on counts as from all of these folders. So another program with another model, such as Claude Code through `misan-bridge`, may see less of such a goal.
 - **The assistant goes over goals that ended**, once they rested for half an hour, and may note what will help with later work. As no word in there is yours, each note or skill stays a draft until you agree, or a tidy-up by a model that you trust with `--trust-reviews` does. It goes over no security tests, and over no goal in a folder that its service may not see. `--off reviews` switches this off.
 
-In Discord, and in a conversation that is kept apart from the others, the assistant has none of this. `misan` keeps nothing from one conversation to the next in this way, so its goals begin without it.
+In Discord this needs `--work`. Only you can have it propose a goal, with a message of your own, and only you can press the button. It asks where you wrote, so others in a channel can read the proposal. What the work asks and tells later comes in your direct messages, and only there does the assistant say how your goals stand. For a new way to talk with the assistant, nothing of this has to be built again: it is in `programs/assistant/src/host/goals.rs`.
+
+In a conversation that is kept apart from the others, the assistant has none of this. `misan` keeps nothing from one conversation to the next in this way, so its goals begin without it.
 
 ## Several workers
 

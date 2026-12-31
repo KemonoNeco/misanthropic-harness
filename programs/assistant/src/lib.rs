@@ -176,6 +176,11 @@ impl Part {
 }
 
 impl Choices {
+    /// The same with what a million tokens of the model cost in dollars, such as `0.28,0.03,0.42`: new ones, those from its cache, and what it writes.
+    pub fn priced(self, dollars: Option<&str>) -> Result<Choices, String> {
+        Ok(Choices { price: dollars.map(misan_plugin_budget::Price::dollars).transpose()?.or(self.price), ..self })
+    }
+
     /// What the file says. That needs no database.
     pub fn read(home: &Path) -> io::Result<Choices> {
         Ok(match std::fs::read(home.join(CHOICES)) {

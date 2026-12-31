@@ -41,6 +41,8 @@ misan-discord --owner ID --model NAME [options]
   --key-env NAME    the environment variable that holds the key for the service
   --window TOKENS   how much the model can hold (default: what the service says, which llama.cpp does.
                     With --picked it is not asked, since the models can differ)
+  --price IN,CACHED,OUT
+                    what a million tokens of the model cost in dollars. A model at a service only works on goals if this is known
   --claude          Claude through its own API, if built with the feature `claude`
 
   --project DIR     a folder that the agent can read. Everyone in the channel can have it read out
@@ -103,6 +105,7 @@ struct Args {
     check: bool,
     key_env: Option<String>,
     window: Option<u64>,
+    price: Option<String>,
     /// What the service says that its model can hold.
     sizes: Sizes,
     claude: bool,
@@ -166,6 +169,11 @@ impl Args {
                 "--check" => a.check = true,
                 "--key-env" => a.key_env = Some(value()?),
                 "--window" => a.window = Some(number(&name, value()?)?),
+                "--price" => {
+                    let price = value()?;
+                    Choices::default().priced(Some(&price))?;
+                    a.price = Some(price);
+                }
                 "--claude" => a.claude = true,
                 "--project" => a.project = Some(value()?.into()),
                 "--only-mentions" => a.only_mentions = true,
@@ -399,7 +407,7 @@ async fn run(mut args: Args, taken: Taken) -> Result<(), Failed> {
     let servers_api = server_tools.map(|r| Arc::new(r) as Arc<dyn misan_plugin_discord_server::Api>);
     let keys = [Some(token), key].into_iter().flatten().collect();
     let choices = args.choices();
-    let choices = Choices { window: args.window, sizes: args.sizes, off: args.off, passed: args.trust_reviews, quiet: args.quiet, browser: args.browser, ..choices };
+    let choices = Choices { window: args.window, sizes: args.sizes, off: args.off, passed: args.trust_reviews, quiet: args.quiet, browser: args.browser, ..choices }.priced(args.price.as_deref())?;
     let channels_file = data.join("channels.json");
     let channels = match std::fs::read(&channels_file) {
         Ok(b) => serde_json::from_slice(&b)?,
@@ -430,7 +438,8 @@ async fn run(mut args: Args, taken: Taken) -> Result<(), Failed> {
     let limits = Mutex::new(Limits::new(args.per_hour.unwrap_or(20), args.per_day.unwrap_or(500)));
     let bot = Bot { owner, channels: Mutex::new(channels), channels_file, homes: Mutex::default(), newest: Mutex::default(), rooms, desk, posts, limits, switch: Switch { off: args.switch, picked: args.picked, models: args.choices }, pause, threads: args.threads, only_mentions: args.only_mentions, heard: Mutex::default(), me: OnceLock::new(), loader: Loader::new()?, extras: Mutex::default() };
     let mut client = Client::builder(&secret, intents()).event_handler(bot).await?;
-    tokio::select! {
+    let ends = host.clone();
+    let done = tokio::select! {
         ended = client.start() => match ended {
             Err(serenity::Error::Gateway(GatewayError::DisallowedGatewayIntents)) => {
                 Err("Discord did not let the bot read messages. Turn on \"Message Content Intent\" for it in the developer portal, under Bot.".into())
@@ -448,7 +457,10 @@ async fn run(mut args: Args, taken: Taken) -> Result<(), Failed> {
         _ = tokio::signal::ctrl_c() => Ok(()),
         // Also if a service manager ends it, else its database would go on.
         () = misan_assistant::told_to_end() => Ok(()),
-    }
+    };
+    // Those who work on a goal come to rest.
+    ends.close().await;
+    done
 }
 
 fn start() -> Result<(), Failed> {
@@ -504,6 +516,7 @@ mod tests {
         let a = read("--owner 1 --channel 2 --channel 3 --model m").unwrap();
         assert!(a.owner == Some(1) && a.channels == [2, 3] && !a.web && a.project.is_none());
         assert!(read("--help").unwrap().help && !a.accept_database);
+        assert!(read("--owner 1 --model m --price 1,0.1,2").unwrap().price.is_some() && read("--owner 1 --model m --price much").is_err());
         assert!(read("--owner 1 --model m --accept-database").unwrap().accept_database);
         let e = read("--database=postgresql://ann:zebra@localhost/x").err().unwrap();
         assert!(e.contains("--database") && !e.contains("zebra"), "{e}");
