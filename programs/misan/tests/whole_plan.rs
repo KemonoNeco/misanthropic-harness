@@ -328,8 +328,12 @@ fn ends_the_command() {
     let _ = Command::new("pkill").args(["-xf", &SLEEP.replace('.', "[.]")]).status();
 }
 
-/// Kills it with SIGKILL in the middle of a call of the worker. Gives the requests and the steps until then.
-fn killed(w: &World, mut first: std::process::Child) -> (usize, Vec<String>) {
+/// Starts it, and kills it with SIGKILL in the middle of a call of the worker. Gives the requests and the steps until then.
+fn killed(w: &World, start: impl FnOnce() -> std::process::Child) -> (usize, Vec<String>) {
+    // The command is ended by its text, which would also end that of another test.
+    static ONE: Mutex<()> = Mutex::new(());
+    let _alone = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut first = start();
     let middle = w.project().join("in-the-middle");
     let begun = Instant::now();
     while !middle.exists() {
@@ -363,7 +367,7 @@ fn goes_on(w: &World, title: &str, asked: usize, log: &[String]) {
 #[test]
 fn a_goal_with_three_parts_outlives_a_kill_and_nothing_is_done_twice() {
     let w = World::new(true);
-    let (asked, log) = killed(&w, w.set(&["--rounds", "12", "--tokens", "200k"]));
+    let (asked, log) = killed(&w, || w.set(&["--rounds", "12", "--tokens", "200k"]));
     goes_on(&w, "Write the three parts", asked, &log);
 
     // 1. Each part is there, with evidence that the program itself can show.
@@ -443,7 +447,7 @@ fn a_small_budget_ends_the_work_before_it_is_passed() {
 #[test]
 fn a_plan_is_brought_to_completion_and_not_before_each_point_is_there() {
     let w = World::new(true);
-    let (asked, log) = killed(&w, w.set_plan());
+    let (asked, log) = killed(&w, || w.set_plan());
     goes_on(&w, SENTENCE, asked, &log);
     let (shown, rests) = (w.says(&["goal", "show", "1"]), w.says(&["goal", "evidence", "1"]));
     println!("{shown}\n\n{rests}\n{:?}", w.log());
