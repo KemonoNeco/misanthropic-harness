@@ -327,6 +327,21 @@ impl Clearance {
         Ok(self.load()?.read)
     }
 
+    /// Counts what another list has too, since what was learned with it is here now: the folders that were read, and what the user cleared.
+    /// A folder that is gone needs no clearing any more.
+    pub fn takes_over(&self, other: &Clearance) -> io::Result<()> {
+        let theirs = other.load()?;
+        // First, so that nothing goes out if this breaks off.
+        self.note(&theirs.read.into_iter().collect::<Vec<_>>())?;
+        let mine = self.cleared()?;
+        for (service, folders) in theirs.cleared {
+            for f in folders.iter().filter(|f| f.is_dir() && !mine.get(&service).is_some_and(|all| all.contains(*f))) {
+                self.allow(&service, f)?;
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn note(&self, folders: &[PathBuf]) -> io::Result<()> {
         // Saves a change, which others would wait for.
         let known = self.read()?;

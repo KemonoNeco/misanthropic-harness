@@ -1,6 +1,6 @@
 //! Skills that the agent wrote from earlier work. The harness checks what they are based on, and counts how they do.
 
-use crate::learned::{is_name, seconds, Learned, Why};
+use crate::learned::{is_name, seconds, Learned};
 use crate::signs::{alike, says_little, words};
 use crate::voice::quoted;
 use crate::{drafts, Here, Mode};
@@ -106,7 +106,7 @@ pub fn rank(here: &Here, name: &str) -> Rank {
         (_, false) => Some("not proven yet".into()),
         _ => None,
     };
-    Rank { rank: u.count, note }
+    Rank { rank: u.count, note, hidden: !here.may_recall(&file(name)) }
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -315,7 +315,10 @@ fn text(a: &Args) -> String {
 }
 
 fn files(here: &Here, a: &Args) -> Result<Vec<(String, Option<String>)>, String> {
-    let there = names(&here.learned);
+    let (there, hidden): (Vec<_>, Vec<_>) = names(&here.learned).into_iter().partition(|n| here.may_recall(&file(n)));
+    if !a.retire && hidden.contains(&a.name) {
+        return Err(format!("The name {} is taken by a skill from another place, which others here should not read. Take another one.", a.name));
+    }
     let is_there = there.contains(&a.name);
     if a.retire {
         return if is_there { Ok(vec![(file(&a.name), None)]) } else { Err(format!("There is no learned skill {}.", a.name)) };
@@ -331,8 +334,8 @@ fn files(here: &Here, a: &Args) -> Result<Vec<(String, Option<String>)>, String>
         return Err(format!("A skill has {} bytes at most, and this has {}.", here.limits.skill_bytes, new.len()));
     }
     let goes = |n: &&String| **n == a.name || a.joins.contains(n);
-    if there.iter().filter(|n| !goes(n)).count() + 1 > here.limits.skills {
-        return Err(format!("You have {} learned skills, which is the most. Join some, or put one away.", there.len()));
+    if there.iter().filter(|n| !goes(n)).count() + hidden.len() + 1 > here.limits.skills {
+        return Err(format!("You have {} learned skills, which is the most. Join some, or put one away.", there.len() + hidden.len()));
     }
     let like = |n: &&String| here.learned.read(&file(n)).is_some_and(|t| alike(&t, &new) >= ALIKE);
     if let Some(n) = there.iter().filter(|n| !goes(n)).find(like) {
@@ -344,11 +347,11 @@ fn files(here: &Here, a: &Args) -> Result<Vec<(String, Option<String>)>, String>
 }
 
 /// Makes the change. The evidence was checked before. `draft` is the conversation that it waited since as a draft.
-pub fn apply(here: &Here, a: &Args, evidence: String, others: bool, draft: Option<String>) -> Result<String, String> {
+pub fn apply(here: &Here, a: &Args, evidence: String, others: bool, draft: Option<drafts::Draft>) -> Result<String, String> {
     let (made, is_new) = {
         let _held = here.learned.hold()?;
         let is_new = !names(&here.learned).contains(&a.name);
-        let mut why = Why { draft, ..here.why(&a.reason, evidence, others) };
+        let mut why = here.why_of(&a.reason, evidence, others, draft);
         let files = files(here, a)?;
         if files.len() > 1 {
             // One undo brings all of them back.

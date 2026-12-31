@@ -1,7 +1,7 @@
 //! Goals of the owner, the same wherever they talk. The work on one goes on beside all conversations. What it asks or tells goes where only the owner
 //! reads.
 
-use super::{lock, Cause, ForOwner, Front, Host, Known};
+use super::{lock, Cause, ForOwner, Front, Host, Known, Readers};
 use futures::future::BoxFuture;
 use misan_harness::guard::{Answer, Approver, Choice, Question, Secret, SecretAsk};
 use misan_plugin_goals::Desk;
@@ -63,10 +63,7 @@ pub(super) fn refuses(tool: &str, known: &Mutex<Known>, owner: u64, is_private: 
     if !["GoalPropose", "GoalShow"].contains(&tool) {
         return None;
     }
-    let is_theirs = {
-        let known = lock(known);
-        known.speaker == owner && known.cause == owner
-    };
+    let is_theirs = lock(known).is_for(owner);
     match tool {
         _ if !is_theirs => Some("Goals are only for your owner, when they wrote the message that you answer.".into()),
         "GoalShow" if !is_private => Some("Others can read this conversation, so tell your owner to ask you in their direct messages how their goals stand.".into()),
@@ -89,9 +86,13 @@ impl<F: Front> Host<F> {
         self.goals.get_or_try_init(begin).await
     }
 
-    /// Does what the owner typed about their goals. The answer can be about all that they do, so show it to nobody else.
-    pub async fn goal(&self, typed: &str) -> String {
+    /// Does what the owner typed about their goals. The answer can be about all that they do, so where others read they can only pause and end one.
+    pub async fn goal(&self, readers: Readers, typed: &str) -> String {
         let done = async {
+            let word = typed.split_whitespace().next().unwrap_or_default().to_lowercase();
+            if !["pause", "stop"].contains(&word.as_str()) {
+                readers.only_owner()?;
+            }
             self.goals().await?.command(typed).await
         };
         done.await.unwrap_or_else(|e: String| e)

@@ -22,6 +22,9 @@ pub struct Draft {
     #[serde(default)]
     pub projects: Option<Vec<String>>,
     pub others: bool,
+    /// The labels of where it was learned.
+    #[serde(default)]
+    pub places: Vec<String>,
 }
 
 /// All of them, and the last number that was given out.
@@ -171,7 +174,7 @@ pub fn add(here: &Here, skill: bool, job: &Job, evidence: &str, others: bool) ->
         }
         d.last += 1;
         let id = d.last;
-        d.all.push(Draft { id, skill, input, evidence: evidence.into(), session: here.session.clone(), projects: here.mode.projects(), others });
+        d.all.push(Draft { id, skill, input, evidence: evidence.into(), session: here.session.clone(), projects: here.mode.projects(), others, places: here.places() });
         Ok(format!("Kept as draft {id}. It takes effect once a stronger model or the user agrees."))
     })?
 }

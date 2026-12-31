@@ -2,6 +2,7 @@
 
 use crate::learned::{is_name, By, Change, Learned, Why, SELF};
 use crate::signs::{alike, changed_sentences, changed_words, says_little, units, Figures};
+use crate::drafts::Draft;
 use crate::{drafts, skills, topics, Here, Limits, Mode};
 use misan_harness::guard::Job;
 use misan_harness::secrets::has_secret;
@@ -36,7 +37,7 @@ pub fn note_file(name: &str) -> String {
 pub fn notes(here: &Here) -> Option<String> {
     let confirmed: Confirmed = here.learned.kept(CONFIRMED);
     let last: HashMap<_, _> = here.learned.journal().into_iter().map(|c| (c.file, c.id)).collect();
-    let mut all: Vec<_> = here.learned.names("learned/notes", Some(".md"));
+    let mut all: Vec<_> = open_notes(here);
     let count = |n: &String| confirmed.get(n).filter(|h| Some(h.text) == text_of(here, n)).map_or(0, |h| h.sessions.len());
     let rank = |n: &String| (count(n), last.get(&note_file(n)).copied().unwrap_or(u64::MAX));
     all.sort_by_key(|n| std::cmp::Reverse(rank(n)));
@@ -53,6 +54,16 @@ pub fn notes(here: &Here) -> Option<String> {
     Some(out.join("\n")).filter(|t| !t.is_empty())
 }
 
+/// The notes that are recalled here.
+fn open_notes(here: &Here) -> Vec<String> {
+    let mut all = here.learned.names("learned/notes", Some(".md"));
+    if here.is_shared() {
+        let places = here.learned.places();
+        all.retain(|n| here.is_open(&places.of(&note_file(n), here.learned.read(&note_file(n)).as_deref())));
+    }
+    all
+}
+
 /// Stands for the text of a note, if there is one.
 fn text_of(here: &Here, name: &str) -> Option<u64> {
     here.learned.read(&note_file(name)).map(|t| skills::stands_for(t.trim()))
@@ -62,7 +73,9 @@ fn text_of(here: &Here, name: &str) -> Option<u64> {
 fn same_note(here: &Here, name: &str, text: &str) -> Option<String> {
     let read = |n: &String| here.learned.read(&note_file(n));
     let own = Some(name.to_string()).filter(|n| read(n).is_some_and(|t| t.trim() == text));
-    let others = || here.learned.names("learned/notes", Some(".md")).into_iter().filter(|n| *n != name);
+    let open = open_notes(here);
+    let own = own.filter(|n| open.contains(n));
+    let others = || open.iter().filter(|n| *n != name).cloned();
     own.or_else(|| others().find(|n| read(n).is_some_and(|t| alike(&t, text) >= 0.6)))
 }
 
@@ -157,8 +170,11 @@ pub fn spec(here: &Here) -> Spec {
     }
     match here.mode {
         Mode::Talk => {
-            kinds.push("draft");
-            text += "\ndraft: puts the draft with the number `draft` into effect. Needs the `quote` in which the user agrees.";
+            // What waits is not for others to read.
+            if !here.is_shared() {
+                kinds.push("draft");
+                text += "\ndraft: puts the draft with the number `draft` into effect. Needs the `quote` in which the user agrees.";
+            }
         }
         Mode::Review { .. } => if here.character {
             kinds.push("together");
@@ -204,7 +220,7 @@ pub fn plan(here: &Here, input: &Value) -> Result<(Plan, Vec<String>), String> {
     };
     let fits = match (a.what, &here.mode) {
         (What::Together, m) => matches!(m, Mode::Review { .. }),
-        (What::Draft, m) => !matches!(m, Mode::Review { .. } | Mode::TidyUp { drafts: true, .. } | Mode::Goal { .. }),
+        (What::Draft, m) => !here.is_shared() && !matches!(m, Mode::Review { .. } | Mode::TidyUp { drafts: true, .. } | Mode::Goal { .. }),
         (What::Keep | What::Observation, m) => !matches!(m, Mode::TidyUp { .. }),
         _ => true,
     };
@@ -350,7 +366,7 @@ pub fn run(here: &Here, job: &Job) -> Result<String, String> {
 }
 
 /// Makes the change. The evidence was checked before.
-fn apply(here: &Here, a: &Args, evidence: String, others: bool, draft: Option<String>) -> Result<String, String> {
+fn apply(here: &Here, a: &Args, evidence: String, others: bool, draft: Option<Draft>) -> Result<String, String> {
     let held = here.learned.hold()?;
     let mut named = None;
     let new = match a.what {
@@ -367,7 +383,7 @@ fn apply(here: &Here, a: &Args, evidence: String, others: bool, draft: Option<St
         What::Together => vec![(topics::TOGETHER.into(), Some(topics::with_together(here, &a.text)?))],
         _ => files(here, a)?,
     };
-    let mut why = Why { draft, ..here.why(&a.reason, evidence, others) };
+    let mut why = here.why_of(&a.reason, evidence, others, draft);
     if new.iter().any(|(f, _)| f == SELF) && new.iter().any(|(f, _)| f == KEEP) {
         why.batch.get_or_insert_with(|| here.learned.next_joined());
     }
@@ -405,6 +421,9 @@ fn files(here: &Here, a: &Args) -> Result<Vec<(String, Option<String>)>, String>
                 return Err("A note has a short name of small letters, digits and hyphens.".into());
             }
             let (file, text) = (note_file(&a.name), topics::line(&a.text));
+            if !here.may_recall(&file) {
+                return Err(format!("The name {} is taken by a note from another place, which others here should not read. Take another one.", a.name));
+            }
             if text.is_empty() {
                 return Ok(vec![(file, None)]);
             }
@@ -506,7 +525,7 @@ fn accept(here: &Here, job: &Job, a: &Args) -> Result<String, String> {
     let evidence = d.evidence.clone() + &agreed;
     // A tidy-up is no conversation. What it goes by are the topics in the evidence, or nothing.
     let is_from_talk = !d.evidence.is_empty() && topics::sessions_in(&d.evidence).next().is_none();
-    let from = is_from_talk.then(|| d.session.clone());
+    let from = Some(Draft { session: if is_from_talk { d.session.clone() } else { String::new() }, ..d.clone() });
     let others = d.others || job.heard_others();
     let done = if d.skill {
         skills::apply(here, &args(skills::NAME, &d.input)?, evidence, others, from)?

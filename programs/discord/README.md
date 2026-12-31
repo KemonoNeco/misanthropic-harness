@@ -35,7 +35,29 @@ only let people in the channel whom you would let near your computer, or leave o
 With `--work`, it is the [assistant that learns](../../README.md#an-assistant-that-learns): it has a character, skills and a memory, and goes over each conversation
 once it rested for half an hour. That holds for all conversations. A review reads all that was said, also by others and in messages that the bot fetched with a tool of an MCP server, so
 that the bot can learn how people talk there. What others wrote never counts as your word: with it, changes to its character and skills are drafts until
-you agree, which it shows you in your direct messages, unless you start it with `--trust-reviews`: then they count at once, `!learned` lists them and `!undo-learned NUMBER` takes one back. Of the memories, only your profile can change, which needs your own words. If you said nothing there, nothing goes to memory. `--off PART` leaves out a part, such as `reviews`.
+you agree, which it shows you in your direct messages, unless you start it with `--trust-reviews`: then they count at once, `!learned` lists them and `!undo-learned NUMBER` takes one back. Memories need your own words as proof. If you said nothing there, nothing goes to memory. `--off PART` leaves out a part, such as `reviews`.
+
+### One memory, with labels
+
+It is the same assistant as in the window of `misan-assistant`, with the same home (`~/.misan-assistant`, or `--home DIR`). What you tell it in one place, it knows in the others.
+Each memory, note, skill and conversation says where it comes from:
+
+| Label | Where |
+|---|---|
+| `discord:dm:PERSON` | your direct messages |
+| `discord:server:SERVER:PERSON` | a server, and who spoke |
+| `window` | the window of the assistant |
+| `discord:before` | Discord, from before there were labels |
+
+- **In your direct messages it recalls all.** The label says where each thing is from.
+- **In a server it recalls only what it learned in that server.** If you ask it there yourself, it can look up the rest, also from your direct messages. Others can read that answer.
+  What it saves after that carries both labels, so it isn't told there unasked. Nobody else can have it look.
+- All channels of a server count as one place, so what was said in a private channel of it can come up in another one. The character of the assistant is the same everywhere.
+- `!learned`, `!tasks`, `!tools` and `!mcp` answer only in your direct messages, since they show what is from everywhere. `!tasks stop NAME` works in a channel too.
+
+**If you used the bot before,** the first start copies what it learned in `~/.misan-discord/assistant-YOUR_ID` to the shared home: conversations, memories, notes, skills and open long tasks.
+The old folder stays as it was. Drafts that waited for you, tools that it wrote and rules that you agreed to are only there. If both have a character, that of the shared home stays.
+One home has one owner. For a second bot with another `--owner`, name another folder with `--home`.
 
 ## It works by itself
 
@@ -57,7 +79,7 @@ and is done again later. `!tasks` lists the tasks, `!tasks stop NAME` ends one, 
 cargo run --release -p misan-discord -- --owner YOUR_ID --model your-model --work FOLDER
 ```
 
-The first start fetches PostgreSQL once (about 30 MB) and puts it beside the conversations in `--data`. After that it needs no network.
+The first start fetches PostgreSQL once (about 30 MB) and puts it beside the conversations: in the home of the assistant, or without `--work` in `--data`. After that it needs no network.
 
 For Claude, build with `--features claude`, pass `--claude`, and set `ANTHROPIC_API_KEY`. `--help` lists all options, among them:
 
@@ -74,6 +96,7 @@ For Claude, build with `--features claude`, pass `--claude`, and set `ANTHROPIC_
 | `--media DIR` | Pictures, GIFs, videos and other files that the bot can post, up to 10 MB each |
 | `--about FILE` | Your instructions, such as what the channel is for and how the bot should talk |
 | `--project DIR` | A folder that it can read. **Everyone in the channel can have it read out.** Files that are known to hold keys are refused, and so is `.git` |
+| `--home DIR` | The home of the assistant, see [one memory](#one-memory-with-labels). Default: `~/.misan-assistant`. A model for single tasks, a search service and who works on goals are set there too, in `cloud.json`, `search.json` and `crew.json` |
 | `--switch FILE` | Lets you write `!off` and `!on` in a channel or thread of the bot, to free the memory of a local model. The file is there while it is off: whatever runs the model has to look at it, and stop or start the model. The bot stays connected |
 | `--gpu-pause FILE` | The model gives way while another program, such as a game, needs the graphics card, see [below](#while-you-play). The file is there meanwhile: whatever runs the model has to look at it, and stop or start the model |
 | `--picked FILE`, `--choice NAME` | Lets you write `!model` to see the models that you named with `--choice`, and `!model NAME` to change. The file holds the name of the one in use. What runs the models has to follow it, and let each answer to the name in `--model` |

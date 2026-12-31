@@ -238,8 +238,7 @@ asked, so calls that need a yes don't run unless `--allow` covers them. For Clau
 - **Keeping requests to models** as they went out, to look at: `misan --requests DAYS`, or `misan-assistant requests on DAYS`. Off by default.
   Keys are left out, but all else is in there. The agent can't reach them, and they go when their time is over.
 - **What was used:** `misan --stats DIR` and `misan-assistant stats` show the tokens of each role, and how often each tool ran and failed.
-- **For the bot with `--work`**, both of these go through the assistant, whose home it is: `misan-assistant stats --home DATA/assistant-YOUR_ID`, where
-  `DATA` is `~/.misan-discord` unless you named another one.
+- **For the bot with `--work`**, both of these go through the assistant, since it uses the same home: `misan-assistant stats`.
 
 ### What was sent to the web
 
@@ -383,6 +382,9 @@ its place, close the assistant first.
 | What works on your computer | Its work | `learned/notes/` |
 | You, other people, projects, tasks | What you say | the [memory](#memory) |
 
+- **It is one assistant wherever you talk with it**, in its window or in [Discord](programs/discord), with one memory. Each thing that it learned says where, such as
+  `window`, `discord:dm:YOUR_ID` or `discord:server:SERVER:PERSON`. In private it recalls all. Where others read, it recalls only what it learned there, until you
+  ask it yourself for more. What it saves after that carries both labels, so it isn't told there unasked.
 - **It tells you** of each change, with the reason. "Take that back" undoes it, and "always keep that" fixes a trait.
   `/learned` lists the changes, and `/undo-learned NUMBER` takes one back without the agent.
 - **It asks once** about each task that is past its day.

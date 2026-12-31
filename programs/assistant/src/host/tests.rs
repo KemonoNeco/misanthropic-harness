@@ -2,6 +2,8 @@
 
 use super::auto::*;
 use super::*;
+
+mod home;
 use misan_harness::guard::{Answer, Approver, Case, Choice, Question, Verdict, Why, Reviewer};
 use misan_harness::model::{Heard, Reply, Request, Stop, ToolCall};
 use misan_harness::review::ModelReviewer;
@@ -97,6 +99,9 @@ struct Place(Arc<Fake>);
 impl Front for Place {
     type Stage = Bare;
 
+    fn service(&self) -> &'static str {
+        "town"
+    }
     fn post<'a>(&'a self, _: u64, text: &'a str) -> BoxFuture<'a, Result<(), String>> {
         if self.0.closed.load(Ordering::SeqCst) || text.contains("BLOCKED") {
             return Box::pin(async { Err("no".into()) });
@@ -223,6 +228,7 @@ fn open_at(front: Arc<Fake>, dir: tempfile::TempDir, owner: u64, change: impl Fn
         owner,
         model: model.clone(),
         data: dir.path().join("data"),
+        home: None,
         database: Wanted::Last,
         project: Some(project),
         work: None,
@@ -259,7 +265,7 @@ fn work_in(dir: tempfile::TempDir, change: impl FnOnce(&mut Setup)) -> Test {
         s.work = Some(work);
         change(s);
     });
-    t.host.keep(THREAD, 7).unwrap();
+    t.host.keep(THREAD, 7, Some(9)).unwrap();
     t
 }
 
@@ -323,7 +329,7 @@ async fn only_what_the_owner_writes_is_the_users_word() {
 #[tokio::test]
 async fn it_stays_that_way_after_a_restart() {
     let t = test();
-    t.host.keep(THREAD, 7).unwrap();
+    t.host.keep(THREAD, 7, Some(9)).unwrap();
     t.hear(OWNER, "Mine").await;
     t.hear(GUEST, "Theirs").await;
     let Test { dir, host, .. } = t;
@@ -622,14 +628,14 @@ async fn it_stays_quiet_if_it_has_nothing_to_add() {
 #[tokio::test]
 async fn all_conversations_are_there_to_learn_from() {
     let t = at_work();
-    t.host.keep(11, 7).unwrap();
+    t.host.keep(11, 7, Some(9)).unwrap();
     t.hear(OWNER, "Hello").await;
     // One in which the owner says nothing.
     t.host.hear(11, said(GUEST, "Hello")).await;
     let store = t.host.assistant.as_ref().unwrap().store();
     let all = store.list(&Which { agent: Some(AGENT.into()), ..Which::default() }).unwrap();
     assert_eq!(all.len(), 2);
-    assert!(t.host.learned(None).contains("nothing yet"));
+    assert!(t.host.learned(Readers::Owner, None).contains("nothing yet"));
 }
 
 #[tokio::test]
@@ -1104,7 +1110,7 @@ async fn drafts_that_wait_are_shown_to_the_owner_alone() {
     t.host.tell_owner().await;
     assert_eq!(lock(&t.front.posted)[1..], ["Given up", "Given up"]);
     // The agent there knows what a yes is about, but not the text, which it may not be allowed to see.
-    t.host.keep_direct(77).unwrap();
+    t.host.keep_direct(77, None).unwrap();
     for (text, knows) in [("Yes, I agree", true), ("Thanks", false)] {
         t.host.hear(77, said(OWNER, text)).await;
         let new = t.sent().into_iter().rev().skip_while(|m| !matches!(m, Message::User(_))).skip(1).take_while(|m| !matches!(m, Message::Assistant(_)));
@@ -1133,7 +1139,7 @@ async fn what_plugins_told_stands_below_a_report_too() {
         let t = at_work();
         with_report(&t).await;
         *lock(&t.front.direct) = Some(77);
-        t.host.keep_direct(77).unwrap();
+        t.host.keep_direct(77, None).unwrap();
         t.host.hear(77, said(OWNER, "Hello")).await;
         let stage = t.host.room(77).live.lock().await.as_ref().unwrap().stage.clone();
         let question = json!({"questions": [{"question": "Which?", "header": "One", "options": [{"label": "A", "description": "a"}, {"label": "B", "description": "b"}], "multiSelect": false}]});
@@ -1173,7 +1179,7 @@ async fn a_reminder_from_a_report_is_for_the_owner_and_carries_no_word_of_theirs
 async fn after_a_report_the_owner_is_answered_as_before() {
     const DIRECT: u64 = 77;
     let t = at_work();
-    t.host.keep_direct(DIRECT).unwrap();
+    t.host.keep_direct(DIRECT, None).unwrap();
     t.host.hear(DIRECT, said(OWNER, "Hello")).await;
     *lock(&t.front.direct) = Some(DIRECT);
     let speaker = || lock(&t.host.room(DIRECT).known).speaker;
@@ -1478,7 +1484,7 @@ async fn an_owner_who_comes_back_finds_their_conversations() {
         let work = dir.path().join("work");
         std::fs::create_dir_all(&work).unwrap();
         let t = open_with(dir, owner, |s| s.work = Some(work));
-        t.host.keep(THREAD, 7).unwrap();
+        t.host.keep(THREAD, 7, Some(9)).unwrap();
         let saved = t.host.command(THREAD, "resume", "").await;
         assert!(!saved.contains("mine 3") || owner == 3, "{saved}");
         if owner == OWNER && saved.contains("mine 1") {
@@ -1581,7 +1587,7 @@ async fn web_requests_of_all_threads_are_recorded_once_the_owner_wants_it() {
             t = open_at(front, dir, OWNER, |s| s.work = Some(work));
         }
     }
-    let said = t.host.traffic("");
+    let said = t.host.traffic(Readers::Owner, "");
     assert!(said.contains("No web request is there yet"), "{said}");
 }
 
@@ -1591,6 +1597,7 @@ fn another_database_begins_only_once_the_owner_said_so() {
     let home = misan_testkit::home();
     let (dir, work) = (home.path(), tempfile::tempdir().unwrap());
     let setup = |database: Option<&str>| Setup {
+        home: None,
         owner: OWNER,
         model: Arc::new(Scripted::default()),
         data: dir.join("data"),

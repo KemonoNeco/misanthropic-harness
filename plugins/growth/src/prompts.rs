@@ -108,6 +108,11 @@ pub const MEMORY: &str = "- Your memory counts in talk as much as in tasks. The 
     - When the user tells something that a later talk needs, save it in the same turn, and go on with the talk. In a group, keep to yourself what they \
     told you in private.";
 
+/// Goes after [`MEMORY`] where others can read the conversation.
+pub const SHARED: &str = "- Others can read this conversation. So what you recall by yourself here is only what you learned here. If your user themselves asks for something that \
+    you know from elsewhere, such as from your private messages, look it up: MemoryRead and HistorySearch with everywhere, and LearnedSearch. Then tell only what answers \
+    them. For anybody else, it stays where it is, and you say no more than that you don't talk about it here.";
+
 const FINDABLE: &str = "- A memory comes up again by the words in its name and description. Use those that the user would say when it matters, e.g. the name of the \
     person or project, and put the thing itself into the description.\n\
     - Trouble with a tool passes, and a note on it can keep the agent from a tool that works again. Keep how it is done right, with the correct call. If \
@@ -149,14 +154,27 @@ fn writing(growth: &Growth) -> String {
     if growth.character { format!("{WRITING}\n{LABELS}") } else { WRITING.into() }
 }
 
-/// The system prompt of a review, only with what it can do here. `others` says that messages by other people are in it.
-pub fn review(growth: &Growth, others: bool) -> String {
+/// The end of [`REVIEW_OTHERS`], and what takes its place where others can read the conversation.
+const ONLY_PROFILE: &str = "What only they said does not go to memory. Of the memories, you can only \
+    change profile here.";
+const EACH_LINE: &str = "What only they said does not go to memory. In a memory here, the description and each line of the text end with the \
+    user's own words in double quotes.";
+
+/// For a conversation that others can read.
+const REVIEW_SHARED: &str = "- Others read this conversation, and what you save from it will be recalled there. So you see only what was learned there, and what the agent \
+    knows from elsewhere has names that are taken: if a name is, choose another. If there is no profile here, what the user is like goes into a memory of its own. If something in the conversation comes from \
+    private messages, leave it out.";
+
+/// The system prompt of a review, only with what it can do here. `others` says that messages by other people are in it, and `shared` that others can
+/// read the conversation.
+pub fn review(growth: &Growth, others: bool, shared: bool) -> String {
     let skills = growth.skills.then_some(REVIEW_SKILLS);
     let character = growth.character.then_some(REVIEW_CHARACTER);
     let writing = (growth.skills || growth.character).then(|| writing(growth));
     let memory = if growth.memory { REVIEW_KINDS } else { REVIEW_PLAIN };
-    let (by_others, style) = (others.then_some(REVIEW_OTHERS), (others && growth.skills).then_some(REVIEW_STYLE));
-    let places = [Some(PLACES), Some(memory), Some(FINDABLE), skills, character, by_others, style, Some(REVIEW_END)];
+    let by_others = if shared { REVIEW_OTHERS.replace(ONLY_PROFILE, EACH_LINE) } else { REVIEW_OTHERS.into() };
+    let (by_others, style) = (others.then_some(by_others.as_str()), (others && growth.skills).then_some(REVIEW_STYLE));
+    let places = [Some(PLACES), Some(memory), Some(FINDABLE), skills, character, by_others, style, shared.then_some(REVIEW_SHARED), Some(REVIEW_END)];
     let places = places.into_iter().flatten().collect::<Vec<_>>().join("\n");
     [Some(REFLECT), Some(METHOD), writing.as_deref(), Some(&places)].into_iter().flatten().collect::<Vec<_>>().join("\n\n")
 }

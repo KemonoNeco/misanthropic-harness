@@ -55,7 +55,7 @@ impl Plugin for Adds {
             to.section(Section::new("Broken", "x", 100, || panic!("on purpose")).for_all());
         }
         if let Some(folder) = &self.skills {
-            let rank = |n: &str| Rank { rank: n.trim_start_matches("own").parse().unwrap_or(0), note: None };
+            let rank = |n: &str| Rank { rank: n.trim_start_matches("own").parse().unwrap_or(0), note: None, hidden: false };
             to.skills(Skills::new(folder.clone(), "These are your own:", 1_000, rank));
         }
         self.kinds.iter().for_each(|k| to.memory_kind(k.clone()));

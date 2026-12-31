@@ -9,6 +9,7 @@
 use crate::compact::BYTES_PER_TOKEN;
 use crate::guard::stamp;
 use crate::layers::utc;
+use crate::place::{labels_in, with_labels, Place, BEFORE};
 use crate::plugin::{Hooks, MemoryKind, Remembered, Shown, Who, CARRIED_BYTES};
 use crate::secrets::has_secret;
 use crate::settings::{display, fold};
@@ -59,7 +60,7 @@ const WAIT: Duration = Duration::from_secs(5);
 /// Sessions that a memory names, the newest of those that saved it.
 const SESSIONS: usize = 20;
 /// What the harness writes at the head of a file. Anything else there is kept as it is.
-const KEYS: [&str; 6] = ["kind", "description", "from", "created", "saved", "sessions"];
+const KEYS: [&str; 7] = ["kind", "description", "from", "created", "saved", "sessions", "place"];
 /// Moved projects that are offered.
 const MOVED: usize = 3;
 /// How long the start of a session waits for the folders of all known projects.
@@ -97,6 +98,8 @@ struct Note {
     /// The user said or confirmed it, as the agent tells it.
     from_user: bool,
     sessions: Vec<String>,
+    /// Where it was learned.
+    places: Vec<String>,
     /// Such as `note`, or one that a plugin added, and what fields this kind has.
     kind: String,
     fields: BTreeMap<String, String>,
@@ -116,7 +119,8 @@ impl Note {
         let day = cut(&self.saved, 10);
         let kind = if self.is_plain() { String::new() } else { format!("{}, ", self.kind) };
         let fields: String = self.fields.iter().map(|(k, v)| format!(", {k}: {v}")).collect();
-        format!("## {} ({kind}for {}{from}, saved on {day}{fields})\n{}\n{}", self.name, self.scope.says(), self.about, self.text)
+        let places = if self.places.is_empty() { String::new() } else { format!(", learned in {}", self.places.join(" and ")) };
+        format!("## {} ({kind}for {}{from}, saved on {day}{places}{fields})\n{}\n{}", self.name, self.scope.says(), self.about, self.text)
     }
 
     fn is_plain(&self) -> bool {
@@ -133,8 +137,9 @@ impl Note {
         let kind = if self.is_profile() { PROFILE } else { &self.kind };
         let fields: String = self.fields.iter().map(|(k, v)| format!("{k}: \"{}\"\n", v.replace('"', "'"))).collect();
         let from = if self.from_user { "user" } else { "agent" };
+        let places = if self.places.is_empty() { String::new() } else { format!("place: {}\n", self.places.join(", ")) };
         format!(
-            "---\nkind: {kind}\ndescription: \"{about}\"\nfrom: {from}\ncreated: {}\nsaved: {}\nsessions: {}\n{fields}{}---\n{}\n",
+            "---\nkind: {kind}\ndescription: \"{about}\"\nfrom: {from}\ncreated: {}\nsaved: {}\nsessions: {}\n{places}{fields}{}---\n{}\n",
             self.created,
             self.saved,
             self.sessions.join(", "),
@@ -170,6 +175,7 @@ pub(crate) struct Memory {
     project: PathBuf,
     user: PathBuf,
     session: String,
+    place: Option<Place>,
     /// The most bytes of the list.
     list: usize,
     /// The kinds that plugins added.
@@ -187,6 +193,66 @@ struct State {
     index: String,
     /// The memories of which the list holds all, with their stamps.
     whole: Vec<((Scope, String), u64)>,
+}
+
+/// Copies the memories of another folder into this one, labelled as learned there. What is there already stays as it is, and one of the same name
+/// comes under another. The other folder stays as it is too. Gives how many came.
+pub fn bring(from: &Path, to: &Path, label: &str, ending: &str) -> io::Result<usize> {
+    let list = |at: &Path| match std::fs::read_dir(at) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(vec![]),
+        all => all?.map(|e| Ok(e?.path())).collect::<io::Result<Vec<_>>>(),
+    };
+    let mut folders = vec![(from.join("user"), to.join("user"))];
+    for at in list(&from.join("projects"))? {
+        if let Some(name) = at.file_name().filter(|_| at.is_dir()) {
+            folders.push((at.clone(), to.join("projects").join(name)));
+        }
+    }
+    let mut came = 0;
+    for (old, new) in folders {
+        for path in list(&old)? {
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else { continue };
+            // A link could lead anywhere.
+            if !path.symlink_metadata()?.is_file() {
+                continue;
+            }
+            if name == PROJECT {
+                private_folder(&new)?;
+                if !new.join(name).exists() {
+                    std::fs::copy(&path, new.join(name))?;
+                }
+                continue;
+            }
+            let Some(stem) = name.strip_suffix(".md") else { continue };
+            let text = with_label(&files::lossy(&std::fs::read(&path)?), label);
+            private_folder(&new)?;
+            let short = cut(stem, NAME_BYTES.saturating_sub(ending.len() + 5)).trim_end_matches('-').to_string();
+            let names = std::iter::once(stem.to_string()).chain((1..).map(|n| if n == 1 { format!("{short}-{ending}") } else { format!("{short}-{ending}-{n}") }));
+            for name in names {
+                match File::options().write(true).create_new(true).open(new.join(format!("{name}.md"))) {
+                    Ok(mut f) => {
+                        f.write_all(text.as_bytes())?;
+                        came += 1;
+                        break;
+                    }
+                    // It came at an earlier try.
+                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => if std::fs::read(new.join(format!("{name}.md")))? == text.as_bytes() { break },
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+    }
+    Ok(came)
+}
+
+/// The text of a memory with this label, if it has none.
+fn with_label(text: &str, label: &str) -> String {
+    let text = text.replace("\r\n", "\n");
+    match text.strip_prefix("---\n").and_then(|t| t.split_once("\n---")) {
+        Some((head, _)) if head.lines().any(|l| l.starts_with("place:")) => text,
+        Some((head, rest)) => format!("---\n{head}\nplace: {label}\n---{rest}"),
+        None => format!("---\nplace: {label}\n---\n{text}"),
+    }
 }
 
 /// A place in the project could be written by anyone who can write to the project.
@@ -489,6 +555,7 @@ fn read(path: &Path, scope: Scope, kinds: &[MemoryKind]) -> Option<Note> {
     let saved = front.remove("saved").filter(|s| !s.is_empty()).unwrap_or_else(changed);
     let created = front.remove("created").filter(|s| !s.is_empty()).unwrap_or_else(|| saved.clone());
     let sessions = front.remove("sessions").unwrap_or_default();
+    let places = labels_in(&front.remove("place").unwrap_or_default());
     // One of a kind that no plugin knows now keeps it.
     let kind = front.remove("kind").filter(|k| !k.is_empty()).unwrap_or_else(|| NOTE.into());
     let names: Vec<_> = kinds.iter().filter(|k| k.name == kind).flat_map(|k| k.fields.iter().map(|(n, _)| n.as_str())).collect();
@@ -501,6 +568,7 @@ fn read(path: &Path, scope: Scope, kinds: &[MemoryKind]) -> Option<Note> {
         saved: cut(&saved, 24).into(),
         from_user: front.get("from").is_some_and(|f| f == "user"),
         sessions: sessions.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect(),
+        places,
         others: others(&all, &names),
         kind,
         fields,
@@ -523,17 +591,19 @@ fn failed(what: &str) -> impl Fn(io::Error) -> String + '_ {
 }
 
 impl Memory {
-    pub fn open(folder: &Path, project: &Path, window: Option<u64>, session: &str) -> io::Result<Memory> {
+    pub fn open(folder: &Path, project: &Path, window: Option<u64>, session: &str, place: Option<Place>) -> io::Result<Memory> {
         let part = window.map_or(LIST_BYTES, |w| usize::try_from(w).unwrap_or(usize::MAX) / LIST_PART * BYTES_PER_TOKEN);
         let (root, projects) = (root_of(project), folder.join("projects"));
         let own = projects.join(key(&root));
         let m = Memory {
             folder: folder.into(),
-            moved: moved(&projects, &own, &root),
+            // Whose they are is asked where nobody else reads it.
+            moved: if place.as_ref().is_some_and(Place::is_shared) { vec![] } else { moved(&projects, &own, &root) },
             root,
             project: own,
             user: folder.join("user"),
             session: session.into(),
+            place,
             list: part.min(LIST_BYTES),
             kinds: RwLock::default(),
             state: Mutex::default(),
@@ -596,7 +666,26 @@ impl Memory {
         }
     }
 
+    /// What a session here may have unasked.
     fn load(&self) -> All {
+        let mut all = self.load_all();
+        if self.is_limited() {
+            all.notes.retain(|n| self.is_open(n));
+            all.skipped.clear();
+        }
+        all
+    }
+
+    fn is_open(&self, n: &Note) -> bool {
+        self.place.as_ref().is_none_or(|p| p.is_open(&n.places))
+    }
+
+    /// Whether others read the conversation, so that only what was learned in it is recalled unasked.
+    pub fn is_limited(&self) -> bool {
+        self.place.as_ref().is_some_and(Place::is_shared)
+    }
+
+    fn load_all(&self) -> All {
         let mut all = All::default();
         for scope in [Scope::User, Scope::Project] {
             let Ok(list) = std::fs::read_dir(self.place(scope)) else { continue };
@@ -796,12 +885,26 @@ impl Memory {
     }
 
     /// Gives the memories of these names, and those that fit these words best. Without either, it lists all.
-    pub fn read(&self, names: &[String], query: Option<&str>) -> Result<String, String> {
-        let all = self.load();
-        self.renew(&all);
+    pub fn read(&self, names: &[String], query: Option<&str>, everywhere: bool) -> Result<String, String> {
+        let here = self.load();
+        self.renew(&here);
+        let all = match &self.place {
+            Some(p) if everywhere && p.is_shared() => {
+                p.may_look_elsewhere()?;
+                self.load_all()
+            }
+            _ => here,
+        };
+        let told = |notes: &[&Note], text: String| match &self.place {
+            Some(p) => notes.iter().fold(text, |text, n| p.tells(&n.places, text)),
+            None => text,
+        };
+        // Those of other places are not named to who did not ask for them.
+        let rest = if self.is_limited() && !everywhere { " This looked only at what you learned here. If your user asks for more, set everywhere." } else { "" };
         if names.is_empty() && query.is_none_or(|q| q.trim().is_empty()) {
             let lines: Vec<_> = all.notes.iter().map(Note::line).collect();
-            return Ok(if lines.is_empty() { "There are no memories yet.".into() } else { fitting(&lines, READ_BYTES).trim().into() });
+            let text = if lines.is_empty() { format!("There are no memories yet.{rest}") } else { fitting(&lines, READ_BYTES).trim().into() };
+            return Ok(told(&all.notes.iter().collect::<Vec<_>>(), text));
         }
         let (mut found, mut missing) = (vec![], vec![]);
         for given in names {
@@ -825,13 +928,15 @@ impl Memory {
             text += &format!("\n\n[These fit less well: {}]", cut(&more.join(", "), 1_000));
         }
         if !missing.is_empty() {
-            text += &format!("\n\nThere is no memory called {}.", missing.join(", "));
+            text += &format!("\n\nThere is no memory called {}.{rest}", missing.join(", "));
         }
         if found.is_empty() {
             let n = all.notes.len();
-            return Err(format!("{} None of the {n} memories fits. Try other words, or call this without any to list them.", text.trim()).trim().into());
+            return Err(format!("{} None of the {n} memories fits. Try other words, or call this without any to list them.{rest}", text.trim()).trim().into());
         }
-        Ok(text.trim().into())
+        // The names of those that fit less well are told too.
+        found.extend(all.notes.iter().filter(|n| more.contains(&n.name.as_str())));
+        Ok(told(&found, text.trim().into()))
     }
 
     /// Puts the file as it is now among the earlier versions.
@@ -868,8 +973,13 @@ impl Memory {
         fits(name, about, text, from_user)?;
         let name = name_of(name)?;
         let _held = self.hold()?;
-        let all = self.load();
+        let all = self.load_all();
         let before: Vec<_> = all.notes.iter().filter(|n| n.name == name).collect();
+        // Its text is not for here, and neither is a change to it.
+        if before.iter().any(|n| !self.is_open(n) && self.state().seen.get(&(n.scope, name.clone())) != Some(&n.stamp)) {
+            let what = if name == PROFILE { "Save this as a memory of its own" } else { "Take another name" };
+            return Err(format!("There is a memory called {name} from another place, which others here should not read. Nothing was saved. {what}."));
+        }
         // The one that this changes. A kind can say where its memories go.
         let fixed = |kind: &str| self.kinds().iter().find(|k| k.name == kind).map(|k| if k.for_all { Scope::User } else { Scope::Project });
         let of = |s: Scope| before.iter().find(|n| n.scope == s);
@@ -922,9 +1032,17 @@ impl Memory {
         let mut sessions: Vec<_> = before.iter().flat_map(|n| n.sessions.clone()).filter(|s| *s != self.session).collect();
         sessions.push(self.session.clone());
         sessions.drain(..sessions.len().saturating_sub(SESSIONS));
+        // One that had no label was learned somewhere, and the one that it gets now must not open it to others.
+        let unlabelled = before.iter().any(|n| n.places.is_empty()).then(|| BEFORE.to_string());
+        let places = self.place.as_ref().map(|p| p.labels()).unwrap_or_default();
+        // Nobody can say where this was learned, so what has a label must not carry it to those who read the rest.
+        let places = if places.is_empty() && before.iter().any(|n| !n.places.is_empty()) { vec![BEFORE.to_string()] } else { places };
+        let old = before.iter().flat_map(|n| n.places.clone()).chain(unlabelled.filter(|_| !places.is_empty()));
+        let places = with_labels(old.collect(), places);
         let note = Note {
             name: name.clone(),
             scope,
+            places,
             about: about.trim().into(),
             created: before.iter().map(|n| n.created.clone()).min().unwrap_or_else(|| now.clone()),
             saved: now,
@@ -968,7 +1086,7 @@ impl Memory {
         if let Some(n) = beside.first() {
             said += &format!(" The one of that name for {} is still there too.", n.scope.says());
         }
-        let same: Vec<_> = all.notes.iter().filter(|n| n.name != name && similar(n, about, text)).map(|n| n.name.as_str()).take(3).collect();
+        let same: Vec<_> = all.notes.iter().filter(|n| n.name != name && self.is_open(n) && similar(n, about, text)).map(|n| n.name.as_str()).take(3).collect();
         if !same.is_empty() {
             said += &format!(" It seems close to {}. If they are about the same, join them in one and delete the other.", same.join(", "));
         }
@@ -981,7 +1099,10 @@ impl Memory {
         let name = name_of(name)?;
         let is_there = |s: Scope| {
             let folder = self.place(s);
-            read(&folder.join(format!("{name}.md")), s, &[]).is_some() || (for_good && !versions(folder, &name).is_empty())
+            match read(&folder.join(format!("{name}.md")), s, &[]) {
+                Some(n) => self.is_open(&n),
+                None => for_good && !self.is_limited() && !versions(folder, &name).is_empty(),
+            }
         };
         let found: Vec<_> = [Scope::User, Scope::Project].into_iter().filter(|s| is_there(*s)).collect();
         match (scope, &found[..]) {
@@ -1146,7 +1267,7 @@ mod tests {
 
     #[test]
     fn a_word_is_found_in_text_without_spaces() {
-        let note = |text: &str| Note {
+        let note = |text: &str| Note { places: vec![],
             name: "n".into(), scope: Scope::User, about: String::new(), created: String::new(), saved: String::new(), from_user: false,
             sessions: vec![], kind: NOTE.into(), fields: BTreeMap::new(), others: String::new(), text: text.into(), stamp: 0,
         };

@@ -6,8 +6,10 @@
 //! [`Config::shapes_self`](misan_harness::session::Config::shapes_self) whether the agent may change itself unasked. Each
 //! part can be switched off alone, and then has no tools, no text in the prompt and no cost.
 
+mod bring;
 mod digest;
 mod drafts;
+mod elsewhere;
 mod goal;
 mod kinds;
 mod known;
@@ -23,6 +25,7 @@ mod tidy;
 mod topics;
 mod voice;
 
+pub use bring::{bring, Brought};
 pub use drafts::{of as drafts, Draft};
 pub use goal::{learn, went_over, Past};
 pub use known::Known;
@@ -35,6 +38,7 @@ use futures::future::BoxFuture;
 use learned::{By, Change, Learned, Why};
 use misan_harness::guard::Job;
 use misan_harness::layers::day;
+use misan_harness::place::{with_labels, Place, BEFORE};
 use misan_harness::plugin::{Called, Hooks, Plugin, Registry, Section, Skills, Then, Told};
 use misan_harness::settings::{display, Decision, Paths, Settings, Subject};
 use misan_harness::talk::Talk;
@@ -105,6 +109,8 @@ pub(crate) enum Mode {
         project: String,
         /// The review reads what other people wrote.
         others: bool,
+        /// Others can read the conversation.
+        shared: bool,
     },
     TidyUp { batch: String, drafts: bool, projects: Vec<String> },
     /// The agent goes over what other agents did for a goal of the user. All that comes of it has to wait, since nothing in it is the user's word.
@@ -203,12 +209,50 @@ pub(crate) struct Here {
     /// A change of the character came back since it only said what not to do.
     pub turned: Arc<AtomicBool>,
     pub settings: Arc<Settings>,
+    pub place: Option<Place>,
 }
 
 impl Here {
+    /// Whether others can read the conversation, so that only what was learned in it is recalled unasked.
+    pub fn is_shared(&self) -> bool {
+        self.place.as_ref().is_some_and(Place::is_shared)
+    }
+
+    pub fn is_open(&self, places: &[String]) -> bool {
+        self.place.as_ref().is_none_or(|p| p.is_open(places))
+    }
+
+    /// Whether what is in this file is recalled here. One that is not there is.
+    pub fn may_recall(&self, file: &str) -> bool {
+        let text = if self.is_shared() { self.learned.read(file) } else { None };
+        text.is_none_or(|t| self.is_open(&self.learned.places().of(file, Some(&t))))
+    }
+
+    /// The labels of what is written now.
+    pub fn places(&self) -> Vec<String> {
+        if !matches!(self.mode, Mode::TidyUp { .. }) {
+            return self.place.as_ref().map(Place::labels).unwrap_or_default();
+        }
+        // It had all notes and drafts before it, and could load any skill.
+        let of = self.learned.places();
+        let files = self.learned.names("learned/notes", Some(".md")).into_iter().map(|n| voice::note_file(&n));
+        let files = files.chain(skills::names(&self.learned).into_iter().map(|n| skills::file(&n)));
+        let or_before = |l: Vec<String>| if l.is_empty() { vec![BEFORE.to_string()] } else { l };
+        let texts = files.map(|f| of.of(&f, self.learned.read(&f).as_deref()));
+        texts.chain(drafts::of(&self.learned).into_iter().map(|d| d.places)).map(or_before).fold(vec![], with_labels)
+    }
+
+    /// The same as [`Here::why`] for what may have waited as a draft. Its text stays as it was, so its labels do too.
+    pub fn why_of(&self, reason: &str, evidence: String, others: bool, draft: Option<Draft>) -> Why {
+        let why = self.why(reason, evidence, others);
+        let Some(d) = draft else { return why };
+        let before = if d.places.is_empty() { vec![BEFORE.to_string()] } else { d.places };
+        Why { draft: Some(d.session).filter(|s| !s.is_empty()), places: Some(before), ..why }
+    }
+
     pub fn why(&self, reason: &str, evidence: String, others: bool) -> Why {
         let (by, session, batch) = (self.mode.by(), self.session.clone(), self.mode.batch());
-        Why { by, reason: reason.trim().into(), evidence, session, others, batch, draft: None }
+        Why { by, reason: reason.trim().into(), evidence, session, others, batch, draft: None, places: Some(self.places()) }
     }
 
     /// Tells the program about changes, without the model's help. Working notes are no news for the user, and it can tell them apart.
@@ -269,13 +313,15 @@ impl Plugin for Growth {
 impl Growth {
     fn join(&self, mode: &Mode, to: &mut Registry) -> io::Result<()> {
         let offset = to.utc_offset();
+        let shared = to.place().is_some_and(Place::is_shared);
         if matches!(mode, Mode::Talk) && (self.character || self.skills || self.memory) {
             to.hooks(NewDay { clock: self.clock, offset, last: Mutex::new(day((self.clock)(), offset)) });
         }
         if self.memory {
             kinds::all().into_iter().for_each(|k| to.memory_kind(k));
             if matches!(mode, Mode::Talk) && to.memories().are_there() {
-                to.section(Section::new("How to use your memory", "This comes with the program.", 2_000, || Some(prompts::MEMORY.into())));
+                let more = if shared { format!("\n{}", prompts::SHARED) } else { String::new() };
+                to.section(Section::new("How to use your memory", "This comes with the program.", 3_000, move || Some(format!("{}{more}", prompts::MEMORY))));
                 to.hooks(recall::Recall(to.memories()));
             }
             // Without a folder, there is no place to note what the user was asked.
@@ -283,9 +329,9 @@ impl Growth {
                 to.hooks(overdue::Overdue::new(Learned::new(folder, offset), to.memories(), self.clock, offset));
             }
         }
-        if let Mode::Review { from, talk, profile, others, .. } = mode {
-            let (from, talk, profile, others) = (*from, talk.clone(), profile.clone(), *others);
-            to.rule(move |look| review::against(look, &talk, from, &profile, others));
+        if let Mode::Review { from, talk, profile, others, shared, .. } = mode {
+            let (from, talk, profile, others, shared) = (*from, talk.clone(), profile.clone(), *others, *shared);
+            to.rule(move |look| review::against(look, &talk, from, &profile, others, shared));
         }
         if let (Mode::Talk, Some(folder)) = (mode, to.agent_folder()) {
             review::begin(&Learned::new(folder, to.utc_offset()));
@@ -294,7 +340,7 @@ impl Growth {
             // Its prompt has none of the files of the agent.
             let learned = Learned::new(folder, offset);
             let from = "These files are the user's, and stay as they are. The agent has them in its prompt too, so don't repeat what they say.";
-            to.section(Section::new("What the user wrote for the agent", from, GIVEN, move || given(&learned)));
+            to.section(Section::new("What the user wrote for the agent", from, GIVEN, move || given(&learned, shared)));
         }
         if !self.character && !self.skills {
             return Ok(());
@@ -316,7 +362,11 @@ impl Growth {
             shaped: Arc::default(),
             turned: Arc::default(),
             settings: to.settings().clone(),
+            place: to.place().cloned(),
         });
+        if shared {
+            elsewhere::CLOSED.iter().for_each(|f| to.lock_away(&folder.join(f)));
+        }
         // Only the tools here change this unasked.
         to.guard(&folder.join(learned::SELF));
         to.guard(&folder.join("learned"));
@@ -347,14 +397,20 @@ impl Growth {
             }
             let h = here.clone();
             let rank = move |name: &str| skills::rank(&h, name);
-            to.skills(Skills::new(folder.join("learned/skills"), skills::HEADING, self.limits.skill_list, rank));
+            let all = Skills::new(folder.join("learned/skills"), skills::HEADING, self.limits.skill_list, rank);
+            to.skills(if shared { all.only_as_skills() } else { all });
             to.main_tool(GrowthTool::new(skills::spec(), &here, skills::plan, skills::run));
         }
         to.main_tool(GrowthTool::new(voice::spec(&here), &here, voice::plan, voice::run));
         if matches!(mode, Mode::Talk) {
-            to.main_tool(GrowthTool::new(voice::undo_spec(), &here, voice::plan_undo, voice::run_undo));
+            // What changed elsewhere, and what waits, is for the user and not for all who read here. The program tells them.
             let since = since_then(&here).map_err(io::Error::other)?;
-            if let Some(text) = since {
+            if shared {
+                to.main_tool(GrowthTool::new(elsewhere::spec(), &here, elsewhere::plan, elsewhere::run));
+            } else {
+                to.main_tool(GrowthTool::new(voice::undo_spec(), &here, voice::plan_undo, voice::run_undo));
+            }
+            if let Some(text) = since.filter(|_| !shared) {
                 to.notices().send(text);
             }
             to.hooks(Watch { here, used: Mutex::default() });
@@ -367,11 +423,12 @@ impl Growth {
 const GIVEN: usize = 12_000;
 
 /// The files in which the user says who the agent is and how it works. Its card stands in for the first two.
-fn given(learned: &Learned) -> Option<String> {
+fn given(learned: &Learned, shared: bool) -> Option<String> {
     let has_card = learned.read(learned::SELF).is_some_and(|t| !t.trim().is_empty());
     let files = ["IDENTITY.md", "SOUL.md", "AGENTS.md", "USER.md"];
     let read = |f: &&str| Some(format!("## {f}\n{}", learned.read(f).filter(|t| !t.trim().is_empty())?.trim()));
-    let all: Vec<_> = files[if has_card { 2 } else { 0 }..].iter().filter_map(read).collect();
+    let files = &files[if has_card { 2 } else { 0 }..if shared { 3 } else { 4 }];
+    let all: Vec<_> = files.iter().filter_map(read).collect();
     Some(all.join("\n\n")).filter(|t| !t.is_empty())
 }
 

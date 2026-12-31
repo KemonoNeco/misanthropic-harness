@@ -446,6 +446,16 @@ in the plugins that learn. Both run in one process.
 What the assistant can do belongs into `host`, so that each way to talk has it at once. Goals are there too: the work on one asks and tells where only the
 owner reads (`Front::direct`), and the two tools for goals only work for a message of the owner.
 
+**One home for all places.** The window and each `Front` share the home of the assistant, with its memory and database. `Place` in the harness (`place.rs`) says where a
+conversation is and whether others read there. The harness, `growth` and `heartbeat` keep to it: what is saved gets its label, and a shared place gets only what has a label of that place.
+Only a message of the owner opens the rest (`Place::may_look_elsewhere`), and then all that is saved later in that conversation carries those labels too. The files of the memory, of notes
+and of skills from elsewhere are locked away there, so no other tool gets at them. `programs/assistant/src/places.rs` makes the labels: a `Front` only gives the name of its service
+(`Front::service`) and says for each thread in which server it is (`Host::keep`). A label that it doesn't know counts as one that others read. A saved conversation keeps its label, so one from a
+server is a shared place in the window too, and in private it can't go on. `places.json` in the home says who the user is at each service, and another owner is refused.
+
+`bring.rs` copies an earlier home of a single front into the shared one, once. The folders that were read there and those that were cleared come first, so nothing goes to a service that
+may not see it. Conversations that were gone over there aren't gone over again.
+
 Messages keep the order in which they came, though the files of one may still load. `Host::line_up` gives each its place. `stop` also holds for a
 message whose files still load: the agent hears of it later, as one that asks for nothing. In auto mode, the judge answers nothing for a background
 agent that someone else caused. The owner is asked.

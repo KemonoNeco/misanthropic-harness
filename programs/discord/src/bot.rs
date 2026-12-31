@@ -9,7 +9,7 @@ use crate::poll::Poll;
 use crate::switch::Switch;
 use crate::text::{length, line, messages, MOST};
 use futures::future::BoxFuture;
-use misan_assistant::host::{Said, Show};
+use misan_assistant::host::{Readers, Said, Show};
 use misan_assistant::Keep;
 use misan_plugin_gpu_pause::Pause;
 use serenity::all::{
@@ -480,7 +480,7 @@ impl Bot {
             "auto" => self.rooms.works(),
             "learned" | "undo-learned" => self.rooms.learns(),
             "tasks" => self.rooms.has_tasks(),
-            "tools" | "mcp" => self.rooms.brought().is_some(),
+            "tools" | "mcp" => self.rooms.has_brought(),
             "traffic" => self.rooms.has_traffic(),
             "goal" | "decisions" => self.rooms.assistant().is_some(),
             _ => true,
@@ -495,6 +495,7 @@ impl Bot {
         if c.in_thread && !in_thread {
             return "Write that in one of my threads, since it is about the conversation there.".into();
         }
+        let readers = if in_private { Readers::Owner } else { Readers::Others };
         let was = self.switch.is_on();
         let failed = |e: std::io::Error| {
             eprintln!("Could not switch the model: {e}");
@@ -528,31 +529,25 @@ impl Bot {
                 let (rooms, rest) = (self.rooms.clone(), rest.to_string());
                 tokio::task::spawn_blocking(move || rooms.auto(&rest)).await.unwrap_or_else(|_| "That did not work.".into())
             }
-            "learned" => self.rooms.learned(None),
-            "undo-learned" => self.rooms.learned(Some(rest)),
-            "tasks" => self.rooms.tasks(rest),
-            "tools" | "mcp" => match self.rooms.brought() {
-                Some(keep) => brought(self.posts.as_ref(), at, keep, c.name, rest).await,
-                None => String::new(),
+            "learned" => self.rooms.learned(readers, None),
+            "undo-learned" => self.rooms.learned(readers, Some(rest)),
+            "tasks" => self.rooms.tasks(readers, rest),
+            "tools" | "mcp" => match self.rooms.brought(readers) {
+                Ok(keep) => brought(self.posts.as_ref(), at, keep, c.name, rest).await,
+                Err(why) => why,
             },
-            // It says what its owner did elsewhere.
-            "traffic" if !in_private => "I only show that in our direct messages.".into(),
             "traffic" => {
                 let (rooms, rest) = (self.rooms.clone(), rest.to_string());
-                tokio::task::spawn_blocking(move || rooms.traffic(&rest)).await.unwrap_or_else(|_| "That did not work.".into())
-}
-
-            // It says what its owner did, and what the calls held.
-            "decisions" if !in_private => "I only show that in our direct messages.".into(),
+                tokio::task::spawn_blocking(move || rooms.traffic(readers, &rest)).await.unwrap_or_else(|_| "That did not work.".into())
+            }
+            "decisions" if readers == Readers::Others => self.rooms.decisions(readers, rest),
             "decisions" => {
                 let (rooms, rest) = (self.rooms.clone(), rest.to_string());
-                let said = tokio::task::spawn_blocking(move || rooms.decisions(&rest)).await.unwrap_or_else(|_| "That did not work.".into());
+                let said = tokio::task::spawn_blocking(move || rooms.decisions(readers, &rest)).await.unwrap_or_else(|_| "That did not work.".into());
                 as_it_is(self.posts.as_ref(), at, said).await.unwrap_or_else(|e| e)
             }
-            // How a goal stands says what its owner does.
-            "goal" if !in_private && !["pause", "stop"].contains(&rest.split_whitespace().next().unwrap_or_default().to_lowercase().as_str()) => "I show your goals only in our direct messages, since others can read this.".into(),
             "goal" => {
-                let said = self.rooms.goal(rest).await;
+                let said = self.rooms.goal(readers, rest).await;
                 as_it_is(self.posts.as_ref(), at, said).await.unwrap_or_else(|e| e)
             }
             "channels" => self.change_channels(at, in_private, rest),
@@ -595,10 +590,16 @@ impl Bot {
 
     /// The owner works in direct messages and in channels, too.
     fn settle(&self, at: u64, by: u64, guild: Option<GuildId>, open: bool) {
-        if open || (guild.is_none() && by == self.owner) {
-            if let Err(e) = self.rooms.keep_direct(at) {
-                eprintln!("The conversation in {at} could not be saved: {e}");
-            }
+        let (is_direct, server) = (guild.is_none() && by == self.owner, guild.map(GuildId::get));
+        let kept = if open || is_direct {
+            self.rooms.keep_direct(at, server)
+        } else if server.is_some() {
+            self.rooms.settle(at, server)
+        } else {
+            Ok(())
+        };
+        if let Err(e) = kept {
+            eprintln!("The conversation in {at} could not be saved: {e}");
         }
     }
 
@@ -723,7 +724,7 @@ impl Bot {
         if !in_thread {
             // From here on, what else comes in the channel is another conversation. In the new one, this message is the first.
             place = self.rooms.line_up(thread, by);
-            if let Err(e) = self.rooms.keep(thread, at) {
+            if let Err(e) = self.rooms.keep(thread, at, Some(m.guild_id.map_or(0, GuildId::get))) {
                 eprintln!("The thread {thread} could not be saved: {e}");
             }
         }

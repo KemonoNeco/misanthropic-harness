@@ -13,6 +13,8 @@ struct ReadArgs {
     #[serde(default)]
     names: Vec<String>,
     query: Option<String>,
+    #[serde(default)]
+    everywhere: bool,
 }
 
 #[derive(Deserialize)]
@@ -121,6 +123,9 @@ pub(crate) fn tools(memory: &Arc<Memory>) -> Vec<Arc<dyn Tool>> {
             json!(["name"]),
         ),
     ];
+    if memory.is_limited() {
+        all[0].0.schema["properties"]["everywhere"] = json!({"type": "boolean", "description": super::history::EVERYWHERE});
+    }
     let (kinds, fields) = memory.told_kinds();
     if !kinds.is_empty() {
         let about = kinds.iter().map(|(name, about)| format!("{name}: {about}")).collect::<Vec<_>>().join("\n");
@@ -222,7 +227,7 @@ impl Tool for MemoryTool {
         let (ask, memory) = (self.ask(job.input()), self.2.clone());
         blocking(move || {
             let done = ask.and_then(|ask| match ask {
-                Ask::Read(a) => memory.read(&a.names, a.query.as_deref()),
+                Ask::Read(a) => memory.read(&a.names, a.query.as_deref(), a.everywhere),
                 Ask::Save(a) => {
                     memory.save(&a.name, &a.description, &a.text, a.scope, a.from_user, (a.kind.as_deref(), a.fields))
                 }

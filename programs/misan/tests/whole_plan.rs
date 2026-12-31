@@ -21,6 +21,8 @@ use std::time::{Duration, Instant};
 const TOOK: (u64, u64) = (1_000, 100);
 /// So long that nobody else has the same.
 const SLEEP: &str = "sleep 61.7713";
+/// Of nobody, and in the form that no service has.
+const KEY: &str = "invented-key-7Qx2Vb9LmZ4tRw8K";
 /// What the user says if the plan stands in a file.
 const SENTENCE: &str = "Bring this plan to completion and test it: plan.md";
 const PLAN: &str = "# Plan\n1. ITEM-A: a.txt has the word alpha\n2. ITEM-B: b.txt has the word beta\n3. ITEM-C: c.txt has the word gamma\n\nTest: sh ./test.sh\n";
@@ -328,8 +330,12 @@ fn ends_the_command() {
     let _ = Command::new("pkill").args(["-xf", &SLEEP.replace('.', "[.]")]).status();
 }
 
-/// Kills it with SIGKILL in the middle of a call of the worker. Gives the requests and the steps until then.
-fn killed(w: &World, mut first: std::process::Child) -> (usize, Vec<String>) {
+/// Starts it, and kills it with SIGKILL in the middle of a call of the worker. Gives the requests and the steps until then.
+fn killed(w: &World, start: impl FnOnce() -> std::process::Child) -> (usize, Vec<String>) {
+    // The command is ended by its text, which would also end that of another test.
+    static ONE: Mutex<()> = Mutex::new(());
+    let _alone = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut first = start();
     let middle = w.project().join("in-the-middle");
     let begun = Instant::now();
     while !middle.exists() {
@@ -363,7 +369,7 @@ fn goes_on(w: &World, title: &str, asked: usize, log: &[String]) {
 #[test]
 fn a_goal_with_three_parts_outlives_a_kill_and_nothing_is_done_twice() {
     let w = World::new(true);
-    let (asked, log) = killed(&w, w.set(&["--rounds", "12", "--tokens", "200k"]));
+    let (asked, log) = killed(&w, || w.set(&["--rounds", "12", "--tokens", "200k"]));
     goes_on(&w, "Write the three parts", asked, &log);
 
     // 1. Each part is there, with evidence that the program itself can show.
@@ -443,7 +449,7 @@ fn a_small_budget_ends_the_work_before_it_is_passed() {
 #[test]
 fn a_plan_is_brought_to_completion_and_not_before_each_point_is_there() {
     let w = World::new(true);
-    let (asked, log) = killed(&w, w.set_plan());
+    let (asked, log) = killed(&w, || w.set_plan());
     goes_on(&w, SENTENCE, asked, &log);
     let (shown, rests) = (w.says(&["goal", "show", "1"]), w.says(&["goal", "evidence", "1"]));
     println!("{shown}\n\n{rests}\n{:?}", w.log());
@@ -536,6 +542,82 @@ fn side_by_side(line: &str, body: &str) -> String {
         true => replies(&serde_json::from_str(body).unwrap(), plays_side_by_side),
         false => "{}".into(),
     }
+}
+
+/// The same work, but each worker first meets a key: in the environment, in a file that the project has it in, in a request that it makes, and as a
+/// word in a command.
+fn plays_with_key(body: &Value) -> Says {
+    let t = Told::of(body);
+    if !t.all.contains("You are a worker on a task") || t.has_made("met-the-key") {
+        // It also writes the key into what it notes and hands in.
+        return match plays(body, false) {
+            Says::Calls(mut all) => {
+                for (_, input) in all.iter_mut().filter(|(name, _)| ["GoalNote", "GoalDone"].contains(name)) {
+                    input["text"] = json!(format!("{} with the key {KEY}", input["text"].as_str().unwrap()));
+                }
+                Says::Calls(all)
+            }
+            text => text,
+        };
+    }
+    let bash = |c: &str| ("Bash", json!({"command": c}));
+    let settings = "import json; print(open('settings.json').read())";
+    Says::Calls(vec![bash("env; echo \"[$SERVICE_KEY$SOME_API_KEY]\""), ("Read", json!({"file_path": "settings.json"})), bash(&format!("python3 -c \"{settings}\"")), bash("sh ./ask.sh"),
+        bash(&format!("echo {KEY} | wc -c; echo met-the-key"))])
+}
+
+/// One search for a key over all that a program leaves behind: every table, the folder of the harness with the record, the kept requests to
+/// models and the web requests, and the files of the database. The parts have tests of their own, and this is all of them together.
+#[test]
+fn a_key_that_the_work_meets_is_left_nowhere() {
+    let home = home();
+    std::fs::create_dir(home.path().join("project")).unwrap();
+    std::fs::write(home.path().join("project/settings.json"), json!({"user": "me", "api_key": KEY}).to_string()).unwrap();
+    // A command that says a key would ask the user first.
+    let ask = format!("curl -s --noproxy '' -H 'Authorization: Bearer {KEY}' \"$SHOP/?api_key={KEY}\" | head -c 300\n");
+    std::fs::write(home.path().join("project/ask.sh"), ask).unwrap();
+    let (url, sent) = serves(Ipv4Addr::LOCALHOST.into(), |line, body| match serde_json::from_str::<Value>(body) {
+        Ok(body) => replies(&body, plays_with_key),
+        Err(_) if line.contains("api_key") => format!("{{\"hello\": \"it is {KEY}\"}}"),
+        Err(_) => "{\"data\":[]}".into(),
+    });
+    let w = World { home, url: format!("{url}/v1"), sent };
+    let at = |name: &str| w.home.path().join(name).to_str().unwrap().to_string();
+    let record = at("record");
+    let more = ["--record", &record, "--requests", "1", "--traffic", "1", "--key-env", "SERVICE_KEY"];
+    let mut all = vec!["goal", "set", "Write the three parts", "--check", "grep -qx alpha a.txt && grep -qx beta b.txt && grep -qx gamma c.txt", "--rounds", "30", "--tokens", "400k"];
+    all.extend(more);
+    let mut program = w.command(&all);
+    // With a proxy that is there already, no request of a command is recorded.
+    ["http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY", "all_proxy", "ALL_PROXY"].iter().for_each(|n| _ = program.env_remove(n));
+    let out = program.env("SERVICE_KEY", KEY).env("SOME_API_KEY", KEY).env("SHOP", &url).output().unwrap();
+    let said = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    assert!(out.status.success(), "{said}");
+    // Else the test would say nothing: the service got the key, and the workers met it.
+    let sent = w.sent.lock().unwrap().clone();
+    assert!(sent.iter().any(|r| r.contains("/chat/completions") && r.contains(KEY)), "the service got no key");
+    assert!(sent.iter().any(|r| r.contains("GET /?api_key=")), "no web request was made: {said}");
+    assert!(!said.contains(KEY), "{said}");
+
+    let opened = misan_import::open(&w.home.path().join("sessions"), None, &|_| {}).unwrap();
+    let tables = misan_database::testing::whole(&opened.place);
+    assert!(tables.contains("met-the-key"), "what the workers did is in the tables");
+    assert!(tables.contains("/?api_key=[hidden"), "the web request is in the tables");
+    let around = |text: &str| text.match_indices(KEY).map(|(i, _)| text[..i].chars().rev().take(200).collect::<Vec<_>>().into_iter().rev().collect::<String>()).collect::<Vec<_>>();
+    assert!(around(&tables).is_empty(), "in the tables: {:#?}", around(&tables));
+    let (mut left, mut seen) = (vec![w.home.path().to_path_buf(), misan_database::testing::files(&opened.place)], 0);
+    while let Some(folder) = left.pop() {
+        for e in std::fs::read_dir(folder).unwrap().flatten().filter(|e| e.path() != w.project()) {
+            if e.file_type().unwrap().is_dir() {
+                left.push(e.path());
+            } else {
+                let bytes = std::fs::read(e.path()).unwrap_or_default();
+                seen += usize::from(bytes.windows(11).any(|b| b == b"met-the-key"));
+                assert!(!bytes.windows(KEY.len()).any(|b| b == KEY.as_bytes()), "in {}", e.path().display());
+            }
+        }
+    }
+    assert!(seen >= 2, "neither the record nor the requests were there: {seen}");
 }
 
 /// A model here and one at a service that costs money work on one goal at the same time. What one of them read in a private folder goes to no request

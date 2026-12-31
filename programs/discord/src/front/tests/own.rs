@@ -28,6 +28,7 @@ fn setup(dir: &Path, model: &Ollama, works: bool, database: Wanted) -> Setup {
     let work = dir.join("work");
     std::fs::create_dir_all(&work).unwrap();
     let mut s = Setup {
+        home: None,
         owner: OWNER,
         model: Arc::new(Scripted::default()),
         data: dir.join("data"),
@@ -59,14 +60,14 @@ fn rooms(s: Setup) -> Rooms {
 async fn an_own_server_can_be_named() {
     let (home, own, model) = (tempfile::tempdir().unwrap(), Own::new("discord-own"), Ollama::new());
     let (dir, address) = (home.path(), own.of_user("ann", PASSWORD));
-    let wanted = |works: bool, database: Option<&str>| Setup::wanted(&dir.join("data"), OWNER, works, database, database.map(|_| "WALNUT"));
+    let wanted = |works: bool, database: Option<&str>| Setup::wanted(&dir.join("data"), OWNER, works, None, database, database.map(|_| "WALNUT"));
     let sessions = dir.join("data/assistant-1/sessions");
     std::fs::create_dir_all(&sessions).unwrap();
     std::fs::write(sessions.join("sessions.db"), include_bytes!("../../../../../crates/import/tests/old-sessions.db")).unwrap();
     std::env::set_var("WALNUT", PASSWORD);
     let r = rooms(setup(dir, &model, true, wanted(true, Some(&address)).unwrap()));
     assert!(std::env::var_os("WALNUT").is_none());
-    r.keep(THREAD, 7).unwrap();
+    r.keep(THREAD, 7, Some(9)).unwrap();
     model.replies([makes(&[("Bash", json!({"command": format!("env; echo {PASSWORD}")}))])]);
     r.hear(THREAD, said(OWNER, "my boat is called Momo")).await;
     drop(r);
@@ -129,7 +130,7 @@ async fn an_urgent_request_that_comes_third_is_served_second() {
         tokio::time::timeout(Duration::from_secs(30), turn).await.expect("the turn waits behind its own helpers").unwrap();
         until("the next is served", || model.order(&texts).len() == before).await;
         if works {
-            rooms.keep(11, 7).unwrap();
+            rooms.keep(11, 7, Some(9)).unwrap();
         }
         let of = rooms.clone();
         let waits = tokio::spawn(async move { of.hear(11, said(by, "the user waits")).await });
@@ -232,7 +233,7 @@ async fn a_background_turn_that_someone_writes_to_goes_first() {
             s.allow.push("Bash".into());
         });
         let rooms = Arc::new(t.rooms);
-        rooms.keep(11, 7).unwrap();
+        rooms.keep(11, 7, Some(9)).unwrap();
         let helper = |n: &str| ("Agent", json!({"description": "a part", "prompt": format!("{n} work"), "run_in_background": true}));
         // It ends after the turn, so there is news in this thread.
         model.replies([makes(&[("Bash", json!({"command": "sleep 2", "run_in_background": true}))])]);
@@ -278,7 +279,7 @@ async fn the_command_to_go_on_is_urgent() {
     let model = Ollama::new();
     let t = work_in(tempfile::tempdir().unwrap(), |s, _| through(s, &model));
     let rooms = Arc::new(t.rooms);
-    rooms.keep(11, 7).unwrap();
+    rooms.keep(11, 7, Some(9)).unwrap();
     rooms.hear(THREAD, said(GUEST, "a guest speaks")).await;
     let helper = |n: u8| ("Agent", json!({"description": "a part", "prompt": format!("hidden work {n}"), "run_in_background": true}));
     model.holds("hidden");

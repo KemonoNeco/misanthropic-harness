@@ -22,6 +22,7 @@ pub mod local;
 mod memory;
 pub mod model;
 mod origin;
+pub mod place;
 pub mod plugin;
 pub mod record;
 pub mod requests;

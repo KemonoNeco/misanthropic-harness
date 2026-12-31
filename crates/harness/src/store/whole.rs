@@ -54,7 +54,8 @@ impl Room {
         self.0.iter().map(|(_, upto, by)| upto + by).max().unwrap_or(0)
     }
 
-    fn new_number(&self, old: i64) -> i64 {
+    /// The number that an event of the old store has here.
+    pub fn new_number(&self, old: i64) -> i64 {
         self.0.iter().rev().find(|(after, upto, _)| *after < old && old <= *upto).map_or(old, |(.., by)| old + by)
     }
 
@@ -240,6 +241,24 @@ impl Store {
         self.db().work(|t| add_rest(t, &whole, room)).map_err(failed)
     }
 
+    /// Takes over all sessions of another store under this name, once each. Those without a label get this one. The other store stays as it is.
+    /// Gives their numbers here, and how many are new.
+    pub fn take_all(&self, other: &Store, name: &str, label: &str) -> io::Result<(Room, usize)> {
+        let list = |archived| other.list(&super::Which { archived, ..Default::default() });
+        let all: Vec<_> = list(false)?.into_iter().chain(list(true)?).map(|s| s.id).collect();
+        // One after the other, since all of them at once can be a lot.
+        let numbers = all.iter().map(|id| Ok((id.clone(), other.whole(id)?.events.iter().map(|e| e.id).collect()))).collect::<io::Result<BTreeMap<String, BTreeSet<i64>>>>()?;
+        let highest = numbers.values().filter_map(|n| n.last()).max().copied().unwrap_or(0);
+        let room = self.room_for(name, &numbers, highest)?;
+        let mut new = 0;
+        for id in &all {
+            let mut whole = other.whole(id)?;
+            whole.session.place.get_or_insert_with(|| label.into());
+            new += usize::from(self.take_over(&whole, &room)? == Arrived::New);
+        }
+        Ok((room, new))
+    }
+
     /// What is kept for all sessions, by its key and then by name.
     pub fn kept_for_all(&self) -> io::Result<BTreeMap<String, BTreeMap<String, String>>> {
         let all = self.db().look(|t| t.rows("SELECT key, data FROM state WHERE session = ''", &[], |r| Ok((r.text(0)?, r.text(1)?))));
@@ -279,10 +298,10 @@ fn add(t: &mut Step, whole: &Whole, room: &Room) -> Result<Arrived, Wrong> {
     if t.row("SELECT 1 FROM sessions WHERE id = $1", values![&s.id], |_| Ok(()))?.is_some() {
         return Ok(Arrived::Before);
     }
-    let sql = format!("INSERT INTO sessions({COLUMNS}) VALUES($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)");
+    let sql = format!("INSERT INTO sessions({COLUMNS}) VALUES($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)");
     let (parent, agent, name, first) = (s.parent.as_deref(), s.agent.as_deref(), s.name.as_deref(), s.first.as_deref());
     let (created, updated, messages) = (ms(s.created), ms(s.updated), s.messages as i64);
-    t.run(&sql, values![&s.id, parent, agent, &s.project, name, created, updated, s.archived, messages, first])?;
+    t.run(&sql, values![&s.id, parent, agent, &s.project, name, created, updated, s.archived, messages, first, s.place.as_deref()])?;
     are_free(t, &s.id, &whole.events)?;
     add_events(t, &s.id, &whole.events)?;
     for (key, data) in &whole.states {

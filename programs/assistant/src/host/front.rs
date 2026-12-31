@@ -32,6 +32,9 @@ pub enum Show {
 pub trait Front: Send + Sync + 'static {
     type Stage: Stage;
 
+    /// The name of the service, such as `discord`. With it begin the labels of what is learned there, so it must stay the same.
+    fn service(&self) -> &'static str;
+
     fn post<'a>(&'a self, thread: u64, text: &'a str) -> BoxFuture<'a, Result<(), String>>;
 
     /// Posts a reminder that calls this person.

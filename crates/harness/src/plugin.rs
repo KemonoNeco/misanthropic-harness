@@ -23,6 +23,7 @@ pub use hooks::{Called, Ending, Hooks, Next, Then, Told, CARRIED_BYTES};
 pub use onlooker::Onlooker;
 pub(crate) use onlooker::{Unasked, LOOKS, NAME as JUDGE};
 
+use crate::place::Place;
 use crate::agent::Listener;
 use crate::decisions::PartOf;
 use crate::local::LocalOnly;
@@ -211,6 +212,7 @@ pub(crate) struct Base {
     pub session: String,
     pub utc_offset: i32,
     pub memory: Option<Arc<Memory>>,
+    pub place: Option<Place>,
     pub offers: Offers,
     pub part_of: PartOf,
     pub used: Used,
@@ -298,7 +300,7 @@ impl Registry {
         self.closed.push(file.into());
     }
 
-    /// Refuses to read what is in this folder, and asks before a change to it. For what holds a password. See [`Settings::lock_away`].
+    /// Refuses to read this file, or what is in this folder, and asks before a change to it. For what holds a password. See [`Settings::lock_away`].
     pub fn lock_away(&mut self, folder: &Path) {
         self.locked_away.push(folder.into());
     }
@@ -338,6 +340,11 @@ impl Registry {
     /// The id of the session.
     pub fn session(&self) -> &str {
         &self.base.session
+    }
+
+    /// Where the conversation takes place, if the program says so. A plugin that recalls something has to keep to it.
+    pub fn place(&self) -> Option<&Place> {
+        self.base.place.as_ref()
     }
 
     /// How many minutes the user's clock is ahead of UTC, as the program says. See [`day`](crate::layers::day).

@@ -26,7 +26,7 @@ pub fn recent(learned: &Learned) -> Vec<Recent> {
 }
 
 fn why(reason: String) -> Why {
-    Why { by: By::Talk, reason, evidence: String::new(), session: String::new(), others: false, batch: None, draft: None }
+    Why { by: By::Talk, reason, evidence: String::new(), session: String::new(), others: false, batch: None, draft: None, places: None }
 }
 
 /// Takes a change back at the user's own word, with all that were made together with it. Tells what was done.

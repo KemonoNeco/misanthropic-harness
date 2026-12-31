@@ -46,6 +46,8 @@ pub struct Rank {
     /// The highest come first.
     pub rank: u64,
     pub note: Option<String>,
+    /// It is not in the list and can't be loaded, such as one from a [place](crate::place) that is not for here.
+    pub hidden: bool,
 }
 
 /// A folder with skills that has a heading and room of its own in the list, so that they take none from the user's. A skill
@@ -56,12 +58,19 @@ pub struct Skills {
     pub(crate) heading: String,
     pub(crate) most: usize,
     pub(crate) rank: Arc<dyn Fn(&str) -> Rank + Send + Sync>,
+    pub(crate) alone: bool,
 }
 
 impl Skills {
     /// `most` is the most bytes of the list. `rank` gets the name of each skill.
     pub fn new(folder: PathBuf, heading: &str, most: usize, rank: impl Fn(&str) -> Rank + Send + Sync + 'static) -> Skills {
-        Skills { folder, heading: heading.into(), most, rank: Arc::new(rank) }
+        Skills { folder, heading: heading.into(), most, rank: Arc::new(rank), alone: false }
+    }
+
+    /// Only the skill tool reads this folder, also if it is locked away from all others, and it asks for the rank again each time: one that is
+    /// hidden by then can't be loaded.
+    pub fn only_as_skills(self) -> Skills {
+        Skills { alone: true, ..self }
     }
 }
 

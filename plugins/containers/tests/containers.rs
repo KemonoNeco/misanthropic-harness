@@ -1025,7 +1025,9 @@ async fn commands_in_one_folder_run_one_after_another() {
     // The second stands for another program.
     let containers = [Containers::find_in(&own, &IMAGE).await.unwrap(), Containers::find_in(&own, &IMAGE).await.unwrap()];
     let kit = |of: usize, at: PathBuf| {
-        let room = containers[of].room("t", false);
+        // All three fit on a small computer at once, so that none waits for anything but a folder.
+        let small = misan_plugin_containers::Limits { memory_mb: 256, processors: 0.5, ..Default::default() };
+        let room = containers[of].room("t", false).limits(small);
         Kit::with(move || Arc::new(room.clone()), move |mut c| {
             c.settings = misan_harness::settings::Settings::new(&at).unwrap();
             only_tools(c)

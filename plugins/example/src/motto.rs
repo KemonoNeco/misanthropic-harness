@@ -27,7 +27,7 @@ impl Plugin for Motto {
         let file = self.folder.join("motto.txt");
         let read = { let file = file.clone(); move || std::fs::read_to_string(&file).ok() };
         to.section(Section::new("Your motto", "You wrote this down.", 200, read).for_all());
-        let rank = |name: &str| Rank { rank: name.len() as u64, note: Some("from the example".into()) };
+        let rank = |name: &str| Rank { rank: name.len() as u64, note: Some("from the example".into()), hidden: false };
         to.skills(Skills::new(self.folder.join("skills"), "These came with the example:", 1_000, rank));
         // A recipe that is done is not listed any more.
         let recipe = MemoryKind::new("recipe", "a dish that the user likes", true).field("done", "yes, once it was cooked");

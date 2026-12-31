@@ -58,6 +58,7 @@ impl Plugin for Known {
             events: to.events(),
             shaped: Arc::default(),
             turned: Arc::default(),
+            place: None,
             settings: to.settings().clone(),
         });
         let h = here.clone();
