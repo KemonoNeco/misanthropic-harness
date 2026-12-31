@@ -34,7 +34,8 @@ const TOOLS: &[&str] = &["GoalNote", "GoalDone", "GoalSuggest", "GoalLook", "Goa
 const TASK: &str = "You are a worker on a task of a user. The user set the goals below, and another agent planned the work and wrote your item. Do just this item, \
     and leave the rest to others.\n\
     - Look at what is there before you change it, and check what you did.\n\
-    - Another worker may have looked at the same before. GoalSearch, which you load with ToolSearch, finds words in all that the agents of this task did.\n\
+    - Another worker may have looked at the same before. GoalSearch, which you load with ToolSearch, finds words in all that the others did. It can also list \
+    who worked on what, and the steps of each. Use what is there instead of doing it again.\n\
     - Record with GoalNote what others need to know, with the numbers of the calls that show it.\n\
     - What you come upon that should be looked at too, and is no part of your item, goes into the same GoalNote as leads, each by its exact name. The planner \
     follows them. If your item is about leads, name those that you looked at in looked, with the calls that show it. Only that covers them.\n\

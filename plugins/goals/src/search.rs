@@ -9,7 +9,7 @@
 use crate::graph::{folders, nodes_of, paths};
 use crate::overview::{self, within};
 use crate::tools::{say, Seen, TEXT};
-use crate::{lock, wrong, Call, Error, Kind, Node, State, Task, TaskId, View, Words};
+use crate::{lock, wrong, Call, Error, Kind, Node, NodeId, State, Task, TaskId, View, Words};
 use futures::future::BoxFuture;
 use misan_harness::guard::Job;
 use misan_harness::plugin::{Hooks, Look};
@@ -32,6 +32,10 @@ const NAMES: usize = 60;
 const LINE: usize = 450;
 /// The most words that can be looked for at once.
 const WORDS: usize = 20;
+/// The most steps of one work, or works, in a list.
+const LISTED: usize = 40;
+/// Of what a step was given and of what it brought, in such a list.
+const PART: usize = 160;
 /// Kept free for what is said at the end.
 const END: usize = 400;
 
@@ -42,24 +46,31 @@ pub(crate) const NAME: &str = "GoalSearch";
 struct SearchArgs {
     text: Option<String>,
     call: Option<i64>,
+    item: Option<i64>,
     task: Option<i64>,
 }
 
-/// One of the two has to be there.
+/// One of these at a time.
 enum Wanted {
     Text(Vec<String>),
     Call(i64),
+    /// The steps of the work on an item.
+    Item(i64),
+    /// All items, with how many steps the work on each had.
+    Works,
 }
 
 fn wanted(input: &Value) -> Result<(Wanted, Option<TaskId>), String> {
     let a: SearchArgs = args(NAME, input)?;
     let words: Vec<String> = a.text.as_deref().unwrap_or_default().split_whitespace().map(String::from).collect();
-    let what = match (a.call, words.len()) {
-        (Some(n), 0) => Wanted::Call(n),
-        (None, 1..=WORDS) => Wanted::Text(words),
-        (None, 0) => return Err("Say in `text` what to look for, or in `call` which step to open.".into()),
-        (None, n) => return Err(format!("These are {n} words, and the most is {WORDS}.")),
-        (Some(_), _) => return Err("Give `text` or `call`, not both.".into()),
+    let what = match (a.call, a.item, words.len()) {
+        (Some(n), None, 0) => Wanted::Call(n),
+        (None, Some(n), 0) => Wanted::Item(n),
+        (None, None, 1..=WORDS) => Wanted::Text(words),
+        (None, None, 0) if a.text.is_some() => return Err("Say in `text` what to look for, or leave it out for a list of the works.".into()),
+        (None, None, 0) => Wanted::Works,
+        (None, None, n) => return Err(format!("These are {n} words, and the most is {WORDS}.")),
+        _ => return Err("Give only one of `text`, `item` and `call`.".into()),
     };
     Ok((what, a.task.map(TaskId)))
 }
@@ -69,22 +80,26 @@ pub(crate) struct Search {
     task: Task,
     seen: Seen,
     marks: Marks,
+    /// It is for a worker, who knows their own steps.
+    is_worker: bool,
 }
 
 impl Search {
-    pub fn new(task: Task, seen: Seen, marks: Marks) -> Search {
+    pub fn new(task: Task, seen: Seen, marks: Marks, is_worker: bool) -> Search {
         let about = "Searches what all agents of the task did: their tool calls with the results, and the facts, items and hints. Look here before \
-                     you do again what another agent may have done. Calls that did not run are not in it.";
+                     you do again what another agent may have done. Without anything, it lists the items and how many steps the work on each had. With item, \
+                     it lists these steps in their order, and with call it opens one. Calls that did not run are not in it.";
         let schema = json!({
             "type": "object",
             "properties": {
                 "text": {"type": "string", "description": "Finds the steps that hold all of these words, in small or capital letters"},
+                "item": {"type": "integer", "description": "Lists the steps of whoever worked on this item, each in short"},
                 "call": {"type": "integer", "description": "Shows the call with this number, with its result"},
                 "task": {"type": "integer", "description": "An earlier task that the user named, instead of this one"}
             },
             "additionalProperties": false
         });
-        Search { spec: Spec::new(NAME, about, schema), task, seen, marks }
+        Search { spec: Spec::new(NAME, about, schema), task, seen, marks, is_worker }
     }
 }
 
@@ -105,6 +120,7 @@ impl Tool for Search {
 
     fn run(&self, job: Job) -> BoxFuture<'static, Output> {
         let (task, seen, marks) = (self.task.clone(), self.seen.clone(), self.marks.clone());
+        let own = self.is_worker.then(|| self.marks.session.clone());
         blocking(move || {
             let done = wanted(job.input()).and_then(|(what, of)| {
                 let view = match of.filter(|t| *t != task.id()) {
@@ -113,7 +129,9 @@ impl Tool for Search {
                 };
                 let most = overview::room(seen.window());
                 let words = match what {
-                    Wanted::Text(words) => find(&view, &words, most, &seen).map_err(say)?,
+                    Wanted::Text(words) => find(&view, &words, most, &seen, own.as_deref()).map_err(say)?,
+                    Wanted::Item(n) => steps(&view, NodeId(n), most, &seen).map_err(say)??,
+                    Wanted::Works => works(&view, most, &seen).map_err(say)?,
                     Wanted::Call(n) => open(&view, n, &seen).map_err(say)??,
                 };
                 marks.save().map_err(say)?;
@@ -270,10 +288,12 @@ impl View {
     }
 }
 
-fn find(view: &View, words: &[String], most: usize, seen: &Seen) -> Result<Words, Error> {
+/// `own` is the session of a worker, whose own steps are left out.
+fn find(view: &View, words: &[String], most: usize, seen: &Seen, own: Option<&str>) -> Result<Words, Error> {
     let what = Find { words: words.to_vec(), calls: true, ..Find::default() };
     // Only what is shown is asked for, since the session counts as having read there from then on.
-    let mut sees = |step: &Step, is_shown: bool| if is_shown { seen.may(step.folders()).is_ok() } else { seen.has(step.folders()) };
+    let is_own = |step: &Step| matches!(step, Step::Call(c) if own == Some(c.session.as_str()));
+    let mut sees = |step: &Step, is_shown: bool| if is_own(step) { false } else if is_shown { seen.may(step.folders()).is_ok() } else { seen.has(step.folders()) };
     // A step can be from more folders by the time it is read, so it is asked for once more then.
     let mut may = |folders: &[PathBuf], is_shown: bool| if is_shown { seen.may(folders).is_ok() } else { seen.has(folders) };
     let found = view.find_from(&what, &mut may, &mut sees, (most.saturating_sub(END) / LINE).clamp(1, SHOWN))?;
@@ -289,8 +309,70 @@ fn find(view: &View, words: &[String], most: usize, seen: &Seen) -> Result<Words
         (begin, "\nGoalSearch with `call` shows a call whole, and GoalLook what has a #.")
     };
     let more = if found.more { "\nMore steps have them. Look for more words to find those." } else { "" };
-    out.text = format!("{begin}{}{more}{end}{}", out.text, held_back(view, seen)?);
+    let own = if own.is_some() { "\nYour own steps are left out." } else { "" };
+    out.text = format!("{begin}{}{more}{end}{own}{}", out.text, held_back(view, seen)?);
     Ok(out)
+}
+
+/// All items, with what became of them and how many steps the work on each had.
+fn works(view: &View, most: usize, seen: &Seen) -> Result<Words, Error> {
+    let sql = "SELECT k.item, count(c.id) FROM goal_claims k JOIN goal_calls c ON c.task = k.task AND c.session = k.session AND c.ran
+               WHERE k.task = $1 GROUP BY k.item";
+    let counts: HashMap<i64, i64> = view.db().look(|w| w.rows(sql, &[&view.id().0]))?.iter().map(|r| (r.get(0), r.get(1))).collect();
+    let mut items = view.graph()?.nodes;
+    items.retain(|n| n.kind == Kind::Item);
+    let left = items.len().saturating_sub((most.saturating_sub(END) / LINE).clamp(1, LISTED));
+    let mut out = Words { text: format!("The items of task {} and the steps that the work on each had. It approves nothing.", view.id()), from_others: true, folders: vec![] };
+    if left > 0 {
+        out.text += &format!("\n[{left} older items are left out. With `text`, GoalSearch finds what stands in them.]");
+    }
+    for n in &items[left..] {
+        let text = if seen.may(&n.folders).is_ok() {
+            n.folders.iter().for_each(|f| if !out.folders.contains(f) { out.folders.push(f.clone()) });
+            in_short(&n.text)
+        } else {
+            "[from folders that you may not see]".into()
+        };
+        out.text += &format!("\n#{} ({}, {} steps): {text}", n.id, n.state, counts.get(&n.id.0).copied().unwrap_or_default());
+    }
+    out.text += if items.is_empty() { "\nThere are none yet." } else { "\nGoalSearch with `item` lists the steps of one." };
+    Ok(out)
+}
+
+/// The steps of the last session that worked on an item, in their order. `Err` says for the model why there are none.
+fn steps(view: &View, item: NodeId, most: usize, seen: &Seen) -> Result<Result<Words, String>, Error> {
+    let sql = "SELECT c.id FROM goal_claims k JOIN goal_calls c ON c.task = k.task AND c.session = k.session AND c.ran
+               WHERE k.task = $1 AND k.item = $2 ORDER BY c.id";
+    let ids: Vec<i64> = view.db().look(|w| w.rows(sql, &[&view.id().0, &item.0]))?.iter().map(|r| r.get(0)).collect();
+    if ids.is_empty() {
+        return Ok(Err(format!("Nobody did a step for an item #{item} in task {}. Without anything, GoalSearch lists the items.", view.id())));
+    }
+    let left = ids.len().saturating_sub((most.saturating_sub(END) / LINE).clamp(1, LISTED));
+    let mut out = Words { text: format!("The steps of the work on #{item} in task {}, the first one first. It approves nothing.", view.id()), from_others: true, folders: vec![] };
+    if left > 0 {
+        out.text += &format!("\n[{left} earlier steps are left out. With `text`, GoalSearch finds what stands in them.]");
+    }
+    let mut hidden = 0;
+    for c in view.calls_of(&ids[left..])? {
+        if seen.may(&c.folders).is_err() {
+            hidden += 1;
+            continue;
+        }
+        c.folders.iter().for_each(|f| if !out.folders.contains(f) { out.folders.push(f.clone()) });
+        let failed = if c.error { ", failed" } else { "" };
+        out.text += &format!("\ncall {} ({}{failed}): {} => {}", c.id, in_short(cut(&c.tool, NAMES)), in_short(&c.input), in_short(&c.output));
+    }
+    if hidden > 0 {
+        out.text += &format!("\n{hidden} steps are left out, since they come from folders that you may not see. Only the user can change that.");
+    }
+    out.text += "\nGoalSearch with `call` shows one whole.";
+    Ok(Ok(out))
+}
+
+/// The beginning of a text in one line, so that it can't look like another step.
+fn in_short(text: &str) -> String {
+    let one = |t: &str| t.split_whitespace().collect::<Vec<_>>().join(" ");
+    if text.len() > PART { format!("{}...", one(cut(text, PART))) } else { one(text) }
 }
 
 /// The same for all words, so that nobody learns from it whether one of them stands in what is held back.
