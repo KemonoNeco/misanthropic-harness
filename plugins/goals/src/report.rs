@@ -228,7 +228,7 @@ impl View {
 
     /// What each goal and each fact rests on, for the user, who can open each call. No model gets it.
     pub(crate) fn evidence_for_user(&self) -> Result<String, Error> {
-        let (graph, mut out) = (self.graph()?, format!("What goal {} rests on:", self.id()));
+        let (graph, mut out) = (self.own_graph()?, format!("What goal {} rests on:", self.id()));
         for n in graph.nodes.iter().filter(|n| n.kind.is_aim() && n.state != State::Dropped) {
             let state = if n.state == State::Proven { "reached" } else { "open" };
             out += &format!("\n- [{state}] {}", short(&in_one_line(n.text.trim()), GOAL));

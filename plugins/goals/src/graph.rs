@@ -319,6 +319,10 @@ fn changes(rows: Vec<Row>) -> Vec<Change> {
     rows.iter().map(one).collect()
 }
 
+/// Whether a node `n` makes a lead of a thing `t` by what it says `a`bout it. A file is mostly there since a call or a number was about it. One that
+/// a fact names without a call was found, and one that an item is about is to be looked at.
+pub(crate) const IS_LEAD: &str = "(t.what <> 'file' OR a.call IS NULL AND a.hash IS NULL AND n.kind IN ('fact', 'item'))";
+
 /// A task to read. Whatever is asked through it, the database would refuse to change anything.
 #[derive(Clone)]
 pub struct View {
@@ -341,8 +345,22 @@ impl View {
         found.map_or_else(|| wrong(format!("There is no task {}.", self.id)), Ok)
     }
 
+    /// All of it, as the user may see it: with each look by another goal of the project.
     pub fn graph(&self) -> Result<Graph, Error> {
-        let mut graph = self.db.look(|w| {
+        self.graph_for(&mut |_| true)
+    }
+
+    /// The same for somebody who may see a text from these folders or not. A look by another goal that rests on others is not there for them, so
+    /// that what they can't hear of stays a lead.
+    pub fn graph_for(&self, sees: &mut dyn FnMut(&[PathBuf]) -> bool) -> Result<Graph, Error> {
+        let mut graph = self.own_graph()?;
+        self.looked_elsewhere(&mut graph.things, sees)?;
+        Ok(graph)
+    }
+
+    /// Without what other goals looked at, for whoever asks neither for leads nor for how far the map was gone through. For that, files are read.
+    pub(crate) fn own_graph(&self) -> Result<Graph, Error> {
+        self.db.look(|w| {
             let nodes = nodes(w, self.id, None)?;
             let sql = "SELECT from_id, what, to_id FROM goal_links WHERE task = $1 ORDER BY from_id, to_id, what";
             let link = |r: &Row| Ok(Link { from: NodeId(r.get(0)), what: What::of(r.get(1))?, to: NodeId(r.get(2)) });
@@ -353,10 +371,11 @@ impl View {
             for r in w.rows(sql, &[&self.id.0])? {
                 ties.entry(r.get(0)).or_default().push((Tie::of(r.get(1))?, r.get(2), r.get(3)));
             }
-            // A file is mostly there since a call or a number was about it. One that a fact names without a call was found, and one that an item is about is to be looked at.
-            let sql = "SELECT t.id, t.what, t.name, a.node, a.hash, t.outside, t.what <> 'file' OR a.call IS NULL AND a.hash IS NULL AND n.kind IN ('fact', 'item')
-                       FROM goal_things t JOIN goal_about a ON a.task = t.task AND a.thing = t.id JOIN goal_nodes n ON n.task = a.task AND n.id = a.node
-                       WHERE t.task = $1 ORDER BY t.id, a.node";
+            let sql = &format!(
+                "SELECT t.id, t.what, t.name, a.node, a.hash, t.outside, {IS_LEAD}
+                 FROM goal_things t JOIN goal_about a ON a.task = t.task AND a.thing = t.id JOIN goal_nodes n ON n.task = a.task AND n.id = a.node
+                 WHERE t.task = $1 ORDER BY t.id, a.node"
+            );
             let (mut things, mut last): (Vec<Thing>, _) = (vec![], None);
             for r in w.rows(sql, &[&self.id.0])? {
                 if last.replace(r.get::<_, i64>(0)) != Some(r.get(0)) {
@@ -372,9 +391,7 @@ impl View {
             let one = |r: &Row| (NodeId(r.get(0)), Brought { what: r.get(1), id: r.get(2), sha256: r.get(3), line: r.get(4) });
             let brought = w.rows(sql, &[&self.id.0])?.iter().map(one).collect();
             Ok(Graph { nodes, links, things, brought })
-        })?;
-        self.looked_elsewhere(&mut graph.things)?;
-        Ok(graph)
+        })
     }
 
     pub(crate) fn db(&self) -> &Database {

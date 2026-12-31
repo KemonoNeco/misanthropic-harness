@@ -350,7 +350,7 @@ impl Mode {
 
     /// With what is saved of the task by now.
     fn with(run: Running, with: With) -> Result<Mode, Error> {
-        let (task, graph) = (run.task().view().info()?, run.task().view().graph()?);
+        let (task, graph) = (run.task().view().info()?, run.task().view().own_graph()?);
         let of_one = |g: &Node| match &g.proof {
             Some(Proof::Check { time, .. }) => *time,
             _ => NO_TIME,
@@ -1035,7 +1035,7 @@ impl Inner {
     /// more. It decides about [`End::Done`] once more by itself.
     async fn standing(self: &Arc<Self>) -> Result<Option<End>, Error> {
         let me = self.clone();
-        match aside(move || me.task().view().graph()).await {
+        match aside(move || me.task().view().own_graph()).await {
             Ok(graph) => {
                 self.sees(&graph);
                 let goals = || graph.nodes.iter().filter(|n| n.kind == Kind::Goal && n.state != State::Dropped);

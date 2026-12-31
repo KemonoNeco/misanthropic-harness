@@ -977,7 +977,7 @@ impl Desk {
 
     /// What runs or gets something without a question once the user says to go on, and the text about it for them.
     fn begins_with(&self, task: &Task, crew: &Crew) -> Result<(Vec<Proof>, String), Error> {
-        let graph = task.view().graph()?;
+        let graph = task.view().own_graph()?;
         let checks: Vec<Proof> = graph.nodes.iter().filter(|n| n.kind.is_aim() && n.state != State::Dropped).filter_map(|n| n.proof.clone()).filter(|p| matches!(p, Proof::Check { .. })).collect();
         let mut text = String::new();
         if !checks.is_empty() {
@@ -1091,7 +1091,7 @@ impl Desk {
         };
         let me = self.clone();
         let done = aside(move || {
-            let graph = task.view().graph()?;
+            let graph = task.view().own_graph()?;
             let aims = graph.nodes.iter().filter(|n| n.kind.is_aim() && n.state != State::Dropped && matches!(n.proof, Some(Proof::Look | Proof::Judged)));
             // A no is about the whole, and a yes about each part that only a look shows.
             let aims: Vec<_> = aims.filter(|n| if yes { n.state != State::Proven } else { n.kind == Kind::Goal }).map(|n| n.id).collect();

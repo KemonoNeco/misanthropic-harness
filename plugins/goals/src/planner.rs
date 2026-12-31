@@ -140,7 +140,7 @@ pub(crate) async fn plans(hall: &Arc<Hall>, round: Round, missing: Option<Words>
                 h.care.tell(&text, json!({}));
             }
         }
-        let (all, graph) = (task.news()?, task.view().graph()?);
+        let (all, graph) = (task.news()?, task.view().own_graph()?);
         let overview = tools.overview()?;
         let last = all.last().map(|c| c.id);
         // Who judges can have seen more than this model may.
