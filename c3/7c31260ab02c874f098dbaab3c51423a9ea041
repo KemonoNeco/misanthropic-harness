@@ -1,0 +1,34 @@
+programs/misan/tests/tables.txt
+  s_007301b4ffd0cc::t_50695cf29af8c7 11
+  s_007301b4ffd0cc::t_01f356971ec4e8 12
+crates/harness/src/guard.rs
+  s_007301b4ffd0cc::t_68d41cc42f196b 2295,2300
+crates/harness/tests/guard.rs
+  s_007301b4ffd0cc::t_538bd43e2d50c4 648-657
+plugins/discord-server/src/act.rs
+  s_007301b4ffd0cc::t_788fc6fd2c9a42 201-205,213
+plugins/discord-server/src/lib.rs
+  s_007301b4ffd0cc::t_71c778a0cff4cc 39-41,328
+plugins/discord-server/src/tests.rs
+  s_007301b4ffd0cc::t_71747a813d2e10 42
+programs/discord/src/front.rs
+  s_007301b4ffd0cc::t_2f5a6377399d90 159
+programs/discord/src/front/tests.rs
+  s_007301b4ffd0cc::t_5ba5bdff18d270 1124,1164-1165,1173,1175,1193-1197
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "c37c31260ab02c874f098dbaab3c51423a9ea041",
+  "prompts": {},
+  "sessions": {
+    "s_007301b4ffd0cc": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "8173afb7-f326-4e40-8a70-fa64d6cf8282",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "KemonoNeco <71939623+KemonoNeco@users.noreply.github.com>"
+    }
+  }
+}
