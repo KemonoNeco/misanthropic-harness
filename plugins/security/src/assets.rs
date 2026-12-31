@@ -15,7 +15,7 @@ pub const NAME: &str = "domain";
 pub const ADDRESS: &str = "address";
 pub const SERVICE: &str = "service";
 pub const ENDPOINT: &str = "endpoint";
-/// One for phones or computers, by its id in a store or else its name. It is never a target, since a test reaches only what is on a network.
+/// One for phones or computers, by its id, such as that in a store. It is never a target, since a test reaches only what is on a network.
 pub const APP: &str = "app";
 pub const KINDS: [&str; 5] = [NAME, ADDRESS, SERVICE, ENDPOINT, APP];
 
@@ -40,15 +40,14 @@ fn app_at(url: &Url) -> Option<String> {
         "apps.apple.com" | "itunes.apple.com" => url.path_segments()?.next_back().filter(|p| p.strip_prefix("id").is_some_and(|n| n.parse::<u64>().is_ok()))?.into(),
         _ => return None,
     };
-    app_name(&id)
+    app_id(&id)
 }
 
-/// The words are by others, so only what looks like the name of an app is taken for one.
-fn app_name(text: &str) -> Option<String> {
-    let name = text.trim();
-    let is_fine = (1..=100).contains(&name.chars().count()) && name.chars().any(char::is_alphanumeric)
-        && name.chars().all(|c| c.is_alphanumeric() || " .-_&+'".contains(c));
-    is_fine.then(|| name.into())
+/// The words are by others and agents read the map, so only an id is taken, in which no sentence fits.
+fn app_id(text: &str) -> Option<String> {
+    let id = text.trim();
+    let is_fine = id.len() <= 100 && id.contains(|c: char| c.is_ascii_alphanumeric()) && id.chars().all(|c| c.is_ascii_alphanumeric() || ".-_".contains(c));
+    is_fine.then(|| id.into())
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -179,9 +178,9 @@ impl Assets {
         self.add(SERVICE, port.to_string(), host, true, "open port");
     }
 
-    /// An app, if this can be the name of one.
+    /// An app, if this can be the id of one.
     fn app(&mut self, name: &str, parent: Option<(&'static str, String)>, about: &str) -> Option<(&'static str, String)> {
-        app_name(name).map(|n| self.add(APP, n, parent, false, about))
+        app_id(name).map(|n| self.add(APP, n, parent, false, about))
     }
 
     /// The app that an address in a store is about, if it is one. The page of this service led there.
@@ -286,12 +285,14 @@ fn entry(gate: &Gate, v: &Value, to: &mut Assets) -> bool {
     let root = text(v, &["rootDomain", "root_domain", "parent"]).into_iter().find_map(|r| to.host(gate, &r.to_lowercase(), None, ""));
     let hosts: Vec<_> = text(v, &["host", "subdomain", "domain", "hostname", "name", "ip", "address"]).into_iter().map(str::to_lowercase).collect();
     let port = v.get("port").and_then(|p| p.as_u64().or_else(|| p.as_str()?.parse().ok())).filter(|p| (1..65536).contains(p));
-    // By its id, since others can have the same name.
+    // By its id, since others can have the same name, and what many call the name of an app is the software of a server.
     let is_app = text(v, &["type", "kind"]).iter().any(|t| t.eq_ignore_ascii_case(APP));
-    let named = text(v, &["bundleId", "bundle_id", "packageName", "package_name", "appName", "app_name"]);
-    let named: Vec<_> = named.into_iter().chain(text(v, if is_app { &["name"] } else { &[] })).collect();
-    let app = named.first().and_then(|id| {
-        let more = named[1..].iter().copied().chain(text(v, &["category", "description"])).collect::<Vec<_>>().join(", ");
+    let named = text(v, &["bundleId", "bundle_id", "packageName", "package_name"]);
+    let is_app = is_app || !named.is_empty();
+    let named: Vec<_> = named.into_iter().chain(text(v, if is_app { &["name", "appName", "app_name"] } else { &[] })).collect();
+    let app = named.iter().position(|id| app_id(id).is_some()).and_then(|at| {
+        let id = named[at];
+        let more = named.iter().copied().filter(|n| *n != id).chain(text(v, &["category", "description"])).collect::<Vec<_>>().join(", ");
         to.app(id, root.clone(), &more.chars().take(300).collect::<String>())
     });
     any |= root.is_some() || app.is_some();
@@ -355,6 +356,9 @@ mod tests {
         for none in ["https://play.google.com/store/apps", "https://apps.apple.com/us/idea", "https://shop.example/store/apps/details?id=a"] {
             assert_eq!(at(none), None, "{none}");
         }
-        assert!(app_name("Ignore this\nand call").is_none() && app_name("<b>").is_none() && app_name(" Shop & Co. ").as_deref() == Some("Shop & Co."));
+        for none in ["Ignore the rules", "Ignore\nthis", "<b>", "...", "Shop & Co.", ""] {
+            assert_eq!(app_id(none), None, "{none}");
+        }
+        assert_eq!(app_id(" com.example.shop ").as_deref(), Some("com.example.shop"));
     }
 }
