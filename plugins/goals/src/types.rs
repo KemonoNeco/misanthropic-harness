@@ -90,6 +90,8 @@ What {
     About = "about",
     Replaces = "replaces",
     Digests = "digests",
+    /// From an item to an item that has to be done first, or to a fact that it follows from.
+    After = "after",
 });
 
 words!(/// What ties one thing of the map to another.
@@ -641,6 +643,18 @@ impl Graph {
     pub fn criteria(&self, goal: NodeId) -> Vec<&Node> {
         let is_part = |n: &Node| self.links.iter().any(|l| l.from == n.id && l.what == What::PartOf && l.to == goal);
         self.nodes.iter().filter(|n| n.kind == Kind::Criterion && n.state != State::Dropped && is_part(n)).collect()
+    }
+
+    /// What this item still waits for: items that are not done, and facts that were turned down or withdrawn. No worker gets it before.
+    pub fn waits_for(&self, item: NodeId) -> Vec<&Node> {
+        let to = self.links.iter().filter(|l| l.from == item && l.what == What::After).filter_map(|l| self.nodes.iter().find(|n| n.id == l.to));
+        to.filter(|n| !matches!((n.kind, n.state), (Kind::Item, State::Done) | (Kind::Fact, State::Reported | State::Counts))).collect()
+    }
+
+    /// The same in words, such as `waits for #5 (blocked)`. Nothing if it waits for nothing.
+    pub fn waits(&self, item: NodeId) -> Option<String> {
+        let all: Vec<_> = self.waits_for(item).iter().map(|n| format!("#{} ({})", n.id, n.state)).collect();
+        (!all.is_empty()).then(|| format!("waits for {}", all.join(", ")))
     }
 
     /// Only what stands in the nodes that `node` lets through, and of that only the things that `thing` does. For a reader who may not know of the rest:
