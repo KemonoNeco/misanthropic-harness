@@ -122,6 +122,12 @@ impl Page<'_> {
         let line = format!("  #{} {}, {}, {}, last changed {}:", n.id, n.kind, n.state, Page::by(n), time(n.changed));
         self.line(&line);
         self.quote(&n.text, most, &rest);
+        if n.kind == Kind::Item && n.state == State::Open {
+            let all: Vec<_> = s.graph.waits_for(n.id).into_iter().filter(|o| self.sees_node(s, o)).map(|o| format!("#{} ({})", o.id, o.state)).collect();
+            if !all.is_empty() {
+                self.line(&format!("    It waits for {}.", all.join(", ")));
+            }
+        }
         if !n.why.trim().is_empty() {
             self.line(&format!("    Why it is {}:", n.state));
             self.quote(&n.why, most, &rest);

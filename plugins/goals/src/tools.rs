@@ -142,7 +142,7 @@ impl Plugin for Tools {
         // What the session begins with counts too.
         marks.save().map_err(io::Error::other)?;
         to.hooks(marks.clone());
-        to.main_tool(Search::new(self.task.clone(), self.seen.clone(), marks.clone()));
+        to.main_tool(Search::new(self.task.clone(), self.seen.clone(), marks.clone(), matches!(self.who, Role::Worker(_))));
         let whats: Vec<_> = self.view().brings.iter().map(|e| e.what().to_string()).collect();
         for which in Which::ALL {
             if which.is_for(self.who) {
@@ -424,6 +424,7 @@ struct PlanArgs {
     goal: Option<i64>,
     #[serde(default)]
     about: Vec<String>,
+    after: Option<Vec<i64>>,
     #[serde(default)]
     why: String,
 }
@@ -562,6 +563,8 @@ impl Which {
                     "id": number("For change, drop and again: the item or hint"),
                     "goal": number("For item: the goal, criterion or item that it is a part of, if there are several goals"),
                     "about": {"type": "array", "items": {"type": "string"}, "description": "For item and leave: the names of the leads, exactly as the record has them"},
+                    "after": {"type": "array", "items": {"type": "integer"}, "description": "For item and change: the numbers of the items that have to be done first, and of the \
+                              facts that it follows from, as GoalPlan or the record told them, not counted by yourself. It waits for these, and its worker gets what they brought. With change, leave it out to keep them, or give an empty list"},
                     "why": text("For leave, change, drop and again: the reason")
                 }),
                 json!(["action"]),
@@ -824,7 +827,10 @@ impl Tools {
         let mut others = None;
         for name in names {
             // One that only stands where the session may not look is as good as not there.
-            let is_told = |t: &&crate::Thing| t.name == name.trim() && t.by.iter().any(|(id, _)| told.contains(id));
+            // The record shows it behind what it is, and agents often take that along. A name of its own that looks the same comes first.
+            let is_exact = all.iter().any(|t| t.name == name.trim());
+            let is_it = |what: &str, called: &str| called == name.trim() || !is_exact && name.trim().strip_prefix(what).and_then(|n| n.strip_prefix(' ')) == Some(called);
+            let is_told = |t: &&crate::Thing| is_it(&t.what, &t.name) && t.by.iter().any(|(id, _)| told.contains(id));
             let mut found = all.iter().filter(is_told).peekable();
             match found.peek() {
                 None => {
@@ -833,13 +839,13 @@ impl Tools {
                         Some(o) => o,
                         none => none.insert(self.view().elsewhere(&graph).map_err(say)?),
                     };
-                    let is_told = |e: &&crate::elsewhere::Elsewhere| e.name == name.trim() && e.by.iter().any(|b| self.seen.may(&b.folders).is_ok());
+                    let is_told = |e: &&crate::elsewhere::Elsewhere| is_it(&e.what, &e.name) && e.by.iter().any(|b| self.seen.may(&b.folders).is_ok());
                     let found: Vec<_> = others.iter().filter(is_told).collect();
                     if found.iter().any(|e| e.outside) {
                         return Err(outside(name));
                     }
                     if found.is_empty() {
-                        return Err(format!("The map has nothing with the name {name:?}. Take it exactly as the record has it, without what it is."));
+                        return Err(format!("The map has nothing with the name {name:?}. Take it exactly as the record has it, or leave it out if it is no lead there."));
                     }
                     out.extend(found.into_iter().map(|e| Pointer { what: e.what.clone(), name: e.name.clone(), sum: None }));
                 }
@@ -848,6 +854,18 @@ impl Tools {
             }
         }
         Ok(out)
+    }
+
+    /// What an item comes after. What was given up would keep it waiting forever.
+    fn after(&self, all: &[i64]) -> Result<Vec<(What, NodeId)>, String> {
+        let one = |n: &i64| {
+            let of = self.find(NodeId(*n), &[Kind::Item, Kind::Fact])?;
+            if matches!(of.state, State::Dropped | State::Withdrawn | State::TurnedDown) {
+                return Err(format!("#{n} is {}, so nothing can come after it. Leave it out, or name what is in its place.", of.state));
+            }
+            Ok((What::After, of.id))
+        };
+        all.iter().map(one).collect()
     }
 
     fn plan(&self, a: PlanArgs, job: &Job) -> Result<String, String> {
@@ -862,9 +880,12 @@ impl Tools {
                     return Err(format!("#{} is {}, so nothing more is to do for it.", of.id, of.state));
                 }
                 let things = self.things(&a.about)?;
-                let new = NewNode { links: vec![(What::PartOf, of.id)], things, ..self.node(Kind::Item, &a.text, job)? };
+                let mut links = self.after(a.after.as_deref().unwrap_or_default())?;
+                links.push((What::PartOf, of.id));
+                let new = NewNode { links, things, ..self.node(Kind::Item, &a.text, job)? };
                 let id = self.task.add(&new).map_err(say)?;
-                Ok(format!("Added item #{id} for #{}.", of.id))
+                let waits = self.view().graph().map_err(say)?.waits(id).map(|w| format!(" It {w}.")).unwrap_or_default();
+                Ok(format!("Added item #{id} for #{}.{waits}", of.id))
             }
             Action::Hint => {
                 let links = match a.goal {
@@ -894,7 +915,15 @@ impl Tools {
                     let of = |t: &crate::Thing| t.is_lead && t.by.iter().any(|(n, _)| *n == old.id);
                     self.view().own_graph().map_err(say)?.things.into_iter().filter(of).map(pointer).collect()
                 };
-                let new = NewNode { things, ..self.node(old.kind, &a.text, job)? };
+                let links = match &a.after {
+                    _ if old.kind != Kind::Item => vec![],
+                    Some(all) => self.after(all)?,
+                    None => {
+                        let links = self.view().graph().map_err(say)?.links;
+                        links.into_iter().filter(|l| l.from == old.id && l.what == What::After).map(|l| (What::After, l.to)).collect()
+                    }
+                };
+                let new = NewNode { links, things, ..self.node(old.kind, &a.text, job)? };
                 let id = self.task.replace(old.id, &new, self.words(&a.why, job)).map_err(say)?;
                 Ok(format!("The {} #{id} is in the place of #{}.", old.kind, old.id))
             }

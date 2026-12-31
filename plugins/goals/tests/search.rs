@@ -226,7 +226,7 @@ async fn it_finds_all_words_and_nodes_and_says_what_it_does_not_show() {
     let (some, whole) = (&run.results[0].text, &run.results[1].text);
     assert!(some.len() < 2_500 && some.contains("More steps have them") && some.contains("built part 59"), "{some}");
     assert!(whole.len() < 4_000 && whole.contains("The whole text"), "{whole}");
-    for wrong in [json!({}), json!({"text": " "}), json!({"text": "a", "call": 1}), json!({"call": 999_999}), json!({"text": "a ".repeat(30)}), json!({"id": 1})] {
+    for wrong in [json!({"item": 1, "call": 1}), json!({"item": 999_999}), json!({"text": " "}), json!({"text": "a", "call": 1}), json!({"call": 999_999}), json!({"text": "a ".repeat(30)}), json!({"id": 1})] {
         assert!(w.search(&small, wrong.clone()).await.1, "{wrong}");
     }
 }

@@ -376,6 +376,23 @@ async fn a_fact_for_an_item_that_got_another_text_stays() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn what_an_open_item_follows_from_stays() {
+    let w = Work::new();
+    let all = w.done(9);
+    let item = w.add(Kind::Item, "Find the account", &[(What::PartOf, w.goal)], Some(State::Done));
+    let fact = w.add(Kind::Fact, "The account is x", &[(What::Supports, all[0])], None);
+    w.task().set(all[0], State::Done, "").unwrap();
+    let next = w.add(Kind::Item, "Find the key of x", &[(What::PartOf, w.goal), (What::After, fact), (What::After, item)], None);
+    w.rounds(QUIET);
+    w.shorten().await;
+    let text = w.overview(200_000);
+    assert!(shows(&text, next) && shows(&text, fact), "{text}");
+    // Once that is done too, nothing keeps them in sight.
+    w.task().set(next, State::Done, "").unwrap();
+    assert!(!w.task().view().graph().unwrap().nodes.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn digests_that_stand_for_nothing_get_none_themselves() {
     let w = Work::new();
     let mut all = vec![];

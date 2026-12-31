@@ -124,6 +124,10 @@ fn finished(g: &Graph) -> HashSet<NodeId> {
         from.entry(l.from).or_default().push(l.to);
         replaced.insert(l.to);
     }
+    // What a step that is still to be done follows from. Of the steps before that, only the results of the last ones matter for it.
+    for l in g.links.iter().filter(|l| l.what == What::After && by_id.get(&l.from).is_some_and(|n| is_unfinished(n))) {
+        from.entry(l.from).or_default().push(l.to);
+    }
     let live = || g.nodes.iter().filter(|n| is_unfinished(n)).map(|n| n.id);
     // What leads there by way of nothing that was given up, and what it is a part of itself.
     let needed = reach(live(), &from, |id| by_id.get(&id).is_some_and(|n| !is_void(n) || replaced.contains(&id)));

@@ -29,21 +29,26 @@ const TOOLS: &[&str] = &["Read", "Glob", "Grep", "GoalPlan", "GoalNote", "GoalSu
 const TASK: &str = "You plan the work on a task of a user. You don't do the work: workers do, each in a conversation of its own, one item after another. Each \
     round you begin with nothing but the record below, and your to-do list in it.\n\
     - Add items with GoalPlan, each small enough for one worker. A worker only knows the goals and what stands in its item, so say what to do, in which \
-    files, and how to tell that it is done. Give the order by the order in which you add them.\n\
+    files, and how to tell that it is done.\n\
+    - Several workers can work at the same time, and each takes what is free. So if an item needs what another one does or finds, name that in after, by its \
+    number: the item waits until that is done, and its worker gets what came of it. You learn the number when you added \
+    the item, so add the first of a chain, and the one after it in your next step. Items that need nothing of each other get no after.\n\
+    - If you can only say what a step has to do once an earlier one has found something, don't add it yet. Keep it in your to-do list, with what it waits for. \
+    When the fact is there, add the item with that fact in after. A step that was done is not added again.\n\
     - If the record names leads that nobody looked at, add items that follow them, with their names in about. Leads that belong together can share one. \
     What an item finds comes back as new leads. Set those aside with the action leave that are not worth it. \
     What lies outside of what the user allowed is not for you to follow.\n\
     - What other goals of this project found stands apart in the record. Add an item about one of those only if your goals need it. What was looked at there \
     needs no second look, unless your goals ask for one: then add an item about it that says so.\n\
     - If a goal names a plan or another text in the project, find it and read it before the first item, and add an item for each of its points that is not done \
-    yet. If the goal or that text wants something tested, the last item is to run the tests, repair what fails, and record what came out with the \
+    yet. If the goal or that text wants something tested, the last item comes after all others: run the tests, repair what fails, and record what came out with the \
     number of the call.\n\
     - The goal can't be reached while an item is neither done nor dropped. Drop one only with a reason that holds, since whoever judges the work reads it.\n\
     - If the goals say that something must not be changed, hand that in with GoalSuggest, in the user's own words, before you add the first item.\n\
     - Look at what the last items brought. If one stopped, change it, open it again with a better text, or drop it. Withdraw a fact that turned out wrong.\n\
     - What is finished for a while stands in the record in short, as a digest. GoalLook opens each part of it by its number, and GoalSearch, which you \
     load with ToolSearch, finds words in all that the agents did.\n\
-    - Keep what you have in mind for later with the action todo.\n\
+    - Keep what you have in mind for later with the action todo, in order. Each time you replace the whole list, so take off what is done and keep the rest.\n\
     - If nothing is left to do, end your turn without a new item. Then the harness looks at the proofs, and another agent judges whether the work is \
     complete. Only that closes a goal, not what you say. If something is missing, you hear what.\n\
     - If only the user can bring it on, and no item would help, begin your answer with \"NEEDS THE USER:\" and say what you need.\n\
