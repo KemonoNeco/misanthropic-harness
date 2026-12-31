@@ -1,7 +1,7 @@
 //! A home with goals, and a client that stands in for Claude Code and Codex.
 #![allow(dead_code)]
 
-use misan_database::testing::ask;
+use misan_database::testing::{ask, bring_programs};
 use misan_database::{Database, Place, Server};
 use misan_plugin_clearance::Clearance;
 use misan_plugin_goals::*;
@@ -34,7 +34,12 @@ pub fn world() -> World {
 /// With another name for the folder of the sessions, as `misan` takes it.
 pub fn world_of(sessions: &str) -> World {
     let (home, around) = (misan_testkit::home(), tempfile::tempdir().unwrap());
-    let server = Server::start(&home.path().join(format!("{sessions}-database")), &|_| {}).unwrap();
+    let database = home.path().join(format!("{sessions}-database"));
+    if !database.exists() {
+        // Else it would fetch PostgreSQL.
+        bring_programs(&database).unwrap();
+    }
+    let server = Server::start(&database, &|_| {}).unwrap();
     let place = Place::own(Arc::new(server));
     let db = Database::open(place.clone()).unwrap();
     let goals = Goals::open(&db).unwrap();

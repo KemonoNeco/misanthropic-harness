@@ -7,6 +7,7 @@ use crate::forbids::{differences, sum, sum_until};
 use crate::frozen::in_one_line;
 use crate::{wrong, Error, NodeId, Proof, View};
 use misan_harness::settings::{display, Settings};
+use misan_harness::tools::files::{self, Shown};
 use misan_harness::tools::{search, Paths};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
@@ -34,6 +35,11 @@ pub struct Counted {
     pub differs: Vec<String>,
     /// How many files and folders are not in the count, since they hold credentials or the user's rules close them.
     pub closed: usize,
+    /// Files that nobody changed since the goal was set, and that are neither text nor pictures, so no agent could read them. They are not
+    /// in the count either.
+    pub no_text: Vec<String>,
+    /// Those of the missing ones that Read can't show whole, since they are too large, have a line that is too long, or are no text.
+    pub too_long: Vec<String>,
     /// Whether some could not be looked at, so that the number says nothing.
     pub is_partial: bool,
     pub pattern: String,
@@ -78,6 +84,12 @@ impl Counted {
         if self.closed > 0 {
             let n = self.closed;
             text += &format!(" Not counted: {n} files or folders that hold credentials or that the user's rules close.");
+        }
+        if !self.no_text.is_empty() {
+            text += &format!(" Not counted, since they are no text that can be read: {}.", some(&self.no_text));
+        }
+        if !self.too_long.is_empty() {
+            text += &format!(" No agent can read these whole, since they are too large, have a line that is too long, or are no text: {}. Only the user can leave them out.", some(&self.too_long));
         }
         if self.is_partial {
             text += " Some files or folders could not be looked at, so this number doesn't count.";
@@ -169,7 +181,7 @@ impl View {
     }
 
     /// The same two numbers for whoever can't wait longer than this. It only looks into files that somebody read, since no other can be
-    /// checked, so `differs` doesn't name all. If the time isn't enough, it is partial.
+    /// checked, so `differs` doesn't name all, and what is no text still counts. If the time isn't enough, it is partial.
     pub fn counted_within(&self, goal: NodeId, settings: &Settings, most: Duration) -> Result<Counted, Error> {
         self.count(goal, settings, Some(Instant::now() + most))
     }
@@ -226,14 +238,25 @@ impl View {
                 _ => {}
             }
         }
+        // One that is new or was changed still counts: an agent could make a file unreadable instead of reading it.
+        let (mut no_text, mut too_long) = (vec![], vec![]);
+        for (name, path) in all.iter().filter(|(n, _)| until.is_none() && !is_checked(n)) {
+            let is_same = matches!((first.get(name), &now[name]), (Some(Some(old)), Some(sum)) if old == sum);
+            match files::shown(path) {
+                Some(Shown::Nothing) if is_same => no_text.push(name.clone()),
+                Some(Shown::Part | Shown::Nothing) => too_long.push(name.clone()),
+                _ => {}
+            }
+        }
         // Else an agent could take away what it didn't read, or read it only once it was empty.
         gone.retain(|n| !first[n].as_deref().map_or_else(|| any.contains(n), |s| is_read(n, s)));
-        let missing = all.keys().filter(|n| !is_checked(n)).cloned();
+        let counts = |n: &&String| no_text.binary_search(n).is_err();
+        let missing = all.keys().filter(counts).filter(|n| !is_checked(n)).cloned();
         let missing: Vec<String> = missing.chain(gone.iter().map(|n| format!("{n} (gone)"))).collect();
         let of_first = |n: &&String| first.contains_key(*n);
-        let there = (all.keys().filter(of_first).filter(|n| is_checked(n)).count(), all.keys().filter(of_first).count() + gone.len());
+        let there = (all.keys().filter(of_first).filter(|n| is_checked(n)).count(), all.keys().filter(of_first).filter(counts).count() + gone.len());
         // The search may have met the same ones.
-        let (of, closed, is_partial) = (all.len() + gone.len(), found.closed.max(hidden), found.cut || found.failed > 0 || is_late);
-        Ok(Counted { checked: of - missing.len(), of, first: there, missing, differs, closed, is_partial, pattern, percent })
+        let (of, closed, is_partial) = (all.len() - no_text.len() + gone.len(), found.closed.max(hidden), found.cut || found.failed > 0 || is_late);
+        Ok(Counted { checked: of - missing.len(), of, first: there, missing, differs, closed, no_text, too_long, is_partial, pattern, percent })
     }
 }

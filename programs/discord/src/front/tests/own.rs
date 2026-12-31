@@ -186,7 +186,7 @@ async fn it_searches_with_the_service_that_the_owner_set_and_only_there() {
             }
             assert_eq!(holds(t.dir.path(), KEY), Vec::<String>::new());
             let last = model.asked().pop().unwrap();
-            let tools: Vec<_> = last["tools"].as_array().unwrap().iter().map(|t| t["function"].clone()).collect();
+            let tools: Vec<_> = misan_testkit::of_any_session(&last["tools"]).as_array().unwrap().iter().map(|t| t["function"].clone()).collect();
             (tools, last["messages"].to_string(), was_asked.load(Relaxed))
         };
         let (before, ..) = searches(None, Some(KEY), None).await;

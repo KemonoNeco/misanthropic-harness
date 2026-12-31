@@ -421,7 +421,7 @@ impl Plugin for Traffic {
         let (named, wrong) = named();
         wrong.iter().for_each(|w| self.recorder.shared.tell(w, "certificate"));
         let roots = [&self.roots[..], &named].concat();
-        let proxy = Proxy::start(Options { ear: commands.clone(), gate: self.gate.clone(), roots })?;
+        let proxy = Proxy::start(Options { ear: commands.clone(), gate: self.gate.clone(), roots, leaves_silently: cfg!(windows) })?;
         // Curl shows it in this form if it is asked to say much.
         to.settings().hide_key("http_proxy", &proxy.key());
         let trusted = Trusted::new(store, &authorities(&named, proxy.authority()))?;

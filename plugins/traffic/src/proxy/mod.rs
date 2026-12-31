@@ -117,6 +117,9 @@ pub struct Options {
     pub gate: Option<Arc<dyn Gate>>,
     /// Authorities to trust for servers, besides those that this computer trusts.
     pub roots: Vec<CertificateDer<'static>>,
+    /// Whether a program that encrypts and then leaves without a word did not take our certificate. With the encryption of Windows,
+    /// programs look at the certificate only then, and say nothing of it.
+    pub leaves_silently: bool,
 }
 
 /// The running proxy. It ends when this is dropped, with all connections.
@@ -140,15 +143,16 @@ fn password() -> io::Result<String> {
 
 impl Proxy {
     pub fn start(o: Options) -> io::Result<Proxy> {
-        let (password, certificates) = (password()?, Certificates::new(o.roots).map_err(io::Error::other)?);
-        let authority = certificates.authority().to_string();
+        let password = password()?;
         let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
         listener.set_nonblocking(true)?;
         let at = listener.local_addr()?;
+        let certificates = Certificates::new(o.roots, Some(at)).map_err(io::Error::other)?;
+        let authority = certificates.authority().to_string();
         // On a thread of its own, so that it answers while the program is busy.
         let run = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
         let ((stop, stopped), (more, brought)) = (oneshot::channel(), mpsc::unbounded_channel());
-        let pass = Arc::new(Pass::new(o.ear, o.gate, certificates, &format!("{USER}:{password}")));
+        let pass = Arc::new(Pass::new(o.ear, o.gate, certificates, &format!("{USER}:{password}"), o.leaves_silently));
         let work = move || {
             run.block_on(async {
                 tokio::select! { _ = stopped => {}, _ = accept(listener, brought, pass) => {} }

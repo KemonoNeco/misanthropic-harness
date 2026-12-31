@@ -64,6 +64,52 @@ pub(crate) fn lossy(bytes: &[u8]) -> String {
     text.strip_prefix(MARK).map(String::from).unwrap_or(text)
 }
 
+/// A text with some damage in it, such as a letter in an older encoding, with a sign in the place of each such letter, and how many there
+/// are. Nothing for a good text, and for what is no text at all.
+pub fn damaged(bytes: &[u8]) -> Option<(String, usize)> {
+    let is_good = match utf16(bytes) {
+        None => std::str::from_utf8(bytes).is_ok(),
+        Some(big) => bytes.len().is_multiple_of(2) && String::from_utf16(&units(bytes, big)).is_ok(),
+    };
+    let text = if is_good { return None } else { lossy(bytes) };
+    let (count, all) = (text.matches(char::REPLACEMENT_CHARACTER).count().max(1), text.chars().count());
+    let is_text = !text.chars().any(|c| c.is_control() && !matches!(c, '\t' | '\n' | '\r' | '\u{c}'));
+    (is_text && count * 4 <= all).then_some((text, count))
+}
+
+/// What the agent reads above such a text.
+pub fn says_damaged(count: usize) -> String {
+    let (letters, are) = if count == 1 { ("1 letter", "is") } else { (&*format!("{count} letters"), "are") };
+    format!("[{letters} of this file {are} damaged or in another encoding, and stand here as \u{fffd}.]\n")
+}
+
+/// How much of a file Read can show.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Shown {
+    All,
+    /// It is too large, or a line is too long.
+    Part,
+    /// It is neither text nor a picture or PDF.
+    Nothing,
+}
+
+/// Says nothing about one that can't be looked at.
+pub fn shown(path: &Path) -> Option<Shown> {
+    if special(path).is_some() {
+        return None;
+    }
+    let Some(bytes) = bytes(path).ok()? else { return Some(Shown::Part) };
+    if picture::format(&bytes).is_some() || pdf::is_one(&bytes) || notebook::is_one(path) {
+        return Some(Shown::All);
+    }
+    let text = damaged(&bytes).map(|(text, _)| text).or_else(|| as_text(path, bytes).ok());
+    Some(match text {
+        None => Shown::Nothing,
+        Some(t) if t.lines().any(|l| l.len() > LINE_BYTES) => Shown::Part,
+        Some(_) => Shown::All,
+    })
+}
+
 /// Why a change to a file must not be saved: another agent may have written it since this call was allowed.
 pub(super) fn changed(job: &Job, path: &Path) -> Option<Output> {
     let changed = path.is_file() && job.seen() != bytes(path).ok().flatten().map(|b| stamp(&b));
@@ -107,6 +153,9 @@ fn units(bytes: &[u8], big: bool) -> Vec<u16> {
 }
 
 fn as_text(path: &Path, bytes: Vec<u8>) -> Result<String, String> {
+    if damaged(&bytes).is_some() {
+        return Err(format!("{} has letters that are damaged or in another encoding, and would be lost. Use a command to change it.", display(path)));
+    }
     let text = match utf16(&bytes) {
         // The mark can't be seen, so the model gets the text without it. Saving puts it back.
         None => String::from_utf8(bytes).ok().map(|t| t.strip_prefix(MARK).map(String::from).unwrap_or(t)),
@@ -283,12 +332,19 @@ impl Tool for Read {
             if a.pages.is_some() && !is_pdf {
                 return Output::error("pages is only for PDF files. Use offset and limit.");
             }
-            let content = if is_pdf { pdf::text(&bytes, a.pages.as_deref()) } else { as_text(path, bytes) };
+            let damaged = if is_pdf { None } else { damaged(&bytes) };
+            let count = damaged.as_ref().map(|(_, count)| *count);
+            let content = match damaged {
+                Some((text, _)) => Ok(text),
+                None if is_pdf => pdf::text(&bytes, a.pages.as_deref()),
+                None => as_text(path, bytes),
+            };
             let mut text = match content {
                 Ok(t) => t,
                 Err(e) => return Output::error(e),
             };
             let mut out = String::with_capacity(text.len().min(TOTAL_BYTES) + 1024);
+            out += &count.map(says_damaged).unwrap_or_default();
             if notebook::is_one(path) {
                 match Notebook::parse(&text).map(|n| n.view()) {
                     Ok(view) => text = view,
