@@ -123,8 +123,9 @@ impl Assistant {
         if self.apart {
             return;
         }
-        let mut talks = goals.talks(user, c.model.clone()).takes(|title| match is_test(title) {
-            true => Err("Only the user begins a security test, with /targets test.".into()),
+        let is_on = || Targets::of_user().is_some_and(|t| t.is_on());
+        let mut talks = goals.talks(user, c.model.clone()).takes(move |title| match is_test(title) && !is_on() {
+            true => Err("Security tests are off. Only the user can turn them on and say what may be tested, with /targets in the window at their computer.".into()),
             false => Ok(()),
         });
         let session = self.session.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
@@ -137,6 +138,7 @@ impl Assistant {
             });
         }
         c.plugins.push(Arc::new(talks));
+        c.plugins.extend(Targets::of_user().map(|t| t.told()));
     }
 
     async fn desk(&self, before: &str, house: Arc<dyn House>) -> Result<Desk, String> {

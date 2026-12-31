@@ -1,9 +1,10 @@
 //! What a program offers its user for security tests: a command for the list, and tests as goals.
 //!
 //! - **Only the user types here** ([`Targets::command`]). No tool of a model may lead here, since each line is a yes to test something.
-//! - **A goal is a test by its words**: it begins with "Security test:". Only the user sets goals, so only they can begin one, and it is still
-//!   one after a restart. If testing is off, such a goal does not begin at all, since its agents would otherwise work without the rules.
-//! - **The question about the list** comes once the work begins, in the program that works on it ([`Tests::around`]).
+//! - **A goal is a test by its words**: it begins with "Security test:". An agent can propose one like any other goal, and it is
+//!   still one after a restart. If testing is off, such a goal does not begin at all, since its agents would otherwise work without the rules.
+//! - **The question about the list** comes once the work begins, in the program that works on it ([`Tests::around`]), if the user did not say yes
+//!   to just this list before.
 
 use crate::area::Area;
 use crate::targets::{Limits, Ports, Target, Targets};
@@ -18,7 +19,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, PoisonError};
 
 /// How the words of a goal begin that is a test.
-const TEST: &str = "Security test:";
+pub(crate) const TEST: &str = "Security test:";
 /// Finds that are named at once.
 const OFFERS: usize = 60;
 

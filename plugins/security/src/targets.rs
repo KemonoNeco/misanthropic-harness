@@ -478,6 +478,11 @@ impl Targets {
         Arc::new(Keeper(self.clone()))
     }
 
+    /// For a conversation whose agent can propose goals: tells it how it begins a test. It adds nothing while testing is off.
+    pub fn told(&self) -> Arc<dyn Plugin> {
+        Arc::new(Told(self.clone()))
+    }
+
     pub(crate) fn close(&self, to: &mut Registry) -> io::Result<()> {
         // What is not there yet counts by the folder that it will be in.
         let real = |p: &Path| p.ancestors().find_map(|a| Some(a.canonicalize().ok()?.join(p.strip_prefix(a).ok()?))).unwrap_or_else(|| p.into());
@@ -498,6 +503,24 @@ impl Plugin for Keeper {
     fn register(&self, to: &mut Registry) -> io::Result<()> {
         // Somebody can work in their home. Then the file is as closed as elsewhere, only no test can run there.
         to.close(&self.0.file);
+        Ok(())
+    }
+}
+
+struct Told(Targets);
+
+impl Plugin for Told {
+    fn name(&self) -> &str {
+        "security-tests"
+    }
+    fn register(&self, to: &mut Registry) -> io::Result<()> {
+        if self.0.is_on() {
+            to.instructions(&format!(
+                "The user turned security tests on. If they want one, propose a goal that begins with \"{}\", and say in it what to look for. It can only \
+                 reach what is on their list of targets, which only they can see and change, with /targets in the window at their computer.",
+                crate::desk::TEST
+            ));
+        }
         Ok(())
     }
 }
@@ -570,7 +593,7 @@ fn place(address: IpAddr) -> &'static str {
 }
 
 /// Looks up where the names lead now, and asks the user whether these may be tested. Only their yes gives a list.
-pub(crate) async fn freeze(from: &Targets, resolver: &dyn Resolver, most: Option<u32>, goal: &str, user: &dyn Approver) -> Result<Frozen, String> {
+pub(crate) async fn freeze(from: &Targets, resolver: &dyn Resolver, most: Option<u32>, user: &dyn Approver) -> Result<Frozen, String> {
     let (targets, ports) = (from.list()?, from.list_ports()?);
     let (areas, except) = (from.list_areas()?, from.list_except()?);
     if targets.is_empty() && ports.is_empty() && areas.is_empty() {
@@ -592,7 +615,7 @@ pub(crate) async fn freeze(from: &Targets, resolver: &dyn Resolver, most: Option
         return Err(format!("{what} is on the list, and {except} among what is never tested. Take out one of them."));
     }
     // Anything else than what they saw gives another checksum. The file is closed to all agents, so none can write a yes there.
-    let agreed = hash(&json!([goal, list, most]).to_string());
+    let agreed = hash(&json!([list, most]).to_string());
     if from.has_agreed(&agreed) {
         return Ok(list);
     }
@@ -611,8 +634,9 @@ pub(crate) async fn freeze(from: &Targets, resolver: &dyn Resolver, most: Option
         ""
     };
     let says = format!(
-        "A security test of these targets begins. Only they can be reached, at these addresses, with {}.{raw}{grows}{around} Say yes only if all of them are yours \
-         to test, or their owner allowed it. The yes is for this goal, also if you go on with it later, until the list or an address changes.\n{}",
+        "A security test of these targets begins. Only they can be reached, at these addresses, with {} in each test.{raw}{grows}{around} Say yes only if all of them are yours \
+         to test, or their owner allowed it. The yes is for later tests too, also those that an agent begins, until the list or an address changes or \
+         you turn testing off.\n{}",
         most.map_or("no limit on the number of requests".into(), |n| format!("at most {n} requests")),
         list.lines(|a| format!("{a}{}", place(a))).join("\n")
     );

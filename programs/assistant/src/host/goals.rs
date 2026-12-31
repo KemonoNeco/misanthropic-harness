@@ -5,7 +5,6 @@ use super::{lock, Cause, ForOwner, Front, Host, Known, Readers};
 use futures::future::BoxFuture;
 use misan_harness::guard::{Answer, Approver, Choice, Question, Secret, SecretAsk};
 use misan_plugin_goals::Desk;
-use misan_plugin_security::is_test;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -80,8 +79,7 @@ impl<F: Front> Host<F> {
             let news: Arc<Mutex<ForOwner>> = self.for_owner.clone();
             // Without the marks around it, since more comes behind it.
             let before = format!("{} ", self.front.command("goal").trim_matches('`'));
-            let goals = a.goals(&before, Arc::new(user), move |text| lock(&news).waiting.push(text.into())).await?;
-            Ok::<_, String>(goals.leaves(|title| is_test(title).then(|| "A security test only begins at your computer. Elsewhere it can be shown, paused and stopped.".into())))
+            a.goals(&before, Arc::new(user), move |text| lock(&news).waiting.push(text.into())).await
         };
         self.goals.get_or_try_init(begin).await
     }
