@@ -1,0 +1,48 @@
+plugins/goals/src/types.rs
+  s_007301b4ffd0cc::t_e7f735e8fa0e72 122-123,190-191,200,819-820
+docs/goals.md
+  s_007301b4ffd0cc::t_6cb6179be5f985 22
+  s_007301b4ffd0cc::t_1630382a9adabc 99,103-105,127,171
+plugins/goals/src/overview.rs
+  s_007301b4ffd0cc::t_e7f735e8fa0e72 225
+plugins/goals/src/tables.rs
+  s_007301b4ffd0cc::t_e7f735e8fa0e72 307-312
+plugins/goals/src/tools.rs
+  s_007301b4ffd0cc::t_ef8e58a4a736a1 836-843,851-852,999
+  s_007301b4ffd0cc::t_e7f735e8fa0e72 3-4,429,444,573,586,832-835,844-850,853-859,973-998
+  s_007301b4ffd0cc::t_9b860dee1953bb 654-663
+plugins/goals/tests/close.rs
+  s_007301b4ffd0cc::t_02ff2e9fa82343 8,175
+  s_007301b4ffd0cc::t_1630382a9adabc 134-136
+  s_007301b4ffd0cc::t_9b860dee1953bb 115,117-133,137-174,176-181
+  s_007301b4ffd0cc::t_db88ea3cb287db 1-7,9-114,116,182
+README.md
+  s_007301b4ffd0cc::t_6cb6179be5f985 208
+programs/bridge/src/look.rs
+  s_007301b4ffd0cc::t_e7f735e8fa0e72 384,426
+plugins/goals/src/report.rs
+  s_007301b4ffd0cc::t_e7f735e8fa0e72 92,174,188,193-194
+plugins/goals/src/proof.rs
+  s_007301b4ffd0cc::t_e7f735e8fa0e72 200-201,206,219,285-294,317,348-349,360-366,368,563-566,727-735,1212-1213,1215,1290-1315,1355,1357
+  s_007301b4ffd0cc::t_6cb6179be5f985 1,5
+plugins/goals/tests/common/crew.rs
+  s_007301b4ffd0cc::t_9b860dee1953bb 59-63,69-70
+plugins/goals/src/planner.rs
+  s_007301b4ffd0cc::t_e7f735e8fa0e72 55-59
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "dc1a45cac22c07cf35f094715c6a7ca515352290",
+  "prompts": {},
+  "sessions": {
+    "s_007301b4ffd0cc": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "8173afb7-f326-4e40-8a70-fa64d6cf8282",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "KemonoNeco <71939623+KemonoNeco@users.noreply.github.com>"
+    }
+  }
+}
