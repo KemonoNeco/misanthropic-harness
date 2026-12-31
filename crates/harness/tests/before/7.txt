@@ -113,12 +113,16 @@ events
 events_by_session
 events_by_start
 events_pkey
+feedback
+feedback_pkey
 holders
 holders_pkey
 outputs
 outputs_pkey
 records
 records_pkey
+seen
+seen_pkey
 sessions
 sessions_by_time
 sessions_pkey

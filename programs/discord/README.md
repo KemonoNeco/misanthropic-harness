@@ -22,7 +22,7 @@ Only the owner, known by their Discord user id.
 
 With `--work DIR`, all in a channel talk to the same agent, which has all tools of the harness. It is told your Discord user id, and to
 trust nobody else. **That is an instruction and no lock:** someone may talk the model into using a tool for them. Then only the guard is left. It asks
-you about what no rule covers, but not about files in the work folder, and in [auto mode](#commands) a model decides instead of you. So
+you about what no rule covers, but not about files in the work folder, and in [auto mode](#commands) another model decides instead of you. So
 only let people in the channel whom you would let near your computer, or leave out `--work`: then it has no tool that runs commands or changes files.
 
 - **As in the terminal, it changes files in that folder without asking.** For other places, and for commands that no rule covers, it asks. So
@@ -124,7 +124,8 @@ They have the names of the [window in the terminal](../../README.md#in-the-termi
 | `!decisions` | [who decided about each call](../../README.md#who-decided). Only for you, in direct messages. `!decisions export NAME` writes a file into the folder `exports` of the bot |
 | `!continue`, `!undo` | go on after an error, take the last message back if nothing answered it |
 | `!channels [all or this]` | where it talks: in the whole server, or only in this channel |
-| `!auto [on or off]` | auto mode: you are only asked about what the model takes for dangerous and you did not allow. If you told it that it may do something, that holds until you take it back. Shutting down or wiping a drive needs your plain word, and for money and weakened protection you are always asked. All else runs, also deleting, sending and installing things. For what someone else's message led to, you are still asked if the harness wants a yes. The model can be wrong, and it is the same model that does the work. Off at first |
+| `!good [why]`, `!bad [style, content or refused, and why]` | notes [what you think](../../README.md#what-you-think-of-an-answer) of the last answer. A thumb up or down on any of its answers does the same |
+| `!auto [on or off]` | auto mode: you are only asked about what a judge takes for dangerous and you did not allow. The judge is a model of its own, which you name as `first` in `reviewers.json` in the home of the assistant, as [bounds.rs](../assistant/src/bounds.rs) shows. A second one, `cloud`, gets what the first is unsure about, if you name one. Without a judge you are still asked about each call, since the model that talks never judges itself. If you told it that it may do something, that holds until you take it back. Shutting down or wiping a drive needs your plain word, and for money and weakened protection you are always asked. All else runs, also deleting, sending and installing things. For what someone else's message led to, you are still asked if the harness wants a yes. The judge can be wrong. `!decisions check` shows you some of what it allowed. Off at first |
 | `!learned`, `!undo-learned NUMBER` | what it learned lately, and taking one of these back |
 | `!traffic [id]` | the newest web requests, or one of them, if you [recorded](../../README.md#what-was-sent-to-the-web) them. For the owner, in direct messages |
 | `!off`, `!on` | unload the model and load it again. Needs `--switch` |
@@ -160,7 +161,7 @@ With `--work`, it has tools for the servers that you are in, from [plugins/disco
 
 - **Only while it answers you.** For a message of anyone else, they refuse. This is no matter of what the model was told.
 - They leave servers alone that you are not in, and direct messages.
-- Looking needs no yes. Changes are up to the [guard](#who-is-trusted), and in auto mode to the model. You are always asked about changes of
+- Looking needs no yes. Changes are up to the [guard](#who-is-trusted), and in auto mode to the judge. You are always asked about changes of
   permissions, such as who has which role, and about changes with `DiscordApi`.
 - The bot needs the Discord permissions for them, such as Ban Members or Manage Channels, and its role must be above the roles of those it moderates.
   To list all members, turn on **Server Members Intent** for it in the developer portal.

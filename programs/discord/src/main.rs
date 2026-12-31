@@ -388,12 +388,10 @@ impl Taken {
         let found = search::read(&data, |name| std::env::var(name).ok())?;
         let home = args.home()?;
         // What can't be used here is no reason not to talk.
-        let mut services = match &home {
+        let services = match &home {
             Some(h) => Services::read(h, &args.choices(), Some(&|t: &str| eprintln!("{t}")))?,
             None => Services::default(),
         };
-        // Who judges calls here is up to auto mode.
-        services.reviewers = None;
         let token = take(args.token_env.as_deref().unwrap_or("DISCORD_TOKEN"))?;
         let key = args.key_env.as_deref().map(take).transpose()?;
         let owner = args.owner.unwrap_or_default();

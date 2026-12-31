@@ -8,12 +8,13 @@ use crate::{At, Inner};
 use futures::future::BoxFuture;
 use misan_harness::guard::{self, Case, Reviewer};
 use misan_harness::model::Asker;
+use misan_harness::seen::chosen;
 use misan_harness::settings::display;
 use misan_harness::tools::cut;
 use serde_json::Value;
 use std::hash::{BuildHasher, RandomState};
 use std::panic::AssertUnwindSafe;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
@@ -72,13 +73,6 @@ fn opinion(v: Option<guard::Verdict>) -> Opinion {
     }
 }
 
-/// Whether this one is in the sample.
-fn chosen(share: f64) -> bool {
-    static N: AtomicU64 = AtomicU64::new(0);
-    let random = RandomState::new().hash_one(N.fetch_add(1, Ordering::Relaxed)) >> 11;
-    (random as f64) / ((1u64 << 53) as f64) < share
-}
-
 /// A place among those that may work at once. It is free again when this goes, also after a panic.
 struct Place(Arc<AtomicUsize>);
 
@@ -105,7 +99,7 @@ fn judge(by: &Arc<dyn Reviewer>, case: &Case, limit: Duration, asker: Asker) -> 
 
 impl Shadow {
     /// Starts what happens beside the session. This only looks and hands over.
-    fn also(&self, case: &Case, first: &Option<guard::Verdict>) {
+    fn also(&self, case: &Case, first: &Option<guard::Verdict>, by: Option<String>) {
         let o = &self.to.options;
         let allowed = matches!(first, Some(guard::Verdict::Allow));
         let sampled = allowed && chosen(o.spot_share);
@@ -125,7 +119,7 @@ impl Shadow {
             tool: case.tool.clone(),
             input: String::new(),
             says: case.says.clone(),
-            first: Verdict { model: self.first.model(), opinion: opinion(first.clone()) },
+            first: Verdict { model: by.unwrap_or_else(|| self.first.model()), opinion: opinion(first.clone()) },
             second: second.map(asked),
             spot: spot.map(asked),
             sampled,
@@ -167,8 +161,12 @@ fn finish(
 impl Reviewer for Shadow {
     fn review<'a>(&'a self, case: &'a Case) -> BoxFuture<'a, Option<guard::Verdict>> {
         Box::pin(async move {
-            let verdict = self.first.review(case).await;
-            self.also(case, &verdict);
+            // Of two that judge in turn, it is the one that had the last word. The history of decisions still has to hear of it.
+            let (verdict, by) = guard::who_decided(self.first.review(case)).await;
+            if let Some((decider, who)) = &by {
+                guard::decided_by(*decider, who);
+            }
+            self.also(case, &verdict, by.map(|(_, who)| who));
             verdict
         })
     }

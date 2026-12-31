@@ -626,6 +626,7 @@ impl App {
             "status" => self.status(),
             "copy" => self.copy(),
             "rename" => return self.rename(rest),
+            "good" | "bad" => self.rate(c.name == "good", rest),
             // Also while the agent works, since that is when it matters most.
             "folders" if rest.is_empty() => self.choose_folder(),
             "folders" => return self.take_folder(rest),
@@ -708,6 +709,15 @@ impl App {
             Err(e) => self.add(What::Error(format!("The session could not be renamed: {e}"))),
         }
         true
+    }
+
+    /// Also while the agent works, about the last answer that is saved.
+    fn rate(&mut self, good: bool, rest: &str) {
+        let (Some(store), Some(id)) = (&self.side.store, &self.session) else { return self.note("Nothing was said yet.") };
+        match store.feedback_command(id, good, if good { "/good" } else { "/bad" }, rest) {
+            Ok(said) => self.note(said),
+            Err(why) => self.note(why),
+        }
     }
 
     /// The service answers in its own time, and the window goes on meanwhile.

@@ -434,6 +434,8 @@ pub struct Assistant {
     /// Conversations get nothing that was learned in others, since the service may not see all of that.
     apart: bool,
     reviewers: Option<Arc<bounds::Reviewers>>,
+    /// They judge for auto mode alone, which a program puts around a conversation.
+    only_auto: bool,
     /// What counts what the user allows in the conversation that was made last.
     habits: Arc<Mutex<Option<Habits>>>,
 }
@@ -527,7 +529,7 @@ impl Assistant {
             true => Some(Upkeep::open(db, &home.join("upkeep"), jobs::all(&parts), now, Arc::new(ThisComputer))?),
             false => None,
         };
-        Ok(Assistant { parts, upkeep, project, log: Arc::default(), session: Arc::default(), apart: false, reviewers: None, habits: Arc::default() })
+        Ok(Assistant { parts, upkeep, project, log: Arc::default(), session: Arc::default(), apart: false, reviewers: None, only_auto: false, habits: Arc::default() })
     }
 
     /// Says that the home lies in this folder, where a program keeps all that it knows. Work by itself that can load web pages reads
@@ -761,7 +763,9 @@ impl Assistant {
             log = Some(outcomes);
         }
         if let Some(r) = &self.reviewers {
-            c.reviewer = Some(r.reviewer(log.as_deref(), session.as_ref()));
+            if !self.only_auto {
+                c.reviewer = Some(r.reviewer(log.as_deref(), session.as_ref(), None));
+            }
             r.keys.iter().for_each(|(name, key)| c.settings.hide_key(name, key));
         }
         c.settings.guard(&bounds::file(&p.home));

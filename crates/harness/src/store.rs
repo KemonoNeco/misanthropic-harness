@@ -14,7 +14,7 @@ use crate::decisions::{self, gap::Mark, Made};
 use crate::env::Hidden;
 use crate::guard::Shared;
 use crate::layers::is_name;
-use crate::model::{ErrorKind, Message, ModelError, ToolCall, ToolResult};
+use crate::model::{ErrorKind, Message, ModelError, Reply, ToolCall, ToolResult};
 use crate::history::{self, History};
 use crate::origin::{of_notice, of_result};
 use crate::record::hide_in;
@@ -92,12 +92,12 @@ const STEPS: &[&str] = &["
 ", "
     -- The files in which programs keep what was said in a session and how long it took, so that they go with it.
     CREATE TABLE records(session TEXT, file TEXT, PRIMARY KEY(session, file));
-", choices::TABLE];
+", choices::TABLE, crate::seen::TABLE, crate::feedback::TABLE];
 /// The tables that hold the text of a session.
 fn texts(w: &mut Work, session: &str) -> Result<Vec<String>, misan_database::Error> {
     let sql = "SELECT n FROM generate_series(0, 15) n WHERE satisfies_hash_partition('events'::regclass, 16, n, $1::text)";
     let n: i32 = w.rows(sql, &[&session])?[0].get(0);
-    Ok(vec!["sessions".into(), format!("events_{n}"), format!("state_{n}"), format!("words_{n}"), format!("decisions_{n}")])
+    Ok(vec!["sessions".into(), format!("events_{n}"), format!("state_{n}"), format!("words_{n}"), format!("decisions_{n}"), format!("seen_{n}"), format!("feedback_{n}")])
 }
 /// How long a deletion waits until its text is gone from the files too. With many sessions, the rest happens after it.
 const CLEAN: Duration = Duration::from_secs(5);
@@ -330,7 +330,7 @@ impl Store {
         self.until_saved(id, &|| {});
         let _alone = self.lock(id)?;
         let delete = |t: &mut Step| {
-            for table in ["words", "events", "state", "decisions", "steps"] {
+            for table in ["words", "events", "state", "decisions", "seen", "feedback", "steps"] {
                 t.run(&format!("DELETE FROM {table} WHERE session = $1"), values![id])?;
             }
             t.run("DELETE FROM sessions WHERE id = $1", values![id])?;
@@ -602,6 +602,7 @@ pub(crate) fn new_id() -> String {
 
 /// The kind of the lines that go to the approval history.
 const DECIDED: &str = "decided";
+const REFUSED: &str = "refused";
 
 /// One thing that happened, ready to be saved.
 #[derive(Clone, PartialEq)]
@@ -647,6 +648,11 @@ impl Line {
         Line { kind: "done", data: json(&(i, r)), words: None, by_user: false }
     }
 
+    /// The service of the model refused, and the conversation doesn't keep this reply.
+    pub fn refused(why: &str, reply: &Reply) -> Line {
+        Line { kind: REFUSED, data: crate::feedback::refused(why, reply), words: None, by_user: false }
+    }
+
     /// Someone or something decided about a call.
     pub fn decided(made: &Made) -> Line {
         Line { kind: DECIDED, data: json(made), words: None, by_user: false }
@@ -679,6 +685,8 @@ pub(crate) fn forget(unsaved: &mut Vec<Line>, message: &Message) {
         return;
     };
     unsaved[at] = Line { words: None, ..Line::message(&Message::User(String::new())) };
+    // What the model said to it can repeat it.
+    unsaved[at + 1..].iter_mut().filter(|l| l.kind == REFUSED).for_each(|l| l.data = "null".into());
     // `emptied` compares without keys, also those that nobody knows.
     let clean = without_keys(&data, &Hidden::default());
     for l in unsaved[at + 1..].iter_mut().filter(|l| l.kind == "fresh") {
@@ -1156,6 +1164,8 @@ impl Saver {
                 t.run(change, values![id, &self.session, &without])?;
             }
         }
+        // What the model said to it can repeat it.
+        t.run("DELETE FROM events WHERE session = $1 AND agent = $2 AND kind = $3 AND id > $4", values![&self.session, &self.agent, REFUSED, at])?;
         // The list showed this one if no other message of the user is left.
         let sql = "UPDATE sessions SET first = NULL WHERE id = $1 AND NOT EXISTS (SELECT 1 FROM events e JOIN words w
                    ON w.event = e.id AND w.session = e.session
@@ -1647,7 +1657,7 @@ mod tests {
             let (tool, input) = (format!("T{n}"), Value::from(n));
             Line::decided(&Made {
                 at: n, call: n.to_string(), tool, input, decided: decisions::Outcome::Allowed, decider: decisions::Decider::Person,
-                who: "user".into(), why: None, asked: None, took_ms: 1, part_of: None, says: None, asked_by: None,
+                who: "user".into(), why: None, asked: None, took_ms: 1, part_of: None, says: None, asked_by: None, seen: None,
             })
         };
         let mut unsaved = vec![line("one"), decided(1)];
@@ -2003,7 +2013,7 @@ mod tests {
             let decided = Line::decided(&Made {
                 at: i as i64, call: format!("{i:016x}"), tool: "Bash".into(), input: serde_json::json!({"command": words(400)}),
                 decided: decisions::Outcome::Allowed, decider: decisions::Decider::Person, who: "user".into(), why: Some(words(20)),
-                asked: Some("NoReviewer".into()), took_ms: 1, part_of: Some("goal 7".into()), says: Some(words(60)), asked_by: None,
+                asked: Some("NoReviewer".into()), took_ms: 1, part_of: Some("goal 7".into()), says: Some(words(60)), asked_by: None, seen: None,
             });
             let lines = [line(&words(60)), decided, line(&words(400))];
             let state = |k: &str, n| (k.to_string(), json(&format!("{i} {}", words(n))));

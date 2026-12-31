@@ -13,6 +13,7 @@ pub use gap::Gap;
 use crate::guard;
 use crate::layers::utc;
 use crate::requests::clean;
+use crate::seen::Seen;
 use crate::store::db::{values, Row, Step, Value as Bound, Wrong};
 use crate::store::{failed, json, millis, new_id, time, Store};
 use crate::tools::{cut, words};
@@ -182,6 +183,9 @@ pub(crate) struct Made {
     pub part_of: Option<String>,
     pub says: Option<String>,
     pub asked_by: Option<String>,
+    /// What is kept beside it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seen: Option<Seen>,
 }
 
 /// A line of the history. Known keys, and what has the form of one, are left out.
@@ -255,13 +259,17 @@ pub(crate) fn insert(t: &mut Step, session: &str, agent: &str, data: &str) -> Re
     // A key can have the same text as one of our own words, and then it can't be read. It must not hold up all else that is saved.
     let made: Made = serde_json::from_str(data).unwrap_or_else(|_| Made {
         at: millis(SystemTime::now()), call: String::new(), tool: String::new(), input: data.into(), decided: Outcome::NoVerdict,
-        decider: Decider::Rule, who: "unreadable".into(), why: None, asked: None, took_ms: 0, part_of: None, says: None, asked_by: None,
+        decider: Decider::Rule, who: "unreadable".into(), why: None, asked: None, took_ms: 0, part_of: None, says: None, asked_by: None, seen: None,
     });
     let sql = "INSERT INTO decisions(session, agent, at, call, tool, input, decided, decider, who, why, asked, took_ms, part_of, says, asked_by)
-               VALUES($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)";
-    t.run(sql, values![session, agent, made.at, &made.call, &made.tool, &made.input.to_string(), made.decided.name(),
+               VALUES($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15) RETURNING id";
+    let id = t.row(sql, values![session, agent, made.at, &made.call, &made.tool, &made.input.to_string(), made.decided.name(),
         made.decider.name(), &made.who, made.why.as_deref(), made.asked.as_deref(), made.took_ms, made.part_of.as_deref(),
-        made.says.as_deref(), made.asked_by.as_deref()]).map(drop)
+        made.says.as_deref(), made.asked_by.as_deref()], |r| r.number(0))?;
+    match (&made.seen, id) {
+        (Some(seen), Some(id)) => seen.insert(t, session, id, made.at),
+        _ => Ok(()),
+    }
 }
 
 fn decision(r: &Row) -> Result<Decision, Wrong> {

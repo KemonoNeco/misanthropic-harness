@@ -43,6 +43,8 @@ pub const ALL: &[Command] = &[
     command("branch", "", "go on in a copy, and keep this session as it is", Needs::Both),
     command("folders", "[folder to take back]", "where it changes files without asking, to take that back", Needs::Folders),
     command("rename", "name", "give this session a name", Needs::Store),
+    command("good", "[why]", "note that the last answer was good. Nothing of it goes to a model by itself", Needs::Store),
+    command("bad", "[style, content or refused, and why]", "note that the last answer was bad", Needs::Store),
     command("status", "", "the model, the session and how full it is", Needs::Nothing),
     command("copy", "", "put the last answer on the clipboard", Needs::Nothing),
     command("continue", "", "go on after an error or a limit", Needs::Nothing),

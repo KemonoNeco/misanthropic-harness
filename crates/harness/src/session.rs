@@ -51,6 +51,9 @@ pub struct Config {
     /// The larger work that this session belongs to, such as a goal. The history of decisions ([`crate::decisions`]) names it, also for the
     /// calls of sub-agents. A plugin finds it at [`Registry::part_of`]. Default: none.
     pub part_of: PartOf,
+    /// The share of the calls that a model allowed of which is kept what there was to see, for the user to check. See [`crate::seen`]. Default:
+    /// [`SHARE`](crate::seen::SHARE).
+    pub sample: f64,
     pub options: Options,
     /// Tools whose schema the model only gets when it asks for it through ToolSearch. This keeps requests small. But
     /// each time a tool is loaded, most services can't use their cache for the next request, and the whole conversation
@@ -166,6 +169,7 @@ impl Config {
             counts_as: CountsAs::Talk,
             requests: None,
             part_of: PartOf::default(),
+            sample: crate::seen::SHARE,
             options: Options::default(),
             hold_back: HELD.iter().map(|s| s.to_string()).collect(),
             skills,
@@ -556,7 +560,7 @@ pub async fn start(mut c: Config) -> io::Result<Agent> {
     let id = id.unwrap_or_else(|| saver.as_ref().map_or_else(new_id, |s| s.session().into()));
     let record = Arc::new(c.record.of(c.counts_as).about(&id, c.place.clone(), c.part_of.clone()));
     let shared = Shared::of(id, saver.as_ref().map(|s| s.outputs()).unwrap_or_default());
-    let shared = shared.keeping(c.requests, Counts::of(&record, "reviewer")).only_local(local.clone()).heard_by(c.wire);
+    let shared = shared.keeping(c.requests, Counts::of(&record, "reviewer")).only_local(local.clone()).heard_by(c.wire).sampling(c.sample);
     let shared = Arc::new(if over.is_some() { shared.asking_as(new_id()) } else { shared });
     shared.adopt(&c.refused);
     shared.knows_written(&c.written);

@@ -19,6 +19,7 @@ use crate::origin::{self, Foreign};
 use crate::plugin::{hooks, Agreed, Caller, Incoming, Look as Seen, Say, Who};
 use crate::record::{hide_each, ms, By, Counts, Decided, Entry, Recorder};
 use crate::requests::{clean, Requests};
+use crate::seen::{self, Seen as Kept};
 use crate::settings::{display, fold, more_in, Decision, Hit, Paths, Settings, Subject, Taken};
 use crate::tools::output::{is_of_connector, is_outside, names_connector, names_outside, Folder, Keeper};
 use crate::steer::Sender;
@@ -339,6 +340,8 @@ pub struct Shared {
     local: Option<LocalOnly>,
     /// Who hears of its web requests.
     wire: Option<Arc<dyn Wire>>,
+    /// The share of the calls that a model allowed of which is kept what there was to see.
+    sample: f64,
     /// Who gave the last reply of the main agent.
     answered: Mutex<Option<Giver>>,
     book: Mutex<Book>,
@@ -480,6 +483,10 @@ impl Shared {
 
     pub(crate) fn heard_by(self, wire: Option<Arc<dyn Wire>>) -> Shared {
         Shared { wire, ..self }
+    }
+
+    pub(crate) fn sampling(self, sample: f64) -> Shared {
+        Shared { sample, ..self }
     }
 
     pub(crate) fn local(&self) -> Option<&LocalOnly> {
@@ -828,10 +835,31 @@ pub fn decided_by(decider: Decider, who: &str) {
 }
 
 /// Says that this model was asked before the user and left the call to them, such as since it takes it for dangerous, or that it had no
-/// verdict if `why` is missing. That becomes a line of its own before that of the user. Call it in the same task as [`Approver::ask`].
+/// verdict if `why` is missing. That becomes a line of its own before that of the user. The same for a model that left it to another one. Call it in the
+/// same task as [`Approver::ask`] or [`Reviewer::review`].
 pub fn passed_on_by(model: &str, why: Option<&str>) {
     let outcome = if why.is_some() { Outcome::PassedOn } else { Outcome::NoVerdict };
     let _ = HOW.try_with(|how| how.lock().unwrap_or_else(PoisonError::into_inner).steps.push((outcome, model.into(), why.map(String::from))));
+}
+
+/// Like [`passed_on_by`] for a model that had no verdict, with the reason, such as that its service may not see the folder.
+pub fn failed_by(model: &str, why: &str) {
+    let _ = HOW.try_with(|how| how.lock().unwrap_or_else(PoisonError::into_inner).steps.push((Outcome::NoVerdict, model.into(), Some(why.into()))));
+}
+
+/// Does this, such as asking a reviewer in the place of the user, and also gives who decided there as [`decided_by`] told. That then doesn't count
+/// for the question around it, since the user may still get to answer. What models saw and passed on does.
+pub async fn who_decided<T>(decides: impl Future<Output = T>) -> (T, Option<(Decider, String)>) {
+    let (done, how) = with_how(decides).await;
+    if !how.saw.is_empty() {
+        judge_saw(&how.saw);
+    }
+    let _ = HOW.try_with(|all| {
+        let mut all = all.lock().unwrap_or_else(PoisonError::into_inner);
+        all.steps.extend(how.steps);
+        all.late = how.late.or(all.late.take());
+    });
+    (done, how.by)
 }
 
 /// Says that this model took too long to judge.
@@ -1372,6 +1400,7 @@ fn made(
         part_of: None,
         says: None,
         asked_by: None,
+        seen: None,
     }
 }
 
@@ -2311,24 +2340,13 @@ impl Guard {
             (self.blocks_in_a_row, self.blocks) = (0, 0);
             return Ok(Passes::Asked(noted));
         }
-        let earlier = self.history.len() - 1;
         // First, since these need the book too.
         let files = if let Access::Shell(c) = &plan.access { self.shared.would_run(c) } else { vec![] };
         let declined = self.shared.declined_calls();
-        let case = Case {
-            user_messages: self.shared.book().user_messages.clone(),
-            earlier_calls: self.task.iter().chain(self.history.iter().take(earlier)).cloned().collect(),
-            tool: call.name.clone(),
-            input: call.input.clone(),
-            files,
-            project: self.settings.project().into(),
-            paths: plan.access.paths().to_vec(),
-            effects: effects.to_vec(),
-            says: plan.says.clone(),
-            declined,
-        };
+        let case = self.case(call, plan, effects, files, declined);
         let since = Instant::now();
-        let (verdict, How { saw, by, late, .. }) = with_how(reviewer.review(&case)).await;
+        let (verdict, How { saw, by, late, steps }) = with_how(reviewer.review(&case)).await;
+        self.passed_on(call, number, steps);
         let saw = Some(saw).filter(|s| !s.is_empty());
         let decision = match &verdict {
             Some(Verdict::Allow) => (Decided::Allowed, None),
@@ -2346,8 +2364,13 @@ impl Guard {
         let late = late.filter(|_| outcome == Outcome::NoVerdict).map(|model| (Decider::TimeLimit, model));
         let by = late.or(by);
         let by = by.unwrap_or_else(|| (Decider::Model, Some(reviewer.model()).filter(|m| !m.is_empty()).unwrap_or_else(|| "reviewer".into())));
+        let is_sampled = outcome == Outcome::Allowed && by.0 == Decider::Model;
+        let judge = if by.0 == Decider::Model { by.1.clone() } else { reviewer.model() };
         let noted = self.note(call, hex(number), outcome, by, (decision.1.clone(), None), since.elapsed());
-        self.log(Judge::Reviewer(reviewer.model()), (decision.0, decision.1, saw), call, number, since);
+        if is_sampled {
+            self.samples(&case);
+        }
+        self.log(Judge::Reviewer(judge), (decision.0, decision.1, saw), call, number, since);
         match verdict {
             Some(Verdict::Allow) => {
                 self.blocks_in_a_row = 0;
@@ -2379,6 +2402,47 @@ impl Guard {
                 Err(e) if e.kind == "nobody" => refused("no verdict", "The reviewer reached no verdict, and nobody is there to ask, so this did not run. Try it once more. If that fails too, go on without it and tell the user."),
                 asked => asked.map(Passes::Asked),
             },
+        }
+    }
+
+    /// Notes the models that were asked before the one who decided.
+    fn passed_on(&mut self, call: &ToolCall, number: u64, steps: Vec<(Outcome, String, Option<String>)>) {
+        for (outcome, model, why) in steps {
+            self.note(call, hex(number), outcome, (Decider::Model, model), (why, None), Duration::ZERO);
+        }
+    }
+
+    /// What a judge gets to know about this call, which is the newest one.
+    fn case(&self, call: &ToolCall, plan: &Plan, effects: &[XEffect], files: Vec<Written>, declined: Vec<String>) -> Case {
+        let earlier = self.history.len().saturating_sub(1);
+        Case {
+            user_messages: self.shared.user_messages(),
+            earlier_calls: self.task.iter().chain(self.history.iter().take(earlier)).cloned().collect(),
+            tool: call.name.clone(),
+            input: call.input.clone(),
+            files,
+            project: self.settings.project().into(),
+            paths: plan.access.paths().to_vec(),
+            effects: effects.to_vec(),
+            says: plan.says.clone(),
+            declined,
+        }
+    }
+
+    /// Keeps what there was to see beside the last decision, without keys.
+    fn keeps_seen(&mut self, case: &Case, seen: impl FnOnce(String, &dyn Fn(String) -> String) -> Kept) {
+        let hidden = &self.settings.env.hidden;
+        let hide = |t| clean(t, std::slice::from_ref(hidden));
+        if let Some(line) = self.decided.as_mut().and_then(|d| d.last_mut()) {
+            line.seen = crate::review::seen(case).map(|text| seen(hide(text), &hide));
+        }
+    }
+
+    /// A model allowed this call. A few of those are kept, for the user to check.
+    fn samples(&mut self, case: &Case) {
+        let share = self.shared.sample;
+        if self.decided.is_some() && seen::chosen(share) {
+            self.keeps_seen(case, |text, _| Kept::sampled(text, share));
         }
     }
 
@@ -2420,6 +2484,8 @@ impl Guard {
             by: None,
             agent: self.who.name.clone(),
         };
+        // From now, since a file can be another one by the time they answer.
+        let case = self.decided.is_some().then(|| self.case(call, plan, effects, q.files.clone(), q.declined.clone()));
         // The question shows the exact call and its effects before the user answers.
         for e in effects {
             self.monitor.record(XFact::Disclosed { action: number, effect: *e });
@@ -2429,12 +2495,18 @@ impl Guard {
         // A model that stands before the user can have been too late, and then somebody else answered.
         let (answer, How { saw, by, steps, .. }) = with_how(approver.ask(&q)).await;
         let saw = Some(saw).filter(|s| !s.is_empty());
-        for (outcome, model, why) in steps {
-            self.note(call, hex(number), outcome, (Decider::Model, model), (why, None), Duration::ZERO);
-        }
+        let by_auto = steps.iter().rev().find(|(o, ..)| *o == Outcome::PassedOn).map(|(_, model, why)| format!("{model}: {}", why.as_deref().unwrap_or_default()));
+        let warned = by_auto.or_else(|| q.says.clone().filter(|_| why == Why::ReviewerAsks));
+        self.passed_on(call, number, steps);
         let (answer, by) = by_the_user(&q, answer, by);
         let (outcome, by, said) = answered(&answer, by);
+        let decider = by.0;
         let noted = self.note(call, hex(number), outcome, by, (said, Some(format!("{why:?}"))), since.elapsed());
+        match case {
+            Some(case) if decider == Decider::Person => self.keeps_seen(&case, |text, hide| Kept::by_user(text, warned.map(|w| shorten(&hide(w), SAID_BYTES)))),
+            Some(case) if decider == Decider::Model && outcome == Outcome::Allowed => self.samples(&case),
+            _ => {}
+        }
         if let (Some(line), Some(says)) = (self.decided.as_mut().and_then(|d| d.last_mut()), &q.says) {
             line.says = Some(shorten(&clean(says.clone(), std::slice::from_ref(&self.settings.env.hidden)), SAID_BYTES));
         }

@@ -613,10 +613,11 @@ impl<F: Front> Host<F> {
         self
     }
 
-    /// Gives it what the user set up in the home: a model for single tasks, a search service, and who works on goals.
+    /// Gives it what the user set up in the home: a model for single tasks, those that judge calls in auto mode, a search service, and who
+    /// works on goals.
     pub fn with_services(mut self, services: crate::services::Services) -> Host<F> {
         self.search = services.search.clone().or(self.search);
-        self.assistant = self.assistant.map(|a| services.join(a));
+        self.assistant = self.assistant.map(|a| services.join(a).judged_in_auto_mode_only());
         self
     }
 
@@ -638,12 +639,22 @@ impl<F: Front> Host<F> {
         self.work.is_some()
     }
 
-    /// Shows or changes whether the model judges calls instead of the owner.
+    /// The names of the models that judge calls in auto mode, or why there are none.
+    fn judges(&self) -> Result<String, String> {
+        let who = self.assistant.as_ref().ok_or("I have no folder for work, so there is nothing to judge.")?.who_judges();
+        who.map_err(|how| format!("no model is set up to judge calls, so I still ask you about each one. The model that you talk with never judges itself. {how}"))
+    }
+
+    /// Shows or changes whether a model judges calls instead of the owner.
     pub fn auto(&self, rest: &str) -> String {
         let on = match rest.to_ascii_lowercase().as_str() {
             "" => {
                 let now = if self.auto.load(Ordering::SeqCst) { "on: I only ask you about dangerous calls" } else { "off: I ask you about them" };
-                return format!("Auto mode is {now}. {} or {} changes it.", self.front.command("auto on"), self.front.command("auto off"));
+                let who = match self.judges() {
+                    Ok(who) => format!("{who} judges the calls."),
+                    Err(why) => format!("But {why}"),
+                };
+                return format!("Auto mode is {now}. {who} {} or {} changes it.", self.front.command("auto on"), self.front.command("auto off"));
             }
             "on" => true,
             "off" => false,
@@ -668,7 +679,11 @@ impl<F: Front> Host<F> {
             eprintln!("The history of decisions could not note auto mode: {e}");
         }
         if on {
-            format!("Auto mode is on. When you give me work, I only ask you about what the model takes for dangerous and you did not allow, and always about money and weakening protection. All else runs, also deleting, sending and installing things. The model can be wrong, and it is the same one that does the work. {} ends that.", self.front.command("auto off"))
+            let who = match self.judges() {
+                Ok(who) => who,
+                Err(why) => return format!("Auto mode is on, but {why}"),
+            };
+            format!("Auto mode is on. When you give me work, I only ask you about what a model takes for dangerous and you did not allow, what it can't judge, and always about money and weakening protection. All else runs, also deleting, sending and installing things. {who} judges that, and can be wrong. {} ends it.", self.front.command("auto off"))
         } else {
             "Auto mode is off. I ask you again.".into()
         }
@@ -1109,9 +1124,9 @@ impl<F: Front> Host<F> {
             let _one = lock(&making);
             let mut c = of.conversation(resume.as_deref())?;
             goals.iter().for_each(|g| of.talks_of_goals(&mut c, g, user.clone()));
-            Ok::<_, String>((c, of.beside()))
+            Ok::<_, String>((c, of.beside(), of.judges(auto::DANGER, auto::ALLOWED)))
         };
-        let (mut c, beside) = aside(make).await.map_err(|e| e.to_string())??;
+        let (mut c, beside, judges) = aside(make).await.map_err(|e| e.to_string())??;
         for rule in self.setup.allow.iter().map(String::as_str).chain(self.front.posting().iter().copied()) {
             c.settings = c.settings.allow(rule)?;
         }
@@ -1121,7 +1136,7 @@ impl<F: Front> Host<F> {
         c.settings.guard(&book_in(&self.setup.data));
         c.settings.guard(&self.setup.data.join(crate::search::FILE));
         c.model = beside.model(self.model(thread));
-        let auto = Arc::new(Auto::new(self.auto.clone(), c.model.clone(), self.setup.owner, known.clone()));
+        let auto = Arc::new(Auto::new(self.auto.clone(), judges, self.setup.owner, known.clone()));
         // Around the rest, which learns from what the owner answers.
         let owner = beside.user(self.front.owner(thread, true, cause(&known, self.setup.owner)));
         c.approver = Arc::new(Judged { auto: auto.clone(), owner, project: c.settings.project().into(), up_to_owner: self.front.up_to_owner() });
@@ -1407,6 +1422,18 @@ impl<F: Front> Host<F> {
         live.as_mut().ok_or_else(String::new)
     }
 
+    /// Notes what the owner thinks of an answer, by a sign on the message in which it was posted at this time. `good` is nothing if they took a sign back,
+    /// which `was` good or not. False if that message is no answer of the agent.
+    pub async fn rates(&self, thread: u64, text: &str, posted: std::time::SystemTime, good: Option<bool>, was: bool) -> bool {
+        let session = lock(&self.book).threads.get(&thread).and_then(|t| t.session.clone());
+        let (store, place, text) = (self.store.clone(), self.label_of(thread), text.to_string());
+        let done = aside(move || store.rate_posted(&place, session.as_deref(), &text, posted, good, was)).await.and_then(|done| done);
+        done.unwrap_or_else(|e| {
+            eprintln!("What the owner thinks of an answer in {thread} could not be saved: {e}");
+            false
+        })
+    }
+
     /// Does one of the owner's commands about the conversation of a thread. Gives what to post.
     pub async fn command(&self, thread: u64, name: &str, rest: &str) -> String {
         let session = lock(&self.book).threads.get(&thread).and_then(|t| t.session.clone());
@@ -1424,8 +1451,14 @@ impl<F: Front> Host<F> {
                 let done = aside(move || store.rename(&id, Some(&new))).await.and_then(|done| done);
                 return done.map_or_else(failed, |()| format!("This conversation is now called {name}."));
             }
+            ("good" | "bad", Some(id)) => {
+                let (store, id, rest, good) = (self.store.clone(), id.clone(), rest.to_string(), name == "good");
+                let called = self.front.command(name);
+                let said = aside(move || store.feedback_command(&id, good, &called, &rest)).await;
+                return said.map_or_else(failed, |said| said.unwrap_or_else(|why| why));
+            }
             ("resume", _) if rest.is_empty() => return self.saved(thread).await.unwrap_or_else(failed),
-            ("rename" | "branch" | "compact" | "continue" | "undo", None) => return "Nothing was said here yet.".into(),
+            ("rename" | "branch" | "compact" | "continue" | "undo" | "good" | "bad", None) => return "Nothing was said here yet.".into(),
             _ => {}
         }
         let room = self.room(thread);

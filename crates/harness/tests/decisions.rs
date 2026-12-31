@@ -549,7 +549,7 @@ fn whoever_can_answer_for_the_user_is_known() {
     /// A model, whose name the guard asks for.
     const MODEL: &str = "model";
     let known = [
-        ("crates/harness/src/guard.rs", "OneAtATime", PASSES), ("crates/harness/src/review.rs", "ModelReviewer", MODEL),
+        ("crates/harness/src/guard.rs", "OneAtATime", PASSES), ("crates/harness/src/review.rs", "ModelReviewer", MODEL), ("crates/harness/src/review.rs", "InTurn", SAYS),
         ("crates/harness/src/session.rs", "Ready", PASSES), ("crates/tui/src/link.rs", "User", PERSON), ("crates/tui/src/apart.rs", "Apart", PASSES), ("crates/tui/src/apart.rs", "AtTerminal", PERSON),
         ("plugins/example/src/again.rs", "Listens", PASSES), ("plugins/example/src/second.rs", "Both", PASSES),
         ("plugins/growth/src/review.rs", "Nobody", SAYS), ("plugins/habits/src/lib.rs", "Counts", PASSES),
