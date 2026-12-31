@@ -1,0 +1,36 @@
+crates/database/tests/outlives.rs
+  s_d1c47e8f50329a::t_032e6e91bcc7d9 1-52
+crates/apart/src/lib.rs
+  s_d1c47e8f50329a::t_542bf020bc5389 1-138
+README.md
+  s_d1c47e8f50329a::t_2d8f33e1220bdf 34
+crates/database/Cargo.toml
+  s_d1c47e8f50329a::t_384f2f70bb2793 22-24
+docs/architecture.md
+  s_d1c47e8f50329a::t_2d8f33e1220bdf 44,204-205
+crates/harness/tests/layers.rs
+  s_d1c47e8f50329a::t_384f2f70bb2793 23,25
+crates/database/src/server.rs
+  s_d1c47e8f50329a::t_384f2f70bb2793 484-491
+crates/apart/Cargo.toml
+  s_d1c47e8f50329a::t_875b681b86026d 1-9
+  s_d1c47e8f50329a::t_384f2f70bb2793 10-12
+Cargo.lock
+  s_d1c47e8f50329a::t_d842f8ff6ee982 2266-2273,2339
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "44a330e939e413733a35e124bdd2a27a7e2d5c92",
+  "prompts": {},
+  "sessions": {
+    "s_d1c47e8f50329a": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "745d16b5-f008-4ab8-80d0-49c8ba952efb",
+        "model": "claude-sonnet-5-6"
+      },
+      "human_author": "KemonoNeco <71939623+KemonoNeco@users.noreply.github.com>"
+    }
+  }
+}
