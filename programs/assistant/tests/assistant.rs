@@ -243,7 +243,7 @@ async fn a_service_gets_nothing_in_a_proof_from_folders_that_are_not_cleared() {
         let why = next(Some((base.shared(), &book, "S"))).await.unwrap_err();
         assert!(why.contains("misan-assistant clear S") && why.contains(&format!("{folder}\"")) && sent().is_empty(), "{folder}: {why}");
         let why = misan_assistant::trial::next_in(Some(&at("home")), &at("p"), model.clone(), None, vec![], Some((base.shared(), &book, "S"))).await.unwrap_err();
-        assert!(why.ends_with(&format!("{folder}\" --home \"{}\"", at("home").display())), "{why}");
+        assert!(why.ends_with(&format!("{folder}\" --home \"{}\"", misan_harness::settings::display(&at("home")))), "{why}");
         book.allow("S", &at(folder)).unwrap();
     }
     let before = (book.cleared().unwrap(), book.read().unwrap());
@@ -362,7 +362,7 @@ async fn a_service_sees_no_folder_that_was_not_cleared_and_not_what_was_learned_
     let Err(e) = a.conversation(None) else { panic!("it began") };
     assert!(e.contains("models.example may not see"), "{e}");
     // In this home, and not in the usual one.
-    assert!(e.ends_with(&format!("{}\" --home \"{}\"", private.display(), home.path().display())), "{e}");
+    assert!(e.ends_with(&format!("{}\" --home \"{}\"", misan_harness::settings::display(&private), misan_harness::settings::display(home.path()))), "{e}");
     // In its own folder, which is cleared, it is what it learned.
     let a = at(&far, None);
     assert_eq!(a.missing(None).unwrap(), (None, vec![private.clone()]));
@@ -1271,7 +1271,7 @@ async fn a_conversation_has_a_browser_and_proposed_servers_as_the_user_chose() {
     let (home, model) = (tempfile::tempdir().unwrap(), Arc::new(Friend::default()));
     let names = |c: &session::Config| c.mcp.iter().map(|s| s.name.clone()).collect::<Vec<_>>();
     let c = open(home.path(), Choices { browser: true, ..choices(home.path()) }, &model).conversation(None).unwrap();
-    assert!(names(&c) == ["browser"] && c.mcp_add && c.mcp[0].exactly().contains("browser/profile"));
+    assert!(names(&c) == ["browser"] && c.mcp_add && c.mcp[0].exactly().replace(r"\\", "/").replace('\\', "/").contains("browser/profile"));
     assert!(!Choices::default().browser);
     let a = open(home.path(), Choices { off: vec![Part::Tools], ..choices(home.path()) }, &model);
     let c = a.conversation(None).unwrap();
