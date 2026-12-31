@@ -689,7 +689,7 @@ struct Now {
     missing: Option<Words>,
     is_told: bool,
     /// The items without a decision that the planner heard of last.
-    stuck: Vec<NodeId>,
+    stuck: Vec<(NodeId, String)>,
     /// What the planner said last.
     said: Words,
     brake: Brake,
@@ -903,9 +903,9 @@ impl Engine {
                     let stuck = if is_last || mode::needs(&now.said.text).is_some() { vec![] } else { at.stuck.clone() };
                     if stuck != now.stuck {
                         // Dropped since, or some that nobody decided about: then it is too early for a look.
-                        let all = stuck.iter().map(|i| format!("#{i}")).collect::<Vec<_>>().join(", ");
+                        let all = stuck.iter().map(|(i, waits)| if waits.is_empty() { format!("#{i}") } else { format!("#{i} ({waits})") }).collect::<Vec<_>>().join(", ");
                         let text = format!("These items came to no end: {all}. Open each again with a better text, put another one in its place, or drop it with the reason. \
-                                            Until then the proofs are not looked at.");
+                                            One that waits can also get another `after` with the action change. Until then the proofs are not looked at.");
                         (now.missing, now.is_told) = ((!stuck.is_empty()).then(|| Words::from(text.as_str())), false);
                         now.stuck = stuck;
                         continue;
@@ -1024,12 +1024,15 @@ impl Engine {
             } else {
                 goals().all(|g| g.state == State::Proven).then_some(End::Done)
             };
-            let items = |state| graph.nodes.iter().filter(|n| n.kind == Kind::Item && n.state == state).map(|n| n.id).collect();
+            let items = |state| graph.nodes.iter().filter(|n| n.kind == Kind::Item && n.state == state).map(|n| n.id).collect::<Vec<_>>();
             // Without a manager they count as soon as their worker is gone.
             let reported = if hall.crew.manager { items(State::Reported) } else { vec![] };
             let is_stuck = |n: &&Node| n.kind == Kind::Item && matches!(n.state, State::Blocked | State::OutOfSteps | State::Stopped);
-            let stuck = graph.nodes.iter().filter(is_stuck).map(|n| n.id).collect();
-            Ok(At { end, open: items(State::Open), reported, stuck, news: crate::planner::has_news(&task.news()?, hall.given.load(Ordering::SeqCst)) })
+            let mut stuck: Vec<_> = graph.nodes.iter().filter(is_stuck).map(|n| (n.id, String::new())).collect();
+            let (open, waiting): (Vec<_>, Vec<_>) = items(State::Open).into_iter().map(|id| (id, graph.waits(id))).partition(|(_, w)| w.is_none());
+            let open = open.into_iter().map(|(id, _)| id).collect();
+            stuck.extend(waiting.into_iter().filter_map(|(id, waits)| Some((id, waits?))));
+            Ok(At { end, open, reported, stuck, news: crate::planner::has_news(&task.news()?, hall.given.load(Ordering::SeqCst)) })
         });
         match looked.await {
             Ok(at) => Ok(Some(at)),
@@ -1309,11 +1312,12 @@ impl Engine {
 /// How the graph stands.
 struct At {
     end: Option<End>,
+    /// What a worker can begin now.
     open: Vec<NodeId>,
     /// Handed in, and the manager has to look at them.
     reported: Vec<NodeId>,
-    /// Items that came to no end and that nobody decided about.
-    stuck: Vec<NodeId>,
+    /// Items that came to no end and that nobody decided about, and those that wait for something, with what for. While others work, that may still come.
+    stuck: Vec<(NodeId, String)>,
     /// Something changed that the planner has not seen.
     news: bool,
 }

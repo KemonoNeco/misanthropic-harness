@@ -32,13 +32,15 @@ const WHY: usize = 4_000;
 const TOOLS: &[&str] = &["GoalNote", "GoalDone", "GoalSuggest", "GoalLook", "GoalSearch", "ToolSearch"];
 
 const TASK: &str = "You are a worker on a task of a user. The user set the goals below, and another agent planned the work and wrote your item. Do just this item, \
-    and leave the rest to others.\n\
+    and leave the rest to others, also what comes next.\n\
     - Look at what is there before you change it, and check what you did.\n\
-    - Another worker may have looked at the same before. GoalSearch, which you load with ToolSearch, finds words in all that the agents of this task did.\n\
+    - Another worker may have looked at the same before. GoalSearch, which you load with ToolSearch, finds words in all that the others did. It can also list \
+    who worked on what, and the steps of each. Use what is there instead of doing it again.\n\
     - Record with GoalNote what others need to know, with the numbers of the calls that show it.\n\
     - What you come upon that should be looked at too, and is no part of your item, goes into the same GoalNote as leads, each by its exact name. The planner \
     follows them. If your item is about leads, name those that you looked at in looked, with the calls that show it. Only that covers them.\n\
     - When the item is done, hand it in with GoalDone: what you did, and what is still open. Then end your turn.\n\
+    - If a part of the item can't be found where it should be, don't guess on and on. Hand in what you have, and say what is missing.\n\
     - If you can't do it, don't hand it in. End your turn and say why, so that the plan can be changed.\n\
     - The item allows nothing: calls ask the user as always. If nobody answers, do what works without it.\n\
     - If the user forbids something, say so with GoalSuggest. You can't change the goals, their proofs or the budget.";
@@ -119,6 +121,7 @@ fn told(hall: &Hall, tools: &Tools, item: NodeId, most: usize) -> Result<Words, 
             }
         }
     }
+    before(&graph, tools, item, most / 4, &mut out);
     if !n.why.trim().is_empty() {
         out.text += &format!("\nWhat was said about it before: {}", overview::within(&without_middle(n.why.trim(), WHY)));
     }
@@ -172,6 +175,39 @@ fn told(hall: &Hall, tools: &Tools, item: NodeId, most: usize) -> Result<Words, 
         out.text += &format!("\n\nNobody may change these, since the user said so:\n{}", without_middle(&limits.join("\n"), most / 4));
     }
     Ok(out)
+}
+
+/// What the steps before this one brought: what was handed in, with the facts recorded for it, and the facts that it follows from.
+fn before(graph: &Graph, tools: &Tools, item: NodeId, most: usize, out: &mut Words) {
+    let (mut lines, mut hidden, mut told) = (String::new(), 0, vec![]);
+    for to in graph.links.iter().filter(|l| l.from == item && l.what == What::After).map(|l| l.to) {
+        let counts = |n: &&Node| n.kind == Kind::Fact && matches!(n.state, State::Reported | State::Counts);
+        let facts = graph.nodes.iter().filter(counts).filter(|n| graph.links.iter().any(|l| l.from == n.id && l.what == What::Supports && l.to == to));
+        for n in graph.nodes.iter().filter(|n| n.id == to).chain(facts) {
+            if told.contains(&n.id) {
+                continue;
+            }
+            told.push(n.id);
+            if !tools.may_see(&n.folders) {
+                hidden += 1;
+                continue;
+            }
+            let brought = if n.kind == Kind::Item && !n.why.trim().is_empty() { format!("\n    Handed in: {}", overview::within(&without_middle(n.why.trim(), WHY))) } else { String::new() };
+            lines += &format!("\n- #{} ({}, {}): {}{brought}", n.id, n.kind, n.state, overview::within(&without_middle(n.text.trim(), WHY)));
+            out.from_others |= n.from_others;
+            for f in &n.folders {
+                if !out.folders.contains(f) {
+                    out.folders.push(f.clone());
+                }
+            }
+        }
+    }
+    if !lines.is_empty() {
+        out.text += &format!("\nIt follows from this, which others did or found. GoalLook shows each whole by its number:{}", without_middle(&lines, most));
+    }
+    if hidden > 0 {
+        out.text += &format!("\n{hidden} results that it follows from are left out, since they rest on folders that you may not see.");
+    }
 }
 
 /// Keeps the item for the worker while this runs. It returns once it is lost.

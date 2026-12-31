@@ -85,7 +85,8 @@ pub(crate) fn give_back_all(w: &mut Work, task: TaskId) -> Result<(), Error> {
 }
 
 impl Worker {
-    /// Takes the open item that was added first, for this time, if there is one and the task runs. A worker that has one
+    /// Takes the open item that was added first, for this time, if there is one and the task runs. One that comes after something that isn't done
+    /// yet has to wait ([`Graph::waits_for`]). A worker that has one
     /// already gets that one again, so asking twice takes no second one.
     ///
     /// Name in `not` what this worker may not do or has to wait with, such as an item from a folder that isn't cleared for them, or
@@ -104,7 +105,10 @@ impl Worker {
                 return claim(r.get(0), r.get(1), r.get(2));
             }
             free_run_out(w, task)?;
-            let sql = "SELECT id FROM goal_nodes WHERE task = $1 AND kind = 'item' AND state = 'open' AND id <> ALL($2)
+            let sql = "SELECT id FROM goal_nodes i WHERE task = $1 AND kind = 'item' AND state = 'open' AND id <> ALL($2)
+                       AND NOT EXISTS(SELECT 1 FROM goal_links l JOIN goal_nodes n ON n.task = l.task AND n.id = l.to_id
+                           WHERE l.task = $1 AND l.from_id = i.id AND l.what = 'after'
+                           AND (n.kind, n.state) NOT IN (('item', 'done'), ('fact', 'reported'), ('fact', 'counts')))
                        ORDER BY id LIMIT 1";
             let Some(item) = w.rows(sql, &[&task.id().0, &not])?.first().map(|r| r.get::<_, i64>(0)) else { return Ok(None) };
             let sql = "INSERT INTO goal_claims(item, task, id, holder, until)

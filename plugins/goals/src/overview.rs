@@ -207,7 +207,16 @@ pub(crate) fn overview(view: &View, most: usize, own: Option<NodeId>, sight: &mu
     let part_of = |n: &Node| {
         let to = graph.links.iter().filter(|l| l.from == n.id && matches!(l.what, What::PartOf | What::Supports)).map(|l| l.to);
         let to = some(&to.collect::<Vec<_>>());
-        if to.is_empty() { to } else { format!(" for {to}") }
+        let mut out = if to.is_empty() { to } else { format!(" for {to}") };
+        let after = graph.links.iter().filter(|l| l.from == n.id && l.what == What::After).map(|l| l.to);
+        let after = some(&after.collect::<Vec<_>>());
+        if !after.is_empty() {
+            out += &format!(" after {after}");
+        }
+        if let Some(waits) = graph.waits(n.id).filter(|_| n.state == State::Open) {
+            out += &format!(", {waits}");
+        }
+        out
     };
     let why = |n: &Node| if n.why.trim().is_empty() { String::new() } else { format!("\n    Why: {}", within(&n.why)) };
     let plain = |n: &Node| format!("#{} {}{}: {}{}", n.id, n.state, part_of(n), within(&n.text), why(n));

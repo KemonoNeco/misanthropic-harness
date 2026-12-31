@@ -99,6 +99,9 @@ impl View {
     fn take_one(&self, given: &str) -> Result<(&Arc<dyn Evidence>, Shown), String> {
         let given = given.trim();
         let (what, id) = given.rsplit_once(' ').map_or(("", given), |(what, id)| (what.trim(), id));
+        if ["fact", "item", "hint", "call"].contains(&what) && !self.brings.iter().any(|e| e.what() == what) {
+            return Err(format!("{given:?} is known to all here and isn't brought. Leave it out of brought, and name it in the text."));
+        }
         let from = match self.brings.iter().find(|e| e.what() == what) {
             Some(e) => e,
             None if what.is_empty() && self.brings.len() == 1 => &self.brings[0],
