@@ -478,13 +478,17 @@ impl Server {
             };
             #[cfg(not(unix))]
             let mut c = self.program("pg_ctl");
-            #[cfg(not(unix))]
-            c.stdin(Stdio::null());
             c.args(["start", "-w", "-t", &START.as_secs().to_string()]);
             c.arg("-o").arg(format!("-p {port} {}", self.settings(cfg!(windows)))).arg("-D").arg(self.data());
             // The server keeps what it gets here, so waiting for the end of its output would never end.
-            c.arg("-l").arg(&log).stdout(Stdio::null()).stderr(Stdio::null());
-            failed = Some(c.status().map_err(wrong)?).filter(|s| !s.success());
+            c.arg("-l").arg(&log);
+            #[cfg(not(windows))]
+            let done = c.stdout(Stdio::null()).stderr(Stdio::null()).status();
+            // It goes on after us, so it must get no handle of ours. `Command` passes on all, also with nothing as its output,
+            // and a file that our output goes to could then not be moved while it runs.
+            #[cfg(windows)]
+            let done = misan_apart::status(&c);
+            failed = Some(done.map_err(wrong)?).filter(|s| !s.success());
             started |= failed.is_none();
         }
     }
