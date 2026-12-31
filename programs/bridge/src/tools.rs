@@ -22,8 +22,12 @@ pub enum Ask {
     List { from: usize },
     Read { goal: i64, number: Option<i64>, call: Option<i64>, from: usize },
     Search { words: String, goal: Option<i64>, kind: Option<Sort>, state: Option<String>, from: usize },
-    /// How many of the files are checked that a goal is about.
+    /// How far the map of a goal was gone through, and how many of the files are checked that it is proven by.
     Coverage { goal: i64 },
+    /// What was found, and nobody looked at yet.
+    Leads { goal: Option<i64>, from: usize },
+    /// What changed in a goal after the change with this number.
+    Changes { goal: i64, after: i64, from: usize },
     Items { goal: Option<i64>, from: usize },
     Hint { goal: i64, text: String },
     Withdraw { goal: i64, item: i64, why: String },
@@ -66,8 +70,18 @@ struct Coverage {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Items {
+struct Several {
     goal: Option<i64>,
+    #[serde(default)]
+    from: usize,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Changes {
+    goal: i64,
+    #[serde(default)]
+    after: i64,
     #[serde(default)]
     from: usize,
 }
@@ -101,7 +115,9 @@ impl Ask {
             }),
             "search_results" => one(input, |a: Search| Ask::Search { words: a.words, goal: a.goal, kind: a.kind, state: a.state, from: a.from }),
             "read_coverage" => one(input, |a: Coverage| Ask::Coverage { goal: a.goal }),
-            "list_items" => one(input, |a: Items| Ask::Items { goal: a.goal, from: a.from }),
+            "list_leads" => one(input, |a: Several| Ask::Leads { goal: a.goal, from: a.from }),
+            "list_changes" => one(input, |a: Changes| Ask::Changes { goal: a.goal, after: a.after, from: a.from }),
+            "list_items" => one(input, |a: Several| Ask::Items { goal: a.goal, from: a.from }),
             "add_hint" => one(input, |a: Hint| Ask::Hint { goal: a.goal, text: a.text }),
             "withdraw_item" => one(input, |a: Withdraw| Ask::Withdraw { goal: a.goal, item: a.item, why: a.why }),
             _ => return None,
@@ -115,6 +131,8 @@ impl Ask {
             Ask::Read { goal, number, call, .. } => ("read_goal", json!({"goal": goal, "number": number, "call": call})),
             Ask::Search { words, goal, .. } => ("search_results", json!({"words": clean(words), "goal": goal})),
             Ask::Coverage { goal } => ("read_coverage", json!({ "goal": goal })),
+            Ask::Leads { goal, .. } => ("list_leads", json!({ "goal": goal })),
+            Ask::Changes { goal, after, .. } => ("list_changes", json!({"goal": goal, "after": after})),
             Ask::Items { goal, .. } => ("list_items", json!({ "goal": goal })),
             Ask::Hint { goal, text } => ("add_hint", json!({"goal": goal, "text": clean(text)})),
             Ask::Withdraw { goal, item, why } => ("withdraw_item", json!({"goal": goal, "item": item, "why": clean(why)})),
@@ -128,7 +146,8 @@ impl Ask {
     /// Where the answer begins.
     pub fn from(&self) -> usize {
         match self {
-            Ask::List { from } | Ask::Read { from, .. } | Ask::Search { from, .. } | Ask::Items { from, .. } => *from,
+            Ask::List { from } | Ask::Read { from, .. } | Ask::Search { from, .. } | Ask::Items { from, .. } | Ask::Leads { from, .. }
+            | Ask::Changes { from, .. } => *from,
             Ask::Coverage { .. } | Ask::Hint { .. } | Ask::Withdraw { .. } => 0,
         }
     }
@@ -180,9 +199,30 @@ pub fn list() -> Value {
         tool(
             "read_coverage",
             "Read the coverage of a goal",
-            "Counts how many files are checked for a goal that is proven by a share of files. It looks at the files as they are now, so one that \
-             changed since it was checked doesn't count.",
+            "Counts how far the map of a goal was gone through: for each kind of thing that agents found, how many were looked at, by this goal or another \
+             one of the project, and how many are planned or set aside. For a goal that is proven by a share of files, it also counts how many of them are \
+             checked. That looks at the files as they are now, so one that changed since it was checked doesn't count.",
             json!({"goal": number("The number of the goal")}),
+            json!(["goal"])
+        ),
+        tool(
+            "list_leads",
+            "List open leads",
+            "Lists what the agents of all goals, or of one, found and nobody looked at yet, with what led there. No work item is about these. Those that lie \
+             outside of what the user allowed stand apart, since they wait for the user.",
+            json!({"goal": number("Only of this goal"), "from": from}),
+            json!([])
+        ),
+        tool(
+            "list_changes",
+            "List changes of a goal",
+            "Lists what happened in a goal, the oldest first, and how it stands now. To follow one that is worked on, call it again with the `after` that the \
+             answer names, which gives only what came since.",
+            json!({
+                "goal": number("The number of the goal"),
+                "after": {"type": "integer", "minimum": 0, "description": "Only what came after the change with this number. Default: all"},
+                "from": from
+            }),
             json!(["goal"])
         ),
         tool(

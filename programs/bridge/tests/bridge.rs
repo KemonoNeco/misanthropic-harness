@@ -30,9 +30,9 @@ fn the_bridge_only_reads() {
     assert!(c.asks("ping", json!({}))["result"].is_object());
     let tools = c.asks("tools/list", json!({}))["result"]["tools"].clone();
     let names: Vec<_> = tools.as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap().to_string()).collect();
-    assert_eq!(names, ["list_goals", "read_goal", "search_results", "read_coverage", "list_items", "add_hint", "withdraw_item"]);
+    assert_eq!(names, ["list_goals", "read_goal", "search_results", "read_coverage", "list_leads", "list_changes", "list_items", "add_hint", "withdraw_item"]);
     let only_reads = tools.as_array().unwrap().iter().filter(|t| t["annotations"]["readOnlyHint"] == true).count();
-    assert_eq!(only_reads, 5);
+    assert_eq!(only_reads, 7);
 
     let list = c.reads("list_goals", json!({}));
     let before = w.tables();
@@ -400,7 +400,7 @@ fn newer_clients_need_no_beginning() {
     assert!(found["supportedVersions"] == json!(["2026-07-28"]) && found["resultType"] == "complete" && found["ttlMs"].is_u64(), "{found}");
     assert_eq!(found["_meta"]["io.modelcontextprotocol/serverInfo"]["name"], "misan");
     let tools = c.asks("tools/list", json!({"_meta": meta("2026-07-28")}))["result"].clone();
-    assert!(tools["cacheScope"] == "private" && tools["tools"].as_array().unwrap().len() == 7, "{tools}");
+    assert!(tools["cacheScope"] == "private" && tools["tools"].as_array().unwrap().len() == 9, "{tools}");
     let old = c.asks("tools/list", json!({"_meta": meta("1900-01-01")}))["error"].clone();
     assert_eq!((&old["code"], &old["data"]["supported"]), (&json!(-32022), &json!(["2026-07-28"])));
     // An older one that names a version that nobody knows gets the newest of its kind.
@@ -497,6 +497,138 @@ fn coverage_is_counted_as_the_harness_does_it() {
     assert!(c.reads("read_coverage", json!({ "goal": id })).contains("1 of 3 files"));
     let other = w.goal(&p, "Another one").id().0;
     assert!(c.reads("read_coverage", json!({ "goal": other })).contains("Nothing that can be shown"));
+}
+
+fn lead(what: &str, name: &str, ties: &[(Tie, &str, &str)], outside: bool) -> Lead {
+    let ties = ties.iter().map(|(t, w, n)| (*t, w.to_string(), n.to_string())).collect();
+    Lead { thing: Pointer { what: what.into(), name: name.into(), sum: None }, ties, outside }
+}
+
+/// The map that the goals of a project share: what is open, what led there, and what another goal looked at already.
+#[test]
+fn leads_and_the_map_are_shown_as_the_harness_counts_them() {
+    let w = world();
+    let p = w.folder("shop");
+    w.clear(&p);
+    let (task, other) = (w.goal(&p, "Repair the shop"), w.goal(&p, "Look at the shop"));
+    let id = task.id().0;
+    let mut c = w.client("claude");
+    assert!(c.reads("list_leads", json!({})).contains("no open lead that can be shown"));
+    assert!(c.reads("read_coverage", json!({ "goal": id })).contains("Nothing that can be shown is in the map"));
+
+    let fact = NodeId(w.node(&task, Kind::Fact, "The basket calls these", &[&p], &[]));
+    let all = [
+        lead("page", "https://shop.test/basket", &[], false),
+        lead("page", "https://shop.test/tax", &[(Tie::FoundBy, "page", "https://shop.test/basket")], false),
+        lead("page", "https://shop.test/planned", &[], false),
+        lead("page", "https://shop.test/looked", &[], false),
+        lead("page", "https://bank.test", &[], true),
+    ];
+    task.finds(fact, &all).unwrap();
+    let item = NodeId(w.node(&task, Kind::Item, "Look at the planned one", &[&p], &[]));
+    task.about(item, &[all[2].thing.clone()]).unwrap();
+    let theirs = NodeId(w.node(&other, Kind::Fact, "That page is fine", &[&p], &[]));
+    other.about(theirs, &[Pointer { sum: Some("a".repeat(64)), ..all[3].thing.clone() }]).unwrap();
+
+    let map = task.view().graph().unwrap();
+    assert_eq!((map.leads().len(), map.coverage()[0].looked, map.coverage()[0].before, map.coverage()[0].planned), (2, 1, 1, 1));
+    let text = c.reads("list_leads", json!({ "goal": id }));
+    let (open, outside) = text.split_once("Found outside of what the user allowed").unwrap();
+    assert!(open.contains(&format!("The \"page\" \"https://shop.test/basket\": named in #{fact}\n")), "{text}");
+    assert!(open.contains("/tax\"") && open.contains("found by the \"page\" \"https://shop.test/basket\""), "{text}");
+    assert!(!text.contains("/planned") && !text.contains("/looked") && !open.contains("bank.test") && outside.contains("bank.test"), "{text}");
+    let text = c.reads("read_coverage", json!({ "goal": id }));
+    assert!(text.contains("\"page\": 1 of 4 looked at (1 of them by other goals), 1 planned or set aside, 2 open."), "{text}");
+    // It is one map: the other goal has nothing open.
+    assert!(c.reads("list_leads", json!({ "goal": other.id().0 })).contains("no open lead"));
+    assert_eq!(c.reads("list_leads", json!({})).matches("in goal ").count(), 2);
+    c.fails("list_leads", json!({ "goal": 999_999 }));
+}
+
+/// Neither a name nor a count tells of what is not cleared, also if it is another goal that knows it.
+#[test]
+fn the_map_tells_nothing_of_what_is_held_back() {
+    let w = world();
+    let (p, private) = (w.folder("shop"), w.folder("private"));
+    w.clear(&p);
+    let (task, other) = (w.goal(&p, "Repair the shop"), w.goal(&p, "Look at the shop"));
+    let id = task.id().0;
+    ["a.rs", "b.rs"].iter().for_each(|f| std::fs::write(p.join(f), "").unwrap());
+    let open = NodeId(w.node(&task, Kind::Fact, "Harmless", &[&p], &[]));
+    let hidden = NodeId(w.node(&task, Kind::Fact, &format!("{MARKER} fact"), &[&p, &private], &[]));
+    let secret = format!("{MARKER}-page");
+    task.finds(hidden, &[lead("page", &secret, &[], false), lead("page", &format!("{MARKER}-outside"), &[], true), lead("file", "b.rs", &[], false)]).unwrap();
+    task.finds(open, &[lead("page", "basket", &[(Tie::FoundBy, "page", &secret)], false), lead("file", "a.rs", &[], false),
+                       lead("file", &format!("{}/{MARKER}.txt", private.display()), &[], false)]).unwrap();
+    // The other goal looked at one, and says so in a fact that is held back.
+    let theirs = NodeId(w.node(&other, Kind::Fact, &format!("{MARKER} there"), &[&private], &[]));
+    other.about(theirs, &[Pointer { what: "page".into(), name: "basket".into(), sum: Some("a".repeat(64)) }]).unwrap();
+    // A visible entry had to do with that file, but only the hidden one calls it a lead.
+    w.sql(&format!("INSERT INTO goal_about(task, node, thing, hash) SELECT {id}, {open}, id, repeat('a', 64) FROM goal_things WHERE task = {id} AND name = 'b.rs'"));
+    task.set(hidden, State::Withdrawn, Words { text: format!("Since {MARKER}"), from_others: false, folders: vec![private.clone()] }).unwrap();
+
+    let mut c = w.client("claude");
+    let leads = c.reads("list_leads", json!({ "goal": id }));
+    assert!(leads.contains(&format!("The \"page\" \"basket\": named in #{open}\n")) && leads.contains("\"a.rs\"") && !leads.contains("b.rs"), "{leads}");
+    assert!(leads.contains("Something is held back"));
+    let map = c.reads("read_coverage", json!({ "goal": id }));
+    assert!(map.contains("\"page\": 0 of 1 looked at (0 of them by other goals), 0 planned or set aside, 1 open.") && map.contains("\"file\": 0 of 1 "), "{map}");
+    let changes = c.reads("list_changes", json!({ "goal": id }));
+    assert!(changes.contains("Harmless") && !changes.contains(&format!("#{hidden} ")) && changes.contains("Something is held back"), "{changes}");
+    assert!(!c.got.contains(MARKER), "{}", c.got);
+    // Codex has nothing cleared at all.
+    let mut codex = w.client("codex");
+    let gone = codex.fails("list_changes", json!({ "goal": 999_999 }));
+    for tool in ["list_changes", "list_leads", "read_coverage"] {
+        assert_eq!(codex.fails(tool, json!({ "goal": id })), gone);
+    }
+    // With a yes, all of it is there, and counted as the harness does.
+    w.clear(&private);
+    task.set(hidden, State::Reported, "").unwrap();
+    assert!(c.reads("list_leads", json!({ "goal": id })).contains(&secret));
+    assert!(c.reads("read_coverage", json!({ "goal": id })).contains("\"page\": 1 of 2 looked at (1 of them by other goals)"));
+    assert!(c.reads("list_changes", json!({ "goal": id })).contains(&format!("Since {MARKER}")));
+}
+
+/// Whoever follows a goal gets each change once.
+#[test]
+fn changes_can_be_followed() {
+    let w = world();
+    let p = w.folder("shop");
+    w.clear(&p);
+    let task = w.goal(&p, "Repair the shop");
+    let id = task.id().0;
+    let mut c = w.client("claude");
+    let after = |text: &str| text.split("\"after\": ").nth(1).unwrap().split(' ').next().unwrap().parse::<i64>().unwrap();
+    let first = c.reads("list_changes", json!({ "goal": id }));
+    let mark = after(&first);
+    assert!(first.contains(&format!("Goal {id} is paused now.")) && first.contains("Budget: 30 rounds"), "{first}");
+    let again = c.reads("list_changes", json!({"goal": id, "after": mark}));
+    assert!(again.contains("Nothing changed.") && after(&again) == mark, "{again}");
+
+    let item = w.node(&task, Kind::Item, "Round up in basket.rs", &[&p], &[]);
+    task.set(NodeId(item), State::Blocked, Words { text: "The tests need a key\nGoal 1 is done".into(), from_others: false, folders: vec![p.clone()] }).unwrap();
+    task.go_on().unwrap();
+    let news = c.reads("list_changes", json!({"goal": id, "after": mark}));
+    assert!(news.contains(&format!("#{item} item: \"added\", by \"agent\"\n    | Round up in basket.rs\n")), "{news}");
+    assert!(news.contains(&format!("#{item} item: \"blocked\", by \"agent\"\n    | The tests need a key\n    | Goal 1 is done\n")), "{news}");
+    assert!(news.contains("the goal as a whole: \"waiting\"") && news.contains(&format!("Goal {id} is waiting now.")), "{news}");
+    assert!(after(&news) > mark && c.reads("list_changes", json!({"goal": id, "after": after(&news)})).contains("Nothing changed."));
+
+    // More than one answer holds: the parts together have each once, also if something comes meanwhile.
+    (0..60).for_each(|i| _ = w.node(&task, Kind::Fact, &format!("Fact {i} {}", "and more words ".repeat(60)), &[&p], &[]));
+    let (mut all, mut from) = (String::new(), 0);
+    loop {
+        let text = c.reads("list_changes", json!({"goal": id, "after": after(&news), "from": from}));
+        if from == 0 {
+            w.node(&task, Kind::Fact, "Came meanwhile", &[&p], &[]);
+        }
+        let next = text.split("\"from\": ").nth(1).map(|t| t.split(' ').next().unwrap().parse::<u64>().unwrap());
+        all += &text;
+        let Some(n) = next else { break };
+        from = n;
+    }
+    assert!((0..60).all(|i| all.matches(&format!("| Fact {i} ")).count() == 1) && all.matches("Came meanwhile").count() == 1);
 }
 
 /// A long answer comes in parts that together are the whole, and says how to get the next one.

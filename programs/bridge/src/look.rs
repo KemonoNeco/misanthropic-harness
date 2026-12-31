@@ -9,6 +9,7 @@ use misan_database::{random, Error};
 use misan_harness::local::Reach;
 use misan_harness::settings::display;
 use misan_plugin_goals::*;
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime};
 
@@ -100,6 +101,11 @@ impl Page<'_> {
         self.sight.sees(&of_node(&s.project, n))
     }
 
+    /// For something that a node is about which the client may see: the name of a page or a service comes from where the node does.
+    fn sees_thing(&self, s: &Seen, t: &Thing) -> bool {
+        t.what != "file" || self.sight.sees(&of_file(&s.project, &t.name))
+    }
+
     /// Who wrote it, so that nobody takes it for the word of the user.
     fn by(n: &Node) -> &'static str {
         match (n.kind, n.from_others) {
@@ -152,6 +158,9 @@ impl Page<'_> {
         self.quote(&c.output, most, &rest);
     }
 }
+
+/// Other goals that looked at something, with their real folder. Nothing for those that the client may not hear of.
+type Others = HashMap<TaskId, Option<(View, PathBuf)>>;
 
 pub struct Answers<'a> {
     home: &'a Home,
@@ -213,6 +222,8 @@ impl<'a> Answers<'a> {
             Ask::Read { goal, .. } => self.goal(goals, *goal, &mut page),
             Ask::Search { words, goal, kind, state, .. } => self.search(goals, words, *goal, (*kind, state.as_deref()), &mut page),
             Ask::Coverage { goal } => self.coverage(goals, *goal, &mut page),
+            Ask::Leads { goal, .. } => self.leads(goals, *goal, &mut page),
+            Ask::Changes { goal, after, .. } => self.changes(goals, *goal, *after, &mut page),
             Ask::Items { goal, .. } => self.items(goals, *goal, &mut page),
             Ask::Hint { .. } | Ask::Withdraw { .. } => no("This changes something."),
         };
@@ -434,8 +445,7 @@ impl<'a> Answers<'a> {
         }
         for t in &s.graph.things {
             let Some((_, sum)) = t.by.iter().find(|(by, _)| *by == n.id) else { continue };
-            // The name of a page or a service comes from where the node does.
-            if t.what != "file" || page.sight.sees(&of_file(&s.project, &t.name)) {
+            if page.sees_thing(&s, t) {
                 let looked = if sum.is_some() { ", looked at" } else { "" };
                 page.line(&format!("    About the {} {}{looked}", name(&self.home.settings, &t.what), name(&self.home.settings, &t.name)));
             }
@@ -531,9 +541,134 @@ impl<'a> Answers<'a> {
         Ok(())
     }
 
-    /// By the count that the harness itself goes by. Only numbers, and only of files in the project.
+    /// The map of a goal with only what the client may see of it, so that neither a name nor a count tells of the rest. What it says of that is
+    /// counted by the harness itself ([`Graph::coverage`] and [`Graph::leads`]).
+    fn map(&self, goals: &Goals, s: &Seen, page: &Page, others: &mut Others) -> Result<Graph, No> {
+        let nodes: Vec<Node> = s.graph.nodes.iter().filter(|n| page.sees_node(s, n)).cloned().collect();
+        let mut things = vec![];
+        for t in &s.graph.things {
+            let by: Vec<_> = t.by.iter().filter(|(id, _)| nodes.iter().any(|n| n.id == *id)).cloned().collect();
+            if by.is_empty() || !page.sees_thing(s, t) {
+                continue;
+            }
+            // A file is a lead since a fact or an item named it. If that one is held back, so is that it is a lead.
+            let names = |(id, sum): &(NodeId, Option<String>)| sum.is_none() && nodes.iter().any(|n| n.id == *id && matches!(n.kind, Kind::Fact | Kind::Item));
+            let is_lead = t.is_lead && (t.what != "file" || by.iter().any(names));
+            let mut before = vec![];
+            for (task, node) in t.before.iter().filter(|_| is_lead) {
+                if self.sees_other(goals, *task, *node, page, others)? {
+                    before.push((*task, *node));
+                }
+            }
+            things.push(Thing { by, is_lead, before, ..t.clone() });
+        }
+        let known: Vec<_> = things.iter().map(|t| (t.what.clone(), t.name.clone())).collect();
+        things.iter_mut().for_each(|t| t.ties.retain(|(_, what, name)| known.iter().any(|(w, n)| (w, n) == (what, name))));
+        Ok(Graph { nodes, links: s.graph.links.clone(), things, brought: vec![] })
+    }
+
+    /// Whether the client may see this node of another goal. Each goal is looked up once.
+    fn sees_other(&self, goals: &Goals, task: TaskId, node: NodeId, page: &Page, others: &mut Others) -> Result<bool, No> {
+        if !others.contains_key(&task) {
+            let found = match goals.earlier(task)? {
+                Some(view) => {
+                    let info = view.info()?;
+                    page.sight.sees_task(&view, &info, self.reach.as_ref())?.map(|project| (view, project))
+                }
+                None => None,
+            };
+            others.insert(task, found);
+        }
+        let Some(Some((view, project))) = others.get(&task) else { return Ok(false) };
+        Ok(view.node(node)?.is_some_and(|n| page.sight.sees(&of_node(project, &n))))
+    }
+
+    fn leads(&self, goals: &Goals, goal: Option<i64>, page: &mut Page) -> Result<(), No> {
+        let all = match goal {
+            Some(id) => vec![self.one(goals, id, page)?],
+            None => self.all(goals, page)?,
+        };
+        let (mut is_empty, mut others) = (true, Others::new());
+        for s in all {
+            let map = self.map(goals, &s, page, &mut others)?;
+            let outside = map.things.iter().filter(|t| t.outside).collect();
+            for (title, some) in [("Leads that nobody looked at and no work item is about", map.leads()), ("Found outside of what the user allowed, so it waits for them", outside)] {
+                if some.is_empty() {
+                    continue;
+                }
+                is_empty = false;
+                page.line(&format!("{title}, in goal {}:", s.info.id));
+                for t in some {
+                    let of = |text: &str| name(&self.home.settings, text);
+                    let ties = t.ties.iter().map(|(tie, what, n)| format!("{} the {} {}", if *tie == Tie::PartOf { "part of" } else { "found by" }, of(what), of(n)));
+                    let by = t.by.iter().map(|(id, _)| format!("named in #{id}"));
+                    page.line(&format!("  The {} {}: {}", of(&t.what), of(&t.name), by.chain(ties).collect::<Vec<_>>().join(", ")));
+                }
+            }
+        }
+        if is_empty {
+            page.line("There is no open lead that can be shown.");
+        }
+        Ok(())
+    }
+
+    /// How the goal stands comes last, since it can change between two parts of a long answer.
+    fn changes(&self, goals: &Goals, goal: i64, after: i64, page: &mut Page) -> Result<(), No> {
+        // Before the goal is read, so that nothing that comes meanwhile is passed over. That is told the next time.
+        let events = match goals.earlier(TaskId(goal))? {
+            Some(view) => view.events(after)?,
+            None => vec![],
+        };
+        let s = self.one(goals, goal, page)?;
+        page.line(&format!("Changes of goal {goal} after {after}:"));
+        let last = events.iter().map(|e| e.id).max().unwrap_or(after);
+        for e in &events {
+            let node = e.node.map(|id| s.graph.nodes.iter().find(|n| n.id == id));
+            let about = match node {
+                // One that is not there any more, or that the client may not see.
+                Some(None) => continue,
+                Some(Some(n)) if !page.sees_node(&s, n) => continue,
+                Some(Some(n)) => format!("#{} {}", n.id, n.kind),
+                None => "the goal as a whole".into(),
+            };
+            let of = |text: &str| name(&self.home.settings, text);
+            page.line(&format!("  {} {}, {about}: {}, by {}", e.id, time(e.at), of(&e.what), of(&e.who)));
+            // Nobody notes where words about the whole goal come from. For the others, the node has the folders of each reason.
+            let Some(Some(n)) = node else { continue };
+            if e.what == "added" {
+                page.quote(&n.text, ONE, &format!("read_goal with goal {goal} and number {} gives all of it.", n.id));
+                continue;
+            }
+            // Without folders, only the user and the harness said something about a goal.
+            let from = if n.kind.is_aim() && n.folders.is_empty() { of_user(&s.project, &e.words) } else { of_text(&s.project, &n.folders, &e.words) };
+            if !e.words.trim().is_empty() && page.sight.sees(&from) {
+                page.quote(&e.words, ONE, "The user sees all of it in the harness.");
+            }
+        }
+        if events.is_empty() {
+            page.line("  Nothing changed.");
+        }
+        page.line(&format!("\nGoal {goal} is {} now.", s.info.state));
+        page.budget(&s.info);
+        page.line(&format!("The same call with \"after\": {last} gives what came since."));
+        Ok(())
+    }
+
+    /// How far the map was gone through, and the files that a goal is proven by. Both by the counts that the harness itself goes by.
     fn coverage(&self, goals: &Goals, goal: i64, page: &mut Page) -> Result<(), No> {
         let s = self.one(goals, goal, page)?;
+        let map = self.map(goals, &s, page, &mut Others::new())?;
+        let covered = map.coverage();
+        if covered.is_empty() {
+            page.line("Nothing that can be shown is in the map of this goal yet.");
+        } else {
+            page.line(&format!("How far the map of goal {goal} was gone through:"));
+        }
+        for c in covered {
+            let open = c.all - c.looked - c.planned;
+            let what = name(&self.home.settings, &c.what);
+            page.line(&format!("  {what}: {} of {} looked at ({} of them by other goals), {} planned or set aside, {open} open.", c.looked, c.all, c.before, c.planned));
+        }
         let is_measured = |n: &&Node| matches!(n.proof, Some(Proof::Measure { .. }));
         let all: Vec<_> = s.graph.nodes.iter().filter(is_measured).filter(|n| page.sees_node(&s, n)).collect();
         if all.is_empty() {
