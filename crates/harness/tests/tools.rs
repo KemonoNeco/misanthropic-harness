@@ -26,6 +26,27 @@ async fn read_says_plainly_what_went_wrong() {
     assert!(!out.error && out.text.contains("empty"));
 }
 
+/// An old file can have a letter in another encoding. It is read to its end, and nothing changes it without a word.
+#[tokio::test]
+async fn a_text_with_a_damaged_letter_is_read_but_not_edited() {
+    let mut r = Rig::new();
+    let mut utf16 = vec![0xff, 0xfe];
+    utf16.extend("one\r\n".encode_utf16().chain([0xd800]).chain("two\r\n".encode_utf16()).flat_map(u16::to_le_bytes));
+    for (name, bytes) in [("old.cs", &b"// Entw\xfcrfe\nclass A {}\n"[..]), ("wide.cs", &utf16)] {
+        std::fs::write(r.root.join(name), bytes).unwrap();
+        let out = r.read(name).await;
+        assert!(!out.error && out.text.starts_with("[1 letter of this file is damaged") && out.text.contains("\n1\t"), "{}", out.text);
+        assert!(out.text.lines().nth(2).unwrap().starts_with("2\t") && out.text.contains('\u{fffd}'), "{}", out.text);
+        let edit = json!({"file_path": r.root.join(name), "old_string": "class", "new_string": "struct"});
+        let out = r.call("Edit", edit).await.unwrap();
+        assert!(out.error && out.text.contains("would be lost"), "{}", out.text);
+        assert_eq!(std::fs::read(r.root.join(name)).unwrap(), bytes);
+    }
+    // One in which nearly nothing can be read is no text.
+    std::fs::write(r.root.join("all.txt"), [0xcf, 0xf0, 0xe8, 0xe2, 0xe5, 0xf2, b'\n']).unwrap();
+    assert!(r.read("all.txt").await.text.contains("not text"));
+}
+
 #[tokio::test]
 async fn a_long_file_is_cut_with_a_way_to_go_on() {
     let mut r = Rig::new();

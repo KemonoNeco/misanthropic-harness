@@ -116,7 +116,9 @@ fn request(s: &mut impl Read) -> Option<Vec<u8>> {
         let text = String::from_utf8_lossy(&all).to_lowercase();
         if let Some(head) = text.find("\r\n\r\n") {
             let length = text[..head].split("content-length: ").nth(1).and_then(|r| r.lines().next()?.trim().parse().ok()).unwrap_or(0);
-            if all.len() >= head + 4 + length {
+            // An answer that comes before the end of a request can be lost.
+            let is_whole = !text[..head].contains("transfer-encoding: chunked") || all.ends_with(b"0\r\n\r\n");
+            if is_whole && all.len() >= head + 4 + length {
                 return Some(all);
             }
         }
@@ -185,7 +187,7 @@ pub struct Way {
 impl Way {
     pub fn new(trusted: &[&Authority], change: impl FnOnce(&mut Options)) -> Way {
         let heard = Arc::new(Heard::default());
-        let mut options = Options { ear: heard.clone(), gate: None, roots: trusted.iter().map(|a| a.root.clone()).collect() };
+        let mut options = Options { ear: heard.clone(), gate: None, roots: trusted.iter().map(|a| a.root.clone()).collect(), leaves_silently: cfg!(windows) };
         change(&mut options);
         let proxy = Proxy::start(options).unwrap();
         let mut file = tempfile::NamedTempFile::new().unwrap();
@@ -194,11 +196,24 @@ impl Way {
     }
 
     pub fn curl(&self, args: &[&str]) -> Output {
-        curl(&self.proxy.address(), self.file.path().to_str().unwrap(), args)
+        run_curl(&self.proxy.address(), self.file.path().to_str().unwrap(), args)
     }
 }
 
+/// A file with nothing in it.
+pub const NOTHING: &str = if cfg!(windows) { "NUL" } else { "/dev/null" };
+
+/// With other authorities than that of the proxy. Those of a test have no list of certificates that were called back, and the curl of Windows
+/// wants one.
 pub fn curl(proxy: &str, authorities: &str, args: &[&str]) -> Output {
+    let more: &[&str] = if cfg!(windows) { &["--ssl-no-revoke"] } else { &[] };
+    run_curl(proxy, authorities, &[more, args].concat())
+}
+
+fn run_curl(proxy: &str, authorities: &str, args: &[&str]) -> Output {
+    static HTTP2: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| text(&Command::new("curl").arg("--version").output().unwrap().stdout).contains("HTTP2"));
+    // The one of Windows can't speak it, and ends if it is asked to.
+    let args = args.iter().filter(|a| **a != "--http2" || *HTTP2);
     let mut c = Command::new("curl");
     for (name, _) in std::env::vars_os().filter(|(n, _)| n.to_string_lossy().to_lowercase().ends_with("_proxy")) {
         c.env_remove(name);
@@ -229,4 +244,19 @@ pub fn head(s: &mut impl Read) -> String {
         all.push(one[0]);
     }
     text(&all)
+}
+
+/// Starts to encrypt as a program that trusts the proxy, says nothing, and gives the certificate that it got.
+pub fn encrypts(s: &mut TcpStream, way: &Way) -> Vec<u8> {
+    use rustls::pki_types::pem::PemObject;
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(CertificateDer::from_pem_slice(way.proxy.authority().as_bytes()).unwrap()).unwrap();
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let c = rustls::ClientConfig::builder_with_provider(provider).with_safe_default_protocol_versions().unwrap();
+    let c = c.with_root_certificates(roots).with_no_client_auth();
+    let mut tls = rustls::ClientConnection::new(Arc::new(c), "localhost".try_into().unwrap()).unwrap();
+    while tls.is_handshaking() || tls.wants_write() {
+        tls.complete_io(s).unwrap();
+    }
+    tls.peer_certificates().unwrap()[0].to_vec()
 }

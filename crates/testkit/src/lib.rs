@@ -61,6 +61,15 @@ pub fn home() -> tempfile::TempDir {
     home
 }
 
+/// The tools as a model gets them, without the name of the folder that each session has for its scripts on Windows.
+pub fn of_any_session(tools: &Value) -> Value {
+    let text = tools.to_string();
+    let mut parts = text.split("fence/drafts/");
+    let first = parts.next().unwrap_or_default().to_string();
+    let rest = parts.map(|p| format!("fence/drafts/{}", p.trim_start_matches(|c: char| c.is_ascii_hexdigit() || c == '-')));
+    serde_json::from_str(&(first + &rest.collect::<String>())).expect("tools")
+}
+
 /// A reply that calls these tools.
 pub fn calls(list: &[(&str, Value)]) -> Reply {
     let call = |(i, (name, input)): (usize, &(&str, Value))| ToolCall {

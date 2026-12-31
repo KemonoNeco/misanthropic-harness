@@ -27,6 +27,11 @@ fn text(done: &Output) -> (String, String) {
     (String::from_utf8_lossy(&done.stdout).into_owned(), String::from_utf8_lossy(&done.stderr).into_owned())
 }
 
+/// A path as the programs show it.
+fn shown(path: &Path) -> String {
+    misan_harness::settings::display(path)
+}
+
 /// What it printed. It has to work.
 fn run(home: &Path, words: &[&str]) -> String {
     let done = command(home, words).output().unwrap();
@@ -76,10 +81,10 @@ impl Model for Reads {
 async fn two_programs_share_clearance_and_upkeep() {
     let (home, folder) = (misan_testkit::home(), tempfile::tempdir().unwrap());
     let (home, dir) = (home.path(), folder.path().canonicalize().unwrap());
-    let name = dir.to_str().unwrap();
+    let name = &*shown(&dir);
     let files = ["QUARTZ", "GARNET", "TOPAZ"].map(|word| {
         std::fs::write(dir.join(word), format!("It says {word}!")).unwrap();
-        dir.join(word)
+        shown(&dir.join(word)).into()
     });
     run(home, &["clear", "--model", "m", "--url", "https://far.example/v1", "--clear", name]);
     let model = Arc::new(Reads(Mutex::default(), Mutex::new(files.into_iter().rev().collect())));
@@ -116,7 +121,7 @@ fn what_programs_clear_at_once_is_all_kept_and_another_service_gets_none_of_it()
     let home = home.path();
     let dirs: Vec<_> = (0..4).map(|n| folder.path().canonicalize().unwrap().join(format!("folder-{n}"))).collect();
     dirs.iter().for_each(|d| std::fs::create_dir(d).unwrap());
-    let is_there = |list: &str| -> Vec<bool> { dirs.iter().map(|d| list.contains(d.to_str().unwrap())).collect() };
+    let is_there = |list: &str| -> Vec<bool> { dirs.iter().map(|d| list.contains(&shown(d))).collect() };
     let far = ["--model", "m", "--url", "https://far.example/v1"];
     // As long as there is no database, the file has it.
     run(home, &[&["clear"], &far[..], &["--clear", dirs[0].to_str().unwrap()]].concat());
@@ -170,7 +175,7 @@ fn a_folder_that_was_taken_back_does_not_come_back_from_what_an_earlier_version_
     std::fs::create_dir(home.join("clearance")).unwrap();
     std::fs::write(home.join("clearance/book.json"), json!({"cleared": {"far.example": [dir]}, "read": []}).to_string()).unwrap();
     writes();
-    let name = dir.to_str().unwrap();
+    let name = &*shown(&dir);
     // The first time, its list holds.
     assert!(run(home, &["clear", "far.example", home.to_str().unwrap()]).contains(name));
     assert!(!run(home, &["unclear", "far.example", name]).contains(name));
@@ -212,7 +217,7 @@ fn what_another_program_changes_while_one_starts_stays() {
         all.extend(new);
     }
     let list = run(home.path(), &["clear"]);
-    let lost: Vec<_> = all.iter().filter(|d| !list.contains(d.to_str().unwrap())).collect();
+    let lost: Vec<_> = all.iter().filter(|d| !list.contains(&shown(d))).collect();
     assert!(lost.is_empty(), "{lost:?}");
 }
 
@@ -221,8 +226,8 @@ fn what_another_program_changes_while_one_starts_stays() {
 fn with_another_database_nothing_starts_until_the_user_said_what_holds() {
     let (home, folder) = (misan_testkit::home(), misan_testkit::home());
     let (home, dir) = (home.path(), folder.path().canonicalize().unwrap());
-    let (name, other) = (dir.to_str().unwrap(), dir.join("sessions-database"));
-    let (other_name, first) = (other.to_str().unwrap(), home.join("sessions-database"));
+    let (name, other) = (&*shown(&dir), dir.join("sessions-database"));
+    let (other_name, first) = (&*shown(&other), home.join("sessions-database"));
     run(home, &["clear", "far.example", name, "--model", "m", "--url", "https://far.example/v1"]);
     let cloud = json!({"model": "big", "url": "https://far.example/v1", "window": 100_000, "dollars": {"input": 1.0, "output": 5.0}, "dollars_a_month": 10});
     std::fs::write(home.join("cloud.json"), cloud.to_string()).unwrap();
@@ -237,7 +242,7 @@ fn with_another_database_nothing_starts_until_the_user_said_what_holds() {
     // Named, with nothing in it. No server is set up there, and the next start still finds the right one.
     for words in [&["costs"][..], &["clear"], &["report"], &["upkeep", "--due"], &["clear", "far.example", name]] {
         let why = fails(home, &[words, &["--database", other_name]].concat());
-        assert!(why.contains("--accept-database") && why.contains("what was spent") && why.contains(first.to_str().unwrap()), "{words:?}: {why}");
+        assert!(why.contains("--accept-database") && why.contains("what was spent") && why.contains(&shown(&first)), "{words:?}: {why}");
         assert!(!other.join("data").exists());
     }
     assert!(run(home, &["costs"]).contains("$9.00 of $10.00") && run(home, &["clear"]).contains(name));
@@ -525,7 +530,7 @@ fn the_first_start_takes_over_all_that_the_version_before_kept_and_leaves_its_fi
     assert!(done.status.success() && told.contains("Setting up the database") && told.contains("2 sessions were taken over."), "{told}");
     assert!(costs.contains("$7"), "{costs}");
     let cleared = run(home, &["clear"]);
-    assert!(cleared.contains("far.example may see:") && cleared.contains(dir.to_str().unwrap()), "{cleared}");
+    assert!(cleared.contains("far.example may see:") && cleared.contains(&shown(&dir)), "{cleared}");
     let base = Base::start(home, None, &[], &|t| panic!("{t}")).unwrap();
     let c = Choices { url: Some("http://127.0.0.1:1/v1".into()), model: Some("m".into()), ..Choices::default() };
     let a = Assistant::open(&base, c, None, Arc::new(Reads(Mutex::default(), Mutex::default())), None, Reviews::default()).unwrap();

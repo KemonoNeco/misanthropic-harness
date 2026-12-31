@@ -88,6 +88,25 @@ async fn files_that_were_not_read_whole_do_not_count() {
     assert_eq!(count(&p), (4, 5, vec!["wide.rs".into()]), "what is in a file is not taken for a word of the harness");
 }
 
+/// Neither a letter that is damaged nor a file that is no text keeps a goal open for ever. But an agent can't make a file unreadable instead
+/// of reading it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_that_nobody_can_read_holds_up_no_goal() {
+    let p = Proving::new(&[measure("src/*", 100)], &[], |d| {
+        std::fs::create_dir(d.join("src")).unwrap();
+        std::fs::write(d.join("src/prType.cs"), b"// Entw\xfcrfe\nclass A {}\n").unwrap();
+        std::fs::write(d.join("src/tool.dll"), [0, 159, 146, 150]).unwrap();
+        std::fs::write(d.join("src/b.cs"), "class B {}\n").unwrap();
+    });
+    let run = p.run([read("src/prType.cs"), read("src/tool.dll"), says("done"), says("done"), says("done")], []).await;
+    assert!(run.notes[0].contains("1 of 2") && run.notes[0].contains("no text that can be read: src/tool.dll"), "{:?}", run.notes);
+    let run = p.run([bash("printf '\\377\\000' > src/b.cs"), read("src/b.cs"), says("done"), says("done"), says("done")], YES).await;
+    assert!(run.notes[0].contains("1 of 2") && run.notes[0].contains("Only the user can leave them out"), "{:?}", run.notes);
+    p.run([bash("echo 'class B {}' > src/b.cs"), read("src/b.cs"), says("done")], YES).await;
+    assert_eq!(p.states(), [State::Proven]);
+    assert!(p.tries().pop().unwrap().said.contains("2 of 2"));
+}
+
 /// The agent can hide files from a search. Those that were there when the user set the goal still count.
 #[tokio::test(flavor = "multi_thread")]
 async fn hiding_the_unread_files_does_not_help() {
