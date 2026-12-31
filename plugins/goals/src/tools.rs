@@ -25,7 +25,7 @@ use misan_harness::talk::What as Part;
 use misan_harness::tools::{args, blocking, cut, Access, Output, Plan, Spec, Tool};
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -34,6 +34,24 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 pub(crate) const TEXT: usize = 10_000;
 /// How many calls are named to a model that gave none, or a wrong one.
 const CALLS: i64 = 5;
+fn is_on_network(what: &str) -> bool {
+    matches!(what, "service" | "endpoint" | "operation")
+}
+
+/// An address without its method, its scheme and what is said behind it, such as `shop.example/orders`.
+fn address(name: &str) -> &str {
+    let name = name.split_once(' ').filter(|(m, _)| m.len() < 8 && m.bytes().all(|b| b.is_ascii_uppercase())).map_or(name, |(_, n)| n);
+    let name = name.split_once("://").map_or(name, |(_, n)| n);
+    name.split(' ').next().unwrap_or(name).trim_end_matches('/')
+}
+
+/// What this address is below, by the longest one of these.
+fn above<'a>(name: &str, all: &'a [(String, String)]) -> Option<&'a (String, String)> {
+    let own = address(name);
+    let is_below = |o: &str| !o.is_empty() && own.strip_prefix(o).is_some_and(|r| r.starts_with(['/', ':', '?']));
+    all.iter().filter(|(_, n)| is_below(address(n))).max_by_key(|(_, n)| address(n).len())
+}
+
 /// The most leads that come with one fact, so that nobody hands in a whole list of files for others to follow.
 const MOST_LEADS: usize = 40;
 /// What work and facts can be for.
@@ -473,6 +491,9 @@ struct LeadArgs {
     what: String,
     name: String,
     from: Option<String>,
+    part_of: Option<String>,
+    #[serde(default)]
+    uses: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -601,7 +622,10 @@ impl Which {
                         "type": "object", "additionalProperties": false, "required": ["what", "name"], "properties": {
                             "what": text("In a word, such as file, page, function, table or question"),
                             "name": text("Its exact path, address or name in one line, so that others find it and nobody adds it twice"),
-                            "from": text("The name of what led there, if the map has it")
+                            "from": text("The name of what led there, if the map or this list has it"),
+                            "part_of": text("The name of what it belongs to, if the map or this list has it, such as the service of an operation"),
+                            "uses": {"type": "array", "items": {"type": "string"}, "description":
+                                "The names of what it calls or works with, if the map or this list has them, such as the operations that a function calls"}
                         }
                     }},
                     "looked": {"type": "array", "items": {"type": "string"}, "description":
@@ -1086,7 +1110,7 @@ impl Tools {
             (None, Role::Worker(item)) => Some(item),
             (None, _) => self.only_goal()?.ok(),
         };
-        let finds = self.leads(&a.leads, job)?;
+        let (finds, loose) = self.leads(&a.leads, job)?;
         // One that is found and looked at in the same step is in the map only after it.
         let (own, others): (Vec<_>, Vec<_>) = a.looked.iter().partition(|n| finds.iter().any(|f| f.thing.name == self.name(n, job)));
         let own: Vec<_> = own.iter().map(|n| self.name(n, job)).collect();
@@ -1107,6 +1131,12 @@ impl Tools {
         if covered > 0 {
             said += &format!(" Looked at: {covered}.");
         }
+        if !loose.is_empty() {
+            let some: Vec<_> = loose.iter().take(10).map(|n| format!("{:?}", cut(n, 80))).collect();
+            let more = if loose.len() > some.len() { format!(" and {} more", loose.len() - some.len()) } else { String::new() };
+            said += &format!(" All leads are saved, but nothing could be linked to these names, since the map has none of them: {}{more}. Record what \
+                              they stand for as leads too, and name the others again with the link.", some.join(", "));
+        }
         Ok(said)
     }
 
@@ -1118,25 +1148,59 @@ impl Tools {
         if path.is_absolute() { name_of(project, path) } else { name.strip_prefix("./").unwrap_or(name).into() }
     }
 
-    /// What an agent found, for the map. An agent can't say what lies outside, and changes nothing about what is there.
-    fn leads(&self, all: &[LeadArgs], job: &Job) -> Result<Vec<Lead>, No> {
+    /// What an agent found, for the map, and the names in its links that nothing has. An agent can't say what lies outside, and changes nothing
+    /// about what is there.
+    fn leads(&self, all: &[LeadArgs], job: &Job) -> Result<(Vec<Lead>, Vec<String>), No> {
         let mut out: Vec<Lead> = vec![];
         for l in all {
             let (what, name) = (l.what.trim().to_lowercase(), self.name(&l.name, job));
             if job.settings().for_saving(&name) != name {
                 return Err("Nothing was saved, since the name of a lead holds a key or a password. Name it without that.".to_string().into());
             }
-            let from = match l.from.as_deref().map(|f| self.name(f, job)) {
-                None => None,
-                Some(f) => match out.iter().find(|o| o.thing.name == f) {
-                    Some(o) => Some(o.thing.clone()),
-                    None => self.things(&[f])?.into_iter().next(),
-                },
-            };
-            let ties = from.filter(|f| (&f.what, &f.name) != (&what, &name)).map(|f| (Tie::FoundBy, f.what, f.name)).into_iter().collect();
-            out.push(Lead { thing: Pointer { what, name, sum: None }, ties, outside: false });
+            out.push(Lead { thing: Pointer { what, name, sum: None }, ties: vec![], outside: false });
         }
-        Ok(out)
+        // Those of this list first, wherever they stand in it. A name that is wrong costs its link, and not all that was found.
+        let (found, mut loose, mut known): (Vec<Pointer>, _, HashMap<String, Option<Pointer>>) =
+            (out.iter().map(|o| o.thing.clone()).collect(), vec![], HashMap::new());
+        let own: Vec<Pointer> = self.view().own_graph().map_err(say)?.things.into_iter().map(pointer).collect();
+        let mut theirs: Vec<Pointer> = vec![];
+        for (l, lead) in all.iter().zip(&mut out) {
+            let links = l.from.iter().map(|n| (Tie::FoundBy, n)).chain(l.part_of.iter().map(|n| (Tie::PartOf, n))).chain(l.uses.iter().map(|n| (Tie::Uses, n)));
+            for (tie, name) in links {
+                let name = self.name(name, job);
+                let other = match found.iter().find(|p| p.name == name) {
+                    Some(p) => Some(p.clone()),
+                    None => known.entry(name.clone()).or_insert_with_key(|n| self.things(std::slice::from_ref(n)).ok().and_then(|t| t.into_iter().next())).clone(),
+                };
+                match other {
+                    Some(o) if (&o.what, &o.name) == (&lead.thing.what, &lead.thing.name) => {}
+                    Some(o) => {
+                        // One that only another goal of the project found gets into the map of this one with it.
+                        if !own.iter().chain(&found).any(|p| (&p.what, &p.name) == (&o.what, &o.name)) && !theirs.contains(&o) {
+                            theirs.push(o.clone());
+                        }
+                        lead.ties.push((tie, o.what, o.name));
+                    }
+                    None if loose.contains(&name) => {}
+                    None => loose.push(name),
+                }
+            }
+        }
+        out.extend(theirs.into_iter().map(|thing| Lead { thing, ties: vec![], outside: false }));
+        // Where a service or an operation belongs shows in its address, also if nobody says it.
+        let is_open = |l: &Lead| is_on_network(&l.thing.what) && !l.ties.iter().any(|(tie, ..)| *tie == Tie::PartOf);
+        if out.iter().any(is_open) {
+            let graph = self.view().own_graph().map_err(say)?;
+            let may: BTreeSet<NodeId> = graph.nodes.iter().filter(|n| self.seen.may(&n.folders).is_ok()).map(|n| n.id).collect();
+            let there = graph.things.iter().filter(|t| !t.outside && t.by.iter().any(|(id, _)| may.contains(id))).map(|t| (t.what.clone(), t.name.clone()));
+            let all: Vec<_> = there.chain(found.into_iter().map(|p| (p.what, p.name))).filter(|(what, _)| what == "domain" || is_on_network(what)).collect();
+            for l in out.iter_mut().filter(|l| is_open(l)) {
+                if let Some((what, name)) = above(&l.thing.name, &all) {
+                    l.ties.push((Tie::PartOf, what.clone(), name.clone()));
+                }
+            }
+        }
+        Ok((out, loose))
     }
 
     fn done(&self, a: DoneArgs, job: &Job) -> Result<String, No> {

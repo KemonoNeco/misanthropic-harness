@@ -353,7 +353,6 @@ async fn a_lead_opens_nothing_and_holds_no_key() {
     for (leads, why) in [
         (json!([{"what": "page", "name": format!("https://a.example/{key}")}]), "key"), (json!(many), "at most 40"),
         (json!([{"what": "page", "name": ""}]), "1 to 2,000"), (json!([{"what": "page", "name": "a\nb"}]), "one line"),
-        (json!([{"what": "page", "name": "a", "from": "nowhere"}]), "nothing with the name"),
     ] {
         let (said, error) = w.all.call(&tools, "GoalNote", note(leads)).await;
         assert!(error && said.contains(why) && !said.contains(key), "{why}: {said}");
@@ -1009,4 +1008,64 @@ async fn a_worker_reads_the_steps_of_another_one_by_one() {
     assert!(at(a).unwrap() < at(b).unwrap() && at(b).unwrap() < at(c).unwrap(), "{steps}");
     assert!(ask(json!({})).await.0.contains(&format!("#{first} (claimed, 4 steps)")));
     assert!(ask(json!({"text": "accounts.txt"})).await.0.contains(&format!(", for #{first}")));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_map_shows_what_belongs_to_what_and_what_uses_it() {
+    let w = work();
+    w.item("Look around");
+    let (tools, _claim) = w.worker();
+    let call = w.saved("");
+    let leads = json!([
+        // Named before the operation that it calls.
+        {"what": "function", "name": "Orders.Load", "part_of": "src/orders.rs", "uses": ["GET https://shop.example/orders/list"]},
+        {"what": "file", "name": "src/orders.rs", "from": "nobody named this"},
+        {"what": "domain", "name": "shop.example"},
+        {"what": "service", "name": "shop.example/orders (Orders.Url)", "from": "src/orders.rs"},
+        {"what": "endpoint", "name": "GET https://shop.example/orders/list"},
+        {"what": "service", "name": "shop.example.other/orders"},
+    ]);
+    let (said, error) = w.all.call(&tools, "GoalNote", json!({"text": "x", "calls": [call], "leads": leads})).await;
+    // A wrong name costs its link only, and is told.
+    assert!(!error && said.contains("Leads in the map: 6") && said.contains("\"nobody named this\""), "{said}");
+    let ties = || {
+        let line = |t: &Thing| t.ties.iter().map(|(tie, _, o)| format!("{} {} {o}", t.name, tie.words())).collect::<Vec<_>>();
+        let mut all: Vec<_> = w.task().view().graph().unwrap().things.iter().flat_map(line).collect();
+        all.sort();
+        all
+    };
+    let first = [
+        "GET https://shop.example/orders/list part of shop.example/orders (Orders.Url)",
+        "Orders.Load part of src/orders.rs",
+        "Orders.Load uses GET https://shop.example/orders/list",
+        "shop.example/orders (Orders.Url) found by src/orders.rs",
+        "shop.example/orders (Orders.Url) part of shop.example",
+    ];
+    assert_eq!(ties(), first);
+    // Said again with the right name, the link is there.
+    let again = json!([{"what": "file", "name": "src/orders.rs", "uses": ["shop.example"]}]);
+    assert!(!w.all.call(&tools, "GoalNote", json!({"text": "y", "calls": [call], "leads": again})).await.1);
+    assert_eq!(ties().len(), 6);
+}
+
+/// The record names what other goals of the project found, so a link can go there, and doesn't cost the note.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_link_can_go_to_what_another_goal_found() {
+    let w = work();
+    let ours = w.tools(Role::Planner);
+    let leads = json!([{"what": "function", "name": "billing"}]);
+    assert!(!w.all.call(&ours, "GoalNote", json!({"text": "One", "calls": [w.saved("")], "leads": leads})).await.1);
+    let project = w.all.project().to_str().unwrap().into();
+    let id = w.goals.add(&NewTask { project, ..new("Another goal") }).unwrap();
+    let _running = w.goals.start_next(2).unwrap().unwrap();
+    let tools = w.goals.tools(id, Role::Planner, local()).unwrap();
+    beside(&w.place, &format!("INSERT INTO goal_calls(task, by, session, tool, input, output, ran) VALUES({id}, 'theirs', 's', 'Read', 'a.rs', 'x', TRUE)"));
+    let call = count(&w.place, "SELECT id FROM goal_calls WHERE by = 'theirs'");
+    let leads = json!([{"what": "function", "name": "orders", "uses": ["billing"]}, {"what": "function", "name": "carts", "uses": ["billing"]}]);
+    let (said, error) = w.all.call(&tools, "GoalNote", json!({"text": "Two", "calls": [call], "leads": leads})).await;
+    assert!(!error && !said.contains("no function"), "{said}");
+    let things = w.goals.task(id, "x").unwrap().unwrap().view().graph().unwrap().things;
+    let mut all: Vec<_> = things.iter().map(|t| (t.name.as_str(), t.ties.iter().map(|(_, _, o)| o.as_str()).collect::<Vec<_>>())).collect();
+    all.sort();
+    assert_eq!(all, [("billing", vec![]), ("carts", vec!["billing"]), ("orders", vec!["billing"])]);
 }

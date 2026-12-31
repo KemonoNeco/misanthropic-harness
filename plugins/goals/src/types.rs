@@ -100,6 +100,8 @@ Tie {
     PartOf = "part_of",
     /// What led there, such as the page that named it.
     FoundBy = "found_by",
+    /// What it works with, such as the operation of a service that a function calls.
+    Uses = "uses",
 });
 
 words!(TaskState {
@@ -820,4 +822,15 @@ pub struct Try {
     /// The fact that the planner named.
     pub fact: Option<NodeId>,
     pub at: SystemTime,
+}
+
+impl Tie {
+    /// For a sentence, such as `part of`.
+    pub fn words(self) -> &'static str {
+        match self {
+            Tie::PartOf => "part of",
+            Tie::FoundBy => "found by",
+            Tie::Uses => "uses",
+        }
+    }
 }

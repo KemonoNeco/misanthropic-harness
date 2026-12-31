@@ -312,4 +312,8 @@ pub(crate) const STEPS: &[&str] = &["
         ADD FOREIGN KEY(task, fact) REFERENCES goal_nodes(task, id) ON DELETE CASCADE;
     -- The number of changes of the task, without those by checks, when a call was saved. So it is known what a fact is older than.
     ALTER TABLE goal_calls ADD COLUMN done BIGINT;
+", "
+    -- What a thing of the map works with, such as the operation of a service that a function calls.
+    ALTER TABLE goal_ties DROP CONSTRAINT goal_ties_what_check,
+        ADD CONSTRAINT goal_ties_what_check CHECK (what IN ('part_of', 'found_by', 'uses'));
 "];

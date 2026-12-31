@@ -41,7 +41,7 @@ const TASK: &str = "You are a worker on a task of a user. The user set the goals
     - Another worker may have looked at the same before. GoalSearch, which you load with ToolSearch, finds words in all that the others did. It can also list \
     who worked on what, and the steps of each. Use what is there instead of doing it again.\n\
     - Record with GoalNote what others need to know, with the numbers of the calls that show it.\n\
-    - What you come upon that should be looked at too, and is no part of your item, goes into the same GoalNote as leads, each by its exact name. The planner \
+    - What you come upon that should be looked at too, and is no part of your item, goes into the same GoalNote as leads, each by its exact name. Say with part_of and uses how they hang together. The planner \
     follows them. If your item is about leads, name those that you looked at in looked, with the calls that show it. Only that covers them.\n\
     - When the item is done, hand it in with GoalDone: what you did, and what is still open. Then end your turn.\n\
     - If a part of the item can't be found where it should be, don't guess on and on. Hand in what you have, and say what is missing.\n\
