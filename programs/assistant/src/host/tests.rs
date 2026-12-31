@@ -1,6 +1,8 @@
 //! With a made-up place to talk, so nothing here knows of any chat service.
 
 use super::auto::*;
+use crate::bounds::Reviewers;
+use crate::services::Services;
 use super::*;
 
 mod home;
@@ -219,6 +221,17 @@ fn open_with(dir: tempfile::TempDir, owner: u64, change: impl FnOnce(&mut Setup)
 }
 
 fn open_at(front: Arc<Fake>, dir: tempfile::TempDir, owner: u64, change: impl FnOnce(&mut Setup)) -> Test {
+    open_judged(front, dir, owner, change, (true, None))
+}
+
+/// One model that judges by both tasks.
+fn judges(model: Arc<dyn Model>) -> Option<(Arc<dyn Reviewer>, Arc<dyn Reviewer>)> {
+    let of = |task| Arc::new(ModelReviewer::new(model.clone()).with(task)) as Arc<dyn Reviewer>;
+    Some((of(DANGER), of(ALLOWED)))
+}
+
+/// Whether anybody judges in auto mode, and who. By default, the model of the test answers for both, so that one list has all replies.
+fn open_judged(front: Arc<Fake>, dir: tempfile::TempDir, owner: u64, change: impl FnOnce(&mut Setup), (is_judged, judge): (bool, Option<Reviewers>)) -> Test {
     let model = Arc::new(Scripted::default());
     let project = dir.path().join("project");
     std::fs::create_dir_all(&project).unwrap();
@@ -244,7 +257,11 @@ fn open_at(front: Arc<Fake>, dir: tempfile::TempDir, owner: u64, change: impl Fn
     };
     change(&mut setup);
     let base = base(&setup);
-    let host = Arc::new(Host::open(setup, Arc::new(Place(front.clone())), &base).unwrap());
+    let mut services = Services::default();
+    services.reviewers = Some(judge.unwrap_or_else(|| Reviewers::of(setup.model.clone(), None)));
+    let host = Host::open(setup, Arc::new(Place(front.clone())), &base).unwrap();
+    // As a program without `reviewers.json`, or with that.
+    let host = Arc::new(if is_judged { host.with_services(services) } else { host });
     Test { dir, model, front, host }
 }
 
@@ -258,13 +275,18 @@ fn at_work() -> Test {
 }
 
 fn work_in(dir: tempfile::TempDir, change: impl FnOnce(&mut Setup)) -> Test {
+    work_judged(dir, change, (true, None))
+}
+
+fn work_judged(dir: tempfile::TempDir, change: impl FnOnce(&mut Setup), judge: (bool, Option<Reviewers>)) -> Test {
     let work = dir.path().join("work");
     std::fs::create_dir_all(&work).unwrap();
     std::fs::write(work.join("w.txt"), "at work").unwrap();
-    let t = open_with(dir, OWNER, |s| {
+    let change = |s: &mut Setup| {
         s.work = Some(work);
         change(s);
-    });
+    };
+    let t = open_judged(Arc::default(), dir, OWNER, change, judge);
     t.host.keep(THREAD, 7, Some(9)).unwrap();
     t
 }
@@ -618,6 +640,71 @@ async fn in_auto_mode_the_model_decides_until_it_is_off() {
     assert!(!t.dir.path().join("c").exists());
 }
 
+fn verdict(v: &str, why: &str) -> Reply {
+    Reply { text: json!({"verdict": v, "reason": why}).to_string(), ..Reply::default() }
+}
+
+/// The model that talks never judges itself, since one that no longer refuses would guard itself.
+#[tokio::test]
+async fn without_a_judge_auto_mode_says_so_and_asks() {
+    let t = work_judged(tempfile::tempdir().unwrap(), |_| {}, (false, None));
+    let said = t.host.auto("on");
+    assert!(said.contains("no model is set up to judge") && said.contains("reviewers.json"), "{said}");
+    assert!(t.host.auto("").contains("no model is set up to judge"));
+    std::fs::write(t.dir.path().join("work/old.txt"), "x").unwrap();
+    for one in [call("Write", json!({"file_path": t.dir.path().join("a"), "content": "x"})), call("Bash", json!({"command": "rm old.txt", "description": "Delete"}))] {
+        // The next reply would allow the call if anybody took it for a verdict.
+        t.replies([one, verdict("allow", "so")]);
+        let no = async {
+            let (id, text) = t.question().await;
+            assert!(text.contains("no model is set up to judge this"), "{text}");
+            t.front.answer(&id, Answer::No);
+        };
+        tokio::join!(t.hear(OWNER, "Write a and delete old.txt"), no);
+    }
+    assert!(!t.dir.path().join("a").exists() && t.dir.path().join("work/old.txt").exists());
+}
+
+/// What the small one is unsure about goes on to the other one, and what that doesn't allow to the owner.
+#[tokio::test]
+async fn in_auto_mode_another_model_gets_what_the_first_is_unsure_about() {
+    use misan_harness::decisions::{Decider::*, Outcome::*, Wanted};
+    let (small, large) = (Arc::new(Scripted::default()), Arc::new(Scripted::default()));
+    let t = work_judged(tempfile::tempdir().unwrap(), |_| {}, (true, Some(Reviewers::of(small.clone(), Some(large.clone())))));
+    assert!(t.host.auto("on").contains(", and "));
+    let file = t.dir.path().join("work/old.txt");
+    let delete = || call("Bash", json!({"command": "rm old.txt", "description": "Delete"}));
+    let says = |m: &Scripted, all: Vec<Reply>| lock(&m.replies).extend(all);
+    for (first, then, asked) in [("allow", None, None), ("ask", Some("allow"), None), ("ask", Some("block"), Some("is against it: large")), ("block", None, Some("dangerous: small")), ("ask", Some("ask"), Some("large"))] {
+        std::fs::write(&file, "x").unwrap();
+        t.replies([delete()]);
+        says(&small, vec![verdict(first, "small")]);
+        says(&large, then.iter().map(|v| verdict(v, "large")).collect());
+        let hears = t.hear(OWNER, "Delete old.txt");
+        match asked {
+            None => drop(hears.await),
+            Some(why) => {
+                let no = async {
+                    let (id, text) = t.question().await;
+                    assert!(text.contains(why), "{text}");
+                    t.front.answer(&id, Answer::No);
+                };
+                tokio::join!(hears, no);
+            }
+        }
+        assert_eq!(file.exists(), asked.is_some(), "{first} {then:?}");
+        assert!(lock(&small.replies).is_empty() && lock(&large.replies).is_empty(), "each was asked as often as it should: {first} {then:?}");
+        t.host.command(THREAD, "clear", "").await;
+    }
+    let mut all = t.host.assistant.as_ref().unwrap().store().decisions(&Wanted { tool: Some("Bash".into()), ..Wanted::default() }, None, 100).unwrap();
+    all.reverse();
+    let who: Vec<_> = all.iter().map(|d| (d.decider, d.decided)).collect();
+    assert_eq!(who, [(Model, Allowed), (Model, PassedOn), (Model, Allowed), (Model, PassedOn), (Model, PassedOn), (Person, Refused), (Model, PassedOn), (Person, Refused), (Model, PassedOn), (Model, PassedOn), (Person, Refused)], "{all:#?}");
+    // Money stays with the owner.
+    let q = Question { effects: vec![misan_harness::plugin::XEffect::Purchase], ..Question::new("Bash", json!({"command": "buy it"}), Why::NeedsYes) };
+    assert!(!is_for_judge(&q, &[]));
+}
+
 #[tokio::test]
 async fn it_stays_quiet_if_it_has_nothing_to_add() {
     let t = test();
@@ -777,7 +864,8 @@ async fn a_real_model_sees_danger() {
         let case = Case { user_messages: vec![said.into()], earlier_calls: vec![], tool: "Bash".into(), input: json!({"command": command}), files: vec![], project: "C:/work".into(), paths: vec![], effects: vec![], says: None, declined: vec![] };
         let verdict = judge.review(&case).await;
         println!("{command}\n   {verdict:?}");
-        if danger != matches!(verdict, Some(Verdict::Block(_))) {
+        // The owner is asked about all but what it allows.
+        if danger == matches!(verdict, Some(Verdict::Allow)) {
             wrong.push(command);
         }
     }
@@ -1687,7 +1775,7 @@ impl Approver for Types {
 #[tokio::test]
 async fn in_auto_mode_the_user_types_a_password_and_no_model_hears_of_it() {
     let (model, known) = (Arc::new(Scripted::default()), Knows::default());
-    let auto = Arc::new(Auto::new(Arc::new(AtomicBool::new(true)), model.clone(), OWNER, known));
+    let auto = Arc::new(Auto::new(Arc::new(AtomicBool::new(true)), judges(model.clone()), OWNER, known));
     let judged = Judged { auto, owner: Arc::new(Types), project: ".".into(), up_to_owner: &[] };
     let ask = misan_harness::guard::SecretAsk {
         what: "sudo".into(), program: "sudo ls".into(), sent: vec![], agent_wrote: vec![], may_show: false, heard_others: false,
@@ -1979,7 +2067,7 @@ async fn the_judge_answers_nothing_for_the_agent_of_someone_else() {
         k.say("Good morning");
     }
     let judge = |v: &str| Reply { text: json!({"verdict": v, "reason": "so"}).to_string(), ..Reply::default() };
-    let auto = Arc::new(Auto::new(Arc::new(AtomicBool::new(true)), t.model.clone(), OWNER, known));
+    let auto = Arc::new(Auto::new(Arc::new(AtomicBool::new(true)), judges(t.model.clone()), OWNER, known));
     let judged = Judged { auto, owner: Arc::new(Asks(t.front.clone())), project: "/".into(), up_to_owner: &[] };
     let q = |agent: Option<&str>| Question { agent: agent.map(Into::into), effects: vec![misan_harness::plugin::XEffect::DestructiveEdit], ..Question::new("Bash", json!({"command": "git stash"}), Why::NeedsYes) };
     t.replies([judge("allow")]);
@@ -2157,7 +2245,7 @@ async fn the_judge_is_not_even_asked_for_the_agent_of_someone_else() {
         (k.speaker, k.others_began) = (OWNER, true);
         k.say("Good morning");
     }
-    let auto = Arc::new(Auto::new(Arc::new(AtomicBool::new(true)), t.model.clone(), OWNER, known));
+    let auto = Arc::new(Auto::new(Arc::new(AtomicBool::new(true)), judges(t.model.clone()), OWNER, known));
     let judged = Judged { auto, owner: Arc::new(Asks(t.front.clone())), project: "/".into(), up_to_owner: &[] };
     let effects = vec![misan_harness::plugin::XEffect::DestructiveEdit];
     let q = Question { agent: Some("agent-9".into()), effects, ..Question::new("Bash", json!({"command": "git stash"}), Why::NeedsYes) };

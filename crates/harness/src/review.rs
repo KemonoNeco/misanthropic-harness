@@ -3,7 +3,8 @@
 
 use crate::agent::shorten;
 use crate::compact::in_short;
-use crate::guard::{judge_saw, model_was_late, Case, Reviewer, Verdict};
+use crate::decisions::Decider;
+use crate::guard::{decided_by, judge_saw, model_was_late, passed_on_by, Case, Reviewer, Verdict};
 use crate::local;
 use crate::model::{end_mark, Message, Model, Request, Stop};
 use crate::record::Counts;
@@ -290,6 +291,60 @@ impl Reviewer for ModelReviewer {
                 Err(_) => {
                     model_was_late(&self.model());
                     Some(Verdict::Failed(format!("it took longer than {} seconds", limit.as_secs_f32())))
+                }
+            }
+        })
+    }
+}
+
+/// Two judges, of which the second one only gets what the first is unsure about or has no clear answer to, such as a small model on this computer
+/// before a large one elsewhere. What the second one doesn't allow is up to the user. What the first one allows, the second never sees.
+pub struct InTurn {
+    first: Arc<dyn Reviewer>,
+    then: Arc<dyn Reviewer>,
+}
+
+impl InTurn {
+    pub fn new(first: Arc<dyn Reviewer>, then: Arc<dyn Reviewer>) -> InTurn {
+        InTurn { first, then }
+    }
+}
+
+impl Reviewer for InTurn {
+    /// The most that it can take.
+    fn looks(&self, case: &Case) -> u32 {
+        self.first.looks(case).saturating_add(self.then.looks(case))
+    }
+    fn model(&self) -> String {
+        self.first.model()
+    }
+
+    fn review<'a>(&'a self, case: &'a Case) -> BoxFuture<'a, Option<Verdict>> {
+        Box::pin(async move {
+            let (first, then) = (self.first.model(), self.then.model());
+            let unsure = match self.first.review(case).await {
+                clear @ Some(Verdict::Allow | Verdict::Block(_)) => {
+                    decided_by(Decider::Model, &first);
+                    return clear;
+                }
+                Some(Verdict::Ask(why)) => Some(why),
+                Some(Verdict::Failed(_)) | None => None,
+            };
+            let verdict = self.then.review(case).await;
+            match (verdict, unsure) {
+                // The user should know what the first one saw in it.
+                (Some(Verdict::Failed(_)) | None, Some(why)) => {
+                    passed_on_by(&then, None);
+                    decided_by(Decider::Model, &first);
+                    Some(Verdict::Ask(why))
+                }
+                (verdict, unsure) => {
+                    passed_on_by(&first, unsure.as_deref());
+                    decided_by(Decider::Model, &then);
+                    match verdict {
+                        Some(Verdict::Block(why)) => Some(Verdict::Ask(shorten(&format!("{then} is against it: {why}"), REASON))),
+                        other => other,
+                    }
                 }
             }
         })
