@@ -1436,6 +1436,10 @@ impl Agent {
                 reply.calls.clear();
                 reply.native = None;
             }
+            if let (Stop::Refused(why), true) = (&stop, self.keep.is_some()) {
+                self.unsaved.push(Line::refused(why, &reply));
+                self.save();
+            }
             let text = reply.text.clone();
             if !matches!(stop, Stop::Refused(_)) && !text.trim().is_empty() {
                 self.kept = (self.tokens, self.counted);
