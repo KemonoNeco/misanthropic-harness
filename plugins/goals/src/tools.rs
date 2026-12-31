@@ -113,7 +113,7 @@ impl Tools {
 
     /// What the workers that did at least so many steps for their item did last, as far as this session may see it.
     pub(crate) fn at_work(&self, least: i64) -> Result<Words, Error> {
-        crate::search::at_work(self.view(), least, &self.seen)
+        crate::search::at_work(self.view(), least, overview::room(self.seen.window()), &self.seen)
     }
 
     /// The folders that the session had to do with so far.
@@ -275,6 +275,12 @@ impl Seen {
         let now = self.now();
         let is_free = self.shows.is_none() && self.model.is_local();
         is_free || folders.iter().all(|f| is_in(&now.open, f) || now.agreed.contains(f))
+    }
+
+    /// Whether it had to do with all of these already, so that a text from there adds nothing to what it writes.
+    pub fn knows(&self, folders: &[PathBuf]) -> bool {
+        let now = self.now();
+        folders.iter().all(|f| is_in(&now.open, f) || now.agreed.contains(f))
     }
 
     pub fn all(&self) -> Vec<PathBuf> {
@@ -849,10 +855,14 @@ impl Tools {
         // Leads belong to the whole task, so the last goal to be closed answers for them.
         let is_last = graph.nodes.iter().filter(|n| n.kind == Kind::Goal && n.state == State::Open).count() < 2;
         let is_seen = |t: &&crate::Thing| t.by.iter().any(|(id, _)| graph.nodes.iter().any(|n| n.id == *id && self.may_see(&n.folders)));
-        let leads: Vec<_> = graph.leads().into_iter().filter(|_| is_last).filter(is_seen).map(|t| cut(&t.name, 80)).collect();
+        let (leads, hidden): (Vec<_>, Vec<_>) = graph.leads().into_iter().filter(|_| is_last).partition(is_seen);
+        let leads: Vec<_> = leads.into_iter().map(|t| cut(&t.name, 80)).collect();
         if !leads.is_empty() {
             let more = if leads.len() > 10 { format!(" and {} more", leads.len() - 10) } else { String::new() };
             return Err(format!("Nobody looked at these leads: {}{more}. Add items for them, or set them aside with the action leave.", leads.iter().take(10).copied().collect::<Vec<_>>().join(", ")));
+        }
+        if !hidden.is_empty() {
+            return Err(format!("Nobody looked at {} leads from folders that you may not see. End your turn, and another agent judges it.", hidden.len()));
         }
         Ok(())
     }

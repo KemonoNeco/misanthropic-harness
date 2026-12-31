@@ -199,8 +199,9 @@ impl Saved<'_> {
             whole = is_whole(before.chain([part]).collect());
         }
         let sql = "INSERT INTO goal_calls(task, by, node, session, tool, input, output, error, ran, inner_call, by_harness, from_others,
-                       folders, path, hash, changes, part_hash, from_line, to_line, to_end, took)
-                   VALUES($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21)
+                       folders, path, hash, changes, part_hash, from_line, to_line, to_end, took, done)
+                   VALUES($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21,
+                       (SELECT t.changes - t.by_checks FROM goal_tasks t WHERE t.id = $1))
                    ON CONFLICT (task, by) DO UPDATE SET by = excluded.by RETURNING id";
         let (goal, changes) = self.check.map(|(g, c)| (g.0, c)).unzip();
         let (first, last, is_end) = (part.map(|p| p.first), part.map(|p| p.last), part.map(|p| p.is_end));
