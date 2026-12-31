@@ -87,7 +87,7 @@ fn looked(m: &Does) -> usize {
 /// 4.4: what was turned down doesn't count, and goes back with the reason to a worker who goes on in the same session. Then it counts.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_result_that_was_turned_down_goes_back_with_the_reason_and_does_not_count() {
-    let t = T::new(&[("Make it", check("test -f right"))], Budget::default());
+    let t = T::new(&[("Make it", check("test -f right"))], Budget::default()).with_log();
     let (task, seen) = (t.task(), Arc::new(Mutex::new(vec![])));
     let sees = seen.clone();
     let m = manager(&["make right"], move |item, told| {
@@ -124,6 +124,11 @@ async fn a_result_that_was_turned_down_goes_back_with_the_reason_and_does_not_co
     // Each verdict says which model gave it, and what the worker did has none.
     let by = ask(&t.place, "SELECT DISTINCT who || ' ' || coalesce(model, 'none') FROM goal_events WHERE node = 2 AND who IN ('manager', 'Worker') ORDER BY 1");
     assert_eq!(by, ["Worker none".to_string(), format!("manager {}", m.name())]);
+    // In the log of choices, each try has a line, with what came of it.
+    let all = t.noted();
+    let short: Vec<_> = all.iter().map(|n| (n.nth, n.known["goes_on"] == true, n.known["turned_down"].as_i64().unwrap(), &*n.after.as_ref().unwrap().1.ended, n.verdict.clone().unwrap())).collect();
+    let by = Some(m.name().to_string());
+    assert_eq!(short, [(1, false, 0, "reported", ("wrong".into(), by.clone())), (2, true, 1, "reported", ("right".into(), by))]);
     // The same session did both, and nothing ran twice.
     assert_eq!(ask(&t.place, "SELECT count(DISTINCT session)::text || ' ' || count(*) FROM goal_calls WHERE tool = 'Bash' AND NOT by_harness"), ["1 2"]);
 }

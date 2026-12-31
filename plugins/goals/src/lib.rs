@@ -71,6 +71,7 @@ pub use tools::Tools;
 pub use types::*;
 
 use misan_database::{Database, Work};
+use misan_harness::choices;
 use misan_harness::decisions::{note_beside, Outcome, Outside};
 use serde_json::json;
 use std::collections::HashMap;
@@ -186,6 +187,7 @@ impl Goals {
                 _ => {}
             }
             w.run("DELETE FROM goal_tasks WHERE id = $1", &[&id.0])?;
+            choices::forget(w, &work(id))?;
             w.deleted_from(&tables::TEXTS)
         })?;
         self.db.clean_up(CLEAN);

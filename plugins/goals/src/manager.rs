@@ -13,6 +13,7 @@ use crate::engine::{Fault, Hall};
 use crate::graph::{change, Said};
 use crate::types::*;
 use crate::{lock_graph, mark, note_by, Error, Task, View};
+use misan_harness::choices;
 use std::sync::Arc;
 
 /// Who takes and turns down results, in the events.
@@ -93,6 +94,7 @@ impl Task {
             if down.is_some() {
                 note_by(w, self.id(), (self.who(), self.model()), DOWN, Some(h.item.id), &why.text)?;
             }
+            choices::judged(w, &h.claim, if down.is_some() { "wrong" } else { "right" }, self.model())?;
             claims::take_away(w, h.item.id, state)?;
             change(w, self, h.item.id, state, if down.is_some() { &why } else { &own })
         })?;

@@ -7,6 +7,7 @@
 //! To add features without changing the base, see [`plugin`].
 
 pub mod agent;
+pub mod choices;
 mod compact;
 pub mod decisions;
 pub mod effects;

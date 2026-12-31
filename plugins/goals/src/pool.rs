@@ -242,7 +242,7 @@ pub(crate) struct Pool {
     rests: Mutex<Vec<Rest>>,
     pub local: Arc<Local>,
     at_once: usize,
-    /// How many items were given out, so that the workers take turns.
+    /// How many items were given out. The list of those who are free begins with the one after the last.
     given: Mutex<usize>,
     task: TaskId,
     remembers: HeldWorkers,
@@ -292,6 +292,11 @@ impl Pool {
             WorkerInfo { number: p.number, name, local, state, item: now.item }
         };
         self.posts.iter().map(one).collect()
+    }
+
+    /// Which of [`Crew::workers`] each of [`Pool::all`] is.
+    pub fn hands(&self) -> impl Iterator<Item = usize> + '_ {
+        self.posts.iter().map(|p| p.hand)
     }
 
     /// The user pauses, stops, or with nothing lets a worker go on. A model that was given up is asked again then.

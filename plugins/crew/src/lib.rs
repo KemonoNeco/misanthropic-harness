@@ -603,7 +603,7 @@ impl Rooms {
             (Some(goal), Some(tests)) => tests.around(goal, prepare),
             _ => prepare,
         };
-        Ok(Hand { local: own.service.is_none(), service: own.service, paid, money, prepare, ..Hand::local(&format!("{} as {role}", own.name), own.model) })
+        Ok(Hand { local: own.service.is_none(), service: own.service, paid, price: own.price.map(|p| [p.input, p.cached, p.output]), money, prepare, ..Hand::local(&format!("{} as {role}", own.name), own.model) })
     }
 
     /// Nobody knows what a service asks for a request. One on a computer that the user counts as theirs costs nothing.

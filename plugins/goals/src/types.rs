@@ -316,6 +316,10 @@ pub struct Hand {
     pub service: Option<String>,
     /// Whether its requests cost money. Such a one only works with a limit for that ([`Crew::money`]).
     pub paid: bool,
+    /// What a million tokens of it cost, in millionths of a dollar: those it reads, those from its cache, and those it writes. Only for the log of
+    /// [choices](misan_harness::choices). It is the one that the limit in money counts with. So for Claude's own API, what it reads has the quarter
+    /// on top that writing to the cache costs there, since a reply doesn't tell which of it was written to the cache.
+    pub price: Option<[u64; 3]>,
     pub model: Arc<dyn Model>,
     pub prepare: Prepare,
     /// The limit in money for this model, if it has another price than the others. Without it, that of the [crew](Crew::money) goes around it. Both
@@ -338,7 +342,7 @@ impl Hand {
     /// One on this computer, with nothing that the program adds.
     pub fn local(name: &str, model: Arc<dyn Model>) -> Hand {
         let prepare: Prepare = Arc::new(|config, _| Ok(Prepared { config, shows: None, knows: vec![], others: None }));
-        Hand { name: name.into(), local: true, service: None, paid: false, model, prepare, money: None, then: vec![] }
+        Hand { name: name.into(), local: true, service: None, paid: false, price: None, model, prepare, money: None, then: vec![] }
     }
 }
 
@@ -396,8 +400,10 @@ pub type Equips = Arc<dyn Fn(&mut Config, bool) -> Result<Vec<String>, String> +
 pub struct Crew {
     pub make: Make,
     pub planner: Hand,
-    /// They take turns. At least one.
+    /// Who gets an item is up to chance among those that are free and may do it. At least one.
     pub workers: Vec<Hand>,
+    /// Picks one of so many, from 0 on, for each item. By chance, so that what is noted about it later compares the models fairly.
+    pub picks: Picks,
     /// Judges whether a goal is reached. Without one, the model of the planner does.
     pub judge: Option<Hand>,
     /// Where the calls of the workers run. Without it, on this computer.
@@ -421,11 +427,19 @@ pub struct Crew {
     pub money: Option<Arc<dyn Money>>,
 }
 
+/// Picks one of so many, from 0 on.
+pub type Picks = Arc<dyn Fn(usize) -> usize + Send + Sync>;
+
+fn by_chance(of: usize) -> usize {
+    // Without random numbers there is nothing to compare either, and the work goes on.
+    getrandom::u64().map_or(0, |n| (n % of.max(1) as u64) as usize)
+}
+
 impl Crew {
     /// With one worker at a time.
     pub fn new(make: Make, planner: Hand, workers: Vec<Hand>) -> Crew {
         let waits = [60, 300, 900].map(Duration::from_secs).into();
-        Crew { make, planner, workers, judge: None, inside: None, equips: None, no_containers: false, manager: false, times_down: 3, at_once: 1, local_at_once: 1, quiet: Duration::from_secs(600), waits, money: None }
+        Crew { make, planner, workers, picks: Arc::new(by_chance), judge: None, inside: None, equips: None, no_containers: false, manager: false, times_down: 3, at_once: 1, local_at_once: 1, quiet: Duration::from_secs(600), waits, money: None }
     }
 
     /// The name of one that costs money, if there is one.

@@ -9,6 +9,7 @@ mod whole;
 mod words;
 
 use crate::agent::{Event, Listener};
+use crate::choices;
 use crate::decisions::{self, gap::Mark, Made};
 use crate::env::Hidden;
 use crate::guard::Shared;
@@ -91,7 +92,7 @@ const STEPS: &[&str] = &["
 ", "
     -- The files in which programs keep what was said in a session and how long it took, so that they go with it.
     CREATE TABLE records(session TEXT, file TEXT, PRIMARY KEY(session, file));
-"];
+", choices::TABLE];
 /// The tables that hold the text of a session.
 fn texts(w: &mut Work, session: &str) -> Result<Vec<String>, misan_database::Error> {
     let sql = "SELECT n FROM generate_series(0, 15) n WHERE satisfies_hash_partition('events'::regclass, 16, n, $1::text)";

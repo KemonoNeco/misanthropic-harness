@@ -99,6 +99,17 @@ impl T {
         self.engine(self.crew(planner, worker, crate::working::User::new(Answer::Yes))).work().await.unwrap()
     }
 
+    /// Its choices are noted, for which the sessions have to be in the same database, as they are in the programs.
+    pub fn with_log(self) -> T {
+        Store::in_database(&self.dir.path().join("log"), self.place.clone()).unwrap();
+        self
+    }
+
+    /// All that is noted about its goal.
+    pub fn noted(&self) -> Vec<misan_harness::choices::Noted> {
+        misan_harness::choices::of(&misan_database::Database::open(self.place.clone()).unwrap(), Some(&work(self.id))).unwrap()
+    }
+
     pub fn told(&self, words: &str) -> usize {
         self.told.lock().unwrap().iter().filter(|(t, _)| t.contains(words)).count()
     }
@@ -116,7 +127,8 @@ pub fn crew(dir: &Path, planner: Arc<dyn Model>, worker: Arc<dyn Model>, user: A
     });
     let waits = vec![Duration::from_millis(50); 2];
     let judge = Hand::local("Judge", Judges::agrees());
-    Crew { judge: Some(judge), waits, ..Crew::new(make, Hand::local("Planner", planner), vec![Hand::local("Worker", worker)]) }
+    // In turn, beginning with the first, so that a test knows who gets what. `choices.rs` looks at chance.
+    Crew { judge: Some(judge), waits, picks: Arc::new(|_| 0), ..Crew::new(make, Hand::local("Planner", planner), vec![Hand::local("Worker", worker)]) }
 }
 
 pub fn store(folder: &Path) -> Store {
