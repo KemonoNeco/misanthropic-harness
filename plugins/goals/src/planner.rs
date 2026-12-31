@@ -52,8 +52,11 @@ const TASK: &str = "You plan the work on a task of a user. You don't do the work
     - What is finished for a while stands in the record in short, as a digest. GoalLook opens each part of it by its number, and GoalSearch, which you \
     load with ToolSearch, finds words in all that the agents did.\n\
     - Keep what you have in mind for later with the action todo, in order. Each time you replace the whole list, so take off what is done and keep the rest.\n\
-    - If nothing is left to do, end your turn without a new item. Then the harness looks at the proofs, and another agent judges whether the work is \
-    complete. Only that closes a goal, not what you say. If something is missing, you hear what.\n\
+    - Once a criterion or a goal is reached, close it with the action close: its `id`, the `fact` that shows it, and in `why` how. Read that fact first, and go by what it \
+    says and not by what you expect. Close the criteria before their goal. If no fact shows it, add an item that finds out. A goal with a test closes once \
+    the harness ran it and it passed.\n\
+    - If nothing is left to do, end your turn without a new item. Then the harness looks at the proofs. What you didn't close, another agent judges. \
+    If something is missing, you hear what.\n\
     - If only the user can bring it on, and no item would help, begin your answer with \"NEEDS THE USER:\" and say what you need.\n\
     - You can't change the goals, their proofs or the budget, and the plan allows no call.";
 
