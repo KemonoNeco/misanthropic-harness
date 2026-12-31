@@ -1120,7 +1120,7 @@ fn leaves(plan: &Plan) -> bool {
     match &plan.access {
         Access::Shell(_) => plan.commands().into_iter().any(effects::uses_network),
         Access::Web(_) => true,
-        _ => plan.sends.is_some(),
+        _ => plan.sends.is_some() && !plan.answers,
     }
 }
 

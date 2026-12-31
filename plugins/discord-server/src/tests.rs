@@ -147,6 +147,19 @@ async fn what_was_set_for_a_role_stays() {
     assert_eq!(last().0, "DELETE /channels/5/permissions/3");
 }
 
+#[test]
+fn only_a_message_to_where_the_owner_asked_is_part_of_the_answer() {
+    let set = set();
+    let answers = |kind, input| set.plan(kind, &input).unwrap().answers;
+    assert!(answers(Kind::Message, json!({"action": "send", "text": "hi"})));
+    assert!(answers(Kind::Message, json!({"action": "send", "channel": "5", "text": "hi"})));
+    assert!(answers(Kind::Message, json!({"action": "send", "channel": 5, "text": "hi"})));
+    assert!(!answers(Kind::Message, json!({"action": "send", "channel": "6", "text": "hi"})));
+    assert!(!answers(Kind::Message, json!({"action": "pin", "message": "9"})));
+    assert!(!answers(Kind::Channel, json!({"action": "thread", "name": "x", "text": "hi"})));
+    assert!(!answers(Kind::Any, json!({"method": "POST", "path": "/channels/5/messages", "body": {"content": "hi"}})));
+}
+
 #[tokio::test]
 async fn purge_leaves_what_was_asked_with() {
     let set = set();

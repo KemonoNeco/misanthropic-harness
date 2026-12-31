@@ -304,4 +304,10 @@ pub(crate) const STEPS: &[&str] = &["
     ALTER TABLE goal_events ADD COLUMN model TEXT;
     ALTER TABLE goal_results ALTER model SET STATISTICS 0;
     ALTER TABLE goal_events ALTER model SET STATISTICS 0;
+", "
+    -- The planner can judge that a goal is reached, by a fact that it names.
+    ALTER TABLE goal_results DROP CONSTRAINT goal_results_who_check,
+        ADD CONSTRAINT goal_results_who_check CHECK (who IN ('harness', 'judge', 'user', 'fact', 'planner')),
+        ADD COLUMN fact BIGINT, ADD CONSTRAINT goal_results_by_fact CHECK ((who = 'planner') = (fact IS NOT NULL)),
+        ADD FOREIGN KEY(task, fact) REFERENCES goal_nodes(task, id) ON DELETE CASCADE;
 "];

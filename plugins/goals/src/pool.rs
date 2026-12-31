@@ -85,6 +85,8 @@ struct Places {
     used: usize,
     /// Those that go before others wait for one.
     first: usize,
+    /// So many of them don't wait until a session is over.
+    pressed: usize,
 }
 
 /// The places for models on this computer.
@@ -113,7 +115,21 @@ impl Drop for First<'_> {
     }
 }
 
+/// Somebody waits who doesn't wait until a session is over.
+struct Pressed<'a>(&'a Local);
+
+impl Drop for Pressed<'_> {
+    fn drop(&mut self) {
+        locked(&self.0.places).pressed -= 1;
+    }
+}
+
 impl Local {
+    fn presses(&self) -> Pressed<'_> {
+        locked(&self.places).pressed += 1;
+        Pressed(self)
+    }
+
     pub fn new(most: usize) -> Arc<Local> {
         Arc::new(Local { places: Mutex::new(Places { most, ..Places::default() }), freed: Notify::new() })
     }
@@ -493,6 +509,10 @@ impl Drop for Using {
             let mut own = locked(&self.slot.own);
             own.is_used = false;
             own.lets_go();
+            // The planner looks after those that take long, so it must not wait for their end.
+            if self.slot.post.is_some() && locked(&self.slot.pool.local.places).pressed > 0 {
+                own.place = None;
+            }
             drop(own);
             self.slot.freed.notify_waiters();
         }
@@ -545,6 +565,16 @@ impl Slot {
     pub async fn has_place(self: &Arc<Self>) {
         self.keeps(true);
         drop(self.uses().await);
+    }
+
+    /// The same, but after this time a worker lends its place between two of its requests, and takes one again for the next.
+    pub async fn has_place_within(self: &Arc<Self>, patience: Duration) {
+        let place = self.has_place();
+        tokio::pin!(place);
+        if tokio::time::timeout(patience, &mut place).await.is_err() {
+            let _pressed = self.pool.local.presses();
+            place.await;
+        }
     }
 
     /// Waits for a place for one request: that of the session if no other request runs in it, or one more.

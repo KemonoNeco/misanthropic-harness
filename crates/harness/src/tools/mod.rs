@@ -80,6 +80,9 @@ pub struct Plan {
     pub hands_over: Option<String>,
     /// Text that goes to another computer or program, if that is more than the web address.
     pub sends: Option<String>,
+    /// [`Plan::sends`] goes only where the answer of the agent goes anyway, such as into the chat that it was asked in. So nothing leaves
+    /// by this call that could not by answering. Keys in it are looked for all the same.
+    pub answers: bool,
     /// The web address that another program opens for this call. What the user's rules close or put to a question for WebFetch, they
     /// also do here. A rule that allows it there does not count.
     pub opens: Option<String>,
@@ -206,6 +209,7 @@ impl From<Access> for Plan {
             writes_script: false,
             hands_over: None,
             sends: None,
+            answers: false,
             opens: None,
             server: None,
             remembers: None,

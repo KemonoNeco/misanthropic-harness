@@ -56,12 +56,18 @@ pub fn replies(r: &Request) -> usize {
 
 impl T {
     pub fn new(goals: &[(&str, Proof)], budget: Budget) -> T {
+        T::with(goals, &[], budget)
+    }
+
+    /// The criteria are those of the first goal.
+    pub fn with(goals: &[(&str, Proof)], criteria: &[(&str, Proof)], budget: Budget) -> T {
         let (dir, place) = place();
         let project = dir.path().join("p");
         std::fs::create_dir(&project).unwrap();
         let all = open(&place);
         let wanted = goals.iter().map(|(t, p)| (t.to_string(), p.clone())).collect();
-        let id = all.add(&NewTask { project: project.to_str().unwrap().into(), goals: wanted, budget, ..new("The task") }).unwrap();
+        let criteria = criteria.iter().map(|(t, p)| (0, Criterion { text: t.to_string(), proof: p.clone() })).collect();
+        let id = all.add(&NewTask { project: project.to_str().unwrap().into(), goals: wanted, criteria, budget, ..new("The task") }).unwrap();
         T { dir, place, goals: all, id, told: Arc::default() }
     }
 

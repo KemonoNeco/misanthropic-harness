@@ -203,7 +203,10 @@ pub async fn run(kind: Kind, access: &Access, input: &Value) -> Result<String, S
                 "send" => {
                     let body = json!({"content": text(input, "text"), "allowed_mentions": {"parse": []}});
                     let sent = act(Method::POST, format!("/channels/{at}/messages"), Some(body)).await?;
-                    Ok(format!("Sent, as message {}.", sent["id"].as_str().unwrap_or("?")))
+                    let sent = sent["id"].as_str().unwrap_or("?");
+                    // Else the answer often says the same once more.
+                    let again = if at == (access.here)().0.to_string() { " It is in this channel, so don't say it again in your answer." } else { "" };
+                    Ok(format!("Sent, as message {sent}.{again}"))
                 }
                 "purge" => purge(access, &at, input, reason).await,
                 _ => {
