@@ -80,6 +80,8 @@ pub(crate) enum Quote {
     Names,
     /// The user's, but about something else as far as can be told.
     Else,
+    /// The user's, and they name the path as the one thing that may be changed, as in "change nothing but notes.md".
+    May,
     /// Not the user's.
     Not,
 }
@@ -89,19 +91,39 @@ pub(crate) enum Quote {
 pub(crate) fn quote<'a>(quote: &str, parts: &[String], texts: impl Iterator<Item = &'a str>) -> Quote {
     let plain = |t: &str| words(t).into_iter().map(|(w, _)| w).collect::<Vec<_>>();
     let (quote, parts) = (plain(quote), parts.iter().map(|p| plain(p)).filter(|p| !p.is_empty()).collect::<Vec<_>>());
-    let mut found = Quote::Not;
+    let (mut found, mut is_free) = (Quote::Not, false);
     for text in texts.filter(|_| !quote.is_empty()) {
         let text = words(text);
-        for said in text.windows(quote.len()).filter(|said| said.iter().map(|(w, _)| w).eq(&quote)) {
+        for (from, said) in text.windows(quote.len()).enumerate().filter(|(_, said)| said.iter().map(|(w, _)| w).eq(&quote)) {
             // Who names `src/api` doesn't mean all of `src`.
-            let named = |p: &Vec<String>| said.windows(p.len()).any(|w| w.iter().map(|(w, _)| w).eq(p) && !w[p.len() - 1].1);
-            if parts.iter().any(named) {
+            let named = |p: &Vec<String>| {
+                let is_it = |w: &[(String, bool)]| w.iter().map(|(w, _)| w).eq(p) && !w[p.len() - 1].1;
+                said.windows(p.len()).enumerate().filter(|(_, w)| is_it(w)).map(|(at, _)| from + at).collect::<Vec<_>>()
+            };
+            let (free, held): (Vec<_>, Vec<_>) = parts.iter().flat_map(named).partition(|at| is_let(&text[..*at], &parts));
+            if !held.is_empty() {
                 return Quote::Names;
             }
+            is_free |= !free.is_empty();
             found = Quote::Else;
         }
     }
-    found
+    if is_free { Quote::May } else { found }
+}
+
+/// Whether these words let what comes right behind them be changed, such as "change nothing but" or "write only to". Without a no before it, as
+/// in "change all but", it is the other way round. `parts` can stand between them, as the folder that a file is in.
+fn is_let(before: &[(String, bool)], parts: &[Vec<String>]) -> bool {
+    let is = |w: &(String, bool), all: &[&str]| all.contains(&w.0.as_str());
+    let is_between = |w: &&(String, bool)| is(w, &["the", "a", "file", "files", "folder", "in", "to", "for", "from", "of", "than"]) || parts.iter().flatten().any(|p| *p == w.0);
+    let before = &before[..before.len() - before.iter().rev().take_while(is_between).count()];
+    let Some((last, before)) = before.split_last() else { return false };
+    let is_no = |w: &(String, bool)| is(w, &["nothing", "no", "not", "never", "nobody", "none", "don", "cannot", "without"]);
+    let has_no = before.iter().rev().take(6).any(is_no);
+    if is(last, &["but", "except", "besides", "apart", "aside", "other", "outside"]) {
+        return has_no;
+    }
+    is(last, &["only"]) && !has_no && before.last().is_some_and(|w| is(w, &["change", "edit", "write", "modify", "touch", "create"]))
 }
 
 /// By what the user can have named this path: each folder on the way to it from the project, since it lies in that, and its last part, also
@@ -560,5 +582,24 @@ mod tests {
         let more = told(&whole(&["a", "b"]), &cut(&["a", "d"]));
         assert!(more.len() == 2 && more[0].contains("more than") && more[1] == "src/d is new", "{more:?}");
         assert_eq!(told(&whole(&["a", "b"]), &whole(&["a", "c"])), ["src/c is new", "src/b is gone"]);
+    }
+
+    /// Who may only change one file has not forbidden just that one.
+    #[test]
+    fn what_may_be_changed_is_not_forbidden() {
+        let of = |said: &str, path: &str| quote(said, &parts(Path::new("/project"), path, path), ["Map the notes service. ", said].concat().split('\n'));
+        for may in [
+            "Only read files; contact nothing and change nothing but notes.md.", "Don't change anything except the file docs/notes.md", "Write only to notes.md",
+            "do not write to any file other than notes.md", "Change nothing outside of docs/notes.md",
+        ] {
+            let path = if may.contains("docs") { "docs/notes.md" } else { "notes.md" };
+            assert_eq!(of(may, path), Quote::May, "{may}");
+        }
+        for no in ["Change all but notes.md", "Only notes.md must stay as it is", "Don't change notes.md", "Change nothing but a.md, but leave notes.md alone", "You may edit anything except notes.md"] {
+            assert_eq!(of(no, "notes.md"), Quote::Names, "{no}");
+        }
+        // It is named once as what may change, and once as what may not.
+        assert_eq!(of("Change nothing but docs. Never touch docs", "docs"), Quote::Names);
+        assert_eq!(of("change nothing but notes.md", "src"), Quote::Else);
     }
 }
