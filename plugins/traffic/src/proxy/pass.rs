@@ -34,6 +34,8 @@ const CONNECTS: Duration = Duration::from_secs(10);
 const ENCRYPTS: Duration = Duration::from_secs(30);
 /// After this, a program waits for the server to speak first, which neither HTTP nor TLS does.
 const SPEAKS: Duration = Duration::from_secs(3);
+/// A program that did not take our certificate is gone sooner than this. One that only opened a connection to have it ready stays.
+const LEAVES: Duration = Duration::from_secs(5);
 /// Why a host passes unread, for the user.
 const DECLINED: &str = "for a program that does not take the certificate of the proxy";
 /// How long a program may take to send the head of a request.
@@ -69,6 +71,7 @@ pub struct Pass {
     /// Hosts for which a program did not take our certificate.
     unread: Mutex<HashSet<(String, u16)>>,
     room: Arc<AtomicUsize>,
+    leaves_silently: bool,
 }
 
 /// A server that a program names.
@@ -162,9 +165,9 @@ fn without_hops(h: &mut HeaderMap, keeps_socket: bool) {
 }
 
 impl Pass {
-    pub fn new(ear: Arc<dyn Ear>, gate: Option<Arc<dyn Gate>>, certificates: Certificates, key: &str) -> Pass {
+    pub fn new(ear: Arc<dyn Ear>, gate: Option<Arc<dyn Gate>>, certificates: Certificates, key: &str, leaves_silently: bool) -> Pass {
         let key = format!("Basic {}", BASE64_STANDARD.encode(key));
-        Pass { ear, gate, certificates, key, unread: Mutex::default(), room: Arc::default() }
+        Pass { ear, gate, certificates, key, unread: Mutex::default(), room: Arc::default(), leaves_silently }
     }
 
     fn open(&self, method: &str, address: String) -> Arc<Open> {
@@ -204,6 +207,13 @@ impl Pass {
     }
 
     async fn front(self: Arc<Self>, q: Request<Incoming>, last: Last, knows: bool) -> Answer {
+        if let Some(list) = self.certificates.list(q.uri().path()).filter(|_| q.method() == Method::GET && q.uri().host().is_none()) {
+            // The system asks for it, which knows no password, and it says nothing about anyone.
+            let mut r = Response::new(Full::new(Bytes::copy_from_slice(list)).map_err(|never: Infallible| match never {}).boxed());
+            r.headers_mut().insert(CONTENT_TYPE, HeaderValue::from_static("application/pkix-crl"));
+            r.headers_mut().insert(CONNECTION, HeaderValue::from_static("close"));
+            return Ok(r);
+        }
         if !knows {
             let mut no = says(StatusCode::PROXY_AUTHENTICATION_REQUIRED, "This proxy only serves the commands of one session.");
             // Else somebody could keep it open without a password.
@@ -423,25 +433,20 @@ impl Pass {
         let program = match timeout(ENCRYPTS, hello.into_stream(config)).await {
             Ok(Ok(program)) => program,
             // Some say why, others just go. So it can also be one that was stopped at this moment, which costs only the record.
-            Ok(Err(_)) => {
-                let (host, port, names) = (target.host.clone(), target.port, vec![]);
-                let sni = encrypted.sni.clone();
-                let wanted = Wanted { host, port, method: "CONNECT".into(), scheme: None, sni, address: target.at(), names, is_readable: false };
-                if self.may_pass_unread(&wanted, DECLINED, &open).is_err() {
-                    return;
-                }
-                // The certificate was good for that name, and nobody knows about this host.
-                if name != target.plain() {
-                    let why = "a program did not take the certificate of the recording, and asked by another name";
-                    self.ear.news(News::NotReached(target.at(), why.into()));
-                    return open.became(Outcome::Failed("A program did not take the certificate of the recording.".into()));
-                }
-                self.unread.lock().unwrap_or_else(PoisonError::into_inner).insert((target.host.clone(), target.port));
-                self.ear.news(News::PassesUnread(target.at()));
-                return open.became(Outcome::Unreadable("A program did not take the certificate of the recording. The next try passes unread.".into()));
-            }
+            Ok(Err(_)) => return self.declined(&target, &encrypted, &open),
             Err(_) => return,
         };
+        let (mut program, mut first) = (program, [0; 1]);
+        let begun = match self.leaves_silently {
+            false => &[][..],
+            true => match timeout(LEAVES, program.read(&mut first)).await {
+                Ok(Ok(0) | Err(_)) => return self.declined(&target, &encrypted, &open),
+                Ok(Ok(_)) => &first[..],
+                Err(_) => &[],
+            },
+        };
+        let (read, write) = tokio::io::split(program);
+        let program = tokio::io::join(Cursor::new(begun.to_vec()).chain(read), write);
         // From here on, each request is told by itself.
         open.forget();
         let (this, goes_to) = (self.clone(), encrypted.clone());
@@ -456,6 +461,24 @@ impl Pass {
         });
         let done = as_server(IDLE).serve_connection(TokioIo::new(program), answer).with_upgrades().await;
         self.ended(done, Some(&encrypted));
+    }
+
+    /// A program did not take our certificate for this host.
+    fn declined(&self, target: &Target, encrypted: &Target, open: &Open) {
+        let (host, port, names, sni) = (target.host.clone(), target.port, vec![], encrypted.sni.clone());
+        let wanted = Wanted { host, port, method: "CONNECT".into(), scheme: None, sni, address: target.at(), names, is_readable: false };
+        if self.may_pass_unread(&wanted, DECLINED, open).is_err() {
+            return;
+        }
+        // The certificate was good for that name, and nobody knows about this host.
+        if encrypted.name.as_deref() != Some(target.plain()) {
+            let why = "a program did not take the certificate of the recording, and asked by another name";
+            self.ear.news(News::NotReached(target.at(), why.into()));
+            return open.became(Outcome::Failed("A program did not take the certificate of the recording.".into()));
+        }
+        self.unread.lock().unwrap_or_else(PoisonError::into_inner).insert((target.host.clone(), target.port));
+        self.ear.news(News::PassesUnread(target.at()));
+        open.became(Outcome::Unreadable("A program did not take the certificate of the recording. The next try passes unread.".into()));
     }
 
     /// A new connection to a server for one request.

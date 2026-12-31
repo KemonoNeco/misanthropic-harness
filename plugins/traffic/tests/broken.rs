@@ -333,7 +333,7 @@ fn a_host_does_not_pass_unread_for_the_certificate_of_another_name() {
         }));
         let way = Way::new(&[&trusted], |_| {});
         let args = ["--http2", "--connect-to", &format!("localhost:{port}:127.0.0.1:{port}"), &format!("https://localhost:{port}/")];
-        let done = if ours { way.curl(&args) } else { curl(&way.proxy.address(), "/dev/null", &args) };
+        let done = if ours { way.curl(&args) } else { curl(&way.proxy.address(), NOTHING, &args) };
         assert!(!done.status.success());
         until(|| !way.heard.news().is_empty());
         assert!(matches!(&way.heard.news()[..], [News::NotReached(..)]), "{:?}", way.heard.news());

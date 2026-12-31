@@ -80,7 +80,7 @@ pub struct Front {
 
 impl Front {
     pub fn new(most: usize) -> io::Result<Front> {
-        Ok(Front { certificates: Certificates::new(vec![]).map_err(io::Error::other)?, most })
+        Ok(Front { certificates: Certificates::new(vec![], None).map_err(io::Error::other)?, most })
     }
 
     /// The certificate of the authority, as text. Programs have to trust it.

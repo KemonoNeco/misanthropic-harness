@@ -43,9 +43,9 @@ fn the_proxy_serves_nobody_else() {
     let at = way.proxy.at();
     let wrong = way.proxy.address().replace("misan:", "misan:0");
     for proxy in [format!("http://{at}"), wrong, format!("http://misan:@{at}"), format!("http://misan:{}@{at}", "0".repeat(48))] {
-        let done = curl(&proxy, "/dev/null", &["-w", "%{http_code}", &url]);
-        assert!(text(&done.stdout).ends_with("407"), "{}", text(&done.stdout));
-        let done = curl(&proxy, "/dev/null", &["-p", &url]);
+        let done = curl(&proxy, NOTHING, &["-w", "%{http_code}", &url]);
+        assert!(text(&done.stdout).ends_with("407"), "{} {}", text(&done.stdout), text(&done.stderr));
+        let done = curl(&proxy, NOTHING, &["-p", &url]);
         assert!(!done.status.success() && text(&done.stderr).contains("407"), "{}", text(&done.stderr));
     }
     assert_eq!(server.connections(), 0);
@@ -61,6 +61,8 @@ fn the_proxy_serves_nobody_else() {
 fn a_bad_certificate_is_still_refused() {
     let (trusted, other) = (Authority::new(), Authority::new());
     let way = Way::new(&[&trusted], |_| {});
+    // Windows doesn't always say what is wrong with it.
+    let is_general = |said: &str| cfg!(windows) && said == "it is not valid";
     for (config, why) in [
         (self_signed("localhost"), "nobody that this computer trusts"),
         (other.server("localhost", 2090), "nobody that this computer trusts"),
@@ -76,7 +78,7 @@ fn a_bad_certificate_is_still_refused() {
         }
         assert_eq!(server.heard(), Vec::<String>::new(), "{why}");
         let news = way.heard.news();
-        assert!(matches!(news.last(), Some(News::BadCertificate(at, said)) if at.contains("localhost") && said.contains(why)), "{news:?}");
+        assert!(matches!(news.last(), Some(News::BadCertificate(at, said)) if at.contains("localhost") && (said.contains(why) || is_general(said))), "{news:?}");
     }
     let all = way.heard.all(12);
     assert!(all.iter().all(|p| matches!(&p.outcome, Outcome::Failed(why) if why.contains("certificate"))), "{all:?}");
@@ -385,6 +387,71 @@ fn nothing_passes_once_the_proxy_is_gone() {
     drop::<Proxy>(proxy);
     assert!(matches!(open.read(&mut [0; 1]), Ok(0) | Err(_)));
     // Something else can have got the port by now, so only this counts.
-    curl(&address, "/dev/null", &[&url]);
+    curl(&address, NOTHING, &[&url]);
     assert_eq!(server.connections(), 1);
+}
+
+/// As with the encryption of Windows, which looks at the certificate only once it encrypts, and then goes.
+#[test]
+fn a_program_that_leaves_without_a_word_did_not_take_our_certificate() {
+    let a = Authority::new();
+    for silently in [true, false] {
+        let server = Server::tls(a.server("localhost", 2090), hello);
+        let way = Way::new(&[&a], |o| o.leaves_silently = silently);
+        let at = format!("localhost:{}", server.port());
+        let mut s = by_hand(&way.proxy, &format!("CONNECT {at} HTTP/1.1\r\nHost: {at}\r\n\r\n"));
+        assert!(head(&mut s).starts_with("HTTP/1.1 200"));
+        encrypts(&mut s, &way);
+        drop(s);
+        if silently {
+            until(|| !way.heard.news().is_empty());
+            assert_eq!(way.heard.news(), [News::PassesUnread(at)]);
+        } else {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            assert_eq!(way.heard.news(), []);
+        }
+        // One that does speak is read, as long as nobody declined.
+        let done = way.curl(&["-k", &format!("https://localhost:{}/", server.port())]);
+        assert_eq!(text(&done.stdout), "hello", "{}", text(&done.stderr));
+        assert_eq!(way.heard.passed.lock().unwrap().iter().any(|p| p.outcome == Outcome::Read), !silently);
+    }
+}
+
+/// Programs that ask for the list of certificates that were called back get one, without a password, and nothing else.
+#[test]
+fn the_certificates_name_a_list_of_those_called_back() {
+    let a = Authority::new();
+    let server = Server::tls(a.server("localhost", 2090), hello);
+    let way = Way::new(&[&a], |_| {});
+    let at = format!("localhost:{}", server.port());
+    let mut s = by_hand(&way.proxy, &format!("CONNECT {at} HTTP/1.1\r\nHost: {at}\r\n\r\n"));
+    assert!(head(&mut s).starts_with("HTTP/1.1 200"));
+    let certificate = encrypts(&mut s, &way);
+    let shown = String::from_utf8_lossy(&certificate).into_owned();
+    let list = format!("/{}.crl", shown.split_once(&format!("http://{}/", way.proxy.at())).unwrap().1.split_once(".crl").unwrap().0);
+    let ask = |path: &str| {
+        let mut s = TcpStream::connect(way.proxy.at()).unwrap();
+        write!(s, "GET {path} HTTP/1.1\r\nHost: {}\r\n\r\n", way.proxy.at()).unwrap();
+        let first = head(&mut s);
+        let mut body = vec![];
+        s.read_to_end(&mut body).unwrap();
+        (first, body)
+    };
+    let (first, body) = ask(&list);
+    assert!(first.starts_with("HTTP/1.1 200") && first.contains("application/pkix-crl"), "{first}");
+    // It has to come from the authority that made the certificate, and be in time.
+    let folder = tempfile::tempdir().unwrap();
+    let (root, own, der) = (folder.path().join("root.pem"), folder.path().join("own.pem"), folder.path().join("list.crl"));
+    std::fs::write(&root, way.proxy.authority()).unwrap();
+    std::fs::write(&own, misan_plugin_traffic::proxy::pem(&certificate.into())).unwrap();
+    std::fs::write(&der, body).unwrap();
+    if std::process::Command::new("openssl").arg("version").output().is_ok_and(|o| o.status.success()) {
+        let pem = std::process::Command::new("openssl").args(["crl", "-inform", "DER", "-in"]).arg(&der).output().unwrap();
+        std::fs::write(&der, pem.stdout).unwrap();
+        let done = std::process::Command::new("openssl").args(["verify", "-crl_check", "-CAfile"]).arg(&root).arg("-CRLfile").arg(&der).arg(&own).output().unwrap();
+        assert!(done.status.success(), "{}{}", text(&done.stdout), text(&done.stderr));
+    }
+    for path in ["/", "", "/crl", ".crl"] {
+        assert!(!ask(path).0.starts_with("HTTP/1.1 200"), "{path}");
+    }
 }
