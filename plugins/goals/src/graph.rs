@@ -556,6 +556,10 @@ impl Task {
             Kind::Hint => State::Withdrawn,
             _ => return wrong("Only an item or a hint can take the place of another one."),
         };
+        // The old one is dropped, so the new one would wait for ever.
+        if new.links.contains(&(What::After, old)) {
+            return wrong(format!("What takes the place of {old} can't come after it, since {old} is given up then. Leave it out."));
+        }
         self.db().work(|w| {
             lock_graph(w, self.id())?;
             // Saved already, if the answer to it got lost. What others did with the old one since stays.
