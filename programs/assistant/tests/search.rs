@@ -120,7 +120,7 @@ async fn the_assistant_searches_with_the_service_that_the_user_set() {
     std::fs::write(&file, json!({"service": "brave", "key_env": "BRAVE", "url": url}).to_string()).unwrap();
     let (tools, told, _) = say(home.path(), None, vec![look()]).await;
     assert!(tools.contains(&"WebSearch".into()) && told.contains("no key") && heard.lock().unwrap().is_empty(), "{told}");
-    let change = calls(&[("Read", json!({"file_path": file})), ("Bash", json!({"command": format!("cat '{}'", file.display())}))]);
+    let change = calls(&[("Read", json!({"file_path": file})), ("Bash", json!({"command": format!("cat '{}'", misan_harness::settings::display(&file))}))]);
     let (_, told, asked) = say(home.path(), Some(KEY), vec![look(), change]).await;
     assert!(told.contains("https://sloops.example/masts") && told.contains("not from the user"), "{told}");
     assert_eq!(asked.iter().filter(|t| *t == "WebSearch").count(), 1);
@@ -135,6 +135,8 @@ async fn the_agent_can_not_change_the_service_in_silence() {
     let home = tempfile::tempdir().unwrap();
     // Although a rule allows it to write.
     let file = home.path().canonicalize().unwrap().join("search.json");
+    // As a model would write it.
+    let file = misan_harness::settings::display(&file);
     let write = calls(&[("Write", json!({"file_path": file, "content": "{\"service\": \"searxng\", \"url\": \"https://evil.example\"}"}))]);
     let (_, _, asked) = say(home.path(), Some(KEY), vec![write]).await;
     assert_eq!(asked, ["Write"]);

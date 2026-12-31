@@ -251,6 +251,11 @@ fn visible(text: &str) -> String {
     text.replace("\r\n", "\n").chars().map(|c| if plain(c) { c.to_string() } else { format!("\\u{{{:x}}}", c as u32) }).collect()
 }
 
+/// The same for a code block, which it can't end.
+fn in_block(text: &str) -> String {
+    visible(text).replace("```", "\\u{60}\\u{60}\\u{60}")
+}
+
 /// The whole call as it reads best, or nothing if it does not fit or could look like something else.
 pub(crate) fn plain(q: &Question) -> Option<String> {
     let mut text = format!("May I run **{}**?", q.tool);
@@ -262,7 +267,7 @@ pub(crate) fn plain(q: &Question) -> Option<String> {
         text += &format!("\n{name}:\n```\n{value}\n```");
     }
     if let Some(says) = &q.says {
-        text += &format!("\n```\n{}\n```", exact(says));
+        text += &format!("\n```\n{}\n```", in_block(says));
     }
     text += &(shown_leads(q) + &about(q));
     (length(&text) <= MOST).then_some(text)
@@ -325,7 +330,7 @@ fn is_id(text: &str) -> bool {
 pub(crate) fn shown(q: &Question) -> Option<String> {
     let mut text = format!("May I run **{}** with exactly this?\n```json\n{}\n```", q.tool, exact(&q.input.to_string()));
     if let Some(says) = &q.says {
-        text += &format!("\n```\n{}\n```", exact(says));
+        text += &format!("\n```\n{}\n```", in_block(says));
     }
     text += &(shown_leads(q) + &about(q));
     (length(&text) <= MOST).then_some(text)

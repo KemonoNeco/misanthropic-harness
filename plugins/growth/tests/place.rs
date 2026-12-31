@@ -161,3 +161,30 @@ async fn a_tidy_up_and_an_undo_open_nothing_to_a_server() {
     w.put("learned/notes/raid.md", "Mia hosts the raid.");
     assert!(!w.talk_with(&[("Hi", vec![])], server).await.system.contains("Mia"));
 }
+
+/// Whatever is learned elsewhere while a server is talked in stays closed there, though it wasn't there or was open when that began.
+#[tokio::test]
+async fn a_skill_from_elsewhere_stays_closed_to_a_conversation_that_goes_on() {
+    let w = World::new();
+    let teach = |name: &str, steps: &str| skill(name, steps, json!({"quote": "with rye, not wheat", "corrects": "Answer to"}));
+    w.talk_with(&[("Hi", vec![]), ("No, with rye, not wheat", vec![teach("raid", "bake for the raid")])], mine).await;
+    let file = |n: &str| w.ada().join(format!("learned/skills/{n}/SKILL.md"));
+    let loads = |n: &str| call("Skill", json!({ "skill": n }));
+    let reads = |n: &str| call("Read", json!({"file_path": file(n)}));
+    let t = w.talk_with(&[("Hi", vec![loads("raid"), reads("raid")])], server).await;
+    assert!(!t.results[0].error && t.results[0].text.contains("bake for the raid") && t.results[1].error, "{:?}", t.results);
+
+    let turn = |list: Vec<Value>| list.iter().map(|v| calls(&[(v["tool"].as_str().unwrap(), v["input"].clone())])).chain([says("ok")]).collect::<Vec<_>>();
+    let list = vec![loads("raid"), loads("bread"), reads("bread"), reads("raid"), call("Bash", json!({"command": format!("cat {}", file("bread").display())}))];
+    let mut c = w.config([vec![says("hey")], turn(list)].concat());
+    server(&mut c);
+    let mut agent = misan_harness::session::start(c).await.unwrap();
+    agent.say("Hi", &mut |_| {}).await.unwrap();
+    // Meanwhile, in private: a new one, and more in the old one.
+    let private = |n: &str| std::fs::read_to_string(file(n)).unwrap_or_default().contains("doctor");
+    let t = w.talk_with(&[("Hi", vec![]), ("No, with rye, not wheat", vec![teach("bread", "knead slow rye loaves like my doctor told"), teach("raid", "bake as the doctor says for the raid")])], direct).await;
+    assert!(private("bread") && private("raid"), "{:?}", t.results);
+    agent.say("And now?", &mut |_| {}).await.unwrap();
+    let r = results(agent.messages());
+    assert!(r.len() == 5 && r.iter().all(|(error, text)| *error && !text.contains("doctor")), "{r:?}");
+}

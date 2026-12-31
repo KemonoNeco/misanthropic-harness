@@ -527,7 +527,7 @@ impl Prover {
     async fn ready(&self, turn: &Ending<'_>, all: &mut BTreeMap<i64, Came>) -> Result<Vec<assess::Ask>, Error> {
         let came = all.clone();
         let (mut ready, closed, refused) = self.blocking(move |p| {
-            let graph = p.seen.task.view().graph()?;
+            let graph = p.seen.task.view().own_graph()?;
             let (mut ready, mut closed, mut refused) = (vec![], vec![], vec![]);
             for g in graph.nodes.iter().filter(|n| n.kind == Kind::Goal && n.state == State::Open) {
                 let parts = graph.criteria(g.id);
@@ -713,7 +713,7 @@ impl Prover {
                 return Ok(vec![]);
             }
             let is_one = |n: &Node| n.kind.is_aim() && n.state == State::Open;
-            Ok(view.graph()?.nodes.into_iter().filter(is_one).collect())
+            Ok(view.own_graph()?.nodes.into_iter().filter(is_one).collect())
         })
         .await
     }
@@ -961,7 +961,7 @@ impl Prover {
         let bad = view.changed_frozen()?;
         let by_files = |n: &Node| matches!(n.proof, Some(Proof::Check { .. } | Proof::Measure { .. }));
         let rests = |n: &Node| n.id != goal && n.state != State::Dropped && by_files(n);
-        let is_alone = !view.graph()?.nodes.iter().any(rests) && self.seen.beside(&[])?.is_empty();
+        let is_alone = !view.own_graph()?.nodes.iter().any(rests) && self.seen.beside(&[])?.is_empty();
         let files = if is_alone { None } else { Some(Before::look(&self.project, &self.seen.settings, &self.names()?)?) };
         Ok(Start { when, bad, files })
     }

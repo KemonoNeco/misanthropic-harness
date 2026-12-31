@@ -543,6 +543,10 @@ fn leads_and_the_map_are_shown_as_the_harness_counts_them() {
     assert!(c.reads("list_leads", json!({ "goal": other.id().0 })).contains("no open lead"));
     assert_eq!(c.reads("list_leads", json!({})).matches("in goal ").count(), 2);
     c.fails("list_leads", json!({ "goal": 999_999 }));
+    // What an ended goal left open is only told if the client asks for that goal.
+    task.stop().unwrap();
+    assert!(c.reads("list_leads", json!({})).contains("no open lead"));
+    assert!(c.reads("list_leads", json!({ "goal": id })).contains("/basket"));
 }
 
 /// Neither a name nor a count tells of what is not cleared, also if it is another goal that knows it.
@@ -559,7 +563,10 @@ fn the_map_tells_nothing_of_what_is_held_back() {
     let secret = format!("{MARKER}-page");
     task.finds(hidden, &[lead("page", &secret, &[], false), lead("page", &format!("{MARKER}-outside"), &[], true), lead("file", "b.rs", &[], false)]).unwrap();
     task.finds(open, &[lead("page", "basket", &[(Tie::FoundBy, "page", &secret)], false), lead("file", "a.rs", &[], false),
-                       lead("file", &format!("{}/{MARKER}.txt", private.display()), &[], false)]).unwrap();
+                       lead("file", &format!("{}/{MARKER}.txt", private.display()), &[], false),
+                       lead("page", "start", &[], false), lead("page", "tax", &[], false), lead("page", "sum", &[(Tie::FoundBy, "page", "start")], false)]).unwrap();
+    // Both ends are visible, but it can be the hidden entry that knows how they belong together.
+    task.finds(hidden, &[lead("page", "tax", &[(Tie::FoundBy, "page", "start")], false)]).unwrap();
     // The other goal looked at one, and says so in a fact that is held back.
     let theirs = NodeId(w.node(&other, Kind::Fact, &format!("{MARKER} there"), &[&private], &[]));
     other.about(theirs, &[Pointer { what: "page".into(), name: "basket".into(), sum: Some("a".repeat(64)) }]).unwrap();
@@ -570,9 +577,11 @@ fn the_map_tells_nothing_of_what_is_held_back() {
     let mut c = w.client("claude");
     let leads = c.reads("list_leads", json!({ "goal": id }));
     assert!(leads.contains(&format!("The \"page\" \"basket\": named in #{open}\n")) && leads.contains("\"a.rs\"") && !leads.contains("b.rs"), "{leads}");
+    assert!(leads.contains(&format!("\"tax\": named in #{open}\n")), "{leads}");
+    assert!(leads.contains(&format!("\"sum\": named in #{open}, found by the \"page\" \"start\"\n")), "{leads}");
     assert!(leads.contains("Something is held back"));
     let map = c.reads("read_coverage", json!({ "goal": id }));
-    assert!(map.contains("\"page\": 0 of 1 looked at (0 of them by other goals), 0 planned or set aside, 1 open.") && map.contains("\"file\": 0 of 1 "), "{map}");
+    assert!(map.contains("\"page\": 0 of 4 looked at (0 of them by other goals), 0 planned or set aside, 4 open.") && map.contains("\"file\": 0 of 1 "), "{map}");
     let changes = c.reads("list_changes", json!({ "goal": id }));
     assert!(changes.contains("Harmless") && !changes.contains(&format!("#{hidden} ")) && changes.contains("Something is held back"), "{changes}");
     assert!(!c.got.contains(MARKER), "{}", c.got);
@@ -586,7 +595,7 @@ fn the_map_tells_nothing_of_what_is_held_back() {
     w.clear(&private);
     task.set(hidden, State::Reported, "").unwrap();
     assert!(c.reads("list_leads", json!({ "goal": id })).contains(&secret));
-    assert!(c.reads("read_coverage", json!({ "goal": id })).contains("\"page\": 1 of 2 looked at (1 of them by other goals)"));
+    assert!(c.reads("read_coverage", json!({ "goal": id })).contains("\"page\": 1 of 5 looked at (1 of them by other goals)"));
     assert!(c.reads("list_changes", json!({ "goal": id })).contains(&format!("Since {MARKER}")));
 }
 
