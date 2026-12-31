@@ -936,15 +936,18 @@ impl Engine {
                 let may_do = |p: &Arc<Post>, i: &NodeId| !items.contains(i) && !now.kept.get(i).is_some_and(|k| k.contains_key(&p.hand));
                 let free: Vec<_> = hall.pool.free().into_iter().filter(|p| at.open.iter().any(|i| may_do(p, i))).collect();
                 if !plans && !is_last && is_planned && !free.is_empty() {
-                    match crate::worker::takes(hall, free, &items, &mut now.kept).await? {
-                        crate::worker::Took::One { post, hand, claim, ready } => {
+                    let open = at.open.iter().filter(|i| !items.contains(i)).copied().collect();
+                    match crate::worker::takes(hall, free, open, &mut now.kept).await? {
+                        crate::worker::Took::One { post, hand, claim, ready, picked } => {
                             if hall.meter.begins_round().await? {
                                 items.push(claim.item());
                                 hall.pool.takes(&post, claim.item());
                                 now.quiet_since = time;
                                 let (hall, item) = (hall.clone(), claim.item());
                                 work.push(Box::pin(async move {
-                                    let done = crate::worker::works(&hall, &post, &hand, claim, *ready).await;
+                                    crate::worker::notes(&hall, &claim, &hand, picked).await;
+                                    let done = crate::worker::works(&hall, &post, &hand, claim.clone(), *ready).await;
+                                    crate::worker::notes_end(&hall, &claim, &done).await;
                                     Came::Worked(post, item, done)
                                 }));
                             } else {

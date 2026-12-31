@@ -1,9 +1,12 @@
 //! Gives each work item to one worker, for a time that they renew. All times are those of the database.
 
 use crate::graph::{change, Ready, Said};
+use crate::meter::locked;
 use crate::types::*;
 use crate::{clean, lock, lock_graph, mark, note, Task};
 use misan_database::{Error, Work};
+use misan_harness::choices::After;
+use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
 /// After this many workers who began an item and were not heard of again, it is blocked. It could be what crashes them.
@@ -23,6 +26,8 @@ pub struct Claim {
     item: NodeId,
     id: String,
     session: Option<String>,
+    /// What is known so far of how it goes, for the log of choices.
+    went: Mutex<After>,
 }
 
 impl std::fmt::Debug for Task {
@@ -84,6 +89,19 @@ pub(crate) fn give_back_all(w: &mut Work, task: TaskId) -> Result<(), Error> {
     w.run(sql, &[&task.0]).map(|_| ())
 }
 
+/// What is known about an item before anybody is chosen for it. Only numbers and names, since its text stays where it is.
+pub(crate) fn known(task: &Task, item: NodeId) -> Result<serde_json::Value, Error> {
+    let downs = task.view().times_down(item)?;
+    let sql = "SELECT octet_length(n.text)::bigint, coalesce(c.tries, 0), c.session IS NOT NULL,
+                   (SELECT who FROM goal_events e WHERE e.task = n.task AND e.node = n.id ORDER BY e.id LIMIT 1)
+               FROM goal_nodes n LEFT JOIN goal_claims c ON c.item = n.id WHERE n.task = $1 AND n.id = $2";
+    let rows = task.db().look(|w| w.rows(sql, &[&task.id().0, &item.0]))?;
+    let Some(r) = rows.first() else { return Ok(serde_json::json!({})) };
+    let (bytes, lost, goes_on, by) = (r.get::<_, i64>(0), r.get::<_, i64>(1), r.get::<_, bool>(2), r.get::<_, Option<String>>(3));
+    // `goes_on` is whether somebody had it before, whose session the next one goes on in.
+    Ok(serde_json::json!({"bytes": bytes, "written_by": by, "turned_down": downs, "lost": lost, "goes_on": goes_on}))
+}
+
 impl Worker {
     /// Takes the open item that was added first, for this time, if there is one and the task runs. One that comes after something that isn't done
     /// yet has to wait ([`Graph::waits_for`]). A worker that has one
@@ -92,25 +110,34 @@ impl Worker {
     /// Name in `not` what this worker may not do or has to wait with, such as an item from a folder that isn't cleared for them, or
     /// one that they gave back since their service was away. It is left for others.
     pub fn take(&self, time: Duration, not: &[NodeId]) -> Result<Option<Claim>, Error> {
-        let (new, task) = (mark()?, &self.task);
+        self.takes(time, not, None)
+    }
+
+    /// The same for just this item, if it is still open.
+    pub(crate) fn take_this(&self, time: Duration, item: NodeId) -> Result<Option<Claim>, Error> {
+        self.takes(time, &[], Some(item))
+    }
+
+    fn takes(&self, time: Duration, not: &[NodeId], only: Option<NodeId>) -> Result<Option<Claim>, Error> {
+        let (new, task, only) = (mark()?, &self.task, only.map(|n| n.0));
         let not: Vec<i64> = not.iter().map(|n| n.0).collect();
         self.task.db().work(|w| {
             if lock(w, task.id())? != TaskState::Running {
                 return Ok(None);
             }
-            let claim = |item, id, session| Ok(Some(Claim { task: task.clone(), item: NodeId(item), id, session }));
+            let claim = |item, id, session| Ok(Some(Claim { task: task.clone(), item: NodeId(item), id, session, went: Mutex::default() }));
             let sql = "UPDATE goal_claims SET until = clock_timestamp() + $3 * INTERVAL '1 second'
                        WHERE task = $1 AND holder = $2 RETURNING item, id, session";
             if let Some(r) = w.rows(sql, &[&task.id().0, &self.mark, &time.as_secs_f64()])?.first() {
                 return claim(r.get(0), r.get(1), r.get(2));
             }
             free_run_out(w, task)?;
-            let sql = "SELECT id FROM goal_nodes i WHERE task = $1 AND kind = 'item' AND state = 'open' AND id <> ALL($2)
+            let sql = "SELECT id FROM goal_nodes i WHERE task = $1 AND kind = 'item' AND state = 'open' AND id <> ALL($2) AND ($3::bigint IS NULL OR id = $3)
                        AND NOT EXISTS(SELECT 1 FROM goal_links l JOIN goal_nodes n ON n.task = l.task AND n.id = l.to_id
                            WHERE l.task = $1 AND l.from_id = i.id AND l.what = 'after'
                            AND (n.kind, n.state) NOT IN (('item', 'done'), ('fact', 'reported'), ('fact', 'counts')))
                        ORDER BY id LIMIT 1";
-            let Some(item) = w.rows(sql, &[&task.id().0, &not])?.first().map(|r| r.get::<_, i64>(0)) else { return Ok(None) };
+            let Some(item) = w.rows(sql, &[&task.id().0, &not, &only])?.first().map(|r| r.get::<_, i64>(0)) else { return Ok(None) };
             let sql = "INSERT INTO goal_claims(item, task, id, holder, until)
                        VALUES($1, $2, $3, $4, clock_timestamp() + $5 * INTERVAL '1 second')
                        ON CONFLICT (item) DO UPDATE
@@ -133,6 +160,15 @@ impl Claim {
     /// The saved session of whoever had the item before. Go on in it, so that nothing that was done is done again.
     pub fn session(&self) -> Option<&str> {
         self.session.as_deref()
+    }
+
+    /// Nobody else ever has the same. The choice of who does the item is noted by it.
+    pub(crate) fn mark(&self) -> &str {
+        &self.id
+    }
+
+    pub(crate) fn went(&self) -> MutexGuard<'_, After> {
+        locked(&self.went)
     }
 
     fn lost(&self) -> Error {

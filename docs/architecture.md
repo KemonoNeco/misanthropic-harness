@@ -58,6 +58,7 @@ plugin, which `crates/harness/tests/layers.rs` checks.
 | `memory` | What agents know from one session to the next |
 | `history` | Searches the saved sessions for the agent |
 | `decisions` | Who decided about each call, to search and to export |
+| `choices` | Notes which model got a piece of work, with whom else it could have been, with what chance, and how it ended. Only names and numbers, for training a router later. Goals fill it. No program shows it yet |
 | `origin` | Notices text that was copied from connectors and the web, before it gets into the memory |
 | `features` | Switches for parts of the harness |
 | `review` | A ready reviewer that is a model |

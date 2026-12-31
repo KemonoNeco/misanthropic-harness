@@ -81,6 +81,7 @@ works in the program that works on the goal. If a question to you waits, only th
 commands ask, and `outside` lets its workers do without containers, such as for programs of Windows, since containers run Linux.
 
 **Limits.**
+- Which free worker gets an item is chance, and each choice is noted with how the item ended. So it can be told later which model is good at what. Before, they got items in turn.
 - All workers share the folder of the project. Commands in containers take turns there, so several workers with long commands are hardly faster.
 - `--crew` has to be named again after a restart, and a worker that you paused or stopped is so only until the program ends.
 - What a container sends over a network is not recorded.

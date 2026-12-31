@@ -11,12 +11,15 @@ use crate::engine::{Fault, Hall, Kept, Place, Ready};
 use crate::frozen::in_one_line;
 use crate::overview;
 use crate::planner::fault;
-use crate::pool::Post;
+use crate::pool::{Post, WorkerState};
 use crate::proof::without_middle;
 use crate::types::*;
 use crate::{Error, Tools};
 use misan_harness::agent::{Ended, WRAP_UP};
+use misan_harness::choices::{self, After, Choice, Could, Other, Why};
+use misan_harness::model::Giver;
 use misan_harness::record::CountsAs;
+use serde_json::{json, Value};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::time::Instant;
@@ -46,7 +49,7 @@ const TASK: &str = "You are a worker on a task of a user. The user set the goals
     - If the user forbids something, say so with GoalSuggest. You can't change the goals, their proofs or the budget.";
 
 pub(crate) enum Took {
-    One { post: Arc<Post>, hand: Hand, claim: Arc<Claim>, ready: Box<Ready> },
+    One { post: Arc<Post>, hand: Hand, claim: Arc<Claim>, ready: Box<Ready>, picked: Picked },
     None,
 }
 
@@ -59,29 +62,38 @@ pub(crate) enum Worked {
     Lost,
 }
 
-/// Finds an item for one of these workers, the first of them first. The claim is from before the session, which can only begin once it is known who
-/// does the item. What none of them may do, but one that is busy could, is left for that one.
-pub(crate) async fn takes(hall: &Arc<Hall>, free: Vec<Arc<Post>>, busy: &[NodeId], kept: &mut Kept) -> Result<Took, Error> {
-    let (h, busy, mut all) = (hall.clone(), busy.to_vec(), kept.clone());
+/// Finds an item that one of these workers may do, the first item first, and picks one of them for it. The claim is from before the session, which
+/// can only begin once it is known who does the item. What none of them may do, but one that is busy could, is left for that one.
+pub(crate) async fn takes(hall: &Arc<Hall>, free: Vec<Arc<Post>>, open: Vec<NodeId>, kept: &mut Kept) -> Result<Took, Error> {
+    let (h, mut all) = (hall.clone(), kept.clone());
     let took = aside(move || {
-        for post in free {
-            let hand = &h.crew.workers[post.hand];
-            let worker = h.task().worker(&hand.name)?;
+        for item in open {
             loop {
-                let not: Vec<_> = all.iter().filter(|(_, k)| k.contains_key(&post.hand)).map(|(i, _)| *i).chain(busy.iter().copied()).collect();
-                let Some(claim) = worker.take(LEASE, &not)? else { break };
-                let folders = h.task().view().node(claim.item())?.map(|n| n.folders).unwrap_or_default();
+                let is_kept = |p: &Arc<Post>| all.get(&item).is_some_and(|k| k.contains_key(&p.hand));
+                let could: Vec<_> = free.iter().filter(|p| !is_kept(p)).cloned().collect();
+                if could.is_empty() {
+                    break;
+                }
+                let post = could[(h.crew.picks)(could.len()).min(could.len() - 1)].clone();
+                let hand = &h.crew.workers[post.hand];
+                let known = crate::claims::known(h.task(), item)?;
+                // Somebody else has it, or it isn't open any more.
+                let Some(claim) = h.task().worker(&hand.name)?.take_this(LEASE, item)? else { break };
+                let folders = h.task().view().node(item)?.map(|n| n.folders).unwrap_or_default();
                 let may = || {
                     let ready = h.made(hand, &folders, Some(post.clone()))?;
-                    let tools = h.goals.tools(h.task().id(), Role::Worker(claim.item()), ready.model.clone()).map_err(|e| e.to_string())?;
+                    let tools = h.goals.tools(h.task().id(), Role::Worker(item), ready.model.clone()).map_err(|e| e.to_string())?;
                     let tools = ready.prepared.shows.clone().into_iter().fold(tools, Tools::shows);
                     if tools.may_see(&folders) { Ok(ready) } else { Err("its text rests on folders that this model may not see".to_string()) }
                 };
                 let why = match may() {
-                    Ok(ready) => return Ok((Took::One { post, hand: hand.clone(), claim: Arc::new(claim), ready: Box::new(ready) }, all)),
+                    Ok(ready) => {
+                        let picked = Picked { could: could.iter().map(|p| p.hand).collect(), kept: all.get(&item).map(|k| k.keys().copied().collect()).unwrap_or_default(), known };
+                        return Ok((Took::One { post, hand: hand.clone(), claim: Arc::new(claim), ready: Box::new(ready), picked }, all));
+                    }
                     Err(why) => why,
                 };
-                all.entry(claim.item()).or_default().insert(post.hand, why);
+                all.entry(item).or_default().insert(post.hand, why);
                 claim.end(Left::Open, "")?;
             }
         }
@@ -96,6 +108,73 @@ pub(crate) async fn takes(hall: &Arc<Hall>, free: Vec<Arc<Post>>, busy: &[NodeId
         Err(Error::Away(_) | Error::Busy(_)) => Ok(Took::None),
         Err(e) => Err(e),
     }
+}
+
+/// How somebody was picked, for the log of choices.
+pub(crate) struct Picked {
+    /// Which of [`Crew::workers`] each place among those is that could have got it. One can have several places.
+    could: Vec<usize>,
+    /// Those that may not do this item.
+    kept: Vec<usize>,
+    known: Value,
+}
+
+/// Notes who was picked for an item, before it begins. The work doesn't wait for it to succeed.
+pub(crate) async fn notes(hall: &Arc<Hall>, claim: &Arc<Claim>, hand: &Hand, picked: Picked) {
+    let (h, claim, chosen) = (hall.clone(), claim.clone(), hand.name.clone());
+    let done = aside(move || {
+        let (all, workers) = (h.pool.all(), &h.crew.workers);
+        let (mut could, mut others) = (vec![], vec![]);
+        for (i, w) in workers.iter().enumerate() {
+            let places = picked.could.iter().filter(|c| **c == i).count();
+            if places > 0 {
+                let model = Giver { service: w.service.clone(), local: w.local, ..Giver::of(&*w.model) };
+                could.push(Could { name: w.name.clone(), model, price: w.price, chance: places as f64 / picked.could.len() as f64 });
+                continue;
+            }
+            // With several places, one that is free but had no room comes before one that works.
+            let state = all.iter().zip(h.pool.hands()).filter(|(_, hand)| *hand == i).map(|(w, _)| &w.state).next();
+            let why = match state {
+                _ if picked.kept.contains(&i) => "may not",
+                Some(WorkerState::Works | WorkerState::Asks) => "busy",
+                Some(WorkerState::Paused | WorkerState::Stopped) => "held by the user",
+                Some(WorkerState::Rests(..)) => "can't be asked",
+                Some(WorkerState::Free) | None => "no place",
+            };
+            others.push(Other { name: w.name.clone(), why: why.into() });
+        }
+        let mut known = picked.known;
+        known["at_work"] = all.iter().filter(|w| w.item.is_some() && w.item != Some(claim.item())).count().into();
+        known["inside"] = h.crew.inside.is_some().into();
+        let why = if could.len() == 1 { Why::Only } else { Why::Chance };
+        let (part_of, about) = (crate::work(h.task().id()), format!("item {}", claim.item()));
+        let choice = Choice { mark: claim.mark(), part_of: &part_of, about: &about, known: &known, could: &could, others: &others, chosen: &chosen, why };
+        choices::note(h.task().db(), &choice).map_err(|e| Error::Other(e.to_string()))
+    });
+    if let Err(e) = done.await {
+        hall.care.tell(&format!("Who was chosen for an item could not be noted, so it is missing in the log of choices: {e}"), json!({}));
+    }
+}
+
+/// Notes how it ended for whoever was picked.
+pub(crate) async fn notes_end(hall: &Arc<Hall>, claim: &Arc<Claim>, done: &Result<Worked, Fault>) {
+    let ended = match done {
+        Ok(Worked::Over { .. }) => None,
+        Ok(Worked::Lost) => Some("lost"),
+        Err(Fault::Stopped) => Some("stopped"),
+        Err(Fault::Taken) => Some("taken away"),
+        Err(Fault::NoRoom) => Some("no room"),
+        Err(Fault::Away(_) | Fault::Broken(_)) => Some("can't be asked"),
+        Err(Fault::Kept(_) | Fault::NotForIt(_)) => Some("may not"),
+    };
+    let (h, claim) = (hall.clone(), claim.clone());
+    let _ = aside(move || {
+        let state = || Ok::<_, Error>(h.task().view().node(claim.item())?.map_or("dropped", |n| n.state.name()));
+        let ended = ended.map_or_else(state, Ok)?.to_string();
+        let after = After { ended, ..claim.went().clone() };
+        choices::ended(h.task().db(), claim.mark(), &after).map_err(|e| Error::Other(e.to_string()))
+    })
+    .await;
 }
 
 /// What the worker is told. The words of the goals are those of the user, and it hears them as a note like all of this.
@@ -340,6 +419,7 @@ async fn does(hall: &Arc<Hall>, post: &Post, hand: &Hand, claim: &Arc<Claim>, re
     post.sits(seat.agent.steer());
     // Saved before the first request, so that another worker can go on in it after a crash.
     let (c, session) = (claim.clone(), seat.agent.address().session().to_string());
+    claim.went().session = Some(session.clone());
     aside(move || c.begin(&session)).await.map_err(fault)?;
     if goes_on && is_down {
         seat.notices.send("Your work on this item was looked at and turned down. Why stands below. Do what is missing, check it, and hand the item in again with GoalDone.");
@@ -356,6 +436,10 @@ async fn does(hall: &Arc<Hall>, post: &Post, hand: &Hand, claim: &Arc<Claim>, re
     let mut is_reminded = false;
     let (how, why) = loop {
         let ended = hall.turn(&mut seat).await;
+        {
+            let mut went = claim.went();
+            (went.answered, went.tokens) = (seat.agent.address().answered_by(), Some(seat.agent.used().total()));
+        }
         let h = hall.clone();
         let state = aside(move || h.task().view().node(item)).await.map_err(fault)?.map(|n| n.state);
         if counts(hall, item).await? {

@@ -50,6 +50,7 @@ pub(crate) enum Value<'a> {
     Text(&'a str),
     Maybe(Option<&'a str>),
     Number(i64),
+    MaybeNumber(Option<i64>),
     Flag(bool),
     /// For `= ANY($1)`.
     All(&'a [String]),
@@ -79,6 +80,12 @@ impl From<i64> for Value<'_> {
     }
 }
 
+impl From<Option<i64>> for Value<'_> {
+    fn from(v: Option<i64>) -> Self {
+        Value::MaybeNumber(v)
+    }
+}
+
 impl From<bool> for Value<'_> {
     fn from(v: bool) -> Self {
         Value::Flag(v)
@@ -101,6 +108,7 @@ fn bound(v: &Value) -> Box<dyn misan_database::ToSql + Sync> {
         Value::Text(t) => Box::new(whole(t)),
         Value::Maybe(t) => Box::new(t.map(whole)),
         Value::Number(n) => Box::new(n),
+        Value::MaybeNumber(n) => Box::new(n),
         Value::Flag(b) => Box::new(b),
         Value::All(all) => Box::new(all.to_vec()),
     }
@@ -121,6 +129,7 @@ impl Row<'_> {
     column!(text, String);
     column!(maybe, Option<String>);
     column!(number, i64);
+    column!(maybe_number, Option<i64>);
     column!(flag, bool);
 }
 

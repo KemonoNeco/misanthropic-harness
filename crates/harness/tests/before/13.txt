@@ -274,6 +274,10 @@ ID | tasks | {"tasks":{},"blocks":[],"last":0}
 ID | user | ["go","go on"]
 ID | words | ["go","go on"]
 ID | worktree | null
+choices
+choices_by_work
+choices_mark_key
+choices_pkey
 claims
 claims_pkey
 decisions
