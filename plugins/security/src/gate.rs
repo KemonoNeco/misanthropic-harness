@@ -116,6 +116,8 @@ pub struct Gate {
     used: Mutex<u32>,
     /// How many requests each target answered.
     answered: Mutex<BTreeMap<Target, u32>>,
+    /// Ports that a command connected to since somebody last asked.
+    opened: Mutex<BTreeSet<Ports>>,
     /// When the next one may go out.
     next: tokio::sync::Mutex<Option<Instant>>,
     busy: Semaphore,
@@ -132,7 +134,7 @@ impl Gate {
         let (used, next, busy) = (Mutex::new(0), Default::default(), Semaphore::new(AT_ONCE));
         let between = scan.map_or(Duration::ZERO, |n| Duration::from_secs(1) / n.max(1));
         let (list, ports, areas, except, connecting) = (list.targets, list.ports, list.areas, list.except, Semaphore::new(CONNECTING));
-        Gate { list, ports, areas, except, between, begins: Default::default(), connecting, resolver, roots, most, apart, answered: Mutex::default(), used, next, busy, events: Mutex::default(), told: Mutex::default() }
+        Gate { list, ports, areas, except, between, begins: Default::default(), connecting, resolver, roots, most, apart, answered: Mutex::default(), opened: Mutex::default(), used, next, busy, events: Mutex::default(), told: Mutex::default() }
     }
 
     pub(crate) fn tells(&self, events: Events) {
@@ -171,6 +173,11 @@ impl Gate {
         let answered = self.answered.lock().unwrap_or_else(PoisonError::into_inner);
         let others = answered.iter().filter(|(t, _)| !self.targets().any(|l| l == *t)).map(|(t, n)| (t.to_string(), *n));
         self.targets().map(|t| (t.to_string(), answered.get(t).copied().unwrap_or(0))).chain(others).collect()
+    }
+
+    /// The ports that commands connected to since the last time that this was asked. The harness itself saw them open.
+    pub fn opened(&self) -> BTreeSet<Ports> {
+        std::mem::take(&mut self.opened.lock().unwrap_or_else(PoisonError::into_inner))
     }
 
     /// Whether this address leads to a target. Asks nobody.
@@ -275,7 +282,10 @@ impl Gate {
         let mut why = String::new();
         for a in addresses {
             match tokio::time::timeout(PORT, TcpStream::connect(SocketAddr::new(a, port))).await {
-                Ok(Ok(s)) => return Ok(s),
+                Ok(Ok(s)) => {
+                    self.opened.lock().unwrap_or_else(PoisonError::into_inner).insert(Ports { host: to, from: port, to: port });
+                    return Ok(s);
+                }
                 Ok(Err(e)) => why = format!("{:?}", e.kind()),
                 Err(_) => why = "no answer".into(),
             }
@@ -402,4 +412,28 @@ fn why(e: reqwest::Error) -> String {
         last = next;
     }
     last.to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::assets::Assets;
+    use crate::resolve::System;
+
+    #[tokio::test]
+    async fn a_port_that_was_open_is_told_once_and_a_closed_one_never() {
+        let bind = || std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let (there, port_of) = (bind(), |l: &std::net::TcpListener| l.local_addr().unwrap().port());
+        let (open, closed) = (port_of(&there), port_of(&bind()));
+        let pin = |p: u16| PinnedPorts { ports: format!("tcp://127.0.0.1:{p}").parse().unwrap(), addresses: vec!["127.0.0.1".parse().unwrap()] };
+        let list = Frozen { targets: vec![], ports: vec![pin(open), pin(closed)], areas: vec![], except: vec![] };
+        let gate = Gate::new(list, None, Arc::new(System::default()), vec![], None, None);
+        assert!(gate.connect("127.0.0.1", open).await.is_ok() && gate.connect("127.0.0.1", closed).await.is_err());
+        let all = gate.opened();
+        assert!(all.len() == 1 && gate.opened().is_empty(), "{all:?}");
+        let mut assets = Assets::default();
+        all.iter().for_each(|p| assets.open(&gate, p));
+        let got: Vec<_> = assets.all.iter().map(|a| (a.kind, a.name.clone(), a.is_target)).collect();
+        assert_eq!(got, [("address", "127.0.0.1".into(), false), ("service", format!("tcp://127.0.0.1:{open}"), true)]);
+    }
 }

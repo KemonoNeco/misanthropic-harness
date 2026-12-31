@@ -114,6 +114,9 @@ fn plain(text: &str) -> String {
     text.replace('\0', "\u{fffd}")
 }
 
+/// Who found a domain that nobody named.
+const BELOW: &str = "a name below it";
+
 const FINDING: &str = "id, title, severity, about, request, looks_for, changes, state";
 
 impl Records {
@@ -146,8 +149,9 @@ impl Records {
         self.db.work(|w| {
             for a in &all {
                 let sql = "INSERT INTO security_notes AS n (task, kind, name, by, about) VALUES ($1, $2, $3, $4, $5)
-                           ON CONFLICT (task, kind, name) DO UPDATE SET about = excluded.about WHERE n.about = ''";
-                w.run(sql, &[&id, &a.kind, &a.name, &by, &plain(&a.about)])?;
+                           ON CONFLICT (task, kind, name) DO UPDATE SET about = CASE WHEN n.about = '' THEN excluded.about ELSE n.about END,
+                               by = CASE WHEN n.by = $6 THEN excluded.by ELSE n.by END WHERE n.about = '' OR n.by = $6";
+                w.run(sql, &[&id, &a.kind, &a.name, &if a.is_derived { BELOW } else { by }, &plain(&a.about), &BELOW])?;
             }
             Ok(())
         })?;
