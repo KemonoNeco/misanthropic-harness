@@ -174,7 +174,9 @@ impl<'a> Sight<'a> {
 ///
 /// A worker, who is at `own`, only hears how many other items there are: what they say is for whoever does them.
 pub(crate) fn overview(view: &View, most: usize, own: Option<NodeId>, sight: &mut Sight) -> Result<Words, Error> {
-    let (info, mut graph, limits) = (view.info()?, view.graph()?, view.in_force()?);
+    let (info, limits) = (view.info()?, view.in_force()?);
+    // A worker hears of no leads.
+    let mut graph = if own.is_some() { view.own_graph()? } else { view.graph_for(&mut |folders| sight.sees(folders))? };
     graph.nodes.iter_mut().for_each(|n| sight.of_aim(n));
     let mut p = Page { out: Words::default(), left: most.saturating_sub(END), left_out: vec![] };
     let title = within(&info.title);
@@ -416,7 +418,7 @@ pub(crate) fn limits(view: &View, sight: &mut Sight) -> Result<Words, Error> {
 
 /// All of a node. `Err` says for the model why it can't have it.
 pub(crate) fn one(view: &View, id: NodeId, sight: &mut Sight) -> Result<Result<Words, String>, Error> {
-    let mut graph = view.graph()?;
+    let mut graph = view.own_graph()?;
     graph.nodes.iter_mut().filter(|n| n.id == id).for_each(|n| sight.of_aim(n));
     let Some(n) = graph.nodes.iter().find(|n| n.id == id) else {
         return Ok(Err(format!("There is nothing with the number {id} in task {}. Without a number, GoalLook shows what there is.", view.id())));

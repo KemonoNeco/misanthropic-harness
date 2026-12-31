@@ -1,7 +1,7 @@
 //! What the agent wrote down in other places, for a conversation that others can read too. There, only what was learned in it is in the
 //! prompt, and the rest comes when the user asks.
 
-use crate::{learned::Learned, skills, topics, voice, Here};
+use crate::{skills, topics, voice, Here};
 use misan_harness::guard::Job;
 use misan_harness::place::{Place, BEFORE};
 use misan_harness::tools::{args, cut, Access, Plan, Spec};
@@ -13,12 +13,9 @@ const NAME: &str = "LearnedSearch";
 const FOUND: usize = 8;
 const BYTES: usize = 16_000;
 
-/// The files in the agent's folder with what is only for some places, so that no other tool reads them. The skills that are for here stay open.
-pub fn closed(learned: &Learned, is_open: impl Fn(&str) -> bool) -> Vec<String> {
-    let files = ["learned/notes", "learned/observations", "learned/journal.jsonl", "learned/drafts.json", "learned/asked.json", topics::TOGETHER, "USER.md"];
-    let hidden = skills::names(learned).into_iter().filter(|n| !is_open(&skills::file(n))).map(|n| format!("learned/skills/{n}"));
-    files.into_iter().map(String::from).chain(hidden).collect()
-}
+/// What is in the agent's folder from all places, so that no other tool reads it. Whatever is learned elsewhere meanwhile goes there too. A skill
+/// that is for here is loaded as one.
+pub const CLOSED: [&str; 2] = ["learned", "USER.md"];
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]

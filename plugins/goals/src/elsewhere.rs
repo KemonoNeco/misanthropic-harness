@@ -5,7 +5,7 @@
 //! still open for the others, since that was about the one goal. A task that is [apart](crate::Task::keeps_apart) neither reads nor gives anything.
 
 use crate::forbids::sum;
-use crate::graph::paths;
+use crate::graph::{paths, IS_LEAD};
 use crate::types::*;
 use crate::View;
 use misan_database::{Error, Row, Work};
@@ -103,8 +103,8 @@ fn looks(project: &Path, (what, name): (&str, &str), by: &[Past]) -> Vec<Past> {
 }
 
 impl View {
-    /// Says of what this task has in its map as a lead which other goals looked at it.
-    pub(crate) fn looked_elsewhere(&self, things: &mut [Thing]) -> Result<(), Error> {
+    /// Says of what this task has in its map as a lead which other goals looked at it, as far as a text from the folders of that may be seen.
+    pub(crate) fn looked_elsewhere(&self, things: &mut [Thing], sees: &mut dyn FnMut(&[PathBuf]) -> bool) -> Result<(), Error> {
         let keys: Vec<Key> = things.iter().filter(|t| t.is_lead).map(|t| (t.what.clone(), t.name.clone())).collect();
         if keys.is_empty() {
             return Ok(());
@@ -112,7 +112,7 @@ impl View {
         let (all, project) = self.db().look(|w| Ok((past(w, self.id(), &keys, false)?, project(w, self.id())?)))?;
         for t in things.iter_mut().filter(|t| t.is_lead) {
             let Some(by) = all.get(&(t.what.clone(), t.name.clone())) else { continue };
-            t.before = looks(&project, (&t.what, &t.name), by).iter().map(|p| (p.task, p.node)).collect();
+            t.before = looks(&project, (&t.what, &t.name), by).iter().filter(|p| sees(&p.folders)).map(|p| (p.task, p.node)).collect();
         }
         Ok(())
     }
@@ -128,11 +128,10 @@ impl View {
     /// What other goals of the project found and this one has not among its own leads, in the order of the kinds and names.
     pub(crate) fn elsewhere(&self, own: &Graph) -> Result<Vec<Elsewhere>, Error> {
         let (all, project) = self.db().look(|w| {
-            // As in [`View::graph`]: a file is a lead once somebody named it, and not since a call was about it.
-            let sql = "SELECT DISTINCT t.what, t.name FROM goal_tasks k JOIN goal_things t ON t.task = k.id
+            let sql = &format!("SELECT DISTINCT t.what, t.name FROM goal_tasks k JOIN goal_things t ON t.task = k.id
                        JOIN goal_about a ON a.task = t.task AND a.thing = t.id JOIN goal_nodes n ON n.task = a.task AND n.id = a.node
                        WHERE k.project = (SELECT project FROM goal_tasks WHERE id = $1 AND NOT apart) AND NOT k.apart AND k.id <> $1
-                         AND n.state <> ALL($2) AND (t.what <> 'file' OR a.call IS NULL AND a.hash IS NULL AND n.kind IN ('fact', 'item'))";
+                         AND n.state <> ALL($2) AND {IS_LEAD}");
             let ours: HashSet<Key> = own.things.iter().filter(|t| t.is_lead).map(|t| (t.what.clone(), t.name.clone())).collect();
             let key = |r: &Row| (r.get(0), r.get(1));
             let keys: Vec<Key> = w.rows(sql, &[&self.id().0, &GONE.map(State::name).as_slice()])?.iter().map(key).filter(|k| !ours.contains(k)).collect();

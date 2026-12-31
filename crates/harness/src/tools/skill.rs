@@ -31,7 +31,7 @@ struct Found {
     of_plugin: Option<usize>,
 }
 
-pub struct Skill(Spec, BTreeMap<String, Found>);
+pub struct Skill(Spec, BTreeMap<String, Found>, Vec<Skills>);
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -108,6 +108,12 @@ fn start_of(path: &str, settings: &Settings) -> Option<String> {
     Some(files::lossy(&files::start(real, FRONT_BYTES).ok()??))
 }
 
+/// The same for a folder that only this tool reads. Nothing in it can lead out of it.
+fn start_within(folder: &Path, file: &str) -> Option<String> {
+    let real = Path::new(file).canonicalize().ok().filter(|f| f.is_file() && folder.canonicalize().is_ok_and(|d| f.starts_with(d)))?;
+    Some(files::lossy(&files::start(&real, FRONT_BYTES).ok()??))
+}
+
 /// The skills in these folders, and then in those of plugins. The first of several with the same name counts, also if it is
 /// only for the user.
 fn find(folders: &[PathBuf], more: &[Skills], settings: &Settings) -> BTreeMap<String, Found> {
@@ -125,7 +131,11 @@ fn find(folders: &[PathBuf], more: &[Skills], settings: &Settings) -> BTreeMap<S
         places.sort();
         for place in places {
             let file = display(&place.join(FILE));
-            let Some(text) = start_of(&file, settings) else { continue };
+            let text = match of_plugin {
+                Some(i) if more[i].alone => start_within(folder, &file),
+                _ => start_of(&file, settings),
+            };
+            let Some(text) = text else { continue };
             let (mut front, _) = front(&text);
             let hidden = user_only(&front);
             let of_folder = place.file_name().unwrap_or_default().to_string_lossy().into_owned();
@@ -209,7 +219,14 @@ impl Skill {
             "required": ["skill"],
             "additionalProperties": false
         });
-        Skill(Spec::new("Skill", text, schema), all)
+        Skill(Spec::new("Skill", text, schema), all, more.to_vec())
+    }
+
+    /// The skill with this name, unless its folder hides it by now, and whether only this tool reads it.
+    fn found(&self, name: &str) -> Option<(&Found, bool)> {
+        let found = self.1.get(name)?;
+        let folder = found.of_plugin.map(|i| &self.2[i]).filter(|s| s.alone);
+        (!folder.is_some_and(|s| (s.rank)(name).hidden)).then_some((found, folder.is_some()))
     }
 }
 
@@ -230,22 +247,32 @@ impl Tool for Skill {
     }
     fn plan(&self, input: &Value, project: &Path) -> Result<Plan, String> {
         let a: SkillArgs = args("Skill", input)?;
-        let access = match self.1.get(name_of(&a)) {
-            Some(Found { file: Some(file), .. }) => Access::Read(Paths::of(project, [file.as_str()])?),
+        let access = match self.found(name_of(&a)) {
+            Some((_, true)) => Access::Own,
+            Some((Found { file: Some(file), .. }, _)) => Access::Read(Paths::of(project, [file.as_str()])?),
             Some(_) => Access::Own,
             None => {
-                let names = self.1.keys().map(String::as_str).collect::<Vec<_>>().join(", ");
+                let names = self.1.keys().map(String::as_str).filter(|n| self.found(n).is_some()).collect::<Vec<_>>().join(", ");
                 return Err(format!("There is no skill called {:?}. The skills are: {}.", a.skill, cut(&names, LIST_BYTES)));
             }
         };
         Ok(Plan { names: vec![name_of(&a).into()], ..access.into() })
     }
     fn run(&self, job: Job) -> BoxFuture<'static, Output> {
+        // What was open when it was planned can be closed by now.
+        let own = args::<SkillArgs>("Skill", job.input()).ok().and_then(|a| {
+            let is_alone = self.1.get(name_of(&a))?.of_plugin.is_some_and(|i| self.2[i].alone);
+            is_alone.then(|| self.found(name_of(&a)).and_then(|(f, _)| f.file.clone()).map(PathBuf::from))
+        });
         blocking(move || {
+            if own == Some(None) {
+                return Output::error("There is no such skill any more.");
+            }
+            let own = own.flatten();
             let Ok(a) = args::<SkillArgs>("Skill", job.input()) else { return Output::error("Wrong arguments.") };
             // Whether the file goes on after what was read.
             let mut more = false;
-            let (whole, place) = match job.paths().first() {
+            let (whole, place) = match own.as_ref().or(job.paths().first()) {
                 None => (include_str!("workflow/authoring.md").to_string(), String::new()),
                 Some(file) => {
                     // Room for the front matter too, which the agent does not get.
@@ -256,7 +283,8 @@ impl Tool for Skill {
                     };
                     more = bytes.len() as u64 == most;
                     let folder = file.parent().map(display).unwrap_or_default();
-                    let place = format!("The files of this skill are in {folder}\n\n");
+                    // Nothing else reads there.
+                    let place = if own.is_some() { String::new() } else { format!("The files of this skill are in {folder}\n\n") };
                     (files::lossy(&bytes), place)
                 }
             };

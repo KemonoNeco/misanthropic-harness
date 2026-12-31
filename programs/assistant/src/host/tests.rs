@@ -635,7 +635,7 @@ async fn all_conversations_are_there_to_learn_from() {
     let store = t.host.assistant.as_ref().unwrap().store();
     let all = store.list(&Which { agent: Some(AGENT.into()), ..Which::default() }).unwrap();
     assert_eq!(all.len(), 2);
-    assert!(t.host.learned(None).contains("nothing yet"));
+    assert!(t.host.learned(Readers::Owner, None).contains("nothing yet"));
 }
 
 #[tokio::test]
@@ -1587,7 +1587,7 @@ async fn web_requests_of_all_threads_are_recorded_once_the_owner_wants_it() {
             t = open_at(front, dir, OWNER, |s| s.work = Some(work));
         }
     }
-    let said = t.host.traffic("");
+    let said = t.host.traffic(Readers::Owner, "");
     assert!(said.contains("No web request is there yet"), "{said}");
 }
 
