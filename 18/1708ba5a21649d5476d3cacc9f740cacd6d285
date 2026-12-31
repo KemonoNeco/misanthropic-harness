@@ -1,0 +1,40 @@
+programs/assistant/tests/goals.rs
+  s_007301b4ffd0cc::t_12bbb963932c5d 541,734,762,764,766,778-786
+plugins/security/src/targets.rs
+  s_007301b4ffd0cc::t_12bbb963932c5d 481-485,510-523,525
+  s_007301b4ffd0cc::t_4b696c33b37809 596,618,637-639
+  s_007301b4ffd0cc::t_fd16e9e4823584 524,526-527
+plugins/security/src/desk.rs
+  s_007301b4ffd0cc::t_12bbb963932c5d 22
+  s_007301b4ffd0cc::t_4b696c33b37809 4-7
+plugins/goals/src/desk.rs
+  s_007301b4ffd0cc::t_12bbb963932c5d 28
+  s_007301b4ffd0cc::t_c6a8209d3c512c 666,678,683,689,694,990,1068,1154-1155,1166
+plugins/security/README.md
+  s_007301b4ffd0cc::t_4b696c33b37809 16-19,28-29
+plugins/security/tests/targets.rs
+  s_007301b4ffd0cc::t_12bbb963932c5d 244-247,253-255,276-277,294-295,298,302,304
+plugins/security/src/lib.rs
+  s_007301b4ffd0cc::t_4b696c33b37809 212-214,217,219
+programs/assistant/src/goals.rs
+  s_007301b4ffd0cc::t_4b696c33b37809 126-128
+  s_007301b4ffd0cc::t_12bbb963932c5d 141
+programs/assistant/src/host/goals.rs
+  s_007301b4ffd0cc::t_4b696c33b37809 82
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "181708ba5a21649d5476d3cacc9f740cacd6d285",
+  "prompts": {},
+  "sessions": {
+    "s_007301b4ffd0cc": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "8173afb7-f326-4e40-8a70-fa64d6cf8282",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "KemonoNeco <71939623+KemonoNeco@users.noreply.github.com>"
+    }
+  }
+}
