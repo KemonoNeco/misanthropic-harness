@@ -1275,10 +1275,11 @@ impl Tools {
                 let why = match quote {
                     Quote::Not => "These are not the user's words",
                     Quote::Else => "These words of the user don't name this path",
+                    Quote::May => "These words of the user name this path as what may be changed",
                     Quote::Names if is_back => "The user dropped a limit for a part of this path or for a folder around it",
                     Quote::Names => "The user has not agreed to it so far",
                 };
-                let hint = if is_back { "" } else { " If the user said it, give their words exactly, with the name of the file or folder." };
+                let hint = if is_back || quote == Quote::May { "" } else { " If the user said it, give their words exactly, with the name of the file or folder." };
                 Ok(format!("{why}, so this is only a suggestion to them, and nothing keeps anyone from changing {path}.{hint}"))
             }
             LimitState::Dropped => Err(format!("The user dropped the limit for {path}, so it stays dropped.")),
