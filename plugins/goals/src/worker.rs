@@ -20,6 +20,7 @@ use misan_harness::choices::{self, After, Choice, Could, Other, Why};
 use misan_harness::model::Giver;
 use misan_harness::record::CountsAs;
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::time::Instant;
@@ -40,7 +41,7 @@ const TASK: &str = "You are a worker on a task of a user. The user set the goals
     - Another worker may have looked at the same before. GoalSearch, which you load with ToolSearch, finds words in all that the others did. It can also list \
     who worked on what, and the steps of each. Use what is there instead of doing it again.\n\
     - Record with GoalNote what others need to know, with the numbers of the calls that show it.\n\
-    - What you come upon that should be looked at too, and is no part of your item, goes into the same GoalNote as leads, each by its exact name. The planner \
+    - What you come upon that should be looked at too, and is no part of your item, goes into the same GoalNote as leads, each by its exact name. Say with part_of and uses how they hang together. The planner \
     follows them. If your item is about leads, name those that you looked at in looked, with the calls that show it. Only that covers them.\n\
     - When the item is done, hand it in with GoalDone: what you did, and what is still open. Then end your turn.\n\
     - If a part of the item can't be found where it should be, don't guess on and on. Hand in what you have, and say what is missing.\n\
@@ -63,40 +64,49 @@ pub(crate) enum Worked {
     Lost,
 }
 
-/// Finds an item that one of these workers may do, the first item first, and picks one of them for it. The claim is from before the session, which
+/// Finds an item that one of these workers may do, the first item first, and picks one of those that may. The claim is from before the session, which
 /// can only begin once it is known who does the item. What none of them may do, but one that is busy could, is left for that one.
 pub(crate) async fn takes(hall: &Arc<Hall>, free: Vec<Arc<Post>>, open: Vec<NodeId>, kept: &mut Kept) -> Result<Took, Error> {
     let (h, mut all) = (hall.clone(), kept.clone());
     let took = aside(move || {
         for item in open {
-            loop {
-                let is_kept = |p: &Arc<Post>| all.get(&item).is_some_and(|k| k.contains_key(&p.hand));
-                let could: Vec<_> = free.iter().filter(|p| !is_kept(p)).cloned().collect();
-                if could.is_empty() {
-                    break;
-                }
-                let post = could[(h.crew.picks)(could.len()).min(could.len() - 1)].clone();
-                let hand = &h.crew.workers[post.hand];
-                let known = crate::claims::known(h.task(), item)?;
-                // Somebody else has it, or it isn't open any more.
-                let Some(claim) = h.task().worker(&hand.name)?.take_this(LEASE, item)? else { break };
-                let folders = h.task().view().node(item)?.map(|n| n.folders).unwrap_or_default();
-                let may = || {
-                    let ready = h.made(hand, &folders, Some(post.clone()))?;
-                    let tools = h.goals.tools(h.task().id(), Role::Worker(item), ready.model.clone()).map_err(|e| e.to_string())?;
-                    let tools = ready.prepared.shows.clone().into_iter().fold(tools, Tools::shows);
-                    if tools.may_see(&folders) { Ok(ready) } else { Err("its text rests on folders that this model may not see".to_string()) }
-                };
-                let why = match may() {
-                    Ok(ready) => {
-                        let picked = Picked { could: could.iter().map(|p| p.hand).collect(), kept: all.get(&item).map(|k| k.keys().copied().collect()).unwrap_or_default(), known };
-                        return Ok((Took::One { post, hand: hand.clone(), claim: Arc::new(claim), ready: Box::new(ready), picked }, all));
-                    }
-                    Err(why) => why,
-                };
-                all.entry(item).or_default().insert(post.hand, why);
-                claim.end(Left::Open, "")?;
+            let kept: Vec<usize> = all.get(&item).map(|k| k.keys().copied().collect()).unwrap_or_default();
+            let mut could: Vec<_> = free.iter().filter(|p| !kept.contains(&p.hand)).cloned().collect();
+            if could.is_empty() {
+                continue;
             }
+            let known = crate::claims::known(h.task(), item)?;
+            let folders = h.task().view().node(item)?.map(|n| n.folders).unwrap_or_default();
+            let may = |post: &Arc<Post>| {
+                let ready = h.made(&h.crew.workers[post.hand], &folders, Some(post.clone()))?;
+                let tools = h.goals.tools(h.task().id(), Role::Worker(item), ready.model.clone()).map_err(|e| e.to_string())?;
+                let tools = ready.prepared.shows.clone().into_iter().fold(tools, Tools::shows);
+                if tools.may_see(&folders) { Ok(ready) } else { Err("its text rests on folders that this model may not see".to_string()) }
+            };
+            // Each is asked before one is picked. If only the picked one was, its chance would depend on whom chance met before it.
+            let mut made: BTreeMap<usize, (Arc<Post>, Ready)> = BTreeMap::new();
+            for post in &could {
+                if made.contains_key(&post.hand) || all.get(&item).is_some_and(|k| k.contains_key(&post.hand)) {
+                    continue;
+                }
+                match may(post) {
+                    Ok(ready) => _ = made.insert(post.hand, (post.clone(), ready)),
+                    Err(why) => _ = all.entry(item).or_default().insert(post.hand, why),
+                }
+            }
+            could.retain(|p| made.contains_key(&p.hand));
+            if could.is_empty() {
+                continue;
+            }
+            // Of several places of one worker, it is the one that was asked about. They are all alike.
+            let hand = could[(h.crew.picks)(could.len()).min(could.len() - 1)].hand;
+            let Some((post, ready)) = made.remove(&hand) else { continue };
+            let hand = h.crew.workers[hand].clone();
+            // Somebody else has it, or it isn't open any more.
+            let Some(claim) = h.task().worker(&hand.name)?.take_this(LEASE, item)? else { continue };
+            let kept = all.get(&item).map(|k| k.keys().copied().collect()).unwrap_or_default();
+            let picked = Picked { could: could.iter().map(|p| p.hand).collect(), kept, known };
+            return Ok((Took::One { post, hand, claim: Arc::new(claim), ready: Box::new(ready), picked }, all));
         }
         Ok((Took::None, all))
     })

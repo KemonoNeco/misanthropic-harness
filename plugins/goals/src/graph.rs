@@ -567,6 +567,10 @@ impl Task {
             Kind::Hint => State::Withdrawn,
             _ => return wrong("Only an item or a hint can take the place of another one."),
         };
+        // The old one is dropped, so the new one would wait for ever.
+        if new.links.contains(&(What::After, old)) {
+            return wrong(format!("What takes the place of {old} can't come after it, since {old} is given up then. Leave it out."));
+        }
         self.db().work(|w| {
             lock_graph(w, self.id())?;
             // Saved already, if the answer to it got lost. What others did with the old one since stays.
@@ -925,7 +929,7 @@ fn found(w: &mut Work, task: TaskId, node: NodeId, finds: &[Lead], decides: bool
         let sql = "SELECT id FROM goal_things WHERE task = $1 AND what = $2 AND name = $3";
         Ok(w.rows(sql, &[&task.0, &what, &name])?.first().map(|r| r.get(0)))
     };
-    let (mut new, mut is_new) = (vec![], false);
+    let (mut new, mut is_new, mut all) = (vec![], false, vec![]);
     for (n, f) in finds.iter().enumerate() {
         let was_there = id(w, &f.thing.what, &f.thing.name)?.is_some();
         if !was_there {
@@ -937,6 +941,10 @@ fn found(w: &mut Work, task: TaskId, node: NodeId, finds: &[Lead], decides: bool
             let sql = "UPDATE goal_things SET outside = $2 WHERE id = $1 AND outside <> $2";
             is_new |= w.run(sql, &[&thing, &f.outside])? > 0;
         }
+        all.push(thing);
+    }
+    // Only now, since one can be tied to another that comes after it.
+    for (f, thing) in finds.iter().zip(all) {
         for (tie, what, name) in &f.ties {
             let Some(other) = id(w, what, name)? else { return wrong(format!("The map has no {what} {name}.")) };
             let sql = "INSERT INTO goal_ties(task, thing, what, other) VALUES($1, $2, $3, $4) ON CONFLICT DO NOTHING";

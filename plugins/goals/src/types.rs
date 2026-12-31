@@ -100,6 +100,8 @@ Tie {
     PartOf = "part_of",
     /// What led there, such as the page that named it.
     FoundBy = "found_by",
+    /// What it works with, such as the operation of a service that a function calls.
+    Uses = "uses",
 });
 
 words!(TaskState {
@@ -319,7 +321,8 @@ pub struct Hand {
     /// Whether its requests cost money. Such a one only works with a limit for that ([`Crew::money`]).
     pub paid: bool,
     /// What a million tokens of it cost, in millionths of a dollar: those it reads, those from its cache, and those it writes. Only for the log of
-    /// [choices](misan_harness::choices). The limit in money has its own.
+    /// [choices](misan_harness::choices). It is the one that the limit in money counts with. So for Claude's own API, what it reads has the quarter
+    /// on top that writing to the cache costs there, since a reply doesn't tell which of it was written to the cache.
     pub price: Option<[u64; 3]>,
     pub model: Arc<dyn Model>,
     pub prepare: Prepare,
@@ -819,4 +822,15 @@ pub struct Try {
     /// The fact that the planner named.
     pub fact: Option<NodeId>,
     pub at: SystemTime,
+}
+
+impl Tie {
+    /// For a sentence, such as `part of`.
+    pub fn words(self) -> &'static str {
+        match self {
+            Tie::PartOf => "part of",
+            Tie::FoundBy => "found by",
+            Tie::Uses => "uses",
+        }
+    }
 }

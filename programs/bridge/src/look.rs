@@ -598,7 +598,7 @@ impl<'a> Answers<'a> {
                 page.line(&format!("{title}, in goal {}:", s.info.id));
                 for t in some {
                     let of = |text: &str| name(&self.home.settings, text);
-                    let ties = t.ties.iter().map(|(tie, what, n)| format!("{} the {} {}", if *tie == Tie::PartOf { "part of" } else { "found by" }, of(what), of(n)));
+                    let ties = t.ties.iter().map(|(tie, what, n)| format!("{} the {} {}", tie.words(), of(what), of(n)));
                     let by = t.by.iter().map(|(id, _)| format!("named in #{id}"));
                     page.line(&format!("  The {} {}: {}", of(&t.what), of(&t.name), by.chain(ties).collect::<Vec<_>>().join(", ")));
                 }
@@ -620,6 +620,8 @@ impl<'a> Answers<'a> {
         let s = self.one(goals, goal, page)?;
         page.line(&format!("Changes of goal {goal} after {after}:"));
         let last = events.iter().map(|e| e.id).max().unwrap_or(after);
+        // Which session works on an item is for the harness only.
+        let events: Vec<_> = events.into_iter().filter(|e| e.what != "begun").collect();
         for e in &events {
             let node = e.node.map(|id| s.graph.nodes.iter().find(|n| n.id == id));
             let about = match node {
