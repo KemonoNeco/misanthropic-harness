@@ -1,7 +1,10 @@
 //! The authority of one proxy, the certificates that it makes for programs, and the check of those of real servers.
 
 use base64::prelude::{Engine, BASE64_STANDARD};
-use rcgen::{BasicConstraints, CertificateParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair, KeyUsagePurpose, SerialNumber};
+use rcgen::{
+    BasicConstraints, CertificateParams, CertificateRevocationListParams, CrlDistributionPoint, DistinguishedName, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer,
+    KeyIdMethod, KeyPair, KeyUsagePurpose, SerialNumber,
+};
 use rustls::crypto::{aws_lc_rs, CryptoProvider};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
@@ -9,6 +12,7 @@ use rustls::{CertificateError, ClientConfig, DigitallySignedStruct, ServerConfig
 use rustls_platform_verifier::Verifier;
 use std::collections::HashMap;
 use std::io;
+use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
@@ -24,6 +28,9 @@ const HTTP1: &[u8] = b"http/1.1";
 pub struct Certificates {
     authority: String,
     issuer: Issuer<'static, KeyPair>,
+    /// Where programs find the list of certificates that were called back, and that list, which stays empty. Those that use the encryption
+    /// of Windows, such as its curl, take no certificate without one.
+    list: Option<(String, Vec<u8>)>,
     /// One for all names, since making one takes time and it never leaves the memory.
     key: KeyPair,
     made: Mutex<HashMap<String, (Instant, Arc<ServerConfig>)>>,
@@ -91,8 +98,8 @@ fn named(p: &mut CertificateParams, name: &str) -> Result<(), String> {
 }
 
 impl Certificates {
-    /// `roots` are trusted for servers, besides what this computer trusts.
-    pub fn new(roots: Vec<CertificateDer<'static>>) -> Result<Certificates, String> {
+    /// `roots` are trusted for servers, besides what this computer trusts. `at` is where this computer reaches the proxy, if it does.
+    pub fn new(roots: Vec<CertificateDer<'static>>, at: Option<SocketAddr>) -> Result<Certificates, String> {
         let wrong = |e: rcgen::Error| format!("The certificates for recording can't be made: {e}");
         let provider = Arc::new(aws_lc_rs::default_provider());
         let mut p = CertificateParams::new(vec![]).map_err(wrong)?;
@@ -100,6 +107,14 @@ impl Certificates {
         p.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
         p.key_usages = vec![KeyUsagePurpose::DigitalSignature, KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
         valid(&mut p, 397);
+        let list = CertificateRevocationListParams {
+            this_update: p.not_before,
+            next_update: p.not_after,
+            crl_number: SerialNumber::from(1),
+            issuing_distribution_point: None,
+            revoked_certs: vec![],
+            key_identifier_method: KeyIdMethod::Sha256,
+        };
         let key = KeyPair::generate().map_err(wrong)?;
         let authority = pem(p.self_signed(&key).map_err(wrong)?.der());
         let checks = Verifier::new_with_extra_roots(roots, provider.clone()).map(Arc::new).map_err(|e| format!("The certificates of servers can't be checked: {e}"))?;
@@ -108,11 +123,19 @@ impl Certificates {
         let mut config = versions.dangerous().with_custom_certificate_verifier(checks.clone()).with_no_client_auth();
         config.alpn_protocols = vec![HTTP1.into()];
         let (issuer, own) = (Issuer::new(p, key), KeyPair::generate().map_err(wrong)?);
-        Ok(Certificates { authority, issuer, key: own, made: Mutex::default(), provider, checks, to_servers: config })
+        let list = list.signed_by(&issuer).map_err(wrong)?.der().to_vec();
+        // Windows keeps such lists by their address, and another proxy can have this port later.
+        let list = at.map(|at| (format!("http://{at}/{}.crl", misan_database::random()), list));
+        Ok(Certificates { authority, issuer, list, key: own, made: Mutex::default(), provider, checks, to_servers: config })
     }
 
     pub fn authority(&self) -> &str {
         &self.authority
+    }
+
+    /// The list of those that were called back, if this is its address.
+    pub fn list(&self, path: &str) -> Option<&[u8]> {
+        self.list.as_ref().filter(|(at, _)| at.rsplit_once('/').is_some_and(|(_, name)| path.strip_prefix('/') == Some(name))).map(|(_, list)| &list[..])
     }
 
     /// How to be the server of this name for a program that trusts our authority. Only for a name whose real server was checked.
@@ -126,6 +149,7 @@ impl Certificates {
         // The name itself can be too long for this field, and nothing reads it there any more.
         self::named(&mut p, "misan traffic")?;
         p.use_authority_key_identifier_extension = true;
+        p.crl_distribution_points = self.list.iter().map(|(at, _)| CrlDistributionPoint { uris: vec![at.clone()] }).collect();
         p.key_usages = vec![KeyUsagePurpose::DigitalSignature];
         p.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
         valid(&mut p, 30);

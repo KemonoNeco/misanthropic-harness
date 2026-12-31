@@ -480,7 +480,9 @@ fn a_look_that_may_not_take_long_says_why_the_server_does_not_start() {
 #[test]
 fn the_folder_of_our_own_server_is_known_and_that_of_a_named_one_is_not() {
     let own = Own::new("folder");
-    assert_eq!(Database::open(own.place()).unwrap().folder(), Some(own.folder.canonicalize().unwrap().as_path()));
+    // On Windows, a whole path has two forms.
+    let known = Database::open(own.place()).unwrap().folder().map(|f| f.canonicalize().unwrap());
+    assert_eq!(known, Some(own.folder.canonicalize().unwrap()));
     let named = Place::named(&own.address(own.port())).unwrap();
     assert_eq!(Database::open(named).unwrap().folder(), None);
 }
@@ -550,7 +552,7 @@ fn add_two(one: &str, two: Option<&str>) -> Result<Two, Error> {
 
 #[test]
 fn two_texts_change_together_or_not_at_all() {
-    let (own, between, one, two) = broken("shared-two");
+    let (own, between, one, two) = broken("shared-both");
     let (mine, theirs) = (one.shared("count", zero).unwrap(), two.shared("count", zero).unwrap());
     // One that isn't there isn't made.
     assert_eq!(mine.change_two("its", add_two).unwrap(), "there is one");
