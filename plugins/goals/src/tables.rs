@@ -310,4 +310,6 @@ pub(crate) const STEPS: &[&str] = &["
         ADD CONSTRAINT goal_results_who_check CHECK (who IN ('harness', 'judge', 'user', 'fact', 'planner')),
         ADD COLUMN fact BIGINT, ADD CONSTRAINT goal_results_by_fact CHECK ((who = 'planner') = (fact IS NOT NULL)),
         ADD FOREIGN KEY(task, fact) REFERENCES goal_nodes(task, id) ON DELETE CASCADE;
+    -- The number of changes of the task, without those by checks, when a call was saved. So it is known what a fact is older than.
+    ALTER TABLE goal_calls ADD COLUMN done BIGINT;
 "];

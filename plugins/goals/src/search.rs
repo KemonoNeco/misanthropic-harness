@@ -315,7 +315,7 @@ fn find(view: &View, words: &[String], most: usize, seen: &Seen, own: Option<&st
 }
 
 /// The sessions that worked on each item: the last one, and those of earlier tries.
-const TRIES: &str = "SELECT item, session FROM goal_claims WHERE task = $1 AND session IS NOT NULL
+pub(crate) const TRIES: &str = "SELECT item, session FROM goal_claims WHERE task = $1 AND session IS NOT NULL
                      UNION SELECT node, words FROM goal_events WHERE task = $1 AND what = 'begun' AND node IS NOT NULL";
 
 /// All items, with what became of them and how many steps the work on each had.

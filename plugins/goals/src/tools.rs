@@ -855,10 +855,14 @@ impl Tools {
         // Leads belong to the whole task, so the last goal to be closed answers for them.
         let is_last = graph.nodes.iter().filter(|n| n.kind == Kind::Goal && n.state == State::Open).count() < 2;
         let is_seen = |t: &&crate::Thing| t.by.iter().any(|(id, _)| graph.nodes.iter().any(|n| n.id == *id && self.may_see(&n.folders)));
-        let leads: Vec<_> = graph.leads().into_iter().filter(|_| is_last).filter(is_seen).map(|t| cut(&t.name, 80)).collect();
+        let (leads, hidden): (Vec<_>, Vec<_>) = graph.leads().into_iter().filter(|_| is_last).partition(is_seen);
+        let leads: Vec<_> = leads.into_iter().map(|t| cut(&t.name, 80)).collect();
         if !leads.is_empty() {
             let more = if leads.len() > 10 { format!(" and {} more", leads.len() - 10) } else { String::new() };
             return Err(format!("Nobody looked at these leads: {}{more}. Add items for them, or set them aside with the action leave.", leads.iter().take(10).copied().collect::<Vec<_>>().join(", ")));
+        }
+        if !hidden.is_empty() {
+            return Err(format!("Nobody looked at {} leads from folders that you may not see. End your turn, and another agent judges it.", hidden.len()));
         }
         Ok(())
     }

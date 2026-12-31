@@ -20,6 +20,7 @@ use crate::Tells;
 use crate::calls::{changed_by_check, shorter, Saved, Seen, Sees};
 use crate::frozen::{self, in_one_line};
 use crate::measure::{known, Before};
+use crate::search::TRIES;
 use crate::graph::{change, nodes, Said};
 use crate::assess::{self, Judge, Judged, No};
 use crate::manager::{HandedIn, Verdict};
@@ -283,13 +284,35 @@ fn last(w: &mut Work, task: TaskId, proof: i64, by: Looks) -> Result<Option<Pass
 }
 
 /// The fact by which the planner judged this proof to be reached, as long as that fact stands and nobody changed anything since. What checks
-/// change themselves doesn't count here, since they run after its word.
+/// change themselves doesn't count here, since they run after its word. A later word of another agent goes before it.
 fn planned(w: &mut Work, task: TaskId, proof: i64) -> Result<Option<NodeId>, Error> {
-    let sql = "SELECT r.fact FROM (SELECT who, passed, done, fact FROM goal_results WHERE task = $1 AND proof = $2 AND who IN ('planner', 'fact')
+    let sql = "SELECT r.fact FROM (SELECT who, passed, done, fact FROM goal_results WHERE task = $1 AND proof = $2 AND who IN ('planner', 'judge', 'fact')
                                    ORDER BY id DESC LIMIT 1) r
                JOIN goal_nodes f ON f.task = $1 AND f.id = r.fact AND f.state IN ('reported', 'counts')
                JOIN goal_tasks t ON t.id = $1 WHERE r.who = 'planner' AND r.passed AND r.done = t.changes - t.by_checks";
     Ok(w.rows(sql, &[&task.0, &proof])?.first().map(|r| NodeId(r.get(0))))
+}
+
+/// Why the planner can't judge this by this fact: something changed after all that the fact rests on, or another agent said no, and no worker
+/// did anything since that the fact rests on. Both would only repeat what was known before.
+fn is_old(w: &mut Work, task: TaskId, goal: NodeId, fact: NodeId) -> Result<Option<String>, Error> {
+    // What rests on no call is as old as the last one before it.
+    let sql = "SELECT coalesce((SELECT max(c.done) FROM goal_evidence e JOIN goal_calls c ON c.task = e.task AND c.id = e.call WHERE e.task = $1 AND e.node = $2),
+                               (SELECT max(c.done) FROM goal_calls c JOIN goal_nodes f ON f.task = c.task AND f.id = $2 WHERE c.task = $1 AND c.at <= f.made), 0)
+                      < changes - by_checks FROM goal_tasks WHERE id = $1";
+    if w.rows(sql, &[&task.0, &fact.0])?.first().is_some_and(|r| r.get(0)) {
+        return Ok(Some(format!("Files may have changed after what fact #{fact} rests on, so it doesn't show how things are now. Name a fact that is newer, \
+                                or have a worker look again. If you end your turn instead, another agent judges it.")));
+    }
+    let sql = &format!(
+        "SELECT r.said FROM (SELECT r.who, r.passed, r.done, r.said, r.at FROM goal_results r JOIN goal_proofs p ON p.task = r.task AND p.id = r.proof
+                             WHERE r.task = $1 AND p.node = $2 AND r.who = 'judge' ORDER BY r.id DESC LIMIT 1) r JOIN goal_tasks t ON t.id = $1
+         WHERE NOT r.passed AND r.done = t.changes - t.by_checks AND NOT EXISTS(
+             SELECT 1 FROM goal_evidence e JOIN goal_calls c ON c.task = e.task AND c.id = e.call
+             WHERE e.task = $1 AND e.node = $3 AND c.at > r.at AND c.session IN (SELECT k.session FROM ({TRIES}) k))");
+    let found = w.rows(sql, &[&task.0, &goal.0, &fact.0])?;
+    Ok(found.first().map(|r| format!("Another agent looked at it and found it not reached, and fact #{fact} rests on nothing that a worker did since. \
+                                      Add an item for what is missing, and name what it finds. This was missing: {}", r.get::<_, &str>(0))))
 }
 
 /// The no of the user about this proof, if it is their last word and nothing was done since. No other agent overrules that.
@@ -1296,6 +1319,9 @@ impl Task {
             let sql = "SELECT 1 FROM goal_nodes WHERE task = $1 AND id = $2 AND kind = 'fact' AND state IN ('reported', 'counts')";
             if w.rows(sql, &[&self.id().0, &fact.0])?.is_empty() {
                 return wrong(format!("#{fact} is no fact that counts."));
+            }
+            if let Some(why) = is_old(w, self.id(), goal, fact)? {
+                return wrong(why);
             }
             // If the fact is withdrawn, what rested on it opens again.
             let sql = "INSERT INTO goal_links(task, from_id, to_id, what) VALUES ($1, $2, $3, 'supports') ON CONFLICT DO NOTHING";
