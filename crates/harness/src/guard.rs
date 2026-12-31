@@ -1264,6 +1264,8 @@ pub struct Guard {
     pub(crate) record: Arc<Recorder>,
     /// The agent that this guard is for.
     pub(crate) who: Who,
+    /// Who gave its last reply.
+    pub(crate) by: Option<Giver>,
     /// What hooks have to tell the model, until the agent takes it.
     pub(crate) remarks: Vec<String>,
     /// What was decided, for the history, until the agent takes it to be saved. Nothing if there is nowhere to save it. This is only
@@ -1434,6 +1436,7 @@ impl Guard {
             plugins: Arc::default(),
             record: Arc::new(Recorder::off()),
             who: Who { id: AGENTS.fetch_add(1, Ordering::Relaxed), name: None },
+            by: None,
             remarks: vec![],
             decided: None,
             part_of: PartOf::default(),
@@ -1501,9 +1504,9 @@ impl Guard {
 
     /// Lets hooks do what has to come before this call. Says whether there were any, or why the call must not run.
     async fn before_run(&mut self, call: &ToolCall, plan: &Plan, effects: &[XEffect]) -> Result<bool, Refused> {
-        let (plugins, who, settings) = (self.plugins.clone(), self.who.clone(), self.settings.clone());
+        let (plugins, who, by, settings) = (self.plugins.clone(), self.who.clone(), self.by.clone(), self.settings.clone());
         let (tool, input, project) = (call.name.as_str(), &call.input, settings.project());
-        let seen = Seen { agent: &who, tool, input, access: &plan.access, effects, project, leaves: leaves(plan) };
+        let seen = Seen { agent: &who, tool, input, access: &plan.access, effects, project, leaves: leaves(plan), by: by.as_ref() };
         for (plugin, hook) in &plugins.hooks {
             let why = match hooks::run(hook.as_ref(), async { hook.before_run(&seen).await }).await {
                 Ok(Ok(())) => continue,
@@ -1524,14 +1527,14 @@ impl Guard {
     /// The first plugin that has something against this call, and what.
     fn plugin_refuses(&self, tool: &str, input: &Value, plan: &Plan, effects: &[XEffect]) -> Option<(&str, String)> {
         let (agent, project) = (&self.who, self.settings.project());
-        let look = Seen { agent, tool, input, access: &plan.access, effects, project, leaves: leaves(plan) };
+        let look = Seen { agent, tool, input, access: &plan.access, effects, project, leaves: leaves(plan), by: self.by.as_ref() };
         self.plugins.rules.iter().find_map(|(plugin, rule)| Some((plugin.as_str(), rule(&look)?)))
     }
 
     /// Why plugins want the user to be asked about this call.
     fn plugins_ask(&self, tool: &str, input: &Value, plan: &Plan, effects: &[XEffect]) -> Vec<crate::plugin::Asked> {
         let (agent, project) = (&self.who, self.settings.project());
-        let look = Seen { agent, tool, input, access: &plan.access, effects, project, leaves: leaves(plan) };
+        let look = Seen { agent, tool, input, access: &plan.access, effects, project, leaves: leaves(plan), by: self.by.as_ref() };
         self.plugins.asks.iter().filter_map(|asks| asks(&look)).collect()
     }
 

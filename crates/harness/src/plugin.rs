@@ -29,7 +29,7 @@ use crate::decisions::PartOf;
 use crate::local::LocalOnly;
 use crate::memory::Memory;
 use crate::guard::Offers;
-use crate::model::Model;
+use crate::model::{Giver, Model};
 use crate::settings::Settings;
 use crate::steer::Address;
 use crate::store::Saver;
@@ -75,6 +75,8 @@ pub struct Look<'a> {
     pub project: &'a Path,
     /// Whether something may go to another computer or service. For commands that is a guess from the text.
     pub leaves: bool,
+    /// The model that makes the call. Nothing if that isn't known.
+    pub by: Option<&'a Giver>,
 }
 
 /// Says why a call must not run, for the model to read, or `None` if this rule has nothing against it. Runs before

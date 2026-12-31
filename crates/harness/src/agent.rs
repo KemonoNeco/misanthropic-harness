@@ -1885,6 +1885,7 @@ impl Agent {
         self.replies += 1;
         if let (false, Ok(r)) = (side, &mut result) {
             self.keeps_given(r);
+            self.guard.by.clone_from(&r.by);
             if self.name.is_none() {
                 self.guard.shared().answers(r.by.clone());
             }

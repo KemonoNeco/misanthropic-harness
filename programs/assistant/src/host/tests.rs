@@ -1057,7 +1057,7 @@ async fn work_belongs_to_whoever_caused_it() {
     for (by, name) in [(OWNER, "agent-1"), (GUEST, "agent-2")] {
         lock(&known).cause = by;
         let input = json!({"prompt": name});
-        calls.before_run(&Look { agent: &main, tool: "Agent", input: &input, access: &Access::Own, effects: &[], project, leaves: false }).await.unwrap();
+        calls.before_run(&Look { agent: &main, tool: "Agent", input: &input, access: &Access::Own, effects: &[], project, leaves: false, by: None }).await.unwrap();
         // It can ask before its start is noted.
         assert_eq!(lock(&known).cause_of(Some(name), OWNER), by);
         let output = format!("Agent {name} works in the background as task 1. A notice will bring its report.");
@@ -1073,7 +1073,7 @@ async fn work_belongs_to_whoever_caused_it() {
     assert_eq!(lock(&known).cause_of(Some("look 7/x"), OWNER), OWNER);
     // A start of a turn that was stopped says nothing about later ones.
     lock(&known).begins(OWNER);
-    calls.before_run(&Look { agent: &main, tool: "Agent", input: &json!({}), access: &Access::Own, effects: &[], project, leaves: false }).await.unwrap();
+    calls.before_run(&Look { agent: &main, tool: "Agent", input: &json!({}), access: &Access::Own, effects: &[], project, leaves: false, by: None }).await.unwrap();
     lock(&known).begins(OWNER);
     assert_eq!(lock(&known).cause_of(Some("new"), OWNER), 0);
     let of = |name: &str| lock(&known).cause_of(Some(name), OWNER);
@@ -1762,7 +1762,7 @@ fn before(calls: &Calls, tool: &str, input: &Value) {
     use misan_harness::plugin::{Hooks, Look, Who};
     use misan_harness::tools::Access;
     let main = Who { id: 1, name: None };
-    calls.before_run(&Look { agent: &main, tool, input, access: &Access::Own, effects: &[], project: Path::new("/"), leaves: false }).now_or_never().unwrap().unwrap();
+    calls.before_run(&Look { agent: &main, tool, input, access: &Access::Own, effects: &[], project: Path::new("/"), leaves: false, by: None }).now_or_never().unwrap().unwrap();
 }
 
 #[test]

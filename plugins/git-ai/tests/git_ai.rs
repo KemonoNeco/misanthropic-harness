@@ -27,7 +27,17 @@ fn write(file: &str, text: &str) -> Reply {
 #[cfg(unix)]
 mod stand_in {
     use super::*;
+    use futures::future::BoxFuture;
+    use misan_harness::agent::Agent;
+    use misan_harness::guard::{Approver, Choice, Question};
+    use misan_harness::model::{Heard, Model, ModelError, Request};
+    use misan_harness::session::{self, Config};
+    use misan_harness::settings::Settings;
+    use misan_testkit::says;
+    use std::collections::VecDeque;
     use std::path::PathBuf;
+    use std::sync::Mutex;
+    use std::time::Duration;
 
     /// A program that writes down each line that it is told, and then does this.
     fn program(dir: &Path, then: &str) -> PathBuf {
@@ -91,6 +101,95 @@ mod stand_in {
         k.file("new.txt", "the user wrote all of it anew\n");
         k.run([bash("echo and the model again >> new.txt")], [Answer::Yes]).await;
         assert_eq!(short(&told(dir.path())), ["human: new.txt", "ai_agent: new.txt"]);
+    }
+
+    /// A model with this name, and a user who says yes to everything.
+    struct Named(&'static str, Mutex<VecDeque<Reply>>);
+
+    impl Model for Named {
+        fn name(&self) -> &str {
+            self.0
+        }
+        fn reply<'a>(&'a self, _: Request<'a>, _: &'a mut Heard<'a>) -> BoxFuture<'a, Result<Reply, ModelError>> {
+            let next = self.1.lock().unwrap().pop_front().unwrap_or_else(|| says("done"));
+            Box::pin(async { Ok(next) })
+        }
+    }
+
+    impl Approver for Named {
+        fn ask<'a>(&'a self, _: &'a Question) -> BoxFuture<'a, Answer> {
+            Box::pin(async { Answer::Yes })
+        }
+        fn choose<'a>(&'a self, _: &'a [Choice]) -> BoxFuture<'a, Option<Vec<String>>> {
+            Box::pin(async { None })
+        }
+    }
+
+    async fn agent(name: &'static str, plugin: &GitAi, project: &Path, replies: impl IntoIterator<Item = Reply>) -> Agent {
+        let model = Arc::new(Named(name, Mutex::new(replies.into_iter().collect())));
+        let mut c = Config::new(model.clone(), Settings::new(project).unwrap(), model);
+        c.skills.clear();
+        c.plugins.push(Arc::new(plugin.clone()));
+        session::start(c).await.unwrap()
+    }
+
+    async fn is_there(file: PathBuf) {
+        while !file.exists() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    /// Two agents in one project, and the second starts and ends while a command of the first runs.
+    #[tokio::test]
+    async fn of_two_agents_at_the_same_time_each_gets_only_what_can_be_no_others() {
+        let dir = tempfile::tempdir().unwrap();
+        let plugin = GitAi::at(program(dir.path(), ""));
+        let k = kit(dir.path().join("git-ai"));
+        let (at, sign) = (k.project(), |n: &str| dir.path().join(n));
+        let long = format!("echo a > half.txt; touch '{}'; while [ ! -e '{}' ]; do sleep 0.02; done; echo a > rest.txt", sign("begun").display(), sign("go").display());
+        let mut one = agent("one", &plugin, &at, [bash(&long)]).await;
+        let mut quiet = |_: &str| {};
+        let mut two = agent("two", &plugin, &at, [bash("echo b > command.txt"), write("written.txt", "b")]).await;
+        let second = async {
+            is_there(sign("begun")).await;
+            two.say("Work.", &mut |_| {}).await.unwrap();
+            std::fs::write(sign("go"), "").unwrap();
+        };
+        let (first, ()) = tokio::join!(one.say("Work.", &mut quiet), second);
+        first.unwrap();
+        let all = told(dir.path());
+        let named: Vec<_> = all.iter().map(|(_, files, v)| format!("{}: {}", v["model"].as_str().unwrap_or("the user"), files.join(" "))).collect();
+        // The first one's half was there before the second did anything. What the second one's command did could be of either.
+        assert_eq!(named, ["one: half.txt", "unknown: command.txt", "two: written.txt", "one: rest.txt"]);
+        assert!(all[1].2["conversation_id"] == "unknown" && all[0].2["conversation_id"] == all[3].2["conversation_id"], "{all:?}");
+
+        // Nothing runs any more, so this is the user's.
+        k.file("mine.txt", "x");
+        agent("two", &plugin, &at, [bash("ls")]).await.say("Look.", &mut |_| {}).await.unwrap();
+        assert_eq!(short(&told(dir.path())), ["human: mine.txt"]);
+    }
+
+    #[tokio::test]
+    async fn a_call_that_was_stopped_gets_nothing_that_comes_later() {
+        let dir = tempfile::tempdir().unwrap();
+        let plugin = GitAi::at(program(dir.path(), ""));
+        let k = kit(dir.path().join("git-ai"));
+        for ends in [false, true] {
+            let sign = dir.path().join(format!("begun {ends}"));
+            let long = format!("touch '{}'; sleep 60", sign.display());
+            let mut one = agent("one", &plugin, &k.project(), [bash(&long), bash("ls")]).await;
+            let mut quiet = |_: &str| {};
+            tokio::select! {
+                _ = one.say("Work.", &mut quiet) => panic!("it ended"),
+                () = is_there(sign) => {}
+            }
+            // The session ends, or the user goes on in it.
+            let mut next = if ends { drop(one); agent("two", &plugin, &k.project(), [bash("ls")]).await } else { one };
+            let name = format!("mine {ends}.txt");
+            k.file(&name, "x");
+            next.say("Go on.", &mut |_| {}).await.unwrap();
+            assert_eq!(short(&told(dir.path())), [format!("human: {name}")]);
+        }
     }
 
     #[tokio::test]
