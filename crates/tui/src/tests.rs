@@ -963,7 +963,7 @@ async fn session(maker: &Arc<Maker>, resume: Option<&str>, lines: &[&str]) -> (C
 async fn clear_begins_a_new_session_with_the_chosen_model_and_the_old_one_can_go_on() {
     let (_dir, maker) = maker(vec![]);
     let store = maker.config(None).unwrap().store.unwrap();
-    let (closed, seen) = session(&maker, None, &["first words", "/model large", "/rename my work", "/clear", "second words"]).await;
+    let (closed, seen) = session(&maker, None, &["first words", "/model large", "/rename my work", "/bad style too short", "/clear", "second words"]).await;
     assert!(seen.contains("A new session.") && seen.contains("second words") && !seen.contains("first words"), "{seen}");
     assert!(seen.contains("project · large"), "{seen}");
     let last = format!("{:?}", maker.model.sent.lock().unwrap().last().unwrap());
@@ -972,6 +972,8 @@ async fn clear_begins_a_new_session_with_the_chosen_model_and_the_old_one_can_go
     let all = store.list(&misan_harness::store::Which::default()).unwrap();
     let old = all.iter().find(|s| s.name.as_deref() == Some("my work")).unwrap();
     assert!(all.iter().any(|s| Some(&s.id) == closed.session.as_ref() && s.id != old.id));
+    let said = store.feedback(Some(&old.id)).unwrap();
+    assert!(said.len() == 1 && !said[0].good && said[0].why.as_deref() == Some("too short"), "{said:?}");
 
     // Chosen from the list, which has only the other one.
     let (back, seen) = session(&maker, closed.session.as_deref(), &["/resume", "", "third words"]).await;

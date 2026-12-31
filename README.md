@@ -358,6 +358,22 @@ on with, folders that you clear for a service or take back (`clear`, `unclear`),
 refused the same again and again, that counts up on one line for an hour. What you say with options at the start of a program, such as `--allow`, is not noted by itself: the line of
 each call that it lets pass names the rule.
 
+### What you think of an answer
+
+`/good` and `/bad` note what you think of the last answer, in `misan`, the window of the assistant and Discord (`!good` and `!bad` there). A thumb up or down on an answer in Discord does the same, also
+on an older one, and taking the thumb off takes it back. Only yours count.
+
+| Typed | What it notes |
+|---|---|
+| `/good why`, `/bad why` | that it was good or bad. The reason can be left out |
+| `/bad style too long` | that you minded how it was said |
+| `/bad content that is the wrong file` | that you minded what it said or did |
+| `/bad refused` | that it refused what it should have done |
+| `/good undo`, `/bad undo` | nothing any more |
+
+The newest word counts. Nothing of it goes to a model by itself, and no agent can read it. It is there so that a model for this computer can later learn how you like it to talk. It goes with its
+session. If the service of a model refuses, what the model had said until then is kept too, but the conversation goes on without it.
+
 ## An assistant that learns
 
 `programs/assistant` is a personal assistant that starts without a character and finds one with you. It changes how it talks and

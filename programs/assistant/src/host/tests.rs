@@ -705,6 +705,32 @@ async fn in_auto_mode_another_model_gets_what_the_first_is_unsure_about() {
     assert!(!is_for_judge(&q, &[]));
 }
 
+/// With a folder for work and without, since the conversations there are not the same.
+#[tokio::test]
+async fn the_owner_says_what_they_think_of_an_answer_by_a_command_or_a_sign() {
+    let talks = test();
+    talks.host.keep(THREAD, 7, Some(9)).unwrap();
+    for t in [at_work(), talks] {
+        assert!(t.host.command(THREAD, "bad", "").await.contains("Nothing was said"));
+        t.replies([Reply { text: "**Masts** are tall.".into(), ..Reply::default() }]);
+        t.hear(OWNER, "What are masts?").await;
+        assert_eq!(t.host.command(THREAD, "bad", "style too short").await, "Noted as bad (style): \"**Masts** are tall.\"");
+        let first = t.host.session(THREAD).unwrap();
+        // The thumb is on a message from before, whose conversation is over in the thread.
+        let all = || t.host.store.feedback(None).unwrap().into_iter().map(|f| (f.session == first, f.good)).collect::<Vec<_>>();
+        assert_eq!(all(), [(true, false)]);
+        assert!(t.host.rates(THREAD, "Masts are tall.", std::time::SystemTime::now(), Some(true), true).await);
+        assert_eq!(all(), [(true, true)]);
+        assert!(!t.host.rates(THREAD, "Boats are wide.", std::time::SystemTime::now(), Some(true), true).await);
+        if t.host.works() {
+            t.host.command(THREAD, "clear", "").await;
+            t.hear(OWNER, "Hello").await;
+            assert!(t.host.rates(THREAD, "Masts are tall.", std::time::SystemTime::now(), None, true).await);
+            assert_eq!(all(), []);
+        }
+    }
+}
+
 #[tokio::test]
 async fn it_stays_quiet_if_it_has_nothing_to_add() {
     let t = test();

@@ -23,6 +23,8 @@ pub const ALL: &[Command] = &[
     command("resume", "[id]", "show saved conversations, or go on with one here", true),
     command("branch", "", "go on in a copy, and keep the conversation so far as it is", true),
     command("rename", "name", "give this conversation a name", true),
+    command("good", "[why]", "note that my last answer was good. A thumbs up on any answer does the same", true),
+    command("bad", "[style, content or refused, and why]", "note that my last answer was bad, as a thumbs down does", true),
     command("status", "", "the model, the conversation and how full it is", false),
     command("continue", "", "go on after an error or a limit", true),
     command("undo", "", "take the last message back, if nothing answered it yet", true),

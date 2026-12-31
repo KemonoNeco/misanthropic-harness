@@ -1422,6 +1422,18 @@ impl<F: Front> Host<F> {
         live.as_mut().ok_or_else(String::new)
     }
 
+    /// Notes what the owner thinks of an answer, by a sign on the message in which it was posted at this time. `good` is nothing if they took a sign back,
+    /// which `was` good or not. False if that message is no answer of the agent.
+    pub async fn rates(&self, thread: u64, text: &str, posted: std::time::SystemTime, good: Option<bool>, was: bool) -> bool {
+        let session = lock(&self.book).threads.get(&thread).and_then(|t| t.session.clone());
+        let (store, place, text) = (self.store.clone(), self.label_of(thread), text.to_string());
+        let done = aside(move || store.rate_posted(&place, session.as_deref(), &text, posted, good, was)).await.and_then(|done| done);
+        done.unwrap_or_else(|e| {
+            eprintln!("What the owner thinks of an answer in {thread} could not be saved: {e}");
+            false
+        })
+    }
+
     /// Does one of the owner's commands about the conversation of a thread. Gives what to post.
     pub async fn command(&self, thread: u64, name: &str, rest: &str) -> String {
         let session = lock(&self.book).threads.get(&thread).and_then(|t| t.session.clone());
@@ -1439,8 +1451,14 @@ impl<F: Front> Host<F> {
                 let done = aside(move || store.rename(&id, Some(&new))).await.and_then(|done| done);
                 return done.map_or_else(failed, |()| format!("This conversation is now called {name}."));
             }
+            ("good" | "bad", Some(id)) => {
+                let (store, id, rest, good) = (self.store.clone(), id.clone(), rest.to_string(), name == "good");
+                let called = self.front.command(name);
+                let said = aside(move || store.feedback_command(&id, good, &called, &rest)).await;
+                return said.map_or_else(failed, |said| said.unwrap_or_else(|why| why));
+            }
             ("resume", _) if rest.is_empty() => return self.saved(thread).await.unwrap_or_else(failed),
-            ("rename" | "branch" | "compact" | "continue" | "undo", None) => return "Nothing was said here yet.".into(),
+            ("rename" | "branch" | "compact" | "continue" | "undo" | "good" | "bad", None) => return "Nothing was said here yet.".into(),
             _ => {}
         }
         let room = self.room(thread);

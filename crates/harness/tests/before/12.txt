@@ -265,6 +265,8 @@ events
 events_by_session
 events_by_start
 events_pkey
+feedback
+feedback_pkey
 holders
 holders_pkey
 outputs

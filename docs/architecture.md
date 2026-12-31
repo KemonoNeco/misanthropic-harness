@@ -59,6 +59,7 @@ plugin, which `crates/harness/tests/layers.rs` checks.
 | `history` | Searches the saved sessions for the agent |
 | `decisions` | Who decided about each call, to search and to export |
 | `seen` | What there was to see at some of the decisions, and what the user says of them later |
+| `feedback` | What the user says of single replies |
 | `choices` | Notes which model got a piece of work, with whom else it could have been, with what chance, and how it ended. Only names and numbers, for training a router later. Goals fill it. No program shows it yet |
 | `origin` | Notices text that was copied from connectors and the web, before it gets into the memory |
 | `features` | Switches for parts of the harness |
@@ -391,6 +392,18 @@ writes it and never reads it, so nothing in it allows a call, and agents have no
   user. A verdict of the model alone is no label: only what the user decided, or said in `checked`, is.
 
 `Store::decisions_command` is the command `/decisions` for all programs. It is for the user alone: never make it a tool of an agent.
+
+## Feedback and refusals
+
+`feedback.rs` keeps what the user says of a reply in the table `feedback`, by the number of its event. `Store::feedback_command` does `/good` and `/bad` for all programs. `Store::rate_posted` is for a
+sign on a message that was posted elsewhere, such as a thumb in Discord: it finds the reply by its text, its place and its time, so nobody has to keep which message was which reply. A copy of a session has
+none of the original's. Both are for the user alone: never make them a tool of an agent.
+
+`Store::refusals` gives the replies in which a model refused, and how that is known:
+
+- **The service said so.** The conversation leaves such a reply out, so it is an event of its own, `refused`. No model gets it. If the user takes the message back, it goes too.
+- **The user said so**, with `/bad refused`.
+- **It reads like one.** That is a guess by the words at its beginning, made anew at each look and kept nowhere, so a better one also holds for old replies.
 
 ## Memory
 
