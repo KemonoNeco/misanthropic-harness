@@ -328,7 +328,8 @@ impl Targets {
     fn change<T>(&self, change: impl FnOnce(&mut Listed) -> Result<T, String>) -> Result<T, String> {
         let failed = |e: io::Error| format!("The list of targets can't be locked: {e}.");
         std::fs::create_dir_all(self.folder()).map_err(failed)?;
-        let lock = std::fs::File::options().create(true).append(true).open(self.file.with_extension("lock")).map_err(failed)?;
+        // Windows locks no file that is only open to append to.
+        let lock = std::fs::File::options().read(true).create(true).append(true).open(self.file.with_extension("lock")).map_err(failed)?;
         lock.lock().map_err(failed)?;
         let mut listed = self.read()?;
         let done = change(&mut listed)?;
