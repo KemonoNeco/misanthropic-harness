@@ -151,6 +151,11 @@ fn texts(case: &Case, most: usize) -> Option<Vec<String>> {
     all.collect()
 }
 
+/// All that a model would see that judges this call, for whoever wants to know later what there was to see. `None` if it is too long to be judged.
+pub(crate) fn seen(case: &Case) -> Option<String> {
+    Some(texts(case, MOST)?.join("[The next look]\n"))
+}
+
 fn one_text(case: &Case, files: &str, call: &str, room: usize) -> Option<String> {
     let room = room.checked_sub(files.len())?;
     let words = in_short(&case.user_messages, room / 2);

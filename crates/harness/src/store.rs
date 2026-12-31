@@ -92,12 +92,12 @@ const STEPS: &[&str] = &["
 ", "
     -- The files in which programs keep what was said in a session and how long it took, so that they go with it.
     CREATE TABLE records(session TEXT, file TEXT, PRIMARY KEY(session, file));
-", choices::TABLE];
+", choices::TABLE, crate::seen::TABLE];
 /// The tables that hold the text of a session.
 fn texts(w: &mut Work, session: &str) -> Result<Vec<String>, misan_database::Error> {
     let sql = "SELECT n FROM generate_series(0, 15) n WHERE satisfies_hash_partition('events'::regclass, 16, n, $1::text)";
     let n: i32 = w.rows(sql, &[&session])?[0].get(0);
-    Ok(vec!["sessions".into(), format!("events_{n}"), format!("state_{n}"), format!("words_{n}"), format!("decisions_{n}")])
+    Ok(vec!["sessions".into(), format!("events_{n}"), format!("state_{n}"), format!("words_{n}"), format!("decisions_{n}"), format!("seen_{n}")])
 }
 /// How long a deletion waits until its text is gone from the files too. With many sessions, the rest happens after it.
 const CLEAN: Duration = Duration::from_secs(5);
@@ -330,7 +330,7 @@ impl Store {
         self.until_saved(id, &|| {});
         let _alone = self.lock(id)?;
         let delete = |t: &mut Step| {
-            for table in ["words", "events", "state", "decisions", "steps"] {
+            for table in ["words", "events", "state", "decisions", "seen", "steps"] {
                 t.run(&format!("DELETE FROM {table} WHERE session = $1"), values![id])?;
             }
             t.run("DELETE FROM sessions WHERE id = $1", values![id])?;
@@ -1647,7 +1647,7 @@ mod tests {
             let (tool, input) = (format!("T{n}"), Value::from(n));
             Line::decided(&Made {
                 at: n, call: n.to_string(), tool, input, decided: decisions::Outcome::Allowed, decider: decisions::Decider::Person,
-                who: "user".into(), why: None, asked: None, took_ms: 1, part_of: None, says: None, asked_by: None,
+                who: "user".into(), why: None, asked: None, took_ms: 1, part_of: None, says: None, asked_by: None, seen: None,
             })
         };
         let mut unsaved = vec![line("one"), decided(1)];
@@ -2003,7 +2003,7 @@ mod tests {
             let decided = Line::decided(&Made {
                 at: i as i64, call: format!("{i:016x}"), tool: "Bash".into(), input: serde_json::json!({"command": words(400)}),
                 decided: decisions::Outcome::Allowed, decider: decisions::Decider::Person, who: "user".into(), why: Some(words(20)),
-                asked: Some("NoReviewer".into()), took_ms: 1, part_of: Some("goal 7".into()), says: Some(words(60)), asked_by: None,
+                asked: Some("NoReviewer".into()), took_ms: 1, part_of: Some("goal 7".into()), says: Some(words(60)), asked_by: None, seen: None,
             });
             let lines = [line(&words(60)), decided, line(&words(400))];
             let state = |k: &str, n| (k.to_string(), json(&format!("{i} {}", words(n))));

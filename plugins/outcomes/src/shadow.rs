@@ -8,12 +8,13 @@ use crate::{At, Inner};
 use futures::future::BoxFuture;
 use misan_harness::guard::{self, Case, Reviewer};
 use misan_harness::model::Asker;
+use misan_harness::seen::chosen;
 use misan_harness::settings::display;
 use misan_harness::tools::cut;
 use serde_json::Value;
 use std::hash::{BuildHasher, RandomState};
 use std::panic::AssertUnwindSafe;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
@@ -70,13 +71,6 @@ fn opinion(v: Option<guard::Verdict>) -> Opinion {
         Some(guard::Verdict::Failed(why)) => Opinion::Failed(why),
         None => Opinion::Unclear,
     }
-}
-
-/// Whether this one is in the sample.
-fn chosen(share: f64) -> bool {
-    static N: AtomicU64 = AtomicU64::new(0);
-    let random = RandomState::new().hash_one(N.fetch_add(1, Ordering::Relaxed)) >> 11;
-    (random as f64) / ((1u64 << 53) as f64) < share
 }
 
 /// A place among those that may work at once. It is free again when this goes, also after a panic.

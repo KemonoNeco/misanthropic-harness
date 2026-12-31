@@ -119,6 +119,8 @@ outputs
 outputs_pkey
 records
 records_pkey
+seen
+seen_pkey
 sessions
 sessions_by_time
 sessions_pkey

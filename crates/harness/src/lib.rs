@@ -34,6 +34,7 @@ pub mod retry;
 pub mod review;
 pub mod named;
 pub mod secrets;
+pub mod seen;
 pub mod session;
 pub mod settings;
 pub mod steer;

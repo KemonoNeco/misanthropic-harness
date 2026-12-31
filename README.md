@@ -342,10 +342,16 @@ window of the assistant show it with `/decisions`, and the Discord bot shows it 
 | `/decisions` | the newest 20, and how to see earlier ones |
 | `/decisions NUMBER` | all of one: the call, what the question said, whose call it was, the reason |
 | `/decisions by:person was:refused tool:Bash days:7 words` | only those that fit. There are also `by:rule`, `by:model`, `by:time`, `by:nobody`, `was:allowed`, `session:ID` and `goal:NUMBER` |
+| `/decisions check` | one of the calls that a model allowed, by chance, so that you can see whether you agree. Nothing waits for that |
+| `/decisions right NUMBER`, `/decisions wrong NUMBER why` | notes what you think of a decision. You can say it again if you change your mind |
+| `/decisions seen NUMBER` | what there was to see for it: your messages, the calls before it, and the files that it would use |
 | `/decisions export FILE` | a new file with all of them, or with those that fit what you add. With `.csv` at its end it is a table, else each line is a JSON object |
 
 It is a record: nothing in it allows a call again, and no agent can read it. Known keys are left out. It goes with its session. If the database is away, a call waits
 for it. If the database can't save a decision, the session goes on, you are told, and each list and export says that the history has a gap there.
+
+For what you decide yourself, the history also keeps what there was to see at that moment, and whether a model had warned you. Of the calls that a model allowed, such as in auto
+mode, it keeps that for one in 50, picked by chance. A small model for this computer can later learn from both which calls are dangerous.
 
 What you decide outside of a session is there too, and stays when sessions are deleted: `/tools` and `/mcp` with keep, ask and remove, the checks of a goal that you begin or go
 on with, folders that you clear for a service or take back (`clear`, `unclear`), and auto mode. So is each change to a goal that [Claude Code or Codex](programs/bridge) wanted. If one of them is
