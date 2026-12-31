@@ -314,10 +314,13 @@ fn find(view: &View, words: &[String], most: usize, seen: &Seen, own: Option<&st
     Ok(out)
 }
 
+/// The sessions that worked on each item: the last one, and those of earlier tries.
+const TRIES: &str = "SELECT item, session FROM goal_claims WHERE task = $1 AND session IS NOT NULL
+                     UNION SELECT node, words FROM goal_events WHERE task = $1 AND what = 'begun' AND node IS NOT NULL";
+
 /// All items, with what became of them and how many steps the work on each had.
 fn works(view: &View, most: usize, seen: &Seen) -> Result<Words, Error> {
-    let sql = "SELECT k.item, count(c.id) FROM goal_claims k JOIN goal_calls c ON c.task = k.task AND c.session = k.session AND c.ran
-               WHERE k.task = $1 GROUP BY k.item";
+    let sql = &format!("SELECT k.item, count(c.id) FROM ({TRIES}) k JOIN goal_calls c ON c.task = $1 AND c.session = k.session AND c.ran GROUP BY k.item");
     let counts: HashMap<i64, i64> = view.db().look(|w| w.rows(sql, &[&view.id().0]))?.iter().map(|r| (r.get(0), r.get(1))).collect();
     let mut items = view.graph()?.nodes;
     items.retain(|n| n.kind == Kind::Item);
@@ -367,10 +370,9 @@ pub(crate) fn at_work(view: &View, least: i64, most: usize, seen: &Seen) -> Resu
     Ok(out)
 }
 
-/// The steps of the last session that worked on an item, in their order. `Err` says for the model why there are none.
+/// The steps of all sessions that worked on an item, in their order. `Err` says for the model why there are none.
 fn steps(view: &View, item: NodeId, most: usize, seen: &Seen, only_known: bool) -> Result<Result<Words, String>, Error> {
-    let sql = "SELECT c.id FROM goal_claims k JOIN goal_calls c ON c.task = k.task AND c.session = k.session AND c.ran
-               WHERE k.task = $1 AND k.item = $2 ORDER BY c.id";
+    let sql = &format!("SELECT c.id FROM ({TRIES}) k JOIN goal_calls c ON c.task = $1 AND c.session = k.session AND c.ran WHERE k.item = $2 ORDER BY c.id");
     let ids: Vec<i64> = view.db().look(|w| w.rows(sql, &[&view.id().0, &item.0]))?.iter().map(|r| r.get(0)).collect();
     if ids.is_empty() {
         return Ok(Err(format!("Nobody did a step for an item #{item} in task {}. Without anything, GoalSearch lists the items.", view.id())));
@@ -426,7 +428,7 @@ fn line(view: &View, step: &Step, word: &[String]) -> Result<String, Error> {
         Step::Node(n) => format!("#{} ({}, {})", n.id, n.kind, n.state),
         Step::Call(c) => {
             // The worker of an item says in which session they are.
-            let sql = "SELECT min(item) FROM goal_claims WHERE task = $1 AND session = $2";
+            let sql = &format!("SELECT min(item) FROM ({TRIES}) k WHERE session = $2");
             let item: Option<i64> = view.db().look(|w| w.rows(sql, &[&view.id().0, &c.session]))?[0].get(0);
             let item = item.map(|i| format!(", for #{i}")).unwrap_or_default();
             format!("call {} ({}{item}{})", c.id, cut(&c.tool, NAMES), if c.error { ", failed" } else { "" })

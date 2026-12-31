@@ -317,7 +317,8 @@ pub struct Hand {
     /// Whether its requests cost money. Such a one only works with a limit for that ([`Crew::money`]).
     pub paid: bool,
     /// What a million tokens of it cost, in millionths of a dollar: those it reads, those from its cache, and those it writes. Only for the log of
-    /// [choices](misan_harness::choices). The limit in money has its own.
+    /// [choices](misan_harness::choices). It is the one that the limit in money counts with. So for Claude's own API, what it reads has the quarter
+    /// on top that writing to the cache costs there, since a reply doesn't tell which of it was written to the cache.
     pub price: Option<[u64; 3]>,
     pub model: Arc<dyn Model>,
     pub prepare: Prepare,
