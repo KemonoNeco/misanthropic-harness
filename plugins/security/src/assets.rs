@@ -1,4 +1,4 @@
-//! What a test knows to exist: names, addresses, services and endpoints, each with what it belongs to. Most of it is no target, and knowing
+//! What a test knows to exist: names, addresses, services, endpoints and apps, each with what it belongs to. Most of it is no target, and knowing
 //! it allows nothing.
 
 use crate::gate::Gate;
@@ -15,7 +15,41 @@ pub const NAME: &str = "domain";
 pub const ADDRESS: &str = "address";
 pub const SERVICE: &str = "service";
 pub const ENDPOINT: &str = "endpoint";
-pub const KINDS: [&str; 4] = [NAME, ADDRESS, SERVICE, ENDPOINT];
+/// One for phones or computers, by its id in a store or else its name. It is never a target, since a test reaches only what is on a network.
+pub const APP: &str = "app";
+pub const KINDS: [&str; 5] = [NAME, ADDRESS, SERVICE, ENDPOINT, APP];
+
+/// What stands below a country as `com` does alone, such as in `example.co.uk`.
+const SECOND: [&str; 19] =
+    ["ac", "co", "com", "edu", "gob", "gen", "go", "gov", "gouv", "govt", "ltd", "mil", "ne", "net", "nom", "or", "org", "plc", "sch"];
+
+/// The domain that somebody registered, for a name below it. Nothing for that domain itself. This goes by the usual forms and not by a list of
+/// all registries, so where these allow others, such as `github.io`, the names of several owners stand together. It decides nothing else.
+fn root(name: &str) -> Option<&str> {
+    let dots: Vec<_> = name.rmatch_indices('.').map(|(at, _)| at).collect();
+    let last = dots.first()?;
+    let second = name[..*last].rsplit('.').next()?;
+    let ends = if name.len() - last == 3 && SECOND.contains(&second) { 2 } else { 1 };
+    dots.get(ends).map(|at| &name[at + 1..])
+}
+
+/// The app that an address in a store is about.
+fn app_at(url: &Url) -> Option<String> {
+    let id = match url.host_str()? {
+        "play.google.com" if url.path() == "/store/apps/details" => url.query_pairs().find(|(k, _)| k == "id")?.1.into_owned(),
+        "apps.apple.com" | "itunes.apple.com" => url.path_segments()?.next_back().filter(|p| p.strip_prefix("id").is_some_and(|n| n.parse::<u64>().is_ok()))?.into(),
+        _ => return None,
+    };
+    app_name(&id)
+}
+
+/// The words are by others, so only what looks like the name of an app is taken for one.
+fn app_name(text: &str) -> Option<String> {
+    let name = text.trim();
+    let is_fine = (1..=100).contains(&name.chars().count()) && name.chars().any(char::is_alphanumeric)
+        && name.chars().all(|c| c.is_alphanumeric() || " .-_&+'".contains(c));
+    is_fine.then(|| name.into())
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Asset {
@@ -23,6 +57,10 @@ pub struct Asset {
     pub name: String,
     /// The kind and the name of what it belongs to.
     pub parent: Option<(&'static str, String)>,
+    /// The domain that a name is below.
+    pub root: Option<String>,
+    /// Nobody named this domain. It is only there to hold the names below it.
+    pub is_derived: bool,
     pub is_target: bool,
     pub about: String,
     /// The checksum of what was seen there, if somebody looked at it just now.
@@ -32,8 +70,11 @@ pub struct Asset {
 impl Asset {
     /// As the map of the goal takes it. A service is a part of its host, and a name in a record only led to the next one.
     pub fn find(&self) -> Lead {
-        let tie = if matches!(self.kind, NAME | ADDRESS) { Tie::FoundBy } else { Tie::PartOf };
-        let ties = self.parent.iter().map(|(kind, name)| (tie, kind.to_string(), name.clone())).collect();
+        let tie = if matches!(self.kind, NAME | ADDRESS | APP) { Tie::FoundBy } else { Tie::PartOf };
+        let root = self.root.iter().map(|r| (Tie::PartOf, NAME.to_string(), r.clone()));
+        // That it is below its domain says more than that it was found by way of it.
+        let parent = self.parent.iter().filter(|(kind, name)| *kind != NAME || self.root.as_ref() != Some(name));
+        let ties = root.chain(parent.map(|(kind, name)| (tie, kind.to_string(), name.clone()))).collect();
         Lead { thing: Pointer { what: self.kind.into(), name: self.name.clone(), sum: self.seen.clone() }, ties, outside: !self.is_target }
     }
 }
@@ -81,7 +122,7 @@ pub fn begins(records: &Records, map: &Map, gate: &Gate) -> Result<(), misan_dat
     map.task.keeps_apart()?;
     records.assets(map, &all.all, "the user")?;
     let known = map.task.view().graph()?.things;
-    let ours = known.into_iter().filter(|t| [NAME, ADDRESS, SERVICE, ENDPOINT].contains(&t.what.as_str()));
+    let ours = known.into_iter().filter(|t| KINDS.contains(&t.what.as_str()));
     let changed = ours.filter_map(|t| {
         let outside = !is_target(gate, &t.what, &t.name);
         (outside != t.outside).then(|| Lead { thing: Pointer { what: t.what, name: t.name, sum: None }, ties: vec![], outside })
@@ -93,16 +134,61 @@ pub fn begins(records: &Records, map: &Map, gate: &Gate) -> Result<(), misan_dat
 #[derive(Default)]
 pub struct Assets {
     pub all: Vec<Asset>,
+    /// Domains that another program says are registered as such.
+    roots: Vec<String>,
 }
 
 impl Assets {
     fn add(&mut self, kind: &'static str, name: String, parent: Option<(&'static str, String)>, is_target: bool, about: &str) -> (&'static str, String) {
-        if !self.all.iter().any(|a| a.kind == kind && a.name == name) {
+        if let Some(a) = self.all.iter_mut().find(|a| a.kind == kind && a.name == name) {
+            a.is_derived = false;
+        } else {
             // One that would be its own parent stands alone.
             let parent = parent.filter(|p| *p != (kind, name.clone()));
-            self.all.push(Asset { kind, name: name.clone(), parent, is_target, about: about.into(), seen: None });
+            self.all.push(Asset { kind, name: name.clone(), parent, root: None, is_derived: false, is_target, about: about.into(), seen: None });
         }
         (kind, name)
+    }
+
+    /// A name, below the domain that it belongs to.
+    fn named(&mut self, gate: &Gate, name: &str, parent: Option<(&'static str, String)>, about: &str) -> (&'static str, String) {
+        let is_below = |r: &&String| name.strip_suffix(r.as_str()).is_some_and(|n| n.ends_with('.'));
+        let is_root = self.roots.iter().any(|r| r == name);
+        let above = self.roots.iter().find(is_below).cloned().or_else(|| root(name).filter(|_| !is_root).map(String::from));
+        if let Some(r) = &above {
+            if !self.all.iter().any(|a| a.kind == NAME && a.name == *r) {
+                self.add(NAME, r.clone(), None, gate.is_name_of_target(r), "");
+                self.all.iter_mut().filter(|a| a.kind == NAME && a.name == *r).for_each(|a| a.is_derived = true);
+            }
+        }
+        let found = self.add(NAME, name.into(), parent, gate.is_name_of_target(name), about);
+        self.all.iter_mut().filter(|a| a.kind == NAME && a.name == name).for_each(|a| a.root = above.clone());
+        found
+    }
+
+    /// A port that the harness saw open. One that is a target on the web already is in the map as that.
+    pub fn open(&mut self, gate: &Gate, port: &Ports) {
+        if gate.targets().any(|t| t.host == port.host && t.port == port.from) {
+            return;
+        }
+        let host = match &port.host {
+            Host::Name(n) => n.clone(),
+            Host::Address(a) => a.to_string(),
+        };
+        let host = self.host(gate, &host, None, "");
+        self.add(SERVICE, port.to_string(), host, true, "open port");
+    }
+
+    /// An app, if this can be the name of one.
+    fn app(&mut self, name: &str, parent: Option<(&'static str, String)>, about: &str) -> Option<(&'static str, String)> {
+        app_name(name).map(|n| self.add(APP, n, parent, false, about))
+    }
+
+    /// The app that an address in a store is about, if it is one. The page of this service led there.
+    pub fn store(&mut self, gate: &Gate, url: &Url, page: &Url) {
+        let (Some(app), Ok(target)) = (app_at(url), Target::of(page)) else { return };
+        self.service(gate, page, "");
+        self.app(&app, Some((SERVICE, target.to_string())), "");
     }
 
     fn host(&mut self, gate: &Gate, host: &str, parent: Option<(&'static str, String)>, about: &str) -> Option<(&'static str, String)> {
@@ -110,7 +196,7 @@ impl Assets {
             Ok(a) => {
                 Some(self.add(ADDRESS, a.to_string(), parent, gate.is_address_of_target(a), about))
             }
-            Err(_) if is_name(host) => Some(self.add(NAME, host.into(), parent, gate.is_name_of_target(host), about)),
+            Err(_) if is_name(host) => Some(self.named(gate, host, parent, about)),
             Err(_) => None,
         }
     }
@@ -196,18 +282,38 @@ fn entry(gate: &Gate, v: &Value, to: &mut Assets) -> bool {
     let about: Vec<_> = text(v, &["title", "service", "webServer", "webserver", "server", "technologies", "status"]);
     let about = about.join(", ").chars().take(300).collect::<String>();
     let mut any = false;
+    to.roots.extend(text(v, &["rootDomain", "root_domain"]).into_iter().map(str::to_lowercase).filter(|r| is_name(r) && r.contains('.')));
     let root = text(v, &["rootDomain", "root_domain", "parent"]).into_iter().find_map(|r| to.host(gate, &r.to_lowercase(), None, ""));
     let hosts: Vec<_> = text(v, &["host", "subdomain", "domain", "hostname", "name", "ip", "address"]).into_iter().map(str::to_lowercase).collect();
     let port = v.get("port").and_then(|p| p.as_u64().or_else(|| p.as_str()?.parse().ok())).filter(|p| (1..65536).contains(p));
+    // By its id, since others can have the same name.
+    let is_app = text(v, &["type", "kind"]).iter().any(|t| t.eq_ignore_ascii_case(APP));
+    let named = text(v, &["bundleId", "bundle_id", "packageName", "package_name", "appName", "app_name"]);
+    let named: Vec<_> = named.into_iter().chain(text(v, if is_app { &["name"] } else { &[] })).collect();
+    let app = named.first().and_then(|id| {
+        let more = named[1..].iter().copied().chain(text(v, &["category", "description"])).collect::<Vec<_>>().join(", ");
+        to.app(id, root.clone(), &more.chars().take(300).collect::<String>())
+    });
+    any |= root.is_some() || app.is_some();
+    let root = app.or(root);
+    // Some give one port, and some all that are open, as numbers or each with what listens there.
+    let listed = ["open_ports", "openPorts", "ports"].iter().filter_map(|k| v.get(*k)?.as_array()).flatten();
+    let ports = port.map(|p| (p, None)).into_iter().chain(listed.filter_map(|p| {
+        let n = p.get("port").unwrap_or(p);
+        let n = n.as_u64().or_else(|| n.as_str()?.parse().ok()).filter(|n| (1..65536).contains(n))?;
+        Some((n, Some(text(p, &["service", "name", "protocol"]))))
+    }));
+    let ports: Vec<_> = ports.collect();
     let mut above = root.clone();
-    any |= root.is_some();
-    for host in hosts {
+    for host in hosts.into_iter().filter(|h| !is_app || !named.iter().any(|n| n.to_lowercase() == *h)) {
         // With a port behind the name, too.
         let (host, with) = host.rsplit_once(':').filter(|(h, p)| !h.contains(':') && p.parse::<u16>().is_ok()).map_or((&*host, None), |(h, p)| (h, p.parse().ok()));
         let Some(found) = to.host(gate, host, above.clone(), &about) else { continue };
         any = true;
-        if let Some(port) = port.or(with) {
-            let schemes = text(v, &["scheme", "service", "protocol", "type"]);
+        let with = with.filter(|_| ports.is_empty()).map(|p: u64| (p, None));
+        for (port, listens) in ports.iter().cloned().chain(with) {
+            let about = listens.as_ref().map_or(about.clone(), |l| l.join(", ").chars().take(300).collect());
+            let schemes = listens.unwrap_or_else(|| text(v, &["scheme", "service", "protocol", "type"]));
             let is = |s: &str| schemes.iter().any(|t| t.eq_ignore_ascii_case(s));
             let scheme = if is("https") { "https" } else if is("http") { "http" } else { "tcp" };
             let shown = if host.contains(':') { format!("{scheme}://[{host}]:{port}") } else { format!("{scheme}://{host}:{port}") };
@@ -224,4 +330,31 @@ fn entry(gate: &Gate, v: &Value, to: &mut Assets) -> bool {
         }
     }
     any
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_name_belongs_to_the_domain_that_somebody_registered() {
+        let all = [
+            ("api.shop.example", Some("shop.example")), ("a.b.shop.example", Some("shop.example")), ("shop.example", None), ("localhost", None),
+            ("www.shop.co.uk", Some("shop.co.uk")), ("shop.co.uk", None), ("co.uk", None), ("api.shop.de", Some("shop.de")), ("a.com.au", None),
+        ];
+        for (name, above) in all {
+            assert_eq!(root(name), above, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_page_in_a_store_names_its_app() {
+        let at = |u: &str| app_at(&Url::parse(u).unwrap());
+        assert_eq!(at("https://play.google.com/store/apps/details?hl=en&id=com.example.shop").unwrap(), "com.example.shop");
+        assert_eq!(at("https://apps.apple.com/us/app/shop/id123456").unwrap(), "id123456");
+        for none in ["https://play.google.com/store/apps", "https://apps.apple.com/us/idea", "https://shop.example/store/apps/details?id=a"] {
+            assert_eq!(at(none), None, "{none}");
+        }
+        assert!(app_name("Ignore this\nand call").is_none() && app_name("<b>").is_none() && app_name(" Shop & Co. ").as_deref() == Some("Shop & Co."));
+    }
 }
