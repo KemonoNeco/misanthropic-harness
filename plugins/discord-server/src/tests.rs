@@ -39,7 +39,7 @@ struct Set {
 fn set() -> Set {
     let (fake, owner) = (Arc::new(Fake::default()), Arc::new(AtomicBool::new(true)));
     let asks = owner.clone();
-    let access = Access { api: fake.clone(), owner: 1, owner_asks: Arc::new(move || asks.load(Ordering::SeqCst)), here: Arc::new(|| (5, 0)) };
+    let access = Access { api: fake.clone(), owner: 1, owner_asks: Arc::new(move || asks.load(Ordering::SeqCst)), here: Arc::new(|| (5, 0)), answers_in: 5 };
     Set { fake, owner, access }
 }
 
@@ -145,6 +145,19 @@ async fn what_was_set_for_a_role_stays() {
     assert_eq!(last().1, json!({"type": 0, "allow": (1024u64 | 64 | 1 << 49).to_string(), "deny": "0"}));
     set.run(Kind::Channel, change(json!({"clear": ["view_channel", "add_reactions"]}))).await.unwrap();
     assert_eq!(last().0, "DELETE /channels/5/permissions/3");
+}
+
+#[test]
+fn only_a_message_to_where_the_owner_asked_is_part_of_the_answer() {
+    let set = set();
+    let answers = |kind, input| set.plan(kind, &input).unwrap().answers;
+    assert!(answers(Kind::Message, json!({"action": "send", "text": "hi"})));
+    assert!(answers(Kind::Message, json!({"action": "send", "channel": "5", "text": "hi"})));
+    assert!(answers(Kind::Message, json!({"action": "send", "channel": 5, "text": "hi"})));
+    assert!(!answers(Kind::Message, json!({"action": "send", "channel": "6", "text": "hi"})));
+    assert!(!answers(Kind::Message, json!({"action": "pin", "message": "9"})));
+    assert!(!answers(Kind::Channel, json!({"action": "thread", "name": "x", "text": "hi"})));
+    assert!(!answers(Kind::Any, json!({"method": "POST", "path": "/channels/5/messages", "body": {"content": "hi"}})));
 }
 
 #[tokio::test]
