@@ -484,6 +484,10 @@ fn start() -> Result<(), Failed> {
 }
 
 fn main() -> ExitCode {
+    misan_harness::with_room(all)
+}
+
+fn all() -> ExitCode {
     let done = start();
     // Before anything is printed, which fails if the terminal is gone.
     misan_assistant::let_go();

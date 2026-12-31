@@ -155,7 +155,7 @@ async fn a_goal_in_a_folder_that_is_not_cleared_says_how_to_clear_it_here() {
     let a = Assistant::open(&base, choices, None, model.clone(), None, Reviews { rest: Duration::ZERO, ..Reviews::default() }).unwrap();
     let desk = a.goals("/goal ", Arc::new(Yes::default()), |_| ()).await.unwrap();
     let why = desk.command("set Have a file\ncheck: test -f made").await.unwrap_err();
-    assert!(why.contains("workspace\" --home \"") && why.contains(&format!("--home \"{}\"", home.path().display())), "{why}");
+    assert!(why.contains("workspace\" --home \"") && why.contains(&format!("--home \"{}\"", misan_harness::settings::display(home.path()))), "{why}");
     assert!(model.0.lock().unwrap().is_empty());
 }
 

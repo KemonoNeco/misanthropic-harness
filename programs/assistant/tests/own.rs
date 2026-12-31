@@ -62,7 +62,7 @@ async fn an_own_server_can_be_named() {
     std::fs::create_dir_all(home.join("sessions")).unwrap();
     std::fs::write(home.join("sessions/sessions.db"), OLD).unwrap();
     let named = ["--database", &*address, "--database-password-env", "WALNUT"];
-    let name = dir.to_str().unwrap();
+    let name = &*misan_harness::settings::display(&dir);
     let told = run(home, &[&["clear", "far.example", name], &named[..]].concat());
     assert!(told.contains(name) && told.contains("2 sessions were taken over."), "{told}");
     // Said once, it holds.

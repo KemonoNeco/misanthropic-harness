@@ -258,6 +258,7 @@ async fn the_agent_can_not_lift_the_switch_in_silence() {
     c.save(&home).unwrap();
     let file = home.join("choices.json");
     // It has to know a file before it changes it.
+    let file = misan_harness::settings::display(&file);
     let write = calls(&[("Read", json!({"file_path": file})), ("Write", json!({"file_path": file, "content": "{}"}))]);
     let here = Arc::new(Here(Mutex::new(Some(write)), Mutex::default()));
     let a = Assistant::open(&base(&home), c.clone(), None, here.clone(), None, Reviews::default()).unwrap();
