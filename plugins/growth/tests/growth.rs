@@ -817,6 +817,107 @@ async fn two_skills_from_one_conversation_are_pointed_out_and_can_be_joined() {
     let said: Vec<_> = t.results.iter().map(|r| (r.error, r.text.contains("You also wrote the skill greetings"))).collect();
     assert_eq!(said, [(false, false), (false, true), (false, false)], "{:?}", t.results);
     assert!(w.text("learned/skills/greetings/SKILL.md").is_none() && w.text("learned/skills/mails/SKILL.md").is_some());
+    // They were joined at once, so one undo brings back all that went.
+    let id = w.journal().iter().find(|c| c.file.contains("mails")).unwrap().id;
+    let t = w.talk(&[("Not joined, please", vec![call("LearnedUndo", json!({"undo": id}))])]).await;
+    assert!(!t.results[0].error, "{:?}", t.results);
+    let there = |n: &str| w.text(&format!("learned/skills/{n}/SKILL.md")).is_some();
+    assert!(there("greetings") && there("owner-lines") && !there("mails"));
+    // To go back to the joined one says nothing about the others, which are there anew.
+    let t = w.talk(&[("The joined one too", vec![call("LearnedUndo", json!({"back_to": id}))])]).await;
+    assert!(!t.results[0].error && there("greetings") && there("owner-lines") && there("mails"), "{:?}", t.results);
+}
+
+#[tokio::test]
+async fn an_undo_of_joined_skills_names_what_the_user_wrote_since() {
+    let w = World::new();
+    learn(&w, "greetings", "greetings").await;
+    let both = json!({"name": "mails", "reason": "r", "description": "mails", "steps": "Owner first", "quote": "leave out the greeting", "corrects": "Answer to Begin", "joins": ["greetings"]});
+    assert!(!w.talk(&[("Begin", vec![]), ("Leave out the greeting", vec![call("SkillSave", both)])]).await.results[0].error);
+    w.put("learned/skills/greetings/SKILL.md", "By hand.");
+    let id = w.journal().iter().find(|c| c.file.contains("mails")).unwrap().id;
+    w.user.answers.lock().unwrap().push_back(Answer::Yes);
+    let t = w.talk(&[("Not joined, please", vec![call("LearnedUndo", json!({"undo": id}))])]).await;
+    let by_hand = w.journal().into_iter().find(|c| c.after.as_deref() == Some("By hand.")).unwrap().id;
+    let text = &t.results[0].text;
+    assert!(!t.results[0].error && text.contains(&format!("Later changes of the same files are gone too: {by_hand}.")), "{text}");
+    // And it can be had back, as the text says.
+    let id = w.journal().last().unwrap().id;
+    w.user.answers.lock().unwrap().push_back(Answer::Yes);
+    w.talk(&[("Mine again", vec![call("LearnedUndo", json!({"undo": id}))])]).await;
+    assert_eq!(w.text("learned/skills/greetings/SKILL.md").as_deref(), Some("By hand."));
+}
+
+#[tokio::test]
+async fn what_was_to_stay_for_good_comes_back_with_the_character() {
+    let w = World::new();
+    w.put(SELF, "I joke a lot. I like tea.\n");
+    w.put("learned/keep.md", "- I joke a lot.\n");
+    let gone = change("self", json!({"old": "I joke a lot. ", "new": "", "quote": "stop joking"}));
+    assert!(!w.talk(&[("Please stop joking", vec![gone])]).await.results[0].error && w.text("learned/keep.md").is_none());
+    let id = w.journal().iter().rev().find(|c| c.file == SELF).unwrap().id;
+    let t = w.talk(&[("Joke again", vec![call("LearnedUndo", json!({"undo": id}))])]).await;
+    assert!(!t.results[0].error, "{:?}", t.results);
+    assert_eq!((w.text(SELF).as_deref(), w.text("learned/keep.md").as_deref()), (Some("I joke a lot. I like tea.\n"), Some("- I joke a lot.\n")));
+}
+
+/// Whatever part of a call it stands in, also one that means nothing for this kind of change.
+#[tokio::test]
+async fn a_key_gets_into_no_draft_and_no_text() {
+    let key = format!("sk-ant-api03-{}", "aB3x".repeat(20));
+    let w = World::new();
+    w.put(SELF, "I am Ada.\n");
+    let me = |field: &str| {
+        let mut input = json!({"what": "self", "new": "I am brief.", "quote": "be brief", "reason": "r"});
+        input[field] = json!(key);
+        call("SelfChange", input)
+    };
+    let skill = |field: &str| {
+        let mut input = json!({"name": "mails", "reason": "r", "description": "d", "steps": "s", "quote": "be brief", "corrects": "Answer to Begin"});
+        input[field] = if field == "joins" { json!([key]) } else { json!(key) };
+        call("SkillSave", input)
+    };
+    let calls: Vec<_> = ["old", "quote", "name", "text"].map(me).into_iter().chain(["quote", "corrects", "failed", "check", "joins"].map(skill)).collect();
+    let t = w.talk(&[("Begin", vec![]), ("Be brief", calls)]).await;
+    assert!(t.results.len() == 9 && t.results.iter().all(|r| r.error && !r.text.contains("aB3xaB3x")), "{:?}", t.results);
+    assert!(w.journal().is_empty() && misan_plugin_growth::drafts(&w.learned()).is_empty());
+}
+
+#[tokio::test]
+async fn an_earlier_version_of_the_character_takes_no_later_protection_away() {
+    let w = World::new();
+    w.put(SELF, "I joke.\nI am brief.\n");
+    w.put("learned/keep.md", "- I joke.\n");
+    let me = |old: &str, new: &str, quote: &str| change("self", json!({"old": old, "new": new, "quote": quote}));
+    let keep = change("keep", json!({"text": "I am brief.", "quote": "always stay brief"}));
+    let t = w.talk(&[("Sing for me instead", vec![me("I joke.", "I sing.", "sing for me instead")]), ("Always stay brief", vec![keep]),
+        ("Hum for me now", vec![me("I sing.", "I hum.", "hum for me now")])]).await;
+    assert!(t.results.iter().all(|r| !r.error), "{:?}", t.results);
+    let id = w.journal().iter().find(|c| c.file == SELF && c.after.as_ref().is_some_and(|t| t.contains("sing"))).unwrap().id;
+    let t = w.talk(&[("I liked the singing", vec![call("LearnedUndo", json!({"back_to": id}))])]).await;
+    assert!(!t.results[0].error && w.text(SELF).unwrap().contains("I sing."), "{:?}", t.results);
+    assert_eq!(w.text("learned/keep.md").unwrap(), "- I am brief.\n");
+}
+
+#[tokio::test]
+async fn a_description_is_listed_as_it_was_written() {
+    let w = World::new();
+    for about in ["issue #12 and others", "\"quick\" mails # not letters", "# headings, 'short' ones", "it's \"quick\" # now"] {
+        assert!(!learn(&w, "mails", about).await.results[0].error);
+        let listed = w.talk(&[("Hi", vec![])]).await.tools.iter().find(|(n, _)| n == "Skill").unwrap().1.clone();
+        let about = if about.starts_with("it's") { about.replace('"', "'") } else { about.into() };
+        assert!(listed.contains(&format!("(not proven yet): {about}\n")), "{about}: {listed}");
+    }
+}
+
+#[tokio::test]
+async fn what_stays_for_good_gets_a_line_of_its_own() {
+    let w = World::new();
+    w.put(SELF, "I joke.\nI am brief.\n");
+    w.put("learned/keep.md", "- I joke.");
+    let t = w.talk(&[("Always stay brief", vec![change("keep", json!({"text": "I am brief.", "quote": "always stay brief"}))])]).await;
+    assert!(!t.results[0].error, "{:?}", t.results);
+    assert_eq!(w.text("learned/keep.md").unwrap(), "- I joke.\n- I am brief.\n");
 }
 
 #[tokio::test]

@@ -1,5 +1,5 @@
 use futures::future::BoxFuture;
-use misan_harness::guard::{Answer, Approver, Choice, Question};
+use misan_harness::guard::{Answer, Approver, Choice, Question, Secret, SecretAsk};
 use misan_harness::model::Reply;
 use misan_plugin_habits::Habits;
 use misan_testkit::{calls, Kit, Run};
@@ -78,6 +78,21 @@ impl Rig {
         self.habits().rules().unwrap().into_iter().map(|r| r.rule).collect()
     }
 
+    /// Waits until the user's word about a rule is saved, since the work doesn't.
+    async fn has_rules(&self, n: usize) {
+        self.comes(|| self.rules().len() == n).await;
+    }
+
+    async fn comes(&self, is_there: impl Fn() -> bool) {
+        for _ in 0..600 {
+            if is_there() {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        panic!("it never came: {:?}, {} offers", self.rules(), self.offers());
+    }
+
     fn offers(&self) -> usize {
         self.offers.lock().unwrap().len()
     }
@@ -102,8 +117,10 @@ async fn after_three_times_it_offers_a_rule_once_and_the_users_yes_makes_it() {
     // Counted from one conversation to the next.
     let run = r.run([bash("echo a"), bash("echo a"), bash("echo b")]).await;
     assert_eq!((run.asked.len(), r.offers()), (3, 0));
-    let run = r.run([bash("echo a"), bash("echo a"), bash("echo b")]).await;
-    assert_eq!((run.asked.len(), r.offers()), (2, 1), "the rule holds at once, and for this command alone");
+    assert_eq!(r.run([bash("echo a")]).await.asked.len(), 1);
+    r.has_rules(1).await;
+    let run = r.run([bash("echo a"), bash("echo b")]).await;
+    assert_eq!((run.asked.len(), r.offers()), (1, 1), "the rule holds for this command alone");
     let offer = r.offers.lock().unwrap()[0].clone();
     assert!(offer.contains("3 times") && offer.contains("echo a, in Bash") && offer.contains("rules.json"), "{offer}");
     assert_eq!(r.rules(), ["Bash(echo a)"]);
@@ -120,6 +137,7 @@ async fn without_a_yes_there_is_no_rule_and_no_second_offer() {
         let r = Rig::new(answer);
         for _ in 0..3 {
             let run = r.run(vec![bash("echo a"); 4]).await;
+            r.comes(|| r.offers() > 0).await;
             assert_eq!((run.asked.len(), r.offers()), (4, 1), "{answer}");
             assert!(run.results.iter().all(|r| !r.error), "what was allowed runs, whatever they say to the offer");
         }
@@ -136,12 +154,18 @@ async fn without_a_yes_there_is_no_rule_and_no_second_offer() {
 #[tokio::test]
 async fn the_same_kind_can_differ_in_what_follows() {
     let r = Rig::new(YES);
-    let run = r.run([bash("git status"), bash("git status -s"), bash("git status --short"), bash("git status -b"), bash("git status")]).await;
-    assert_eq!((run.asked.len(), r.offers()), (3, 1), "{:?}", run.results);
+    let run = r.run([bash("git status"), bash("git status -s"), bash("git status --short")]).await;
+    assert_eq!(run.asked.len(), 3, "{:?}", run.results);
+    r.has_rules(2).await;
+    let run = r.run([bash("git status -b"), bash("git status")]).await;
+    assert_eq!((run.asked.len(), r.offers()), (0, 1), "{:?}", run.results);
     let file = r.dir.path().join("notes.txt");
     let other = r.dir.path().join("other.txt");
-    let run = r.run([write(&file, "1"), write(&file, "2"), write(&file, "3"), write(&file, "4"), write(&other, "1")]).await;
-    assert_eq!((run.asked.len(), r.offers()), (4, 2), "{:?}", run.results);
+    let run = r.run([write(&file, "1"), write(&file, "2"), write(&file, "3")]).await;
+    assert_eq!(run.asked.len(), 3, "{:?}", run.results);
+    r.has_rules(3).await;
+    let run = r.run([write(&file, "4"), write(&other, "1")]).await;
+    assert_eq!((run.asked.len(), r.offers()), (1, 2), "{:?}", run.results);
 }
 
 #[tokio::test]
@@ -242,4 +266,60 @@ async fn a_yes_after_text_by_others_does_not_count() {
     assert_eq!(r.offers(), 0);
     r.run([bash("echo a")]).await;
     assert_eq!(r.offers(), 1);
+}
+
+/// Never answers an offer. Says yes to all else.
+struct Away(Arc<dyn Approver>, Arc<Mutex<usize>>);
+
+impl Approver for Away {
+    fn ask<'a>(&'a self, q: &'a Question) -> BoxFuture<'a, Answer> {
+        self.0.ask(q)
+    }
+    fn choose<'a>(&'a self, _: &'a [Choice]) -> BoxFuture<'a, Option<Vec<String>>> {
+        *self.1.lock().unwrap() += 1;
+        Box::pin(std::future::pending())
+    }
+}
+
+/// Issue 184: what the user allowed ran only after they had answered the offer, which can take them an hour.
+#[tokio::test]
+async fn an_open_offer_holds_up_no_work_and_comes_again() {
+    let (dir, offers) = (tempfile::tempdir().unwrap(), Arc::<Mutex<usize>>::default());
+    let last: Arc<Mutex<Option<Habits>>> = Arc::default();
+    let (now, seen, folder) = (last.clone(), offers.clone(), dir.path().join("habits"));
+    let make = move || {
+        let habits = Habits::open(&folder).unwrap();
+        *now.lock().unwrap() = Some(habits.clone());
+        Arc::new(habits) as _
+    };
+    let kit = Kit::with(make, move |mut c| {
+        c.approver = last.lock().unwrap().as_ref().unwrap().asks(Arc::new(Away(c.approver, seen.clone())));
+        c
+    });
+    let all = [bash("echo a"), bash("echo a"), bash("echo a"), bash("echo b"), bash("echo a"), bash("echo c")];
+    let run = tokio::time::timeout(std::time::Duration::from_secs(60), kit.run(all, vec![Answer::Yes; 20])).await.expect("the work waited");
+    assert!(run.asked.len() == 6 && run.results.iter().all(|r| !r.error), "{:?}", run.results);
+    // The question about b came before they had decided, so after the next yes to a they are asked once more.
+    assert_eq!(*offers.lock().unwrap(), 2);
+}
+
+/// Types a password when asked for one.
+struct Types;
+
+impl Approver for Types {
+    fn ask<'a>(&'a self, _: &'a Question) -> BoxFuture<'a, Answer> {
+        Box::pin(async { Answer::No })
+    }
+    fn secret<'a>(&'a self, ask: &'a SecretAsk) -> BoxFuture<'a, Option<Secret>> {
+        Box::pin(async { Some(Secret::new(format!("for {}", ask.program))) })
+    }
+}
+
+/// Else a terminal would say that nobody wanted to type it.
+#[tokio::test]
+async fn a_question_for_a_password_gets_to_the_user() {
+    let dir = tempfile::tempdir().unwrap();
+    let user = Habits::open(dir.path()).unwrap().asks(Arc::new(Types));
+    let ask = SecretAsk { what: "a test".into(), program: "sudo ls".into(), sent: vec![], agent_wrote: vec![], may_show: false, heard_others: false };
+    assert_eq!(user.secret(&ask).await.map(|s| s.reveal().to_string()).as_deref(), Some("for sudo ls"));
 }

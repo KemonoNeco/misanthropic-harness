@@ -120,7 +120,8 @@ pub(crate) fn uses_network(text: &str) -> bool {
         let copies = words.first().is_some_and(|w| COPIES.contains(&program(&w.text).to_lowercase().as_str()));
         words.iter().any(|t| (copies || t.file) && on_a_share(&t.text))
     });
-    shares || spoken(&lower).iter().any(|words| reaches(words, &lower))
+    let mut room = MOST_WORDS;
+    shares || spoken(&lower).iter().any(|words| reaches(words, &lower, &mut room, 0))
 }
 
 /// Whether a command only lists files or looks for text in them.
@@ -143,8 +144,17 @@ fn on_a_share(path: &str) -> bool {
     server.starts_with(char::is_alphanumeric) && !folder.is_empty() && !here
 }
 
-/// Whether one command, in lower case, is of a program that reaches another computer. `text` is all that was written.
-fn reaches(words: &[String], text: &str) -> bool {
+/// How many words may be looked at for one command. Each program that starts another one looks at all that follows again.
+const MOST_WORDS: usize = 1_000_000;
+/// How many programs may start one another. Nobody writes more than a few.
+const MOST_DEEP: u32 = 30;
+
+/// Whether one command, in lower case, is of a program that reaches another computer. `text` is all that was written. If there is no `room` for
+/// more words, the answer is yes.
+fn reaches(words: &[String], text: &str, room: &mut usize, depth: u32) -> bool {
+    if depth > MOST_DEEP {
+        return true;
+    }
     // As in `$x = git fetch` in PowerShell.
     let words = if words.len() > 2 && words[0].starts_with('$') && words[1] == "=" { &words[2..] } else { words };
     let starts = 0..behind_options(words).end.min(words.len());
@@ -152,6 +162,8 @@ fn reaches(words: &[String], text: &str) -> bool {
     let set = words[starts.clone()].iter().find_map(|w| w.strip_prefix("pghost="));
     starts.into_iter().any(|i| {
         let (name, rest) = (program(&words[i]), &words[i + 1..]);
+        let Some(left) = room.checked_sub(rest.len() + 1) else { return true };
+        *room = left;
         if ALWAYS.contains(&name) {
             return true;
         }
@@ -182,10 +194,10 @@ fn reaches(words: &[String], text: &str) -> bool {
         if starts_one {
             let own = first_word(after, OF_RUN);
             let (options, own) = after.split_at(own.min(after.len()));
-            return options.iter().any(|w| w.starts_with("--with")) || reaches(own, text);
+            return options.iter().any(|w| w.starts_with("--with")) || reaches(own, text, room, depth + 1);
         }
         if matches!(name, "start-process" | "saps" | "start") {
-            return reaches(&started(rest), text);
+            return reaches(&started(rest), text, room, depth + 1);
         }
         if name == "certutil" {
             // Its other commands work on files here.
@@ -197,7 +209,7 @@ fn reaches(words: &[String], text: &str) -> bool {
                 "" => rest[m + 1..].to_vec(),
                 name => [&[name.to_string()], &rest[m + 1..]].concat(),
             });
-            let serves = module.is_some_and(|m| m.first().is_some_and(|m| m == "http.server") || reaches(&m, ""));
+            let serves = module.is_some_and(|m| m.first().is_some_and(|m| m == "http.server") || reaches(&m, "", room, depth + 1));
             return serves || imports(text);
         }
         if IN_CODE.iter().any(|(who, code)| who.contains(&name) && code.iter().any(|c| text.contains(c))) {

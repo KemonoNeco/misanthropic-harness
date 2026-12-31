@@ -47,11 +47,13 @@ pub fn shells(jobs: Arc<Jobs>, notices: Notices) -> Vec<Arc<dyn Tool>> {
 pub(super) struct Background {
     jobs: Arc<Jobs>,
     notices: Notices,
+    /// The name of the shell.
+    tool: String,
 }
 
 impl Background {
-    pub(super) fn new(jobs: Arc<Jobs>, notices: Notices) -> Background {
-        Background { jobs, notices }
+    pub(super) fn new(jobs: Arc<Jobs>, notices: Notices, tool: &str) -> Background {
+        Background { jobs, notices, tool: tool.into() }
     }
 
     pub(super) async fn run(self, program: &Program, command: &str, what: &str, job: &Job) -> Output {
@@ -60,7 +62,7 @@ impl Background {
         if let Err(e) = sink.open(&format!("task-{id}")).await {
             return Output::error(format!("Did not start: no file for the output could be made: {e}."));
         }
-        let mut process = match program.start(command, job.settings()) {
+        let mut process = match program.start(command, job) {
             Ok(p) => p,
             Err(e) => return Output::error(e),
         };
@@ -88,13 +90,17 @@ impl Background {
 
     fn follow(self, id: u64, what: &str, mut process: Process, mut said: Said, mut sink: Sink) {
         let (path, what, notices) = (sink.path(), name(what), self.notices);
+        let (jobs, tool) = (self.jobs.clone(), self.tool);
         self.jobs.start(id, what.clone(), async move {
             let mut until = None;
             while let Some((_, text)) = said.next_of(&mut process, &mut until).await {
                 sink.add(text).await;
             }
-            let end = end(&mut process).await;
+            let (end, failed) = end(&mut process).await;
             drop(process);
+            if failed {
+                jobs.failed(&tool, &end);
+            }
             let Log { tail, lost, .. } = &sink.log;
             let tail = after("The end of its output", tail, sink.by);
             notices.send(format!("Task {id} ({what}) {end}. Its output is in {path}.{lost}{tail}"));
@@ -126,13 +132,13 @@ fn marked(by: Option<XOrigin>) -> String {
     by.map_or(String::new(), |by| format!("{}\n", mark(by)))
 }
 
-/// Waits for a command, stops what it left running, and says how it ended.
-async fn end(process: &mut Process) -> String {
+/// Waits for a command, stops what it left running, and says how it ended and whether it failed.
+async fn end(process: &mut Process) -> (String, bool) {
     let status = exit(process.0.as_mut()).await;
     clear(process.0.as_mut()).await;
     match status {
-        Ok(s) => format!("ended with exit code {}", exit_code(s)),
-        Err(e) => format!("was lost track of ({e})"),
+        Ok(s) => (format!("ended with exit code {}", exit_code(s)), !s.success()),
+        Err(e) => (format!("was lost track of ({e})"), true),
     }
 }
 
@@ -398,25 +404,29 @@ impl Tool for Monitor {
         let (program, jobs, notices) = (self.program.clone(), self.jobs.clone(), self.notices.clone());
         Box::pin(async move {
             let Ok(a) = args::<WatchArgs>("Monitor", job.input()) else { return Output::error("Wrong arguments.") };
-            let mut process = match program.start(&a.command, job.settings()) {
+            let mut process = match program.start(&a.command, &job) {
                 Ok(p) => p,
                 Err(e) => return Output::error(e),
             };
             let hidden = job.settings().env.hidden.clone();
             let by = whose(&a.command, job.outputs());
             let (id, limit, what) = (jobs.number(), a.limit(), name(&a.description));
+            let counts = jobs.clone();
             jobs.start(id, what.clone(), async move {
                 let (mut lines, mut errors) = (Lines::default(), String::new());
                 let send = |text: String| notices.send(format!("Monitor {id} ({what}):\n{}{text}", marked(by)));
                 let mut said = Said::by(&mut process, &hidden);
                 let watch = watch(&mut process, &mut said, &mut lines, &mut errors, send);
-                let end = match limit {
+                let (end, failed) = match limit {
                     Some(ms) => tokio::time::timeout(Duration::from_millis(ms), watch)
                         .await
-                        .unwrap_or_else(|_| format!("was stopped at its time limit of {ms} ms")),
+                        .unwrap_or_else(|_| (format!("was stopped at its time limit of {ms} ms"), false)),
                     None => watch.await,
                 };
                 drop(process);
+                if failed {
+                    counts.failed("Monitor", &end);
+                }
                 // At the time limit, what was held back for more has not come yet.
                 while let Some((from, text)) = said.left() {
                     match from {
@@ -434,14 +444,14 @@ impl Tool for Monitor {
     }
 }
 
-/// Sends lines until the command ends or prints far too much, and says which it was.
+/// Sends lines until the command ends or prints far too much, and says which it was, and whether it failed.
 async fn watch(
     process: &mut Process,
     said: &mut Said,
     lines: &mut Lines,
     errors: &mut String,
     send: impl Fn(String),
-) -> String {
+) -> (String, bool) {
     let too_much = "was stopped because it printed far too much. Start it again with a command that prints less";
     let mut until = None;
     let mut minute = Minute { since: Instant::now(), notices: 0, bytes: 0 };
@@ -475,7 +485,7 @@ async fn watch(
             }
         };
         if is_too_much {
-            return too_much.into();
+            return (too_much.into(), true);
         }
     }
 }

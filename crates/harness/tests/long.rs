@@ -1,6 +1,8 @@
 //! Replies that break off, and conversations that outgrow the model.
 
 mod common;
+#[path = "common/stores.rs"]
+mod stores;
 use common::*;
 use futures::future::BoxFuture;
 use misan_harness::agent::{Agent, Compacting, Ended, Event, Listener, Options, Summaries};
@@ -10,7 +12,7 @@ use misan_harness::plugin::{Hooks, Plugin, Registry, Who};
 use misan_harness::retry::Retries;
 use misan_harness::session::{self, Config};
 use misan_harness::settings::Settings;
-use misan_harness::store::{Store, Which};
+use misan_harness::store::Which;
 use serde_json::{json, Value};
 use std::io;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -263,6 +265,73 @@ async fn a_service_that_finds_the_conversation_too_long_gets_a_shorter_one() {
     assert!(s.events.lock().unwrap().iter().any(|e| matches!(e, Event::Compacted { .. })));
 }
 
+/// Takes only so many bytes of messages, and says nothing about that but in its error.
+fn tiny(most: usize, sums_up: bool) -> Arc<Does> {
+    Does::new(move |r, _| {
+        let all: usize = r.messages.iter().map(|m| if let Message::User(t) | Message::Note(t) = m { t.len() } else { format!("{m:?}").len() }).sum();
+        match all > most {
+            true => Err(ModelError::new(ErrorKind::Rejected, "maximum context length exceeded")),
+            false if last_of(r).starts_with("Sum up") && !sums_up => Err(ModelError::new(ErrorKind::Service, "no")),
+            false if last_of(r).starts_with("Sum up") => says(&"summary ".repeat(1_500)),
+            false => says(&format!("ANSWER {}", "word ".repeat(300))),
+        }
+    })
+}
+
+/// Issue 175. The block was made for 256,000 tokens, and nothing was accepted after it any more.
+#[tokio::test]
+async fn a_small_model_that_nobody_knows_the_size_of_gets_a_block_that_fits() {
+    for sums_up in [true, false] {
+        for most in [24_000, 12_000, 6_000] {
+            let model = tiny(most, sums_up);
+            let mut s = set(model.clone(), |c| c.options.retries = no_retries().retries).await;
+            for i in 0..40 {
+                let end = s.say(&format!("turn {i} {}", "asks a lot ".repeat(100))).await;
+                assert!(matches!(&end, Ok(Ended::Answer(_))), "{most} {sums_up} {i}: {end:?}");
+            }
+            // The newest of what the user said is still there.
+            assert!(s.agent.is_summed_up() && model.last().contains("turn 39"), "{most} {sums_up}");
+        }
+    }
+}
+
+/// The same for a session that an earlier version left in that state, or a model that holds less than the last one.
+#[tokio::test]
+async fn a_block_that_nothing_answered_gets_smaller_also_after_a_restart() {
+    for again in [false, true] {
+        let store = tempfile::tempdir().unwrap();
+        let large = tiny(usize::MAX, true);
+        let mut s = set(large, |c| c.store = Some(stores::open(store.path()))).await;
+        for i in 0..20 {
+            s.say(&format!("turn {i} {}", "asks a lot ".repeat(100))).await.unwrap();
+        }
+        assert_eq!(s.agent.compact("").await, Compacting::Done);
+        let small = tiny(8_000, true);
+        let Set { mut agent, dir, .. } = s;
+        if again {
+            drop(agent);
+            let saved = stores::open(store.path());
+            let mut c = Config::new(small.clone(), Settings::new(dir.path()).unwrap(), Arc::new(Script::default()));
+            c.skills.clear();
+            c.resume = Some(saved.list(&Which::default()).unwrap()[0].id.clone());
+            c.store = Some(saved);
+            agent = session::start(c).await.unwrap();
+        } else {
+            agent.set_model(small.clone());
+        }
+        // A message that no smaller block makes room for changes nothing.
+        let before = format!("{:?}", agent.messages()[0]);
+        agent.say(&"a whole book ".repeat(1_000), &mut |_| {}).await.unwrap_err();
+        agent.take_back().unwrap();
+        // Beside the notice that the program was started anew.
+        assert_eq!(format!("{:?}", agent.messages()[0]), before);
+        assert!(!format!("{:?}", agent.messages()).contains("whole book"));
+        assert!(matches!(agent.say("go on", &mut |_| {}).await, Ok(Ended::Answer(_))), "{again}");
+        let sent = small.last();
+        assert!(sent.contains("go on") && sent.contains("Your summary") && sent.contains("turn 19") && sent.contains("The whole conversation is saved"), "{sent}");
+    }
+}
+
 #[tokio::test]
 async fn a_model_for_summaries_is_used_and_no_other_sees_the_text_unless_the_user_lets_it() {
     for fall_back in [false, true] {
@@ -304,7 +373,7 @@ async fn a_rejection_that_a_shorter_conversation_does_not_cure_changes_nothing_a
     let by = helper.clone();
     let mut s = set(main.clone(), |c| {
         c.summaries = Some(Summaries { model: by, fall_back: false });
-        c.store = Some(Store::open(store.path()).unwrap());
+        c.store = Some(stores::open(store.path()));
     })
     .await;
     let path = s.dir.path().join("a.txt");
@@ -319,7 +388,7 @@ async fn a_rejection_that_a_shorter_conversation_does_not_cure_changes_nothing_a
     // Nor was it saved that way.
     let Set { agent, dir, .. } = s;
     drop(agent);
-    let saved = Store::open(store.path()).unwrap();
+    let saved = stores::open(store.path());
     let mut c = Config::new(main.clone(), Settings::new(dir.path()).unwrap(), Arc::new(Script::default()));
     c.skills.clear();
     c.resume = Some(saved.list(&Which::default()).unwrap()[0].id.clone());
@@ -328,6 +397,22 @@ async fn a_rejection_that_a_shorter_conversation_does_not_cure_changes_nothing_a
     assert_eq!(format!("{:?}", agent.messages()), before);
     agent.go_on(&mut |_| {}).await.unwrap();
     assert!(main.last().matches("PRECIOUS").count() >= 300);
+}
+
+/// Where the service says that it is about the money, a shorter conversation is not even tried.
+#[tokio::test]
+async fn an_account_without_credit_sums_nothing_up() {
+    let model = Does::new(|r, n| match n {
+        0 => calls(&[("Read", json!({"file_path": last_of(r).rsplit("read ").next().unwrap()}))]),
+        _ => Err(ModelError::new(ErrorKind::Credit, "402: the context window costs more tokens than you have, the maximum is too long")),
+    });
+    let mut s = set(model.clone(), |_| {}).await;
+    let path = s.dir.path().join("a.txt");
+    std::fs::write(&path, "PRECIOUS words on a line\n".repeat(300)).unwrap();
+    let e = s.say(&format!("read {}", path.display())).await.unwrap_err();
+    assert_eq!((e.kind, model.count()), (ErrorKind::Credit, 2));
+    assert!(!s.events.lock().unwrap().iter().any(|e| matches!(e, Event::Compacted { .. })));
+    assert!(format!("{:?}", s.agent.messages()).matches("PRECIOUS").count() >= 300);
 }
 
 #[tokio::test]
@@ -345,7 +430,7 @@ async fn an_earlier_summary_outlives_summaries_that_fail_and_a_restart() {
     });
     let mut s = set(model.clone(), |c| {
         c.options = Options { compact_at: Some(4_000), events: c.options.events.take(), ..no_retries() };
-        c.store = Some(Store::open(store.path()).unwrap());
+        c.store = Some(stores::open(store.path()));
     })
     .await;
     let holds_it = |sent: &str| {
@@ -364,7 +449,7 @@ async fn an_earlier_summary_outlives_summaries_that_fail_and_a_restart() {
 
     let Set { agent, dir, .. } = s;
     drop(agent);
-    let saved = Store::open(store.path()).unwrap();
+    let saved = stores::open(store.path());
     let mut c = Config::new(model.clone(), Settings::new(dir.path()).unwrap(), Arc::new(Script::default()));
     c.skills.clear();
     c.options = Options { compact_at: Some(4_000), ..no_retries() };
@@ -693,4 +778,29 @@ async fn a_summary_that_the_user_asked_for_can_be_stopped() {
     let (how, ()) = futures::join!(s.agent.compact(""), stop);
     assert!(how == Compacting::Stopped && s.agent.messages().len() == 2);
     assert_eq!(s.say("more").await.unwrap(), Ended::Answer("Hello.".into()));
+}
+
+/// Issue 175: a server that is only full says so once, so the block has to fit at the first try.
+#[tokio::test]
+async fn a_full_model_gets_a_block_for_its_size() {
+    for sums_up in [true, false] {
+        let model = Does::new(move |r, _| {
+            let size = |m: &Message| if let Message::User(t) | Message::Note(t) = m { t.len() } else { format!("{m:?}").len() };
+            let all: usize = r.messages.iter().map(size).sum();
+            let usage = Usage { input: (all / 3) as u64, output: 100, ..Usage::default() };
+            if last_of(r).starts_with("Sum up") {
+                let none = || Err(ModelError::new(ErrorKind::Service, "no"));
+                return if sums_up { says(&"summary ".repeat(1_500)) } else { none() };
+            }
+            Ok(match all > 24_000 {
+                true => Reply { text: "The answer is".into(), stop: Stop::MaxTokens, full: true, usage, ..Reply::default() },
+                false => Reply { text: format!("ANSWER {}", "word ".repeat(300)), usage, ..Reply::default() },
+            })
+        });
+        let mut s = set(model.clone(), |c| c.options.retries = no_retries().retries).await;
+        for i in 0..40 {
+            let end = s.say(&format!("turn {i} {}", "asks a lot ".repeat(100))).await;
+            assert!(matches!(&end, Ok(Ended::Answer(_))), "{sums_up} {i}: {end:?}");
+        }
+    }
 }

@@ -1,0 +1,32 @@
+[package]
+name = "misan-plugin-crew"
+version = "0.1.0"
+edition.workspace = true
+publish.workspace = true
+description = "Reads who works on the goals of the user, and puts their models, limits and containers together, the same for each program."
+
+[dependencies]
+getrandom = "0.4.4"
+misan-harness = { path = "../../crates/harness" }
+misan-plugin-budget = { path = "../budget" }
+misan-plugin-clearance = { path = "../clearance" }
+misan-plugin-containers = { path = "../containers" }
+misan-plugin-engine = { path = "../engine" }
+misan-plugin-goals = { path = "../goals" }
+misan-plugin-keep = { path = "../keep" }
+misan-plugin-scripts = { path = "../scripts" }
+misan-plugin-security = { path = "../security" }
+misan-plugin-terminal = { path = "../terminal" }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+tokio = { version = "1.55.0", features = ["rt"] }
+
+[dev-dependencies]
+futures = "0.3.34"
+misan-database = { path = "../../crates/database", features = ["testing"] }
+misan-testkit = { path = "../../crates/testkit" }
+tempfile = "3.27.0"
+tokio = { version = "1.55.0", features = ["rt-multi-thread", "macros", "time"] }
+
+[lints.rust]
+unsafe_code = "forbid"

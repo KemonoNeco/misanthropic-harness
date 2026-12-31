@@ -2,17 +2,21 @@
 //! grading nor the changed files. Nothing of the assistant itself takes part, since that would hold the new version already. And the
 //! end of a proof, which the assistant has to know of if it was about something that it learned.
 
+use misan_database::{random, Database, Held};
 use misan_harness::agent::Ended;
-use misan_harness::model::Model;
+use misan_harness::model::{Asker, Model};
 use misan_harness::session::{self, Config};
 use misan_harness::settings::{display, Settings};
 use misan_plugin_clearance::Clearance;
 use misan_plugin_growth::learned::Learned;
-use misan_plugin_growth::{proof_failed, proof_had_failed, proof_passed, Tried};
+use misan_plugin_growth::{proof_had_failed, proof_passed, Tried};
 use misan_plugin_outcomes::proof::{Commands, Proof};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+
+/// How the names of lists for one run begin in the database.
+const RUN: &str = "proof-";
 
 /// What is left to grade.
 #[derive(Debug)]
@@ -49,10 +53,22 @@ pub async fn next(
     model: Arc<dyn Model>,
     key: Option<(&str, &str)>,
     commands: Vec<String>,
-    cleared: Option<(&Clearance, &str)>,
+    cleared: Option<(&Database, &Clearance, &str)>,
+) -> Result<Option<Trial>, String> {
+    next_in(None, proof, model, key, commands, cleared).await
+}
+
+/// The same for the assistant of this home, so that it can say how a folder is cleared there.
+pub async fn next_in(
+    home: Option<&Path>,
+    proof: &Path,
+    model: Arc<dyn Model>,
+    key: Option<(&str, &str)>,
+    commands: Vec<String>,
+    cleared: Option<(&Database, &Clearance, &str)>,
 ) -> Result<Option<Trial>, String> {
     let said = |e: std::io::Error| e.to_string();
-    let limits = cleared.map(|(c, service)| Limits::new(c, service, proof)).transpose()?;
+    let limits = cleared.map(|(db, c, service)| Limits::new(db, c, service, proof, home)).transpose()?;
     let proof = Proof::open(proof).map_err(said)?;
     let Some(run) = proof.next().map_err(said)? else { return Ok(None) };
     let settings = proof.close(Settings::new(&run.work).map_err(said)?)?;
@@ -61,6 +77,8 @@ pub async fn next(
     }
     let mut c = Config::new(model, settings, Arc::new(Commands(commands)));
     c.skills.clear();
+    // Whoever starts this says whether they are kept.
+    c.requests = Asker::now().and_then(|a| a.requests);
     let mut texts = String::new();
     for file in run.text.iter().flatten() {
         let text = std::fs::read_to_string(file).map_err(said)?;
@@ -81,12 +99,16 @@ pub async fn next(
 /// What a service may see during a run. It is a list of its own, since the folders of the runs have no place in that of the
 /// conversations.
 struct Limits {
+    db: Database,
     list: Clearance,
+    name: String,
+    /// As long as it is there, no other program takes the list for one that was left behind.
+    held: Option<Held>,
     service: String,
 }
 
 impl Limits {
-    fn new(all: &Clearance, service: &str, proof: &Path) -> Result<Limits, String> {
+    fn new(db: &Database, all: &Clearance, service: &str, proof: &Path, home: Option<&Path>) -> Result<Limits, String> {
         let said = |e: std::io::Error| e.to_string();
         let real = |f: &Path| f.canonicalize().unwrap_or_else(|_| f.into());
         let sources = Proof::open(proof).map_err(said)?.sources();
@@ -98,11 +120,15 @@ impl Limits {
         // Also if the assistant keeps it, since the runs are in there.
         needed.insert(real(proof));
         if let Some(first) = all.not_cleared(service, &needed).map_err(said)?.first() {
-            let first = display(first);
-            return Err(format!("{service} may not see what is in {first}, which this proof needs. Allow it with: misan-assistant clear {service} \"{first}\""));
+            let how = home.map_or_else(|| format!("misan-assistant clear {service} \"{}\"", display(first)), |h| crate::to_clear(service, first, h));
+            return Err(format!("{service} may not see what is in {}, which this proof needs. Allow it with: {how}", display(first)));
         }
-        let list = Clearance::open(&all.folder().join(format!("proof-{}", std::process::id())), &[]).map_err(said)?;
-        let limits = Limits { list, service: service.into() };
+        // Those of programs that were killed.
+        db.forget_unheld(RUN).map_err(|e| e.to_string())?;
+        let name = format!("{RUN}{}-{}", std::process::id(), random());
+        let held = db.hold(&name).map_err(|e| e.to_string())?;
+        let list = Clearance::open(db, &name, None, &[]).map_err(said)?;
+        let limits = Limits { db: db.clone(), list, name, held, service: service.into() };
         let folders: Vec<_> = all.cleared().map_err(said)?.remove(service).into_iter().flatten().collect();
         limits.list.set(service, &folders).map_err(said)?;
         Ok(limits)
@@ -111,7 +137,9 @@ impl Limits {
 
 impl Drop for Limits {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(self.list.folder());
+        self.held = None;
+        // If that fails, the next run does it.
+        let _ = self.db.forget_unheld(&self.name);
     }
 }
 
@@ -129,7 +157,8 @@ pub fn finish(home: &Path, proof: &Path) -> Result<String, String> {
             }
             o
         }
-        None => proof.finish(|| proof_failed(&learned, &files).map_err(std::io::Error::other).and_then(|()| proof.put_back())).map_err(said)?,
+        // The proof first, since it looks whether each link still leads where it did.
+        None => proof.finish(|| proof.put_back().and_then(|()| proof_had_failed(&learned, &files).map_err(std::io::Error::other))).map_err(said)?,
     };
     let ((before, now), (others_before, others_now)) = (outcome.aside, outcome.rest);
     let kept = if outcome.kept { "Kept" } else { "Undone" };

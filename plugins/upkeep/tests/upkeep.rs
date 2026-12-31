@@ -1,6 +1,7 @@
 //! Jobs with made-up work, in one program and in several. What is due lies in a folder, as it would in a real store.
 
 use futures::future::BoxFuture;
+use misan_database::{testing, Database};
 use misan_harness::agent::{Event, Listener};
 use misan_harness::guard::{Answer, Approver, Question};
 use misan_harness::model::{ErrorKind, Heard, Model, ModelError, Reply, Request};
@@ -144,7 +145,35 @@ impl Place {
         self.dir.path().join("upkeep")
     }
     fn open(&self, jobs: Vec<Arc<dyn Job>>) -> Upkeep {
-        Upkeep::open(&self.state(), jobs, self.clock.read(), Arc::new(Pretend::default())).unwrap()
+        Upkeep::open(&self.database(), &self.state(), jobs, self.clock.read(), Arc::new(Pretend::default())).unwrap()
+    }
+    /// Each time on a line of its own, like another program.
+    fn database(&self) -> Database {
+        Database::open(testing::place(&self.state())).unwrap()
+    }
+    /// The saved state, as it is in the database.
+    fn saved(&self) -> String {
+        testing::ask(&testing::place(&self.state()), "SELECT data FROM misan.shared WHERE name = 'upkeep'").remove(0)
+    }
+    /// Has another program write the state.
+    fn write(&self, state: &serde_json::Value) {
+        let state = state.to_string().replace('\'', "''");
+        testing::beside(&testing::place(&self.state()), &format!("UPDATE misan.shared SET data = '{state}' WHERE name = 'upkeep'"));
+    }
+    /// Waits until so many programs show that their user waits, or still hold the right to work. That comes a moment later, since
+    /// no message waits for the database. No other async work goes on meanwhile.
+    fn held(&self, what: &str, by: usize) {
+        let place = testing::place(&self.state());
+        let sql = format!("SELECT name FROM misan.holders WHERE name LIKE 'upkeep {what}%' AND EXISTS(SELECT 1 FROM pg_locks
+                           WHERE locktype = 'advisory' AND objsubid = 1
+                           AND classid = ((hashtextextended(name, 0) >> 32) & 4294967295)::oid
+                           AND objid = (hashtextextended(name, 0) & 4294967295)::oid
+                           AND database = (SELECT oid FROM pg_database WHERE datname = current_database()))");
+        let start = std::time::Instant::now();
+        while testing::ask(&place, &sql).len() != by {
+            assert!(start.elapsed() < Duration::from_secs(20), "{what} {by}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 }
 
@@ -171,6 +200,14 @@ async fn another_program() {
     let Ok(role) = std::env::var(ROLE) else { return };
     let (role, place) = role.split_once('|').unwrap();
     let (folder, crashes) = (Folder::new(Path::new(place)), role == "crash");
+    if role == "waits" {
+        let old = folder.0.join("upkeep");
+        let db = Database::open(testing::place(&old)).unwrap();
+        let upkeep = Upkeep::open(&db, &old, vec![], Clock::at(START).read(), Arc::new(Pretend::default())).unwrap();
+        upkeep.busy("talk");
+        std::thread::sleep(Duration::from_secs(120));
+        return;
+    }
     let alone = folder.0.join("alone");
     let work = move |key: &str| {
         if crashes && key == "b" {
@@ -185,7 +222,9 @@ async fn another_program() {
     let limits = if crashes { PLENTY } else { Limits { runs: 8, ..PLENTY } };
     let jobs: Vec<Arc<dyn Job>> = vec![Arc::new(made(&folder, limits, work))];
     let clock = Clock::at(START + HOUR).read();
-    let upkeep = Upkeep::open(&folder.0.join("upkeep"), jobs, clock, Arc::new(Pretend::default())).unwrap();
+    let old = folder.0.join("upkeep");
+    let db = Database::open(testing::place(&old)).unwrap();
+    let upkeep = Upkeep::open(&db, &old, jobs, clock, Arc::new(Pretend::default())).unwrap();
     loop {
         let looked = upkeep.run_due().await;
         assert!(looked.failed.is_empty() && looked.problems.is_empty(), "{looked:?}");
@@ -204,6 +243,7 @@ async fn after_a_crash_and_a_week_off_everything_is_done_once_in_order_and_withi
     }
     assert!(!other_program(p.dir.path(), "crash").wait().unwrap().success());
     assert_eq!(p.folder.done(), ["a"]);
+    p.held("work", 0);
     let job = Arc::new(made(&p.folder, Limits { runs: 2, ..PLENTY }, quick));
     let upkeep = p.open(vec![job]);
     // On the same day, the two runs of the program that crashed count.
@@ -226,9 +266,142 @@ fn several_programs_do_nothing_twice_and_share_the_limits_of_the_day() {
     for i in 0..12 {
         p.folder.add(&format!("k{i:02}"), START + i);
     }
+    // Made before, since several programs of a test can't make the same one at once.
+    drop(p.database());
     let programs: Vec<Child> = (0..3).map(|_| other_program(p.dir.path(), "work")).collect();
     programs.into_iter().for_each(|mut c| assert!(c.wait().unwrap().success()));
     assert_eq!(p.folder.done(), (0..8).map(|i| format!("k{i:02}")).collect::<Vec<_>>());
+}
+
+#[tokio::test]
+async fn a_program_that_was_killed_while_its_user_waited_holds_nobody_up() {
+    let p = Place::new();
+    p.folder.add("a", START);
+    let upkeep = p.open(vec![Arc::new(made(&p.folder, PLENTY, quick))]);
+    let mut other = other_program(p.dir.path(), "waits");
+    p.held("waits", 1);
+    assert!(upkeep.run_due().await.stopped);
+    other.kill().unwrap();
+    other.wait().unwrap();
+    p.held("waits", 0);
+    assert_eq!(keys(&upkeep.run_due().await.done), ["a"]);
+}
+
+/// The end of a program while a job runs is no crash.
+#[test]
+fn a_job_that_ends_with_its_program_has_not_failed() {
+    let p = Place::new();
+    p.folder.add("a", START);
+    let job = Arc::new(made(&p.folder, PLENTY, |_| (Duration::from_secs(60), Ok(()))));
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let upkeep = p.open(vec![job.clone()]);
+    runtime.spawn(async move { upkeep.keep_up().await });
+    runtime.block_on(until(&job, 1));
+    drop(runtime);
+    let state: serde_json::Value = serde_json::from_str(&p.saved()).unwrap();
+    assert_eq!(state["jobs"]["look-back"], json!({"runs": 0, "tokens": 50, "trouble": {}, "unchecked": null}));
+    assert!(state["running"].is_null());
+}
+
+/// Neither goes on: whether the user waits elsewhere can't be told, and another program could do the same.
+#[tokio::test]
+async fn without_the_database_a_job_stops_and_that_is_no_failure() {
+    let own = testing::Own::new("upkeep-gone");
+    let p = Place::new();
+    p.folder.add("a", START);
+    let hangs = AtomicU32::new(1);
+    let work = move |_: &str| (Duration::from_secs(HOUR) * hangs.swap(0, SeqCst), Ok(()));
+    let job = Arc::new(made(&p.folder, PLENTY, work));
+    let db = Database::open(own.place()).unwrap();
+    let upkeep = Upkeep::open(&db, &p.state(), vec![job.clone()], p.clock.read(), Arc::new(Pretend::default())).unwrap();
+    // It can't be started again without its files.
+    let (data, away) = (own.folder.join("data"), own.folder.with_extension("away"));
+    let (looked, ()) = tokio::join!(upkeep.run_due(), async {
+        until(&job, 1).await;
+        own.kill();
+        std::fs::rename(&data, &away).unwrap();
+    });
+    assert!(!looked.problems.is_empty() && looked.done.is_empty() && looked.failed.is_empty(), "{looked:?}");
+    // The first one can still be trying to save how its run ended.
+    let ended = async || loop {
+        let looked = upkeep.run_due().await;
+        if !looked.elsewhere {
+            return looked;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    let looked = ended().await;
+    assert!(!looked.problems.is_empty() && job.started.load(SeqCst) == 1, "{looked:?}");
+    std::fs::rename(&away, &data).unwrap();
+    let looked = ended().await;
+    assert_eq!((keys(&looked.done), looked.problems.len()), (vec!["a"], 0), "{looked:?}");
+    assert_eq!(p.folder.done(), ["a"]);
+    drop((upkeep, db));
+}
+
+#[tokio::test]
+async fn a_database_that_hangs_holds_up_no_message_and_stops_the_job() {
+    let p = Place::new();
+    p.folder.add("a", START);
+    let job = Arc::new(made(&p.folder, PLENTY, |_| (Duration::from_secs(60), Ok(()))));
+    let upkeep = p.open(vec![job.clone()]);
+    let start = std::time::Instant::now();
+    let (looked, hangs) = tokio::join!(upkeep.run_due(), async {
+        until(&job, 1).await;
+        let place = testing::place(&p.state());
+        let sql = "BEGIN; LOCK TABLE misan.holders; SELECT pg_sleep(12); COMMIT";
+        let hangs = std::thread::spawn(move || testing::beside(&place, sql));
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        hangs
+    });
+    assert!(!looked.problems.is_empty() && looked.done.is_empty() && start.elapsed() < Duration::from_secs(10), "{looked:?}");
+    let before = std::time::Instant::now();
+    upkeep.busy("talk");
+    upkeep.idle("talk");
+    assert!(before.elapsed() < Duration::from_millis(100) && !hangs.is_finished(), "{:?}", before.elapsed());
+    hangs.join().unwrap();
+    // It was stopped, and did not fail.
+    p.held("work", 0);
+    let state: serde_json::Value = serde_json::from_str(&p.saved()).unwrap();
+    assert_eq!((&state["running"], &state["jobs"]["look-back"]["trouble"]), (&json!(null), &json!({})));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_program_that_lost_the_right_to_work_stops_and_counts_nothing() {
+    let p = Place::new();
+    p.folder.add("a", START);
+    // It looks at nothing until the other program is done with its look.
+    let (go, wait) = std::sync::mpsc::channel::<()>();
+    let wait = std::sync::Mutex::new(wait);
+    let job = Arc::new(made(&p.folder, PLENTY, move |_| {
+        wait.lock().unwrap().recv().unwrap();
+        (Duration::from_secs(60), Ok(()))
+    }));
+    let other = p.open(vec![Arc::new(made(&p.folder, PLENTY, quick))]);
+    let upkeep = p.open(vec![job.clone()]);
+    let first = tokio::spawn(async move { upkeep.run_due().await });
+    until(&job, 1).await;
+    // All lines break, and another program is faster than this one.
+    let lines = "datname = current_database() AND application_name LIKE 'misan %'";
+    let end = format!("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE {lines}");
+    testing::beside(&testing::place(&p.state()), &end);
+    p.held("work", 0);
+    let second = loop {
+        let looked = other.run_due().await;
+        if !looked.elsewhere {
+            break looked;
+        }
+    };
+    let saved = || serde_json::from_str::<serde_json::Value>(&p.saved()).unwrap()["jobs"]["look-back"].clone();
+    // For the other one, it looks as if the first one had crashed.
+    assert_eq!(second.waiting, [(item("a"), Waits::Failed)]);
+    assert_eq!((&saved()["runs"], &saved()["trouble"]["a"]["failures"]), (&json!(1), &json!(1)));
+    go.send(()).unwrap();
+    let first = first.await.unwrap();
+    assert!(first.done.is_empty() && first.problems.iter().any(|w| w.contains("took over")), "{first:?}");
+    // It was alive all the time, and says so once it stopped. Only what it spent counts.
+    assert_eq!(saved(), json!({"runs": 0, "tokens": 50, "trouble": {}, "unchecked": null}));
+    assert_eq!(keys(&other.run_due().await.done), ["a"]);
 }
 
 /// A job that takes a minute, in a program that stays open.
@@ -265,8 +438,7 @@ async fn a_message_stops_a_job_at_once_and_it_is_done_over_later() {
     until(&job, 5).await;
     tokio::time::sleep(3 * EVERY).await;
     assert_eq!((job.started.load(SeqCst), p.folder.done()), (5, vec!["a".to_string()]));
-    let state = std::fs::read_to_string(p.state().join("upkeep.json")).unwrap();
-    let state: serde_json::Value = serde_json::from_str(&state).unwrap();
+    let state: serde_json::Value = serde_json::from_str(&p.saved()).unwrap();
     // The stopped runs count only with the tokens that they spent.
     assert_eq!(state["jobs"]["look-back"], json!({"runs": 1, "tokens": 250, "trouble": {}, "unchecked": null}));
     task.abort();
@@ -340,18 +512,22 @@ async fn nothing_starts_while_the_user_waits_here_or_in_another_program() {
     let (upkeep, other) = (p.open(vec![job.clone()]), p.open(vec![]));
     for waits in [&upkeep, &other] {
         waits.busy("talk");
+        p.held("waits", 1);
         let looked = upkeep.run_due().await;
         assert!(looked.stopped && job.started.load(SeqCst) == 0, "{looked:?}");
         waits.idle("talk");
+        p.held("waits", 0);
     }
     // One in another program that comes while the job runs stops it within a second.
     let before = tokio::time::Instant::now();
     let (looked, ()) = tokio::join!(upkeep.run_due(), async {
         until(&job, 1).await;
         other.busy("talk");
+        p.held("waits", 1);
     });
     assert!(looked.stopped && looked.failed.is_empty() && before.elapsed() < Duration::from_secs(1), "{looked:?}");
     drop(other);
+    p.held("waits", 0);
     assert_eq!(keys(&upkeep.run_due().await.done), ["a"]);
 }
 
@@ -397,14 +573,18 @@ async fn after_a_turn_that_failed_the_work_goes_on() {
     // The program says so, with the name of the session.
     let mut agent = start().await.unwrap();
     assert!(agent.say("hi", &mut |_| {}).await.is_err());
+    p.held("waits", 1);
     assert!(upkeep.run_due().await.stopped && other.run_due().await.stopped);
     upkeep.idle(agent.address().session());
+    p.held("waits", 0);
     assert_eq!(keys(&other.run_due().await.done), ["a"]);
 
     // Nobody says so. The other program does not wait for ever, though this one does no jobs meanwhile.
     p.folder.add("b", START);
     assert!(agent.say("hi", &mut |_| {}).await.is_err());
+    p.held("waits", 1);
     tokio::time::sleep(Duration::from_secs(31 * 60)).await;
+    p.held("waits", 0);
     assert_eq!(keys(&other.run_due().await.done), ["b"]);
 
     // The model says so.
@@ -412,8 +592,10 @@ async fn after_a_turn_that_failed_the_work_goes_on() {
     let c = config(&p, upkeep.watches(Arc::new(Slow(None))), vec![Arc::new(upkeep.clone())]);
     let mut agent = session::start(c).await.unwrap();
     assert!(agent.say("hi", &mut |_| {}).await.is_err());
+    p.held("waits", 1);
     assert!(other.run_due().await.stopped);
     tokio::time::sleep(Duration::from_secs(61)).await;
+    p.held("waits", 0);
     assert_eq!(keys(&other.run_due().await.done), ["c"]);
 }
 
@@ -586,6 +768,8 @@ async fn an_item_that_fails_three_times_is_set_aside_and_the_user_is_told_once()
     kit.run([], []).await;
     let told = "upkeep: The job look-back failed 3 times for a and was set aside. The last time: no such file";
     assert_eq!(*events.lock().unwrap(), [told]);
+    // The user of that program doesn't wait any more.
+    p.held("waits", 0);
 
     // With something new about it, it gets another try by itself.
     p.folder.add("a", START + 41 * DAY);
@@ -646,7 +830,7 @@ async fn a_job_that_panics_hangs_or_changes_nothing_has_failed_and_keeps_no_othe
         upkeep.run_due().await;
     }
     assert_eq!(news.lock().unwrap().len(), 5);
-    assert!(!std::fs::read_to_string(p.state().join("upkeep.json")).unwrap().contains("sk-ant"));
+    assert!(!p.saved().contains("sk-ant"));
 }
 
 /// A program that has to prepare something first only does so if a run would start something.
@@ -690,7 +874,7 @@ async fn the_work_goes_on_across_changes_of_the_clock_and_the_time_zone() {
     let now = Arc::new(Mutex::new(Now { at: UNIX_EPOCH, utc_offset: 0 }));
     let read = now.clone();
     let jobs: Vec<Arc<dyn Job>> = vec![Arc::new(made(&p.folder, Limits { runs: 1, ..PLENTY }, quick))];
-    let upkeep = Upkeep::open(&p.state(), jobs, move || *read.lock().unwrap(), Arc::new(Pretend::default())).unwrap();
+    let upkeep = Upkeep::open(&p.database(), &p.state(), jobs, move || *read.lock().unwrap(), Arc::new(Pretend::default())).unwrap();
     let mut done = vec![];
     // Hours, minutes ahead of UTC: a flight to the east and back, an hour set back, a clock that is years ahead, and then right.
     for (hours, utc_offset) in [(12, 0), (13, 660), (14, 0), (13, 0), (36, 0), (90_000, 0), (37, 0), (60, 0)] {
@@ -724,7 +908,8 @@ async fn a_job_with_a_local_model_waits_until_that_is_loaded_or_the_card_is_free
         let job = Arc::new(Made { model, ..made(&p.folder, PLENTY, quick) });
         let cloud = Made { name: "cloud", ..made(&other, PLENTY, quick) };
         let jobs: Vec<Arc<dyn Job>> = vec![job.clone(), Arc::new(cloud)];
-        let upkeep = Upkeep::open(&p.state(), jobs, p.clock.read(), Arc::new(Pretend { loaded, cards: cards.clone() })).unwrap();
+        let computer = Arc::new(Pretend { loaded, cards: cards.clone() });
+        let upkeep = Upkeep::open(&p.database(), &p.state(), jobs, p.clock.read(), computer).unwrap();
         let looked = upkeep.run_due().await;
         assert_eq!(job.started.load(SeqCst), if runs { 2 } else { 0 }, "{loaded} {cards:?}");
         // It waits without a failure, and other jobs don't wait for it.
@@ -759,12 +944,17 @@ async fn an_agent_has_no_way_to_add_or_change_a_job() {
         c
     };
     let kit = Kit::with(move || Arc::new(joins.clone()), settings.clone());
-    let file = p.state().join("upkeep.json");
-    std::fs::write(&file, "{}").unwrap();
+    p.write(&json!({}));
     let write = |path: &Path| calls(&[("Write", json!({"file_path": path, "content": "{}"}))]);
     let new = p.state().join("new.json");
     let run = kit.run([write(&new)], [Answer::No]).await;
     assert_eq!((run.asked.len(), run.results[0].error, new.exists()), (1, true, false), "{:?}", run.results);
+    // Whoever has the password of the database could change the counts, so nobody gets it, whatever the user allows.
+    let password = testing::folder().join("password");
+    assert!(password.is_file());
+    let read = calls(&[("Read", json!({"file_path": password}))]);
+    let run = kit.run([read], [Answer::Yes]).await;
+    assert!(run.asked.is_empty() && run.results[0].error, "{:?}", run.results);
 
     // The model gets the same tools and the same prompt as without it. The folder of the project differs.
     let same = |k: &Kit, text: String| text.replace(&k.project().display().to_string().replace('\\', "/"), "PROJECT");
@@ -776,9 +966,9 @@ async fn an_agent_has_no_way_to_add_or_change_a_job() {
 
     // Even a state that someone else wrote brings no job, only counts.
     let more = json!({"jobs": {"evil": {"trouble": {}}}, "running": {"job": "evil", "key": "x", "tokens": 1}});
-    std::fs::write(&file, more.to_string()).unwrap();
+    p.write(&more);
     let looked = upkeep.run_due().await;
     assert_eq!((keys(&looked.done), job.started.load(SeqCst)), (vec!["a"], 1), "{looked:?}");
     let twice: Vec<Arc<dyn Job>> = vec![job.clone(), job];
-    assert!(Upkeep::open(&p.state(), twice, p.clock.read(), Arc::new(Pretend::default())).is_err());
+    assert!(Upkeep::open(&p.database(), &p.state(), twice, p.clock.read(), Arc::new(Pretend::default())).is_err());
 }

@@ -48,7 +48,7 @@ use misan_harness::model::Model;
 use misan_harness::plugin::{Called, Ending, Hooks, Plugin, Registry, Then, Told};
 use misan_harness::store::Store;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -65,7 +65,7 @@ pub enum At {
 
 /// What the program chose. Everything that sends something away or asks a model is off by default.
 pub struct Options {
-    store: Option<PathBuf>,
+    store: Option<Store>,
     pub(crate) cleared: Cleared,
     judge: Option<(Arc<dyn Model>, At)>,
     version: Option<Arc<Version>>,
@@ -95,7 +95,7 @@ impl Default for Options {
 impl Options {
     /// Where the sessions are saved. Without it, there are no pointers to messages, and nothing is deleted with a session.
     pub fn store(mut self, store: &Store) -> Options {
-        self.store = Some(store.folder().into());
+        self.store = Some(store.clone());
         self
     }
 
@@ -286,7 +286,8 @@ impl Plugin for Outcomes {
             log: inner.log.clone(),
             session: to.session().into(),
             store: o.store.clone(),
-            judge: judge.map(|(m, _)| m.clone()),
+            // It is asked beside the session, so the switch for local models only has to go along.
+            judge: judge.map(|(m, _)| to.local_only().map_or_else(|| m.clone(), |l| l.model(m.clone()))),
             version: o.version.clone(),
             clean: o.clean.with_known(&project),
             project,

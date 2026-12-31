@@ -10,6 +10,9 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const SELF: &str = "SELF.md";
+/// The number begins like this of changes that only an undo takes back together: skills that were joined, or a passage that was to stay
+/// for good and was let go with a change of the character.
+pub const JOINED: &str = "with-";
 const JOURNAL: &str = "learned/journal.jsonl";
 
 /// Who made a change.
@@ -70,6 +73,21 @@ pub struct Why {
 pub struct Learned {
     folder: PathBuf,
     utc_offset: i32,
+    may: May,
+}
+
+/// Which files outside of the agent's folder may be changed, where the user has a link to one.
+#[derive(Clone, Debug)]
+enum May {
+    /// Those that the user agreed to.
+    These(Vec<PathBuf>),
+    All,
+}
+
+/// The path of a file with links followed, also if it is gone.
+pub fn real(path: &Path) -> PathBuf {
+    let whole = path.ancestors().find_map(|a| Some((a, a.canonicalize().ok()?)));
+    whole.and_then(|(a, real)| Some(real.join(path.strip_prefix(a).ok()?))).unwrap_or_else(|| path.into())
 }
 
 pub fn seconds(at: SystemTime) -> u64 {
@@ -95,7 +113,9 @@ fn back(journal: &[Change], id: u64, keep: bool) -> Result<(BTreeMap<String, Opt
     let Some(which) = journal.iter().find(|c| c.id == id) else { return Err(format!("There is no change {id}.")) };
     let mut back: BTreeMap<String, Option<String>> = BTreeMap::new();
     let mut last = id;
-    for c in journal.iter().filter(|c| c.id == id || (which.batch.is_some() && c.batch == which.batch)) {
+    // Going back to one of several skills that were joined says nothing about the others, which can be there anew. The same for what stays for good.
+    let batch = which.batch.as_ref().filter(|b| !(keep && b.starts_with(JOINED)));
+    for c in journal.iter().filter(|c| c.id == id || (batch.is_some() && c.batch.as_ref() == batch)) {
         last = last.max(c.id);
         if keep {
             back.insert(c.file.clone(), c.after.clone());
@@ -115,7 +135,46 @@ fn outside(by: By, why: &Why) -> Why {
 
 impl Learned {
     pub fn new(agent: &Path, utc_offset: i32) -> Learned {
-        Learned { folder: agent.into(), utc_offset }
+        Learned { folder: agent.into(), utc_offset, may: May::These(vec![]) }
+    }
+
+    /// The same after a yes of the user to changes of these files, wherever they lie.
+    pub fn with_yes(&self, files: &[PathBuf]) -> Learned {
+        Learned { may: May::These(files.to_vec()), ..self.clone() }
+    }
+
+    /// The same for what the user does without the agent.
+    pub fn by_the_user(&self) -> Learned {
+        Learned { may: May::All, ..self.clone() }
+    }
+
+    /// Where the text of a file is really written. The user can keep it elsewhere, with a link here.
+    fn target(&self, file: &str) -> PathBuf {
+        let path = self.path(file);
+        let leads = || Some(real(&path.parent()?.join(std::fs::read_link(&path).ok()?)));
+        path.canonicalize().ok().or_else(leads).unwrap_or_else(|| real(&path))
+    }
+
+    /// What is removed with a file: a link itself, and not what it leads to.
+    fn removed(&self, file: &str) -> PathBuf {
+        let path = self.path(file);
+        path.parent().zip(path.file_name()).map_or(path.clone(), |(folder, name)| real(folder).join(name))
+    }
+
+    /// Those that a change of these files can change outside of the agent's folder.
+    pub fn outside(&self, files: &[String]) -> Vec<PathBuf> {
+        let mut all: Vec<_> = files.iter().flat_map(|f| [self.target(f), self.removed(f)]).filter(|p| !p.starts_with(real(&self.folder))).collect();
+        all.sort();
+        all.dedup();
+        all
+    }
+
+    /// Without a yes, an agent changes nothing outside of its folder.
+    fn may_change(&self, file: &str, after: Option<&str>) -> Result<(), String> {
+        let at = if after.is_some() { self.target(file) } else { self.removed(file) };
+        let is_fine = at.starts_with(real(&self.folder)) || match &self.may { May::All => true, May::These(all) => all.contains(&at) };
+        let why = || format!("{file} leads to {}, outside of the agent's folder, and the user did not agree to a change there. It stays as it is.", at.display());
+        if is_fine { Ok(()) } else { Err(why()) }
     }
 
     pub fn path(&self, file: &str) -> PathBuf {
@@ -171,11 +230,15 @@ impl Learned {
 
     /// Writes a file so that it is either whole or as it was.
     pub fn write(&self, file: &str, text: &str) -> Result<(), String> {
-        let path = self.path(file);
+        // A link stays, and so does who may read the file.
+        let path = self.target(file);
         let write = || {
             let folder = path.parent().unwrap_or(Path::new("."));
             std::fs::create_dir_all(folder)?;
             let mut new = tempfile::NamedTempFile::new_in(folder)?;
+            if let Ok(old) = std::fs::metadata(&path) {
+                new.as_file().set_permissions(old.permissions())?;
+            }
             new.write_all(text.as_bytes())?;
             new.as_file().sync_all()?;
             new.persist(&path).map_err(|e| e.error)?;
@@ -273,16 +336,14 @@ impl Learned {
         let journal = self.journal();
         let now = SystemTime::now();
         let mut id = journal.last().map_or(0, |c| c.id);
+        let new: Vec<_> = new.into_iter().map(|(file, after)| (self.read(&file), file, after)).filter(|(now, _, after)| now != after).collect();
+        new.iter().try_for_each(|(_, file, after)| self.may_change(file, after.as_deref()))?;
         let mut entry = |file: &str, after: Option<String>, why: &Why, undoes| {
             id += 1;
             self.entry(id, now, file, after, why, undoes)
         };
         let (mut unseen, mut made) = (vec![], vec![]);
-        for (file, after) in new {
-            let now = self.read(&file);
-            if now == after {
-                continue;
-            }
+        for (now, file, after) in new {
             if let Some(by) = self.unseen(&journal, &file) {
                 unseen.push(entry(&file, now, &outside(by, why), None));
             }
@@ -297,6 +358,11 @@ impl Learned {
         Ok(made)
     }
 
+    /// A new number for changes that are taken back together.
+    pub fn next_joined(&self) -> String {
+        format!("{JOINED}{}", self.journal().last().map_or(0, |c| c.id) + 1)
+    }
+
     /// What the files of a change were before it, or with `keep` right after it. Those that were made together count as one.
     pub fn back(&self, id: u64, keep: bool) -> Result<BTreeMap<String, Option<String>>, String> {
         Ok(back(&self.journal(), id, keep)?.0)
@@ -309,11 +375,15 @@ impl Learned {
         let journal = self.journal();
         let (back, last) = back(&journal, id, keep)?;
         let later = journal.iter().filter(|c| c.id > last && c.undoes.is_none() && back.contains_key(&c.file));
-        let later = later.cloned().collect();
+        let mut later: Vec<_> = later.cloned().collect();
         // Several files come back together once more if this is taken back too.
         let batch = (back.len() > 1).then(|| format!("undo-{}", journal.last().map_or(0, |c| c.id)));
         let why = Why { batch, ..why.clone() };
-        Ok((self.change_held(back.into_iter().collect(), &why, Some(id))?, later))
+        let made = self.change_held(back.into_iter().collect(), &why, Some(id))?;
+        // What the user wrote by hand since got its line in the journal only now.
+        let newest = journal.last().map_or(0, |c| c.id);
+        later.extend(self.journal().into_iter().filter(|c| c.id > newest && c.by == By::User));
+        Ok((made, later))
     }
 
     /// Puts texts back that were tried in place of others: each file with the old text and the tried one. The tried one gets a line in the
@@ -412,6 +482,46 @@ mod tests {
         l.undo(1, false, &why(By::Talk, None)).unwrap();
         assert_eq!(l.read(SELF), None);
         assert!(l.undo(99, false, &why(By::Talk, None)).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_that_the_user_keeps_elsewhere_stays_there() {
+        use std::os::unix::fs::PermissionsExt;
+        let (dir, elsewhere) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (l, real) = (Learned::new(dir.path(), 0), elsewhere.path().join("card.md"));
+        std::fs::write(&real, "one").unwrap();
+        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::os::unix::fs::symlink(&real, l.path(SELF)).unwrap();
+        let two = || vec![(SELF.to_string(), Some("two".to_string()))];
+        // Only with a yes to that file.
+        let refused = l.with_yes(&[elsewhere.path().join("other.md")]).change(two(), &why(By::Talk, None)).unwrap_err();
+        assert!(refused.contains("did not agree") && l.journal().is_empty() && std::fs::read_to_string(&real).unwrap() == "one", "{refused}");
+        assert_eq!(l.outside(&[SELF.into(), "learned/notes/a.md".into()]), [real.canonicalize().unwrap()]);
+        l.with_yes(&l.outside(&[SELF.into()])).change(two(), &why(By::Talk, None)).unwrap();
+        assert!(l.path(SELF).is_symlink() && std::fs::read_to_string(&real).unwrap() == "two");
+        assert_eq!(std::fs::metadata(&real).unwrap().permissions().mode() & 0o777, 0o644);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn nothing_is_made_or_removed_behind_a_link_without_a_yes() {
+        let (dir, elsewhere) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (l, there) = (Learned::new(dir.path(), 0), elsewhere.path().canonicalize().unwrap());
+        std::fs::create_dir(dir.path().join("learned")).unwrap();
+        std::fs::write(there.join("a.md"), "theirs").unwrap();
+        // A folder that leads elsewhere, and a link to what is not there.
+        std::os::unix::fs::symlink(&there, l.path("learned/notes")).unwrap();
+        std::os::unix::fs::symlink(there.join("new.md"), l.path("learned/together.md")).unwrap();
+        let set = |file: &str, text: Option<&str>| l.change(vec![(file.into(), text.map(String::from))], &why(By::Talk, None));
+        assert!(set("learned/notes/a.md", None).is_err() && set("learned/notes/b.md", Some("b")).is_err());
+        assert!(set("learned/together.md", Some("x")).is_err());
+        assert!(l.is_the_users("learned/notes/a.md") && std::fs::read_dir(&there).unwrap().count() == 1);
+        // The link itself is the agent's.
+        std::fs::remove_file(l.path("learned/together.md")).unwrap();
+        std::os::unix::fs::symlink(there.join("a.md"), l.path("learned/together.md")).unwrap();
+        set("learned/together.md", None).unwrap();
+        assert!(!l.path("learned/together.md").is_symlink() && there.join("a.md").exists());
     }
 
     #[test]

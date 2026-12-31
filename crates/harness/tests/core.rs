@@ -1,6 +1,7 @@
 //! Sub-agents, plan mode, worktrees, tools loaded on demand, notices and long conversations.
 mod common;
 use common::*;
+use futures::future::BoxFuture;
 use misan_harness::agent::*;
 use misan_harness::guard::{Answer, Why};
 use misan_harness::model::*;
@@ -456,6 +457,8 @@ async fn a_worktree_can_be_kept_and_wrong_calls_are_explained() {
 struct Echo {
     main: Mutex<std::collections::VecDeque<Result<Reply, ModelError>>>,
     sent: Mutex<Vec<Message>>,
+    /// The tools of the last request, as text.
+    offered: Mutex<String>,
 }
 
 impl Model for Echo {
@@ -470,6 +473,7 @@ impl Model for Echo {
         let reply = match (r.messages.first(), r.messages.last()) {
             (Some(Message::User(t)), _) if t == "go" => {
                 *self.sent.lock().unwrap() = r.messages.to_vec();
+                *self.offered.lock().unwrap() = r.tools.iter().map(|t| format!("{}: {}\n", t.name, t.description)).collect();
                 self.main.lock().unwrap().pop_front().unwrap_or_else(|| says("ok"))
             }
             (_, Some(Message::User(t))) if t == "wait" => return Box::pin(std::future::pending()),
@@ -621,6 +625,36 @@ async fn a_message_says_where_an_agent_works_if_that_is_elsewhere() {
     assert!(s.agent.worktree().unwrap().ends_with(".claude/worktrees/tree"));
 }
 
+/// The window asks for it on closing.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn asking_for_the_worktree_does_not_wait_for_git() {
+    let enter = ("EnterWorktree", json!({"name": "tree"}));
+    let mut s = crew(vec![calls(&[enter])], |mut c| {
+        c.hold_back.clear();
+        let user = Script::default();
+        user.will(Answer::Yes);
+        c.approver = Arc::new(user);
+        c
+    })
+    .await;
+    git(s.dir.path(), &["init", "-q"]);
+    git(s.dir.path(), &["commit", "-q", "--allow-empty", "-m", "start"]);
+    let hook = s.dir.path().join(".git/hooks/post-checkout");
+    std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    std::fs::write(&hook, "#!/bin/sh\ntouch \"$(git rev-parse --git-common-dir)/begun\"\nsleep 5\n").unwrap();
+    std::fs::set_permissions(&hook, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let begun = s.dir.path().join(".git/begun");
+    let mut hears = |_: &str| {};
+    tokio::select! {
+        _ = s.agent.say("go", &mut hears) => panic!("git did not take its time"),
+        () = async { while !begun.exists() { tokio::time::sleep(Duration::from_millis(10)).await } } => {}
+    }
+    let since = std::time::Instant::now();
+    assert_eq!(s.agent.worktree(), None);
+    assert!(since.elapsed() < Duration::from_secs(2), "{:?}", since.elapsed());
+}
+
 #[tokio::test]
 async fn one_agents_report_survives_when_the_turn_stops_during_another() {
     let mut s = crew(vec![calls(&[task("quick", "one", false), task("slow", "wait", false)])], |c| c).await;
@@ -723,6 +757,25 @@ async fn an_address_from_a_skills_description_does_not_count_as_the_users_wish()
     .await;
     let r = s.go().await;
     assert!(r[0].error && r[0].text.contains("not from the user"), "{}", r[0].text);
+}
+
+/// As the old Notepad saves it.
+#[tokio::test]
+async fn a_skill_in_utf16_is_listed_and_gives_its_text() {
+    let mut s = crew(vec![calls(&[("Skill", json!({"skill": "cake"}))])], |mut c| {
+        let skills = c.settings.project().join("skills");
+        std::fs::create_dir_all(skills.join("cake")).unwrap();
+        let text = "---\nname: cake\ndescription: Bäckt\n---\nRühren.";
+        let bytes: Vec<u8> = [0xff, 0xfe].into_iter().chain(text.encode_utf16().flat_map(u16::to_le_bytes)).collect();
+        std::fs::write(skills.join("cake/SKILL.md"), bytes).unwrap();
+        c.skills = vec![skills];
+        c
+    })
+    .await;
+    let r = s.go().await;
+    let offered = s.model.offered.lock().unwrap().clone();
+    assert!(offered.contains("cake: Bäckt"), "{offered}");
+    assert!(r[0].text.contains("Rühren."), "{}", r[0].text);
 }
 
 /// Else a project could put its own words under the name of a skill that the user keeps to himself.
@@ -858,4 +911,74 @@ async fn other_users_can_not_read_the_record() {
     let mode = |p: &std::path::Path| p.metadata().unwrap().permissions().mode() & 0o777;
     let file = std::fs::read_dir(&log).unwrap().next().unwrap().unwrap().path();
     assert_eq!((mode(&log), mode(&file)), (0o700, 0o600));
+}
+
+/// Issues 213 and 195: what was finished when a message came was dropped, and only the answer to that message was heard.
+#[tokio::test]
+async fn an_answer_that_was_finished_before_a_message_came_is_not_lost() {
+    struct Writes(Mutex<Option<misan_harness::steer::Steer>>, Mutex<Vec<String>>);
+    impl Model for Writes {
+        fn name(&self) -> &str {
+            "writes"
+        }
+        fn reply<'a>(&'a self, _: Request<'a>, _: &'a mut Heard<'a>) -> BoxFuture<'a, Result<Reply, ModelError>> {
+            let text = self.1.lock().unwrap().remove(0);
+            // It arrives during this reply.
+            if text == "The long report." {
+                self.0.lock().unwrap().as_ref().unwrap().say(misan_harness::steer::When::Now, "and thanks");
+            }
+            Box::pin(async move { says(&text) })
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let model = Arc::new(Writes(Mutex::default(), Mutex::new(["The long report.", "You're welcome.", "Next."].map(String::from).into())));
+    let c = Config::new(model.clone(), Settings::new(dir.path()).unwrap(), Arc::new(Script::default()));
+    let mut agent = session::start(c).await.unwrap();
+    *model.0.lock().unwrap() = Some(agent.steer());
+    let end = agent.say("report", &mut |_| {}).await.unwrap();
+    assert_eq!((end, agent.take_finished()), (Ended::Answer("You're welcome.".into()), vec!["The long report.".to_string()]));
+    agent.say("go on", &mut |_| {}).await.unwrap();
+    assert!(agent.take_finished().is_empty());
+}
+
+/// Issue 213 for an agent in the background: its answer was finished when the message came, and was not in the notice.
+#[tokio::test]
+async fn what_an_agent_finished_before_a_message_came_is_in_its_report() {
+    struct Busy(tokio::sync::Semaphore, tokio::sync::Semaphore);
+    impl Model for Busy {
+        fn name(&self) -> &str {
+            "busy"
+        }
+        fn reply<'a>(&'a self, r: Request<'a>, _: &'a mut Heard<'a>) -> BoxFuture<'a, Result<Reply, ModelError>> {
+            Box::pin(async move {
+                let is_agent = matches!(&r.messages[0], Message::User(t) if t == "report");
+                match (is_agent, r.messages.len()) {
+                    (false, 1) => calls(&[task("scout", "report", true)]),
+                    // The message comes only while the agent is at its answer, which ends only after that.
+                    (false, 3) => {
+                        self.0.acquire().await.unwrap().forget();
+                        calls(&[message("scout", "and thanks")])
+                    }
+                    (false, _) => {
+                        self.1.add_permits(1);
+                        says("ok")
+                    }
+                    (true, 1) => {
+                        self.0.add_permits(1);
+                        self.1.acquire().await.unwrap().forget();
+                        says("The long report.")
+                    }
+                    (true, _) => says("You're welcome."),
+                }
+            })
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let c = Config::new(Arc::new(Busy(tokio::sync::Semaphore::new(0), tokio::sync::Semaphore::new(0))), Settings::new(dir.path()).unwrap(), Arc::new(Script::default()));
+    let mut agent = session::start(c).await.unwrap();
+    agent.say("go", &mut |_| {}).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(9), agent.notice()).await.expect("no notice came");
+    agent.go_on(&mut |_| {}).await.unwrap();
+    let all = format!("{:?}", agent.messages());
+    assert!(all.contains("The long report.") && all.contains("You're welcome."), "{all}");
 }

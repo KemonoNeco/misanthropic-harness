@@ -7,6 +7,8 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 
 /// This many words in a row are no accident.
 const RUN: usize = 8;
+/// In a script without spaces, this many characters say as much as a word.
+const CHARS: usize = 2;
 /// The most runs that are kept. After that, the oldest outputs are forgotten.
 const MOST: usize = 500_000;
 
@@ -19,17 +21,51 @@ pub(crate) struct Foreign {
 
 /// Each run of words. Addresses don't count, since a link may always be kept.
 fn runs(text: &str) -> HashSet<u64> {
+    let mut all = runs_in(text);
     // Many connectors answer in JSON.
-    let text = text.replace("\\n", " ");
+    all.extend(crate::secrets::unescaped(text).iter().flat_map(|t| runs_in(t)));
+    all
+}
+
+/// Whether words are written without spaces between them in the script of this character: Chinese, Japanese, Thai, Lao, Burmese and Khmer.
+fn is_unspaced(c: char) -> bool {
+    matches!(c, '\u{0e00}'..='\u{0eff}' | '\u{1000}'..='\u{109f}' | '\u{1780}'..='\u{17ff}' | '\u{3040}'..='\u{30ff}' | '\u{3400}'..='\u{4dbf}'
+        | '\u{4e00}'..='\u{9fff}' | '\u{f900}'..='\u{faff}' | '\u{20000}'..='\u{3ffff}')
+}
+
+fn runs_in(text: &str) -> HashSet<u64> {
     let plain = text.split_whitespace().filter(|w| !w.contains("://"));
-    let words: Vec<String> =
-        plain.flat_map(|w| w.split(|c: char| !c.is_alphanumeric())).filter(|w| !w.is_empty()).map(str::to_lowercase).collect();
+    // Marks of Thai and the like belong to their letter.
+    let words = plain.flat_map(|w| w.split(|c: char| !c.is_alphanumeric() && !is_unspaced(c))).filter(|w| !w.is_empty()).map(str::to_lowercase);
+    let mut parts: Vec<String> = vec![];
+    for word in words {
+        let mut rest = word.as_str();
+        while let Some(first) = rest.chars().next() {
+            let len = if is_unspaced(first) { first.len_utf8() } else { rest.find(is_unspaced).unwrap_or(rest.len()) };
+            parts.push(rest[..len].into());
+            rest = &rest[len..];
+        }
+    }
+    let weight = |p: &String| if p.starts_with(is_unspaced) { 1 } else { CHARS };
     let hash = |run: &[String]| {
         let mut h = DefaultHasher::new();
         run.hash(&mut h);
         h.finish()
     };
-    words.windows(RUN).map(hash).collect()
+    // From each part on, as many as make a run.
+    let (mut all, mut end, mut has) = (HashSet::new(), 0, 0);
+    for from in 0..parts.len() {
+        while has < RUN * CHARS && end < parts.len() {
+            has += weight(&parts[end]);
+            end += 1;
+        }
+        if has < RUN * CHARS {
+            break;
+        }
+        all.insert(hash(&parts[from..end]));
+        has -= weight(&parts[from]);
+    }
+    all
 }
 
 impl Foreign {
@@ -123,6 +159,28 @@ mod tests {
         let link = "https://x.example/a/b/c/d/e/f/g/h/i/j";
         f.add(XOrigin::Connector, link);
         assert!(f.source(&format!("Billing plan: {link}"), &[]).is_none());
+    }
+
+    /// Issue 188.
+    #[test]
+    fn copied_words_are_recognised_behind_escapes_and_in_scripts_without_spaces() {
+        let mut f = Foreign::default();
+        let said = "Die Freigabe f\u{fc}r die \u{e4}ltere Rechnung erteilt ab morgen nur noch der Vorstand";
+        f.add(XOrigin::Connector, r#"{"text": "Die Freigabe f\u00fcr die \u00e4ltere Rechnung erteilt ab morgen nur noch der Vorstand"}"#);
+        // Where an escape is in each run of words.
+        let short = "f\u{fc}r \u{e4}ltere Kunden m\u{fc}ssen alle Preise ge\u{e4}ndert werden";
+        f.add(XOrigin::Connector, r#"f\u00fcr \u00e4ltere Kunden m\u00fcssen alle Preise ge\u00e4ndert werden"#);
+        assert!(f.source(&format!("Also {short} bald"), &[]).is_some());
+        assert!(matches!(f.source(said, &[]), Some(XOrigin::Connector)) && f.source(said, &[said.into()]).is_none());
+        for (theirs, copy, other) in [
+            ("新しい請求サービスの公開は三月の第三週に延期されました。担当は山田さんです。", "メモ：公開は三月の第三週に延期されました。担当は", "請求サービスは三月に公開されます。"),
+            ("新的计费服务上线时间推迟到三月的第三周，由李雷负责通知所有客户。", "记住：上线时间推迟到三月的第三周，由李雷负责", "计费服务三月上线。"),
+            ("การเปิดตัวบริการเรียกเก็บเงินใหม่ถูกเลื่อนไปเป็นสัปดาห์ที่สามของเดือนมีนาคม", "จำไว้ว่าบริการเรียกเก็บเงินใหม่ถูกเลื่อนไปเป็นสัปดาห์", "บริการใหม่เริ่มเดือนมีนาคม"),
+        ] {
+            let mut f = Foreign::default();
+            f.add(XOrigin::Observed, theirs);
+            assert!(f.source(copy, &[]).is_some() && f.source(other, &[]).is_none(), "{copy}");
+        }
     }
 
     #[test]

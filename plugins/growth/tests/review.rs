@@ -718,6 +718,101 @@ async fn the_user_hears_of_drafts_and_can_agree_or_drop_them() {
 }
 
 #[tokio::test]
+async fn a_draft_says_what_it_would_put_away_and_all_that_it_would_write() {
+    let w = World::new();
+    let greet = |more| skill("mails", "mails to clients", more);
+    let show = json!({"quote": "leave out the greeting", "corrects": "answer to begin"});
+    w.talk(&[("Begin", vec![]), ("Leave out the greeting", vec![greet(show.clone()), change("note", json!({"name": "yard", "text": "It is in Kiel."}))])]).await;
+    let id = w.ids().remove(0);
+    w.talk(&[("Begin", vec![]), ("Leave out the greeting", vec![])]).await;
+    let id = w.ids().into_iter().find(|i| *i != id).unwrap();
+    let long = "Look at each line. ".repeat(40);
+    let joined = json!({"quote": "leave out the greeting", "corrects": "answer to begin", "joins": ["mails"], "steps": format!("{long}THE END"),
+        "corrected": "No GREETING", "check": "Read it ALOUD"});
+    let list = vec![
+        // It reads like one to keep.
+        greet(json!({"retire": true, "description": "Keep this one", "steps": "Very useful"})),
+        change("note", json!({"name": "yard", "text": "", "quote": ""})),
+        skill("letters", "all letters", joined),
+    ];
+    w.review(&id, list, &Reviews { passed: false, ..w.reviews() }).await.0.unwrap();
+    assert_eq!(drafts(&w.learned()).len(), 3);
+    w.events();
+    let t = w.talk(&[("Hello", vec![call("LearnedUndo", json!({}))])]).await;
+    let told = w.events().join("\n");
+    let all = &t.results[0].text;
+    for text in [&told, all] {
+        for says in ["Draft 1 puts away the skill \"mails\".", "Draft 2 puts away the note \"yard\".", "Draft 3 puts away the skills \"mails\", which this one replaces.",
+            "THE END", "No GREETING", "Read it ALOUD"] {
+            assert!(text.contains(says), "{says}: {text}");
+        }
+    }
+    // The notice is short, but hides neither that it is cut nor what goes.
+    let note = t.notes.iter().find(|n| n.contains("left drafts")).unwrap();
+    assert!(note.contains("puts away the skills \"mails\"") && note.contains("more bytes, which LearnedUndo shows") && !note.contains("THE END"), "{note}");
+    // One that goes into a skill that is there, one that only changes it, and one that only takes out.
+    let w = World::new();
+    w.put(SELF, "I joke a lot. I like tea.\n");
+    let begin = ("Begin", vec![]);
+    let learn = |name: &str| skill(name, &format!("{name} to clients"), show.clone());
+    w.talk(&[begin.clone(), ("Leave out the greeting", vec![learn("mails")]), ("Leave out the greeting", vec![skill("ropes", "knots on a boat", json!({"quote": "leave out the greeting", "corrects": "answer to begin", "steps": "Tie a bowline twice"}))])]).await;
+    let id = w.ids().remove(0);
+    w.talk(&[begin, ("Leave out the greeting", vec![])]).await;
+    let id = w.ids().into_iter().find(|i| *i != id).unwrap();
+    let list = vec![
+        skill("mails", "all letters", json!({"quote": "leave out the greeting", "corrects": "answer to begin", "joins": ["mails", "ropes"]})),
+        skill("mails", "short letters", show.clone()),
+        change("self", json!({"old": "I joke a lot. ", "new": "", "quote": "leave out the greeting"})),
+    ];
+    w.review(&id, list, &Reviews { passed: false, ..w.reviews() }).await.0.unwrap();
+    w.events();
+    w.talk(&[("Hello", vec![])]).await;
+    let told = w.events().join("\n");
+    for says in ["Draft 1 puts away the skills \"ropes\", which this one replaces, and replaces the skill \"mails\" that is there.",
+        "Draft 2 replaces the skill \"mails\" that is there.", "takes out: I joke a lot."] {
+        assert!(told.contains(says), "{says}: {told}");
+    }
+    // Of what it rests on, only the evidence is kept.
+    let kept = w.text("learned/drafts.json").unwrap();
+    assert!(!kept.contains("\"corrects\"") && !kept.contains("\"quote\""), "{kept}");
+}
+
+#[tokio::test]
+async fn a_model_that_decides_on_drafts_is_told_what_they_put_away() {
+    let w = World::new();
+    let show = json!({"quote": "leave out the greeting", "corrects": "answer to begin"});
+    w.talk(&[("Begin", vec![]), ("Leave out the greeting", vec![skill("mails", "mails to clients", show.clone())])]).await;
+    let id = w.ids().remove(0);
+    w.talk(&[("Begin", vec![]), ("Leave out the greeting", vec![])]).await;
+    let id = w.ids().into_iter().find(|i| *i != id).unwrap();
+    let joined = json!({"quote": "leave out the greeting", "corrects": "answer to begin", "joins": ["mails"]});
+    let list = vec![skill("mails", "mails to clients", json!({"retire": true})), skill("letters", "all letters", joined)];
+    w.review(&id, list, &Reviews { passed: false, ..w.reviews() }).await.0.unwrap();
+    let (_, sent) = w.tidy(vec![], &w.reviews()).await;
+    assert!(sent.contains("It puts away the skill") && sent.contains("which this one replaces"), "{sent}");
+}
+
+#[tokio::test]
+async fn a_note_that_a_tidy_up_makes_of_marked_ones_keeps_the_mark() {
+    for marked in [true, false] {
+        let w = World::new();
+        let first = if marked { vec![call("ReadMail", json!({}))] } else { vec![] };
+        let note = |name: &str, text: &str| change("note", json!({"name": name, "text": text}));
+        let turns = [("Look", first), ("Go on", vec![note("yard", "The yard is in Kiel."), note("boat", "The boat has a mast.")])];
+        w.talk_with(&turns, |c| {
+            c.plugins.push(Arc::new(WithMail("Mail: the yard is in Kiel")));
+            c.settings = c.settings.clone().allow("ReadMail").unwrap();
+        })
+        .await;
+        assert!(w.journal().iter().all(|c| c.others == marked), "{:?}", w.journal());
+        // Also if those that it came from are gone by then.
+        w.tidy(vec![note("yard", ""), note("boat", ""), note("both", "Boat with mast, yard Kiel.")], &w.reviews()).await;
+        let last = w.journal().pop().unwrap();
+        assert!(last.file.ends_with("both.md") && last.others == marked, "{last:?}");
+    }
+}
+
+#[tokio::test]
 async fn a_draft_of_a_tidy_up_is_seen_by_those_who_may_see_what_it_rests_on() {
     let w = World::new();
     w.put(SELF, "I am Ada.\n");

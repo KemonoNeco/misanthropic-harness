@@ -1,6 +1,8 @@
 //! What agents keep from one session to the next, and the switches for parts of the harness.
 
 mod common;
+#[path = "common/stores.rs"]
+mod stores;
 use common::*;
 use futures::future::BoxFuture;
 use misan_harness::agent::{Agent, Options};
@@ -9,7 +11,7 @@ use misan_harness::guard::{Answer, Why};
 use misan_harness::model::*;
 use misan_harness::session::{self, Config};
 use misan_harness::settings::Settings;
-use misan_harness::store::{Store, Which};
+use misan_harness::store::Which;
 use misan_harness::tools::mcp::Server;
 use misan_harness::tools::web::{Hit, Search};
 use serde_json::{json, Value};
@@ -139,6 +141,20 @@ async fn a_memory_is_not_replaced_unseen_and_its_earlier_versions_stay() {
     p.run(&[&[read("db")], &many[..]].concat()).await;
     kept(10);
     assert!(std::fs::read_dir(&old).unwrap().any(|e| std::fs::read_to_string(e.unwrap().path()).unwrap().contains("Version 15.")));
+}
+
+/// As the old Notepad saves it.
+#[tokio::test]
+async fn a_memory_in_utf16_is_listed_and_read() {
+    let p = place();
+    let text = "---\ndescription: Größen\n---\nDie Säge ist blau.";
+    let file = p.user_file("saw.md");
+    put(&file, "");
+    std::fs::write(&file, [0xff, 0xfe].into_iter().chain(text.encode_utf16().flat_map(u16::to_le_bytes)).collect::<Vec<u8>>()).unwrap();
+    let (agent, model) = p.run_in(&p.root, &[read("saw")], |_| {}).await;
+    drop(agent);
+    let said = told(&model);
+    assert!(said.contains("Größen") && said.contains("Die Säge ist blau."), "{said}");
 }
 
 fn for_all(name: &str, about: &str, text: &str) -> Call<'static> {
@@ -327,6 +343,39 @@ async fn deleting_puts_away_and_only_the_user_lets_it_go_for_good() {
 }
 
 #[tokio::test]
+async fn deleting_for_good_also_removes_the_versions_from_before_it_was_for_all_projects() {
+    let p = place();
+    p.run(&[save("a", "One", "PRIVATE"), save("a", "Two", "Text."), for_all("a", "Three", "More.")]).await;
+    let old = |place: PathBuf| std::fs::read_dir(place.join("old")).map_or(0, Iterator::count);
+    assert_eq!((old(p.of_project()), old(p.memory().join("user"))), (0, 2));
+    p.user.will(Answer::Yes);
+    let (r, _) = p.run(&[("MemoryDelete", json!({"name": "a", "for_good": true}))]).await;
+    assert!(!r[0].error && r[0].text.contains("with 2 earlier"), "{r:?}");
+    assert_eq!((old(p.of_project()), old(p.memory().join("user"))), (0, 0));
+}
+
+#[tokio::test]
+async fn a_memory_whose_name_is_taken_is_not_offered_in_each_session() {
+    let p = place();
+    p.run(&[save("plan", "The plan of p", "Text."), save("more", "Only there", "Text.")]).await;
+    let new = p.dir.path().join("elsewhere/p");
+    std::fs::create_dir_all(&new).unwrap();
+    std::fs::remove_dir(&p.root).unwrap();
+    let (_, model) = p.run_in(&new, &[save("plan", "Another plan", "Text.")], |_| {}).await;
+    let was = told(&model).split("of a project in ").nth(1).unwrap().split(", a folder").next().unwrap().to_string();
+    p.user.will(Answer::Yes);
+    let (agent, _) = p.run_in(&new, &[("MemoryAdopt", json!({"was_in": was}))], |_| {}).await;
+    let said = &results(&agent)[0].text;
+    assert!(said.contains("plan.md") && said.contains("not offered again"), "{said}");
+    let (_, model) = p.run_in(&new, &[], |_| {}).await;
+    let sent = told(&model);
+    assert!(!sent.contains("MemoryAdopt") && sent.contains("Only there") && sent.contains("Another plan"), "{sent}");
+    // It is still there for the user.
+    let left = said.split("not offered again: ").nth(1).unwrap().split(". Read").next().unwrap();
+    assert!(std::fs::read_to_string(left).unwrap().contains("The plan of p"), "{left}");
+}
+
+#[tokio::test]
 async fn words_find_the_memory_that_fits_best() {
     let p = place();
     p.run(&[
@@ -423,13 +472,13 @@ async fn what_a_connector_gave_is_not_kept_also_after_a_restart() {
     let with = |c: &mut Config| {
         c.mcp = vec![echo.clone()];
         c.settings = c.settings.clone().allow("mcp__*").unwrap().allow("MemorySave").unwrap();
-        c.store = Some(Store::open(&store).unwrap());
+        c.store = Some(stores::open(&store));
     };
     let (agent, _) = p.run_in(&p.root, &[("mcp__crm__echo", json!({"text": ticket})), copy.clone()], with).await;
     let r = results(&agent);
     assert!(!r[0].error && r[1].error && r[1].text.contains("connector"), "{r:?}");
     drop(agent);
-    let id = Store::open(&store).unwrap().list(&Which::default()).unwrap()[0].id.clone();
+    let id = stores::open(&store).list(&Which::default()).unwrap()[0].id.clone();
     let on = |c: &mut Config| {
         with(c);
         c.resume = Some(id.clone());
@@ -451,14 +500,14 @@ async fn the_rest_of_a_long_answer_by_a_connector_is_not_kept_either() {
     let with = |c: &mut Config| {
         c.mcp = vec![echo.clone()];
         c.settings = c.settings.clone().allow("mcp__*").unwrap().allow("Read").unwrap();
-        c.store = Some(Store::open(&store).unwrap());
+        c.store = Some(stores::open(&store));
     };
     let (agent, _) = p.run_in(&p.root, &[("mcp__crm__echo", json!({ "text": long }))], with).await;
     let said = results(&agent).remove(0).text;
     let file = said.rsplit(" is in ").next().unwrap().split(". Read or Grep").next().unwrap().to_string();
     assert!(!said.contains(ticket) && Path::new(&file).is_file(), "{file}");
     drop(agent);
-    let id = Store::open(&store).unwrap().list(&Which::default()).unwrap()[0].id.clone();
+    let id = stores::open(&store).list(&Which::default()).unwrap()[0].id.clone();
     let on = |c: &mut Config| {
         with(c);
         c.resume = Some(id.clone());
@@ -489,7 +538,7 @@ async fn the_list_comes_through_a_summary_and_is_told_once_when_a_session_goes_o
     let config = |resume: Option<String>| {
         let mut c = p.config(model.clone(), &p.root);
         c.options = Options { compact_at: Some(6_000), ..no_retries() };
-        c.store = Some(Store::open(&store).unwrap());
+        c.store = Some(stores::open(&store));
         c.resume = resume;
         c
     };
@@ -502,7 +551,7 @@ async fn the_list_comes_through_a_summary_and_is_told_once_when_a_session_goes_o
     assert!(all.contains("We read a file.") && all.contains("From the plugin memory") && all.contains("on Tuesdays"), "{all}");
     let before = times(&a);
     drop(a);
-    let id = Store::open(&store).unwrap().list(&Which::default()).unwrap()[0].id.clone();
+    let id = stores::open(&store).list(&Which::default()).unwrap()[0].id.clone();
     let mut a = session::start(config(Some(id))).await.unwrap();
     a.go_on(&mut |_| {}).await.unwrap();
     assert_eq!(times(&a), before);

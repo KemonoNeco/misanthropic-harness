@@ -261,14 +261,15 @@ fn uri(path: &Path) -> Result<String, String> {
 /// The files a server knows from now on, and the messages that tell it.
 type News = (Vec<Doc>, Vec<Vec<u8>>);
 
-/// Brings a server up to date about files that changed on disk, and about the one that a call needs.
-fn catch_up(mut docs: Vec<Doc>, path: PathBuf, language: String, text: String) -> Result<News, String> {
+/// Brings a server up to date about files that changed on disk, and about the one that a call needs, if it names one: its path, its
+/// language and its text.
+fn catch_up(mut docs: Vec<Doc>, file: Option<(PathBuf, String, String)>) -> Result<News, String> {
     let mut news = vec![];
     let tell = |what: &str, params: Value| message(json!({"method": format!("textDocument/{what}"), "params": params}));
     let close = |d: &Doc| tell("didClose", json!({"textDocument": {"uri": d.uri}}));
-    let known = docs.iter().position(|d| d.path == path);
     docs.retain_mut(|d| {
-        let now = if d.path == path { Ok(text.clone()) } else { load(&d.path) };
+        let given = file.as_ref().filter(|(path, ..)| d.path == *path);
+        let now = given.map_or_else(|| load(&d.path), |(_, _, text)| Ok(text.clone()));
         let Ok(now) = now else {
             news.push(close(d));
             return false;
@@ -281,7 +282,8 @@ fn catch_up(mut docs: Vec<Doc>, path: PathBuf, language: String, text: String) -
         }
         true
     });
-    if known.is_none() {
+    let Some((path, language, text)) = file else { return Ok((docs, news)) };
+    if docs.iter().all(|d| d.path != path) {
         let doc = Doc { uri: uri(&path)?, version: 1, stamp: stamp(text.as_bytes()), path: path.clone() };
         let item = json!({"uri": doc.uri, "languageId": language, "version": 1, "text": text});
         news.push(tell("didOpen", json!({ "textDocument": item })));
@@ -320,7 +322,7 @@ impl Client {
         #[cfg(windows)]
         wrap.wrap(CreationFlags(0x0800_0000)).wrap(JobObject); // no console window
         #[cfg(unix)]
-        wrap.wrap(ProcessGroup::leader());
+        wrap.wrap(ProcessSession);
         let mut child = wrap.spawn().map_err(|e| {
             format!("The language server {name} could not start: {e}. The user has to install it. Use Grep instead.")
         })?;
@@ -446,10 +448,10 @@ impl Client {
     }
 
     /// Tells the server about a file that a call needs, and about changes to those it knows.
-    async fn show(&self, path: PathBuf, language: String, text: String) -> Result<(), String> {
+    async fn show(&self, file: Option<(PathBuf, String, String)>) -> Result<(), String> {
         let mut open = self.open.lock().await;
         let docs = open.clone();
-        let (docs, news) = aside(move || catch_up(docs, path, language, text)).await??;
+        let (docs, news) = aside(move || catch_up(docs, file)).await??;
         // From here on all or nothing happens, also when the call is dropped.
         if let Ok(room) = self.to.reserve_many(news.len()).await {
             room.zip(news).for_each(|(slot, m)| slot.send(m));
@@ -934,9 +936,7 @@ async fn answer(servers: &Servers, a: Args, n: usize, language: String, job: &Jo
         return Err(format!("The language server {} can't do {what}.", client.name));
     }
     let address = file.as_deref().map(uri).transpose()?;
-    if let Some(f) = file {
-        client.show(f, language, text).await?;
-    }
+    client.show(file.map(|f| (f, language, text))).await?;
     let position = place.as_ref().map(Place::position);
     let params = match operation {
         WorkspaceSymbol => json!({ "query": query }),

@@ -13,18 +13,28 @@ claude = ["dep:anthropic", "misan-harness/claude"]
 anthropic = { version = "0.4", optional = true }
 futures = "0.3.34"
 jiff = { version = "1.1", features = ["serde"] }
+misan-database = { path = "../../crates/database" }
 misan-harness = { path = "../../crates/harness" }
+misan-import = { path = "../../crates/import" }
 misan-plugin-budget = { path = "../../plugins/budget" }
 misan-plugin-clearance = { path = "../../plugins/clearance" }
+misan-plugin-crew = { path = "../../plugins/crew" }
 misan-plugin-engine = { path = "../../plugins/engine" }
 misan-plugin-fence = { path = "../../plugins/fence" }
 misan-plugin-folders = { path = "../../plugins/folders" }
+misan-plugin-goals = { path = "../../plugins/goals" }
+misan-plugin-security = { path = "../../plugins/security" }
 misan-plugin-gpu-pause = { path = "../../plugins/gpu-pause" }
 misan-plugin-growth = { path = "../../plugins/growth" }
 misan-plugin-habits = { path = "../../plugins/habits" }
 misan-plugin-handover = { path = "../../plugins/handover" }
 misan-plugin-heartbeat = { path = "../../plugins/heartbeat" }
+misan-plugin-keep = { path = "../../plugins/keep" }
 misan-plugin-outcomes = { path = "../../plugins/outcomes" }
+misan-plugin-scripts = { path = "../../plugins/scripts" }
+misan-plugin-search = { path = "../../plugins/search" }
+misan-plugin-terminal = { path = "../../plugins/terminal" }
+misan-plugin-traffic = { path = "../../plugins/traffic" }
 misan-plugin-undo = { path = "../../plugins/undo" }
 misan-plugin-upkeep = { path = "../../plugins/upkeep" }
 misan-tui = { path = "../../crates/tui" }
@@ -33,8 +43,8 @@ serde_json = "1.0.157"
 tokio = { version = "1.55.0", features = ["rt-multi-thread", "macros", "signal", "sync", "time"] }
 
 [dev-dependencies]
+misan-database = { path = "../../crates/database", features = ["testing"] }
 misan-testkit = { path = "../../crates/testkit" }
-rusqlite = { version = "0.44", features = ["bundled"] }
 tempfile = "3.27.0"
 tokio = { version = "1.55.0", features = ["test-util"] }
 

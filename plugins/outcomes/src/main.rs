@@ -1,7 +1,8 @@
 //! The outcomes from the command line, for the user and for the skill `evaluate-models`.
 
+use misan_database::{Place, Server};
 use misan_harness::store::Store;
-use misan_plugin_outcomes::log::{Cleared, Log};
+use misan_plugin_outcomes::log::{old_ones_wait, Cleared, Log};
 use misan_plugin_outcomes::proof::{Proof, Try, POINTS};
 use misan_plugin_outcomes::queue::{Export, Queue};
 use misan_plugin_outcomes::report::{checked, to_check, Report};
@@ -12,6 +13,8 @@ use std::process::ExitCode;
 
 const HELP: &str = "\
 outcomes report <folder> [--store <folder>] [--record <folder>]
+    The store is the folder with the saved sessions. Their database is expected beside it, in <folder>-database. If you keep it
+    elsewhere, name that with --database <folder>. This holds for each command with --store.
 outcomes check <folder> --store <folder> [--most 100]
     Shows messages one by one and asks you whether each was a correction.
 outcomes export <folder> --store <folder> --cleared <project>... [--most 20] [--name <model>]...
@@ -68,14 +71,31 @@ fn log(folder: &str) -> Result<Log, String> {
     }
 }
 
-fn store(folder: &str) -> Result<Store, String> {
-    // With the wrong folder, every session would seem to be deleted.
-    let there = Path::new(folder).join("sessions.db").is_file();
-    if there {
-        Store::open(Path::new(folder)).map_err(text)
-    } else {
-        Err(format!("There are no saved sessions in {folder}."))
-    }
+/// With the wrong folder, every session would seem to be deleted. So this only opens what is there, and makes nothing.
+fn store(a: &Args) -> Result<Store, String> {
+    let folder = a.need("store")?;
+    let none = || format!("There are no saved sessions in {folder}.");
+    // By its real path, so that it leads to the same database from everywhere.
+    let real = Path::new(&folder).canonicalize().map_err(|_| none())?;
+    let has_data = |database: &Path| database.join("data").is_dir();
+    let old = format!("{folder} holds sessions of an earlier version. Start the program that made them once, so that it takes them over.");
+    let database = match a.get("database").map(PathBuf::from) {
+        Some(named) if has_data(&named) => named,
+        Some(named) => return Err(format!("There is no database in {}.", named.display())),
+        None => {
+            let mut beside = real.clone().into_os_string();
+            beside.push("-database");
+            let beside = PathBuf::from(beside);
+            match has_data(&beside) {
+                true => beside,
+                false if real.join("sessions.db").is_file() => return Err(old),
+                false => return Err(format!("{} If their database lies elsewhere, name it with --database.", none())),
+            }
+        }
+    };
+    let server = Server::start(&database, &|t| eprintln!("{t}")).map_err(|e| e.to_string())?;
+    let store = Store::in_database(&real, Place::own(server.into())).map_err(text)?;
+    if old_ones_wait(&store).map_err(text)? { Err(old) } else { Ok(store) }
 }
 
 fn text(e: io::Error) -> String {
@@ -104,7 +124,7 @@ fn fenced(title: &str, text: &str) {
 }
 
 fn check(a: &Args) -> Result<(), String> {
-    let (log, store) = (log(a.at(1)?)?, store(&a.need("store")?)?);
+    let (log, store) = (log(a.at(1)?)?, store(a)?);
     let all = to_check(&log, &store, a.number("most", 100)?).map_err(text)?;
     let mut lines = io::stdin().lock().lines();
     for (i, m) in all.iter().enumerate() {
@@ -184,18 +204,21 @@ fn run() -> Result<(), String> {
     let a = Args::new(std::env::args().skip(1))?;
     match a.plain.first().map(String::as_str) {
         Some("report") => {
-            let store = a.get("store").map(|s| store(&s)).transpose()?;
+            let store = a.get("store").map(|_| store(&a)).transpose()?;
             let record = a.get("record").map(PathBuf::from);
             print!("{}", Report::read(&log(a.at(1)?)?, store.as_ref(), record.as_deref()).map_err(text)?);
         }
         Some("check") => check(&a)?,
         Some("export") => {
-            let (log, store) = (log(a.at(1)?)?, store(&a.need("store")?)?);
+            let (log, store) = (log(a.at(1)?)?, store(&a)?);
             let cleared = Cleared::new(a.all("cleared")).map_err(text)?;
             let how = Export { most: a.number("most", 20)?, names: a.all("name"), ..Export::default() };
             let queue = Queue::of(&log);
-            let n = queue.export(&log, &store, &cleared, &how).map_err(text)?;
+            let (n, held_back) = queue.export_and_count(&log, &store, &cleared, &how).map_err(text)?;
             println!("{n} new cases in {}", queue.folder().display());
+            if held_back > 0 {
+                println!("{held_back} were held back, since the user's verdict on one case would stand in another");
+            }
         }
         Some("next") => next(&Queue::at(Path::new(a.at(1)?)))?,
         Some("save") => {

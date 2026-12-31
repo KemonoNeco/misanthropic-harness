@@ -7,7 +7,7 @@ use crate::media::{self, lock, Extras, Media, MediaTool, Scene, POSTING};
 use crate::poll::PollTool;
 use crate::text::line;
 use futures::future::BoxFuture;
-use misan_assistant::host::{self, Front, Host, Show, Speaker, Stage};
+use misan_assistant::host::{self, Cause, Front, Host, Show, Speaker, Stage};
 use misan_harness::guard::Approver;
 use misan_harness::plugin::{Plugin, Registry};
 use misan_harness::session::Config;
@@ -129,8 +129,8 @@ impl Front for Discord {
         self.desk.channel().direct(self.owner)
     }
 
-    fn owner(&self, thread: u64, work: bool) -> Arc<dyn Approver> {
-        Arc::new(Owner { desk: self.desk.clone(), thread, work })
+    fn owner(&self, thread: u64, work: bool, cause: Cause) -> Arc<dyn Approver> {
+        Arc::new(Owner { desk: self.desk.clone(), thread, work, cause })
     }
 
     fn turn(&self, thread: u64) {
@@ -161,10 +161,12 @@ impl Front for Discord {
     fn shape(&self, thread: u64, work: bool, mut c: Config) -> Result<Config, String> {
         if !work {
             c.options.system = self.system(SYSTEM);
-            let own = ["ViewMedia", "ListMedia", "SendPoll"].into_iter().chain(POSTING).filter(|t| *t != "SendMedia" || self.media.is_some());
+            let own = ["ViewMedia", "ListMedia"].into_iter().chain(POSTING).filter(|t| *t != "SendMedia" || self.media.is_some());
             c.tools.get_or_insert_default().extend(own.map(String::from));
             return Ok(c);
         }
+        // It holds at the next start.
+        c.settings.guard(&crate::reach::file(&self.data));
         c.options.system = self.system(WORK);
         c.options.system += &format!("\n\nTo send the owner a file, copy it to {} and post it with SendMedia, which deletes that copy.", misan_harness::settings::display(&self.outbox(thread)));
         if self.servers.is_some() {
@@ -290,8 +292,13 @@ impl Stage for Side {
     }
 
     fn ends(&self, mut answer: String) -> String {
+        // Without the text itself, for which Discord would refuse the answer too.
+        if self.progress.lost() > 0 {
+            answer += "\n-# Discord did not take something that I said before this.";
+        }
         for told in self.progress.told() {
-            answer += &format!("\n-# {}", line(&told, 400));
+            // All of it, since the owner can be asked to agree to it. If it is too long for Discord, `messages` says that it was cut.
+            answer += &format!("\n-# {}", line(&told, usize::MAX));
         }
         answer.trim().into()
     }

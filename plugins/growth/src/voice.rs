@@ -181,8 +181,21 @@ pub fn spec(here: &Here) -> Spec {
     Spec::new(NAME, text, schema)
 }
 
-pub fn plan(here: &Here, input: &Value) -> Result<Plan, String> {
+/// The files that a change can change.
+fn changes(a: &Args) -> Vec<String> {
+    match a.what {
+        What::Myself => [SELF, KEEP].map(String::from).into_iter().chain(a.topics.iter().filter(|t| is_name(t)).map(|t| topics::file(t))).collect(),
+        What::Keep => vec![KEEP.into()],
+        What::Note if is_name(&a.name) => vec![note_file(&a.name)],
+        What::Observation if is_name(&a.name) => vec![topics::file(&a.name)],
+        What::Together => vec![topics::TOGETHER.into()],
+        _ => vec![],
+    }
+}
+
+pub fn plan(here: &Here, input: &Value) -> Result<(Plan, Vec<String>), String> {
     let a: Args = args(NAME, input)?;
+    drafts::has_no_key(input)?;
     let part = match a.what {
         What::Myself | What::Keep | What::Observation | What::Together => here.character,
         What::Note => here.skills,
@@ -201,16 +214,17 @@ pub fn plan(here: &Here, input: &Value) -> Result<Plan, String> {
         return Err("Say why in `reason`.".into());
     }
     let mut text = [&a.new, &a.name, &a.text, &a.reason].map(String::as_str).join("\n");
-    let mut plan = Plan::from(Access::Own);
+    let (mut plan, mut files) = (Plan::from(Access::Own), changes(&a));
     if a.what == What::Draft {
         let id = a.draft.ok_or("Which draft? Give its number in `draft`.")?;
         let d = drafts::get(here, id)?;
         text = format!("{text}\n{}", d.words());
         // Whether the user wrote the skill counts for a draft too.
         plan.always_ask = d.skill && skills::is_the_users(here, &d.input);
+        files = if d.skill { skills::changes(&d.input) } else { args(NAME, &d.input).map(|a| changes(&a)).unwrap_or_default() };
     }
     plan.shapes_self = Some(text);
-    Ok(plan)
+    Ok((plan, files))
 }
 
 /// Where the user wrote these words in this conversation, and the same as evidence. In a review, only what is new counts.
@@ -239,6 +253,18 @@ fn mostly_bans(text: &str) -> bool {
         (all + 1, forbid + usize::from(c.split(|c: char| !c.is_alphanumeric() && !"'’".contains(c)).any(is_ban)))
     });
     forbid * 2 > all
+}
+
+/// Whether a tidy-up had a note or a draft before it that comes from a conversation with text by others. It can make one of several, and
+/// nobody knows which went in. Those that it put away before count too.
+fn read_marked(here: &Here) -> bool {
+    if !matches!(here.mode, Mode::TidyUp { .. }) {
+        return false;
+    }
+    let there = here.learned.names("learned/notes", Some(".md")).into_iter().map(|n| note_file(&n));
+    let batch = here.mode.batch();
+    let gone = here.learned.journal().into_iter().filter(|c| c.batch == batch && c.file.starts_with("learned/notes/")).map(|c| c.file);
+    here.learned.had_others(&there.chain(gone).collect::<Vec<_>>()) || drafts::waiting(here).iter().any(|d| d.others && d.may_go_to(&here.folders))
 }
 
 fn quote(here: &Here, job: &Job, a: &Args) -> Result<String, String> {
@@ -308,7 +334,7 @@ pub fn run(here: &Here, job: &Job) -> Result<String, String> {
     }
     // What a topic rests on can come from a conversation with text by others.
     let topics: Vec<_> = a.topics.iter().map(|t| topics::file(t)).collect();
-    let others = job.heard_others() || here.learned.had_others(&topics);
+    let others = job.heard_others() || here.learned.had_others(&topics) || (a.what == What::Note && read_marked(here));
     let done = if matches!(a.what, What::Myself | What::Note) && here.mode.drafts() {
         files(here, &a).and_then(|_| drafts::add(here, false, job, &evidence, others))
     } else {
@@ -339,7 +365,10 @@ fn apply(here: &Here, a: &Args, evidence: String, others: bool, draft: Option<St
         What::Together => vec![(topics::TOGETHER.into(), Some(topics::with_together(here, &a.text)?))],
         _ => files(here, a)?,
     };
-    let why = Why { draft, ..here.why(&a.reason, evidence, others) };
+    let mut why = Why { draft, ..here.why(&a.reason, evidence, others) };
+    if new.iter().any(|(f, _)| f == SELF) && new.iter().any(|(f, _)| f == KEEP) {
+        why.batch.get_or_insert_with(|| here.learned.next_joined());
+    }
     let made = here.learned.change_held(new, &why, None)?;
     drop(held);
     here.tell(&made, false);
@@ -365,7 +394,9 @@ fn files(here: &Here, a: &Args) -> Result<Vec<(String, Option<String>)>, String>
                 return Err(format!("`text` must be a passage of your character as it is now:\n{now}"));
             }
             let kept = here.learned.read(KEEP).unwrap_or_default();
-            Ok(vec![(KEEP.into(), Some(format!("{kept}- {passage}\n")))])
+            // The user may have edited it, without an end of the last line.
+            let end = if kept.is_empty() || kept.ends_with('\n') { "" } else { "\n" };
+            Ok(vec![(KEEP.into(), Some(format!("{kept}{end}- {passage}\n")))])
         }
         What::Note => {
             if !is_name(&a.name) {
@@ -516,20 +547,21 @@ pub fn undo_spec() -> Spec {
     Spec::new(UNDO, text, schema)
 }
 
-pub fn plan_undo(here: &Here, input: &Value) -> Result<Plan, String> {
+pub fn plan_undo(here: &Here, input: &Value) -> Result<(Plan, Vec<String>), String> {
     let a: UndoArgs = args(UNDO, input)?;
     let mut plan = Plan::from(Access::Own);
     let (id, keep) = match (a.undo, a.back_to, a.drop_draft) {
-        (None, None, None) => return Ok(plan),
-        (None, None, Some(id)) => return drafts::get(here, id).map(|_| plan),
+        (None, None, None) => return Ok((plan, vec![])),
+        (None, None, Some(id)) => return drafts::get(here, id).map(|_| (plan, vec![])),
         (Some(i), None, None) => (i, false),
         (None, Some(i), None) => (i, true),
         _ => return Err("Give either undo, back_to or drop_draft.".into()),
     };
     let back = here.learned.back(id, keep)?;
     plan.always_ask = back.keys().any(|f| f.starts_with("learned/skills/") && here.learned.is_the_users(f));
+    let files = back.keys().cloned().collect();
     plan.shapes_self = Some(back.into_values().flatten().chain([a.reason]).collect::<Vec<_>>().join("\n"));
-    Ok(plan)
+    Ok((plan, files))
 }
 
 /// Takes a change back, or with `keep` makes its files as they were right after it. Gives what changed, and the later changes that went
@@ -556,7 +588,7 @@ pub fn run_undo(here: &Here, job: &Job) -> Result<String, String> {
         return Ok(format!("Draft {id} is gone."));
     }
     let Some(id) = a.undo.or(a.back_to) else {
-        let waiting = drafts::list(here, &drafts::waiting(here), usize::MAX);
+        let waiting = drafts::list(here, &drafts::waiting(here), usize::MAX, usize::MAX);
         let more = if waiting.is_empty() { String::new() } else { format!("\n\nDrafts that wait for the user's yes:{waiting}") };
         return Ok(list(here) + &more);
     };
@@ -596,7 +628,13 @@ pub fn recent(journal: &[Change]) -> Vec<(&Change, usize)> {
 fn list(here: &Here) -> String {
     let journal = here.learned.journal();
     let line = |(c, n): &(&Change, usize)| match (&c.batch, &c.after) {
-        (Some(_), _) => format!("{} | {} | {n} changes made together, taken back together | {}", c.id, c.when, c.reason),
+        (Some(b), _) => {
+            // Of joined skills, which one was made and which went.
+            let files = journal.iter().filter(|o| b.starts_with(crate::learned::JOINED) && o.batch == c.batch);
+            let files: Vec<_> = files.map(|o| format!("{}{}", o.file, if o.after.is_none() { " (put away)" } else { "" })).collect();
+            let files = if files.is_empty() { String::new() } else { format!(": {}", files.join(", ")) };
+            format!("{} | {} | {n} changes made together, taken back together{files} | {}", c.id, c.when, c.reason)
+        }
         (None, None) => format!("{} | {} | {} (put away) | {}", c.id, c.when, c.file, c.reason),
         (None, Some(_)) => format!("{} | {} | {} | {}", c.id, c.when, c.file, c.reason),
     };

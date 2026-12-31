@@ -5,7 +5,9 @@
 
 use super::output::Keeper;
 use super::*;
+use crate::local::LocalOnly;
 use crate::model::{stopped, Message, Model, Request, Stop};
+use crate::wire;
 use encoding_rs::{Encoding, UTF_8, WINDOWS_1252};
 use reqwest::header;
 use serde::Deserialize;
@@ -51,6 +53,13 @@ fn address(text: &str) -> Result<Url, String> {
     Ok(url)
 }
 
+/// The same with the place in the page, which only a browser goes to.
+pub(super) fn address_with_place(text: &str) -> Result<String, String> {
+    let mut url = address(text)?;
+    url.set_fragment(Url::parse(text.trim()).ok().as_ref().and_then(Url::fragment));
+    Ok(url.into())
+}
+
 /// Refuses what may not be loaded, and uses https for every host but this computer.
 fn check(mut url: Url) -> Result<Url, String> {
     if !matches!(url.scheme(), "http" | "https") {
@@ -74,6 +83,11 @@ fn check(mut url: Url) -> Result<Url, String> {
     // Left as it is in a query, a backtick would end the address for the guard, which looks for keys in it.
     if let Some(query) = url.query().filter(|q| q.contains('`')).map(|q| q.replace('`', "%60")) {
         url.set_query(Some(&query));
+    }
+    // So would an apostrophe in a path. In a query it is written like this already.
+    if url.path().contains('\'') {
+        let path = url.path().replace('\'', "%27");
+        url.set_path(&path);
     }
     Ok(url)
 }
@@ -103,7 +117,8 @@ fn why(e: reqwest::Error) -> String {
 
 async fn load(client: reqwest::Client, mut at: Url) -> Result<Loaded, String> {
     for _ in 0..=HOPS {
-        let r = client.get(at.clone()).send().await.map_err(|e| format!("Can't load {at}: {}.", why(e)))?;
+        let r = async { wire::send(wire::Part::Page, &client, client.get(at.clone()).build()?).await };
+        let r = r.await.map_err(|e| format!("Can't load {at}: {}.", why(e)))?;
         let moved = matches!(r.status().as_u16(), 301..=303 | 307 | 308);
         if let Some(to) = r.headers().get(header::LOCATION).filter(|_| moved) {
             let next = at.join(&String::from_utf8_lossy(to.as_bytes())).map_err(|e| e.to_string()).and_then(check);
@@ -136,7 +151,7 @@ fn named(value: &str) -> Option<&str> {
     plain.then_some(value)
 }
 
-async fn read(mut r: reqwest::Response, at: Url) -> Result<Page, String> {
+async fn read(mut r: wire::Answer, at: Url) -> Result<Page, String> {
     let text = |v: &header::HeaderValue| String::from_utf8_lossy(v.as_bytes()).to_lowercase();
     let get = |name| r.headers().get(name).map(text).unwrap_or_default();
     let packed = get(header::CONTENT_ENCODING);
@@ -372,6 +387,12 @@ pub struct Hit {
 
 /// A search service. The harness has none of its own.
 pub trait Search: Send + Sync {
+    /// Where it is, such as `http://127.0.0.1:8888`. Without this, it is not asked in a session that may only use what is on this
+    /// computer. One that is on the user's list, or here, has to connect by [`Clients`](crate::local::Clients).
+    fn address(&self) -> Option<String> {
+        None
+    }
+
     /// With `allowed`, only finds pages of these hosts and those below them. Finds none of `blocked`. What a service
     /// can't leave out itself is left out afterwards. The error is for the model.
     fn search<'a>(
@@ -389,7 +410,7 @@ const TITLE_BYTES: usize = 200;
 const SNIPPET_BYTES: usize = 500;
 const ERROR_BYTES: usize = 1000;
 
-pub struct WebSearch(Spec, Arc<dyn Search>);
+pub struct WebSearch(Spec, Arc<dyn Search>, Option<LocalOnly>);
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -418,7 +439,19 @@ impl WebSearch {
             "additionalProperties": false
         });
         let text = "Searches the web. Gives titles, addresses and short extracts. Read a page with WebFetch.";
-        WebSearch(Spec::new("WebSearch", text, schema), service)
+        WebSearch(Spec::new("WebSearch", text, schema), service, None)
+    }
+
+    /// Only asks a service that this allows.
+    pub fn only(mut self, local: Option<LocalOnly>) -> WebSearch {
+        self.2 = local;
+        self
+    }
+
+    fn may_search(&self) -> Result<(), String> {
+        let Some(local) = &self.2 else { return Ok(()) };
+        // One that says nothing is refused for that.
+        local.check(&self.1.address().unwrap_or_default()).map_err(|why| format!("{why}."))
     }
 }
 
@@ -482,17 +515,24 @@ impl Tool for WebSearch {
     }
     fn plan(&self, input: &Value, _: &Path) -> Result<Plan, String> {
         let a = search_args(input)?;
+        // Before the user is asked about it.
+        self.may_search()?;
         let sends = [vec![a.query], a.allowed_domains, a.blocked_domains].concat().join("\n");
         Ok(Plan { sends: Some(sends), ..Access::Outside.into() })
     }
     fn run(&self, job: Job) -> BoxFuture<'static, Output> {
-        let service = self.1.clone();
+        let (service, may, local) = (self.1.clone(), self.may_search(), self.2.clone());
         Box::pin(async move {
-            let a = match search_args(job.input()) {
+            let a = match may.and_then(|()| search_args(job.input())) {
                 Ok(a) => a,
                 Err(e) => return Output::error(e),
             };
-            match timeout(WAIT, service.search(&a.query, &a.allowed_domains, &a.blocked_domains)).await {
+            let search = async { timeout(WAIT, service.search(&a.query, &a.allowed_domains, &a.blocked_domains)).await };
+            let found = match &local {
+                Some(l) => l.hold(search).await,
+                None => search.await,
+            };
+            match found {
                 Ok(Ok(hits)) => Output::ok(list(hits, &a)),
                 Ok(Err(e)) => {
                     let e = cut(&e, ERROR_BYTES);

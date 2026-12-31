@@ -634,6 +634,8 @@ async fn a_key_in_the_address_is_refused() {
         "/?q=a%27ghp_abcdefghij0123456789abcd%0A",
         "/?k=`ghp_abcdefghij0123456789abcd",
         "/?a=%20&k=`ghp_abcdefghij0123456789abcd",
+        "/it's/ghp_abcdefghij0123456789abcd",
+        "/'ghp_abcdefghij0123456789abcd",
     ] {
         let r = w.fetch(&s.url(path)).await.unwrap_err();
         assert_eq!(r.kind, "privacy", "{path}");

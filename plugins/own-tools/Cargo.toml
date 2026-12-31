@@ -1,0 +1,22 @@
+[package]
+name = "misan-plugin-own-tools"
+version = "0.1.0"
+edition.workspace = true
+publish.workspace = true
+description = "Lets an agent write tools for itself, as scripts that only call guarded tools, once the user agreed to their text."
+
+[dependencies]
+futures = "0.3.34"
+misan-harness = { path = "../../crates/harness" }
+misan-plugin-scripts = { path = "../scripts" }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+sha2 = "0.11.3"
+tempfile = "3.27.0"
+
+[dev-dependencies]
+misan-testkit = { path = "../../crates/testkit" }
+tokio = { version = "1.55.0", features = ["rt-multi-thread", "macros", "time", "sync"] }
+
+[lints.rust]
+unsafe_code = "forbid"

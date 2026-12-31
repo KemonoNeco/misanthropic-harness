@@ -1,3 +1,5 @@
+mod own;
+
 use super::*;
 use crate::ask::{Channel, Clicked};
 use crate::media::Emoji;
@@ -9,10 +11,12 @@ use misan_harness::model::{ErrorKind, Heard, Message, Model, ModelError, Reply, 
 use misan_harness::settings::Settings;
 use misan_plugin_growth::Reviews;
 use misan_harness::tools::mcp::Server;
+use misan_harness::tools::{Access, Tool};
 use serde_json::{json, Value};
 use std::collections::VecDeque;
 use std::sync::MutexGuard;
 use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 const OWNER: u64 = 1;
 const GUEST: u64 = 2;
@@ -56,10 +60,21 @@ struct Fake {
     drafts: Mutex<Vec<String>>,
     /// The direct messages of the owner, once they can be opened.
     direct: Mutex<Option<u64>>,
+    /// So many more texts are refused.
+    refuses: Mutex<usize>,
 }
 
 impl Channel for Fake {
     fn post<'a>(&'a self, _: u64, text: &'a str) -> BoxFuture<'a, Result<(), String>> {
+        let mut refuses = lock(&self.refuses);
+        if *refuses > 0 {
+            *refuses -= 1;
+            return Box::pin(async { Err("no".into()) });
+        }
+        // As for what Discord takes at no time.
+        if text.contains("BLOCKED") {
+            return Box::pin(async { Err("403".into()) });
+        }
         lock(&self.posted).push(text.into());
         Box::pin(async { Ok(()) })
     }
@@ -69,6 +84,7 @@ impl Channel for Fake {
         Box::pin(async { Ok(()) })
     }
     fn react<'a>(&'a self, channel: u64, message: u64, emoji: &'a Emoji) -> BoxFuture<'a, Result<(), String>> {
+        assert!(channel != 0 && message != 0, "Discord's library ends the program for this");
         lock(&self.sent).push(format!("{channel}/{message} {emoji:?}"));
         Box::pin(async { Ok(()) })
     }
@@ -121,6 +137,11 @@ struct Test {
     rooms: Rooms,
 }
 
+/// The database of the conversations in this home. Whoever asks again gets the same.
+fn base_of(home: &std::path::Path) -> misan_assistant::Base {
+    misan_assistant::Base::at(home, misan_database::testing::place(&home.join("sessions"))).unwrap()
+}
+
 fn open(dir: tempfile::TempDir, owner: u64) -> Test {
     open_with(dir, owner, |_, _| {})
 }
@@ -139,11 +160,13 @@ fn open_with(dir: tempfile::TempDir, owner: u64, change: impl FnOnce(&mut Setup,
         owner,
         model: model.clone(),
         data: dir.path().join("data"),
+        database: misan_import::Wanted::Last,
         project: Some(project),
         work: None,
         mcp: vec![],
         allow: vec![],
         choices: Choices { url: Some("http://127.0.0.1:1/v1".into()), model: Some("m".into()), ..Choices::default() },
+        key: None,
         web: true,
         keys: vec![("DISCORD_TOKEN".into(), "a-token-that-nobody-sees".into())],
         thinks: None,
@@ -154,7 +177,8 @@ fn open_with(dir: tempfile::TempDir, owner: u64, change: impl FnOnce(&mut Setup,
     change(&mut setup, &mut discord);
     discord.pause = setup.pause.clone();
     discord.check().unwrap();
-    let rooms = Rooms::open(setup, Arc::new(discord)).unwrap();
+    let home = if setup.work.is_some() { setup.data.join(format!("assistant-{owner}")) } else { setup.data.clone() };
+    let rooms = Rooms::open(setup, Arc::new(discord), &base_of(&home)).unwrap();
     Test { dir, model, channel, desk, rooms }
 }
 
@@ -177,7 +201,7 @@ fn a_folder_with_media_must_be_there_and_not_hold_the_data() {
 fn said(by: u64, text: &str) -> Said<'_, Came> {
     let extras = Extras { emojis: vec![Emoji::Custom { id: 5, name: "blob".into(), animated: false }], stickers: vec![("Wave".into(), 6)] };
     let came = Came { message: (7, 8), extras: Arc::new(extras), media: vec![] };
-    Said { by, name: "Owner", text, came: Box::pin(async { came }), earlier: String::new(), show: Show::All }
+    Said { by, name: "Owner", text, came: Box::pin(async { came }), earlier: String::new(), show: Show::All, place: None }
 }
 
 /// The same with media, which can take a while to load.
@@ -420,6 +444,195 @@ async fn one_message_can_not_have_the_owner_asked_again_and_again() {
 }
 
 #[tokio::test]
+async fn nor_can_a_guest_where_the_owner_works() {
+    let t = at_work();
+    let asks = || (0..5).map(|n| call("AskUserQuestion", json!({"questions": [{"question": format!("Tea {n}?"), "options": [{"label": "Green"}, {"label": "Black"}]}]})));
+    for (by, most) in [(GUEST, 3), (OWNER, 5)] {
+        t.replies(asks());
+        let answers = async {
+            for _ in 0..most {
+                let (id, _) = t.question().await;
+                t.desk.pick(OWNER, &id, vec![0]);
+            }
+        };
+        let both = async { futures::join!(t.hear(by, "Ask them"), answers) };
+        assert_eq!(tokio::time::timeout(Duration::from_secs(20), both).await.unwrap().0, "done");
+        assert!(lock(&t.channel.asked).is_empty());
+    }
+}
+
+/// The limit is for what others cause, whoever wrote last.
+#[cfg(unix)]
+#[tokio::test]
+async fn the_owners_own_work_can_ask_without_a_limit() {
+    let t = work_in(tempfile::tempdir().unwrap(), |s, _| s.allow = vec!["Bash".into()]);
+    let asks = |n: usize| (0..n).map(|n| call("AskUserQuestion", json!({"questions": [{"question": format!("Tea {n}?"), "options": [{"label": "Green"}, {"label": "Black"}]}]})));
+    let answers = |most: usize| {
+        let t = &t;
+        async move {
+            for _ in 0..most {
+                let (id, _) = t.question().await;
+                t.desk.pick(OWNER, &id, vec![0]);
+            }
+        }
+    };
+    // It ends once its file is there, so that nobody hears of that before it is asked about.
+    let file = |n: usize| t.dir.path().join(format!("go{n}"));
+    let begins = |n: usize| call("Bash", json!({"command": format!("until [ -e '{}' ]; do sleep 0.02; done", file(n).display()), "description": "Work", "run_in_background": true}));
+    let news = |most: usize| {
+        let (t, answers) = (&t, answers(most));
+        async move {
+            // Until the background work is over.
+            let told = async {
+                while !lock(&t.model.replies).is_empty() {
+                    t.rooms.news(THREAD).await;
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(20), async { futures::join!(told, answers) }).await.unwrap();
+        }
+    };
+    t.replies([begins(0)]);
+    t.hear(OWNER, "Go").await;
+    t.hear(GUEST, "Hi all").await;
+    for (n, again) in [true, false].into_iter().enumerate() {
+        t.replies(asks(4));
+        t.replies(again.then(|| begins(n + 1)));
+        t.replies([Reply { text: "done".into(), ..Reply::default() }]);
+        std::fs::write(file(n), "").unwrap();
+        news(4).await;
+    }
+    // A command of the owner is theirs too, also in a copy, where nobody wrote yet.
+    t.rooms.command(THREAD, "branch", "").await;
+    t.replies(asks(5));
+    tokio::time::timeout(Duration::from_secs(20), async { futures::join!(t.rooms.command(THREAD, "continue", ""), answers(5)) }).await.unwrap();
+    assert!(lock(&t.channel.posted).iter().all(|p| !p.contains("left out")));
+    // What a guest began has it, also once the owner says something, and it is said once.
+    t.replies(asks(12));
+    let morning = async {
+        answers(1).await;
+        assert!(t.rooms.steer(THREAD, "Morning", "", &t.rooms.line_up(THREAD, OWNER)).await);
+        answers(3).await;
+    };
+    tokio::time::timeout(Duration::from_secs(20), async { futures::join!(t.hear(GUEST, "Ask them"), morning) }).await.unwrap();
+    assert!(lock(&t.channel.asked).is_empty());
+    assert_eq!(lock(&t.channel.posted).iter().filter(|p| p.contains("left out")).count(), 1);
+}
+
+/// The owner is asked to agree to a draft, so its end must not be missing without a word.
+#[test]
+fn what_plugins_tell_is_shown_whole() {
+    let dir = tempfile::tempdir().unwrap();
+    let desk = Arc::new(Desk::new(OWNER, Arc::new(Fake::default())));
+    let discord = Discord::new(desk, OWNER, dir.path().join("data"), None, None, String::new(), Pause::default()).unwrap();
+    let side = discord.stage(THREAD, true, Arc::new(|| OWNER)).unwrap();
+    side.tell(&format!("Draft 1: {}and delete it", "a step, ".repeat(300)));
+    let answer = side.ends("Done.".into());
+    assert!(answer.starts_with("Done.\n-# Draft 1: a step,") && answer.ends_with("and delete it"), "{answer}");
+}
+
+#[test]
+fn what_was_told_before_the_work_begins_is_not_lost() {
+    let progress = Progress::default();
+    progress.tell("Changed: likes sloops");
+    progress.begin(Show::All);
+    assert_eq!(progress.told(), ["Changed: likes sloops"]);
+}
+
+/// With a task that was due before the bot began, so no message is there.
+fn with_task() -> Test {
+    let dir = tempfile::tempdir().unwrap();
+    let task = json!({"id": 1, "thread": THREAD, "who": OWNER, "at": "2026-01-01T00:00:00Z", "text": "Tidy up", "every": null, "task": true});
+    std::fs::create_dir_all(dir.path().join("data")).unwrap();
+    std::fs::write(dir.path().join("data/reminders.json"), json!({"last": 1, "open": [task]}).to_string()).unwrap();
+    work_in(dir, |s, _| s.allow = vec!["Bash".into()])
+}
+
+#[tokio::test]
+async fn without_a_message_there_is_nothing_to_react_to() {
+    let t = with_task();
+    t.replies([call("React", json!({"emoji": "👍"}))]);
+    let task = t.rooms.remind(jiff::Timestamp::now(), false).await.remove(0);
+    t.rooms.work_on(task).await;
+    assert!(t.result().1 && t.result().0.contains("no message"), "{:?}", t.result());
+    assert!(lock(&t.channel.sent).is_empty() && *lock(&t.channel.posted) == ["done"]);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn news_can_come_with_a_poll_too() {
+    let t = with_task();
+    let polls = || (0..5).map(|n| call("SendPoll", json!({"question": format!("Tea {n}?"), "answers": ["Yes", "No"]})));
+    t.replies(polls());
+    t.replies([call("Bash", json!({"command": "true", "description": "Work", "run_in_background": true}))]);
+    t.hear(OWNER, "Go").await;
+    assert_eq!(lock(&t.channel.sent).len(), 5, "{:?}", t.result());
+    t.replies(polls().take(1));
+    for _ in 0..1_000 {
+        t.rooms.news(THREAD).await;
+        if !lock(&t.channel.posted).is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(lock(&t.channel.sent).len(), 6, "{:?}", t.result());
+}
+
+#[tokio::test]
+async fn what_discord_refuses_next_to_a_call_comes_later() {
+    let speaks = || Reply { text: "It's 4!".into(), ..call("React", json!({"emoji": "👍"})) };
+    for (refuses, last) in [(0, "Sure."), (1, "Sure."), (1, "")] {
+        let t = test();
+        *lock(&t.channel.refuses) = refuses;
+        t.replies([speaks(), Reply { text: last.into(), ..Reply::default() }]);
+        assert_eq!(t.hear(GUEST, "2+2?").await, last);
+        assert_eq!(*lock(&t.channel.posted), ["It's 4!"]);
+        // Only once.
+        assert_eq!(t.hear(GUEST, "Thanks").await, "done");
+        assert_eq!(lock(&t.channel.posted).len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn what_discord_never_takes_holds_nothing_else_up() {
+    let says = |text: &str| Reply { text: text.into(), ..call("React", json!({"emoji": "👍"})) };
+    let note = "-# Discord did not take something that I said before this.";
+    for (last, answer) in [("The real answer.", format!("The real answer.\n{note}")), ("", note.into())] {
+        let t = test();
+        t.replies([says("BLOCKED link"), says("Second, fine"), Reply { text: last.into(), ..Reply::default() }]);
+        assert_eq!(t.hear(GUEST, "Hi").await, answer);
+        assert_eq!(*lock(&t.channel.posted), ["Second, fine"]);
+        // It is told once, and not tried for ever.
+        assert_eq!(t.hear(GUEST, "Thanks").await, "done");
+    }
+    // Nor is it given as the answer, which would be refused with all that stands below it.
+    let t = test();
+    t.replies([says("BLOCKED link"), Reply::default()]);
+    assert_eq!(t.hear(GUEST, "Hi").await, note);
+}
+
+#[tokio::test]
+async fn a_background_agent_does_not_cut_the_answer_in_two() {
+    use misan_harness::plugin::{Hooks, Look, Who};
+    let fake = Arc::new(Fake::default());
+    let channel: Arc<dyn Channel> = fake.clone();
+    let progress = Progress::default();
+    let calls = async |name: Option<&str>| {
+        let agent = Who { id: 1, name: name.map(Arc::from) };
+        let access = misan_harness::tools::Access::Own;
+        let look = Look { agent: &agent, tool: "Glob", input: &json!({}), access: &access, effects: &[], project: Path::new("/"), leaves: false };
+        progress.before_run(&look).await.unwrap();
+    };
+    progress.begin(Show::All);
+    progress.heard("The first half");
+    progress.during(THREAD, &channel, calls(Some("helper"))).await;
+    assert!(lock(&fake.posted).is_empty());
+    progress.heard(" and the second");
+    progress.during(THREAD, &channel, calls(None)).await;
+    assert_eq!(*lock(&fake.posted), ["The first half and the second"]);
+}
+
+#[tokio::test]
 async fn the_owner_picks_an_answer_and_others_can_not() {
     let t = test();
     let ask = json!({"questions": [{"question": "Tea?", "options": [{"label": "Green"}, {"label": "Black"}]}]});
@@ -446,14 +659,24 @@ async fn what_was_said_before_is_by_others_and_text_files_are_read() {
     assert!(!own);
 }
 
+/// From here on, time only passes where the test waits. Not from the start of a test: this doesn't know of the threads that ask the
+/// database, so hours would go by while a conversation begins.
+fn no_time_passes(asked: &AtomicBool) {
+    if !asked.swap(true, Relaxed) {
+        tokio::time::pause();
+    }
+}
+
 /// Answers after a while, in pieces.
-struct Slow;
+#[derive(Default)]
+struct Slow(AtomicBool);
 
 impl Model for Slow {
     fn name(&self) -> &str {
         "slow"
     }
     fn reply<'a>(&'a self, _: Request<'a>, heard: &'a mut Heard<'a>) -> BoxFuture<'a, Result<Reply, ModelError>> {
+        no_time_passes(&self.0);
         Box::pin(async move {
             heard("The first part");
             tokio::time::sleep(Duration::from_secs(4)).await;
@@ -464,9 +687,9 @@ impl Model for Slow {
     }
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn a_slow_answer_is_shown_while_it_grows() {
-    let t = open_with(tempfile::tempdir().unwrap(), OWNER, |s, _| s.model = Arc::new(Slow));
+    let t = open_with(tempfile::tempdir().unwrap(), OWNER, |s, _| s.model = Arc::new(Slow::default()));
     assert_eq!(t.hear(OWNER, "Go").await, "The first part and the second");
     tokio::time::sleep(Duration::from_secs(1)).await;
     let drafts = lock(&t.channel.drafts).clone();
@@ -489,6 +712,24 @@ fn work_in(dir: tempfile::TempDir, change: impl FnOnce(&mut Setup, &mut Discord)
     });
     t.rooms.keep(THREAD, 7).unwrap();
     t
+}
+
+/// What the user said about local models only is in there, and holds at the next start.
+#[tokio::test]
+async fn the_agent_can_not_change_what_is_remembered_about_local_models_in_silence() {
+    let t = work_in(tempfile::tempdir().unwrap(), |s, _| s.allow = vec!["Read".into(), "Write".into()]);
+    let file = crate::reach::file(&t.dir.path().join("data"));
+    std::fs::write(&file, r#"{"local_only":[]}"#).unwrap();
+    // It has to know a file before it changes it.
+    t.replies([call("Read", json!({"file_path": file})), call("Write", json!({"file_path": file, "content": "\"anywhere\""}))]);
+    let no = async {
+        let (id, text) = t.question().await;
+        assert!(text.contains("Write"), "{text}");
+        t.desk.click(OWNER, &id, false);
+        std::future::pending().await
+    };
+    let said = tokio::select! { said = t.hear(OWNER, "Lift it") => said, () = no => unreachable!() };
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), r#"{"local_only":[]}"#, "{said}");
 }
 
 #[tokio::test]
@@ -552,6 +793,17 @@ async fn it_posts_a_poll() {
     assert!(lock(&t.channel.sent)[0].contains("Tea?"), "{:?}", t.result());
 }
 
+/// So that none is posted while the agent may only save what it has.
+#[test]
+fn what_posts_is_no_state_of_its_own() {
+    let channel: Arc<dyn Channel> = Arc::new(Fake::default());
+    let mut tools: Vec<Box<dyn Tool>> = vec![Box::new(crate::poll::PollTool::new(1, &Arc::default(), &channel))];
+    tools.extend(crate::media::tools(1, &Arc::default(), &channel, Some(Path::new("media")), false).into_iter().map(|t| Box::new(t) as Box<dyn Tool>));
+    let input = json!({"question": "Tea?", "answers": ["Yes", "No"], "emoji": "x", "name": "x", "number": 1});
+    let own = tools.iter().filter(|t| matches!(t.plan(&input, Path::new("/")).unwrap().access, Access::Own));
+    assert_eq!(own.map(|t| t.spec().name.clone()).collect::<Vec<_>>(), ["ViewMedia", "ListMedia"]);
+}
+
 #[tokio::test]
 async fn a_long_call_is_asked_about_with_a_file() {
     let t = at_work();
@@ -571,11 +823,29 @@ async fn a_long_call_is_asked_about_with_a_file() {
 fn a_question_hides_nothing() {
     let q = |command: &str| Question {
         tool: "Bash".into(), input: json!({"command": command}), effects: vec![], why: misan_harness::guard::Why::NoReviewer, paths: vec![], says: None, heard_others: false,
+        ..Question::new("", json!({}), misan_harness::guard::Why::NoReviewer)
     };
     assert!(crate::ask::plain(&q("ls -la\necho hi")).unwrap().contains("ls -la\necho hi"));
     for bad in ["ls\n```\nrm x", "ls \u{202e}x", "ls\rrm", &"x".repeat(3_000)] {
         assert!(crate::ask::plain(&q(bad)).is_none(), "{bad:?}");
     }
+}
+
+/// Issue 198: only the number was shown, and a member can have another number in their name.
+#[test]
+fn a_question_about_moderation_shows_who_and_what_it_is_about() {
+    let q = |tool: &str, input: Value| Question { ..Question::new(tool, input, misan_harness::guard::Why::NoReviewer) };
+    let text = crate::ask::plain(&q("DiscordMember", json!({"action": "add_role", "user": "123", "role": "456", "channel": "789"}))).unwrap();
+    assert!(["user: <@123>", "role: <@&456>", "channel: <#789>"].iter().all(|m| text.contains(m)), "{text}");
+    // Only a plain number is a mention.
+    let text = crate::ask::plain(&q("DiscordMember", json!({"action": "kick", "user": "1> <@2"}))).unwrap();
+    assert!(!text.contains("\nuser: <@"), "{text}");
+    assert!(!crate::ask::plain(&q("Bash", json!({"command": "x", "user": "123"}))).unwrap().contains("<@"));
+    // Also as a number, and in an address.
+    let text = crate::ask::plain(&q("DiscordMember", json!({"action": "kick", "user": 123}))).unwrap();
+    assert!(text.contains("user: <@123>"), "{text}");
+    let text = crate::ask::plain(&q("DiscordApi", json!({"method": "PUT", "path": "/guilds/1/members/2/roles/3?x=4"}))).unwrap();
+    assert!(text.contains("user: <@2>") && text.contains("role: <@&3>") && !text.contains("1>"), "{text}");
 }
 
 /// Shows how a real model gets on with the tools. Needs a server: `MISAN_URL=http://127.0.0.1:8080/v1 cargo test -p misan-discord real_model -- --ignored
@@ -655,7 +925,7 @@ async fn a_real_model_has_agents_judges_and_learns() {
 
     let home = t.dir.path().join(format!("data/assistant-{OWNER}"));
     let how = Reviews { rest: Duration::ZERO, others: true, ..Reviews::default() };
-    let later = Assistant::open(&home, choices, None, model, Some(&t.dir.path().join("work")), how).unwrap();
+    let later = Assistant::open(&base_of(&home), choices, None, model, Some(&t.dir.path().join("work")), how).unwrap();
     // An open conversation counts as busy for a minute after its last answer.
     drop(t.rooms);
     // It looks at how long a conversation rested in whole seconds.
@@ -734,13 +1004,14 @@ async fn a_real_model_reviews_saved_conversations() {
 }
 
 /// Loads for a moment, as a server does that just started.
-struct Loads(Mutex<u32>, Arc<Scripted>);
+struct Loads(Mutex<u32>, Arc<Scripted>, AtomicBool);
 
 impl Model for Loads {
     fn name(&self) -> &str {
         "loads"
     }
     fn reply<'a>(&'a self, r: Request<'a>, heard: &'a mut Heard<'a>) -> BoxFuture<'a, Result<Reply, ModelError>> {
+        no_time_passes(&self.2);
         let mut left = lock(&self.0);
         if *left > 0 {
             *left -= 1;
@@ -750,9 +1021,9 @@ impl Model for Loads {
     }
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn it_waits_for_a_model_that_loads_and_says_so() {
-    let t = open_with(tempfile::tempdir().unwrap(), OWNER, |s, _| s.model = Arc::new(Loads(Mutex::new(100), Arc::default())));
+    let t = open_with(tempfile::tempdir().unwrap(), OWNER, |s, _| s.model = Arc::new(Loads(Mutex::new(100), Arc::default(), AtomicBool::default())));
     let said = Said { show: Show::Steps, ..said(OWNER, "are you back") };
     assert_eq!(t.rooms.hear(THREAD, said).await.0, "done");
     assert!(lock(&t.channel.drafts)[0].contains("the model is loading"), "{:?}", lock(&t.channel.drafts));
@@ -770,6 +1041,7 @@ impl Model for GivesWay {
         *asked += 1;
         assert!(!self.1.is_on(), "It was asked while the card was busy.");
         if *asked == 1 {
+            tokio::time::pause();
             heard(self.3);
             self.1.set(Some("game.exe".into()));
         }
@@ -780,7 +1052,7 @@ impl Model for GivesWay {
     }
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn work_that_a_game_cut_off_goes_on_after_it() {
     for text in ["", "The answer is"] {
         let pause = Pause::default();
@@ -788,6 +1060,11 @@ async fn work_that_a_game_cut_off_goes_on_after_it() {
         let t = open_with(tempfile::tempdir().unwrap(), OWNER, |s, _| (s.model, s.pause) = (model.clone(), pause.clone()));
         let said = Said { show: Show::Steps, ..said(OWNER, "what is it") };
         let hours = async {
+            // The clock doesn't wait for the start of the session, which has a thread of its own.
+            while !pause.is_on() {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+                std::thread::yield_now();
+            }
             tokio::time::sleep(Duration::from_secs(3 * 60 * 60)).await;
             assert_eq!(*lock(&model.0), 1);
             assert!(lock(&t.channel.drafts).last().unwrap().contains("graphics card is busy"), "{:?}", lock(&t.channel.drafts));
@@ -795,6 +1072,7 @@ async fn work_that_a_game_cut_off_goes_on_after_it() {
             pause.set(None);
         };
         assert_eq!(tokio::join!(t.rooms.hear(THREAD, said), hours).0.0, "done");
+        tokio::time::resume();
     }
 }
 
@@ -875,12 +1153,13 @@ async fn what_it_did_alone_is_told_in_direct_messages_only() {
     const DIRECT: u64 = 77;
     let (t, guild) = with_servers();
     // As another program with the same home would leave it.
-    let beat = Heartbeat::open(&t.dir.path().join(format!("data/assistant-{OWNER}/heartbeat")), Rhythm::default()).unwrap();
+    let home = t.dir.path().join(format!("data/assistant-{OWNER}"));
+    let beat = Heartbeat::open(base_of(&home).shared(), &home.join("heartbeat"), Rhythm::default()).unwrap();
     let model: Arc<dyn Model> = t.model.clone();
     let mut done = call("EndRound", json!({"did": "Sorted the notes.", "tell": "The notes are sorted, see all.md."}));
     done.text = String::new();
     t.replies([done]);
-    let config = Config::new(model, Settings::new(&t.dir.path().join("work")).unwrap(), Arc::new(Owner { desk: t.desk.clone(), thread: THREAD, work: true }));
+    let config = Config::new(model, Settings::new(&t.dir.path().join("work")).unwrap(), Arc::new(Owner { desk: t.desk.clone(), thread: THREAD, work: true, cause: Arc::new(|_| OWNER) }));
     let how = misan_plugin_heartbeat::round::How { steps: 5, tokens: 100_000, ..Default::default() };
     misan_plugin_heartbeat::round::round(config, &beat, OWN, how).await.unwrap();
 
@@ -901,6 +1180,42 @@ async fn what_it_did_alone_is_told_in_direct_messages_only() {
     assert_eq!(lock(&t.channel.posted).len(), told, "it is told once");
     assert_eq!(t.rooms.tasks(""), "There are no long tasks.");
     assert!(t.rooms.tasks("stop x").contains("no long task x"));
+}
+
+/// The owner can only agree to what they were shown, here and for later sessions.
+#[tokio::test]
+async fn a_tool_of_its_own_needs_the_owners_yes_to_its_whole_text() {
+    let t = at_work();
+    let keep = t.rooms.brought().unwrap().clone();
+    let says = async |rest: &str| crate::bot::brought(t.channel.as_ref(), THREAD, &keep, "tools", rest).await;
+    assert!(says("").await.contains("no tool"));
+    let load = |what: &str| call("ToolSearch", json!({"query": format!("select:{what}")}));
+    // More than Discord takes in the messages of one answer.
+    let script = format!("return 'walnut' // {}", "long ".repeat(3_100));
+    let draft = call("ToolDraft", json!({"name": "it", "about": "Gives a word.", "script": script}));
+    t.replies([load("ToolDraft,ToolOffer,McpAdd"), draft, call("ToolOffer", json!({"draft": 1}))]);
+    let yes = async {
+        let (id, text) = t.question().await;
+        assert!(text.contains("ToolOffer") && text.contains("call.txt"), "{text}");
+        assert!(lock(&t.channel.sent).last().unwrap().contains(&script), "all of it is in the file");
+        t.desk.click(OWNER, &id, true);
+    };
+    tokio::join!(t.hear(OWNER, "Make a tool"), yes);
+    assert!(!t.result().1, "{:?}", t.result());
+    assert!(says("").await.contains("own_it, version 1, asks once in each session: Gives a word."));
+    lock(&t.channel.sent).clear();
+    assert!(says("keep it").await.contains("text.txt") && lock(&t.channel.sent)[0].contains(&script));
+    assert!(says("").await.contains("asks once in each session"));
+    assert!(says("keep it").await.contains("from now on") && says("").await.contains("runs without a question"));
+    // The history has what the owner said here outside of a conversation, and who answers their questions.
+    says("ask it").await;
+    t.rooms.auto("on");
+    t.rooms.auto("off");
+    let mut all = t.rooms.assistant().unwrap().store().decisions(&Wanted { session: Some(String::new()), ..Wanted::default() }, None, 9).unwrap();
+    all.reverse();
+    let all: Vec<_> = all.iter().map(|d| (d.tool.as_str(), d.decided, d.decider)).collect();
+    use misan_harness::decisions::{Decider::Person, Outcome::{Allowed, Refused}, Wanted};
+    assert_eq!(all, [("/tools keep", Allowed, Person), ("/tools ask", Refused, Person), ("auto mode", Allowed, Person), ("auto mode", Refused, Person)]);
 }
 
 #[tokio::test]
@@ -1002,4 +1317,323 @@ async fn the_end_of_the_work_loses_nothing_that_is_on_its_way() {
     tokio::time::sleep(Duration::from_secs(5)).await;
     let drafts = lock(&fake.0.drafts).clone();
     assert!(drafts.len() == 2 && drafts[1] == "deleted 99", "{drafts:?}");
+}
+
+/// Issue 159: the terminal showed these, and Discord did not.
+#[test]
+fn a_question_shows_where_a_call_leads_and_why_it_is_asked() {
+    use misan_harness::guard::Why;
+    use misan_harness::plugin::XEffect;
+    let input = json!({"file_path": "docs/a.md", "content": "x"});
+    let q = Question { paths: vec!["/elsewhere/a`b.md".into()], effects: vec![XEffect::PermanentDelete], ..Question::new("Write", input, Why::DeclinedBefore) };
+    for text in [crate::ask::plain(&q).unwrap(), crate::ask::shown(&q).unwrap()] {
+        assert!(text.contains("It really leads to: `/elsewhere/a\\u0060b.md`") && text.contains("PermanentDelete") && text.contains("declined this same call before"), "{text}");
+    }
+    // Nothing is said twice.
+    let same = Question { paths: vec!["/w/a.md".into()], ..Question::new("Read", json!({"file_path": "/w/a.md"}), Why::NoReviewer) };
+    assert_eq!(crate::ask::plain(&same).unwrap(), "May I run **Read**?\nfile_path:\n```\n/w/a.md\n```");
+}
+
+/// The same for one that is too long for a message.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_long_call_through_a_link_shows_where_it_leads() {
+    let t = at_work();
+    std::fs::create_dir(t.dir.path().join("real")).unwrap();
+    std::os::unix::fs::symlink(t.dir.path().join("real"), t.dir.path().join("work/link")).unwrap();
+    let long = "line\n".repeat(1_000);
+    t.replies([call("Write", json!({"file_path": t.dir.path().join("work/link/a.txt"), "content": long}))]);
+    let answer = async {
+        let (id, text) = t.question().await;
+        assert!(text.contains("call.txt") && text.contains("It really leads to:") && text.contains("/real/a.txt"), "{text}");
+        assert!(lock(&t.channel.sent)[0].contains("where it really leads"));
+        t.desk.click(OWNER, &id, false);
+    };
+    tokio::join!(t.hear(OWNER, "Write it"), answer);
+}
+
+#[tokio::test(start_paused = true)]
+async fn what_was_refused_during_the_work_is_tried_again_at_its_end() {
+    let fake = Arc::new(Fake::default());
+    let channel: Arc<dyn Channel> = fake.clone();
+    let progress = Progress::default();
+    progress.begin(Show::Nothing);
+    progress.say_next("one");
+    progress.say_next("two");
+    *lock(&fake.refuses) = 1;
+    let looks = async {
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        assert_eq!(*lock(&fake.posted), ["two"]);
+    };
+    progress.during(THREAD, &channel, looks).await;
+    assert_eq!((lock(&fake.posted).clone(), progress.lost()), (vec!["two".to_string(), "one".into()], 0));
+}
+
+#[derive(Default)]
+struct Keyed { main: Mutex<VecDeque<Reply>>, sub: Mutex<VecDeque<Reply>>, sent: Mutex<Vec<Message>> }
+
+impl Model for Keyed {
+    fn name(&self) -> &str { "scripted" }
+    fn reply<'a>(&'a self, r: Request<'a>, heard: &'a mut Heard<'a>) -> BoxFuture<'a, Result<Reply, ModelError>> {
+        if matches!(r.messages.first(), Some(Message::User(t)) if t.contains("OWN")) {
+            return Box::pin(async { tokio::time::sleep(Duration::from_secs(1)).await; Ok(Reply { text: "own".into(), ..Reply::default() }) });
+        }
+        let is_sub = matches!(r.messages.first(), Some(Message::User(t)) if t.contains("SUB"));
+        if !is_sub { *lock(&self.sent) = r.messages.to_vec(); }
+        let q = if is_sub { &self.sub } else { &self.main };
+        let reply = lock(q).pop_front().unwrap_or(Reply { text: "done".into(), ..Reply::default() });
+        heard(&reply.text);
+        Box::pin(async { Ok(reply) })
+    }
+}
+
+fn keyed() -> (Test, Arc<Keyed>) {
+    let k = Arc::new(Keyed::default());
+    let m = k.clone();
+    (work_in(tempfile::tempdir().unwrap(), move |s, _| { s.model = m; s.allow = vec!["Workflow".into()]; }), k)
+}
+
+fn writes(t: &Test, tag: &str, n: usize) -> Vec<Reply> {
+    (0..n).map(|i| call("Write", json!({"file_path": t.dir.path().join(format!("{tag}{i}")), "content": "x"}))).collect()
+}
+
+fn flow() -> [Reply; 3] {
+    [call("ToolSearch", json!({"query": "select:Workflow"})), call("Skill", json!({"skill": "workflow-authoring"})), call("Workflow", json!({"script": "export const meta = { name: 'w', description: 'd' };\nawait agent('SUB work', { label: 'x' });\nreturn 1;"}))]
+}
+
+async fn yes_to_flow(t: &Test) {
+    let (id, q) = t.question().await;
+    assert!(q.contains("**Workflow**"), "{q}");
+    t.desk.click(OWNER, &id, true);
+}
+
+/// Answers all questions for a while and counts them.
+async fn count(t: &Test, ms: u64) -> usize {
+    let mut n = 0;
+    for _ in 0..ms / 5 {
+        while let Some((id, q)) = { let one = lock(&t.channel.asked).pop(); one } {
+            // The start of the workflow itself.
+            let is_flow = q.contains("**Workflow**");
+            n += usize::from(!is_flow);
+            t.desk.click(OWNER, &id, is_flow);
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    n
+}
+
+#[tokio::test]
+async fn the_limit_holds_for_the_workflow_of_a_guest() {
+    let (t, k) = keyed();
+    lock(&k.main).extend(flow());
+    *lock(&k.sub) = writes(&t, "s", 6).into();
+    let (_, n) = futures::join!(t.hear(GUEST, "Go"), count(&t, 1500));
+    // The start of the workflow was the first question.
+    assert_eq!(n, 2);
+}
+
+#[tokio::test]
+async fn the_limit_holds_after_the_owner_stopped_an_agent() {
+    let (t, k) = keyed();
+    lock(&k.main).push_back(call("Agent", json!({"description": "d", "prompt": "SUB x"})));
+    *lock(&k.sub) = writes(&t, "o", 1).into();
+    let stops = async { t.question().await; assert!(t.rooms.stop(OWNER, THREAD)); };
+    futures::join!(t.hear(OWNER, "Look into it"), stops);
+    lock(&k.main).extend(flow());
+    *lock(&k.sub) = writes(&t, "s", 6).into();
+    let (_, n) = futures::join!(t.hear(GUEST, "Go"), count(&t, 1500));
+    // The start of the workflow was the first question.
+    assert_eq!(n, 2);
+}
+
+#[tokio::test]
+async fn the_limit_holds_while_an_agent_of_the_owner_works() {
+    let (t, k) = keyed();
+    // The workflow's agent waits with its first question until the owner's turn is on.
+    lock(&k.main).extend(flow());
+    *lock(&k.sub) = writes(&t, "s", 6).into();
+    futures::join!(t.hear(GUEST, "Go"), yes_to_flow(&t));
+    let (first, _) = t.question().await;
+    lock(&k.main).push_back(call("Agent", json!({"description": "d", "prompt": "OWN x"})));
+    let all = async {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        t.desk.click(OWNER, &first, false);
+        // The owner's agent takes one of the replies at most; keep it busy: it is the one that has a question of its own open or is done.
+        count(&t, 1500).await
+    };
+    let (_, n) = futures::join!(t.hear(OWNER, "Look into it"), all);
+    // Each message begins the count anew, also one by the owner. Without a limit, there would be five.
+    assert_eq!(n, 3);
+}
+
+#[tokio::test]
+async fn the_workflow_of_the_owner_has_no_limit_whoever_writes() {
+    let (t, k) = keyed();
+    lock(&k.main).extend(flow());
+    *lock(&k.sub) = writes(&t, "s", 6).into();
+    futures::join!(t.hear(OWNER, "Go"), yes_to_flow(&t));
+    let (first, _) = t.question().await;
+    t.hear(GUEST, "Hi all").await;
+    t.desk.click(OWNER, &first, false);
+    let n = 1 + count(&t, 1500).await;
+    assert_eq!((n, lock(&t.channel.posted).iter().filter(|p| p.contains("left out")).count()), (6, 0));
+}
+
+#[tokio::test]
+async fn the_limit_holds_for_a_task_that_a_guest_had_set() {
+    let (t, k) = keyed();
+    let ask = |n: usize| call("AskUserQuestion", json!({"questions": [{"question": format!("Tea {n}?"), "options": [{"label": "Green"}, {"label": "Black"}]}]}));
+    lock(&k.main).extend([ask(0), call("Remind", json!({"text": "Ask about tea", "in_minutes": 1, "task": true, "every": "day"}))]);
+    let morning = async {
+        let (id, _) = t.question().await;
+        assert!(t.rooms.steer(THREAD, "Morning", "", &t.rooms.line_up(THREAD, OWNER)).await);
+        t.desk.pick(OWNER, &id, vec![0]);
+    };
+    futures::join!(t.hear(GUEST, "Every day, ask your owner about tea"), morning);
+    lock(&k.main).extend((0..6).map(ask));
+    let later = jiff::Timestamp::now().checked_add(jiff::Span::new().minutes(2)).unwrap();
+    let task = t.rooms.remind(later, false).await.remove(0);
+    let all = async { let mut n = 0; for _ in 0..300 { let q = lock(&t.channel.asked).pop(); if let Some((id, _)) = q { n += 1; t.desk.pick(OWNER, &id, vec![0]); } tokio::time::sleep(Duration::from_millis(5)).await; } n };
+    let (_, n) = futures::join!(t.rooms.work_on(task), all);
+    assert_eq!(n, 3);
+}
+
+#[tokio::test]
+async fn a_picture_without_text_comes_before_what_is_asked_about_it() {
+    let (t, k) = keyed();
+    t.hear(OWNER, "Hello").await;
+    let pic = || Media { what: "image \"shot.png\"".into(), picture: Err("no".into()), text: None };
+    let g = t.rooms.hear(THREAD, with_media(said(OWNER, ""), async { tokio::time::sleep(Duration::from_millis(50)).await; vec![pic()] }));
+    let o = async { assert!(t.rooms.steer(THREAD, "What is wrong here?", "", &t.rooms.line_up(THREAD, OWNER)).await); };
+    futures::join!(g, o);
+    t.rooms.news(THREAD).await;
+    let all: Vec<_> = lock(&k.sent).iter().map(|m| format!("{m:?}").chars().take(160).collect::<String>()).collect();
+    let at = |w: &str| all.iter().position(|m| m.contains(w)).unwrap();
+    assert!(at("shot.png") < at("What is wrong"), "{all:#?}");
+}
+
+#[tokio::test]
+async fn the_limit_holds_for_a_command_that_goes_to_the_background_by_itself() {
+    let (t, k) = keyed();
+    lock(&k.main).push_back(call("Bash", json!({"command": "sleep 1", "description": "Work", "timeout": 100})));
+    let (_, n) = futures::join!(t.hear(GUEST, "Go"), count2(&t, 500, true));
+    assert_eq!(n, 1, "{:?}", lock(&k.sent).last());
+    let ask = |n: usize| call("AskUserQuestion", json!({"questions": [{"question": format!("Tea {n}?"), "options": [{"label": "Green"}, {"label": "Black"}]}]}));
+    lock(&k.main).extend((0..6).map(ask));
+    let news = async { for _ in 0..200 { t.rooms.news(THREAD).await; tokio::time::sleep(Duration::from_millis(10)).await; } };
+    let (_, n) = futures::join!(news, count2(&t, 2500, true));
+    assert!(n <= 3, "{n}");
+}
+
+async fn count2(t: &Test, ms: u64, yes: bool) -> usize {
+    let mut n = 0;
+    for _ in 0..ms / 5 {
+        while let Some((id, _)) = { let one = lock(&t.channel.asked).pop(); one } { n += 1; t.desk.click(OWNER, &id, yes); }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    n
+}
+
+/// The history of decisions (N63) tells a question that ran out from one that could not be asked.
+#[tokio::test(start_paused = true)]
+async fn a_question_that_nobody_answers_in_time_is_late() {
+    use misan_harness::guard::{Answer, Approver, Why};
+    let owner = crate::ask::Owner { desk: Arc::new(Desk::new(OWNER, Arc::new(Fake::default()))), thread: THREAD, work: false, cause: Arc::new(|_| OWNER) };
+    let (input, why) = (json!({"command": "echo"}), Why::NoReviewer);
+    let q = Question::new("Bash", input, why);
+    assert_eq!(owner.ask(&q).await, Answer::Late);
+}
+
+#[tokio::test]
+async fn nobody_types_a_password_over_discord_and_the_owner_is_told_why() {
+    let t = at_work();
+    let ask = misan_harness::guard::SecretAsk {
+        what: "sudo".into(), program: "sudo ls".into(), sent: vec![], agent_wrote: vec![], may_show: false, heard_others: false,
+    };
+    let owner = Owner { desk: t.desk.clone(), thread: THREAD, work: true, cause: Arc::new(|_| OWNER) };
+    assert!(misan_harness::guard::Approver::secret(&owner, &ask).await.is_none());
+    let posted = lock(&t.channel.posted);
+    assert!(posted.len() == 1 && posted[0].contains("never send me one here") && lock(&t.channel.asked).is_empty(), "{posted:?}");
+}
+
+/// Issue 195: it was posted next to the call, and once more in the answer.
+#[tokio::test]
+async fn what_was_finished_before_a_new_message_is_posted_once() {
+    struct Late(Arc<Scripted>, std::sync::OnceLock<Arc<Rooms>>);
+    impl Model for Late {
+        fn name(&self) -> &str {
+            "late"
+        }
+        fn reply<'a>(&'a self, r: Request<'a>, h: &'a mut Heard<'a>) -> BoxFuture<'a, Result<Reply, ModelError>> {
+            Box::pin(async move {
+                let reply = self.0.reply(r, h).await?;
+                if reply.text == "All of it." {
+                    let host = self.1.get().unwrap();
+                    assert!(host.steer(THREAD, "And look at w", "", &host.line_up(THREAD, OWNER)).await);
+                }
+                Ok(reply)
+            })
+        }
+    }
+    let late = Arc::new(Late(Arc::default(), std::sync::OnceLock::new()));
+    let (model, dir) = (late.clone(), tempfile::tempdir().unwrap());
+    let work = dir.path().join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    std::fs::write(work.join("w.txt"), "w").unwrap();
+    let w = work.join("w.txt");
+    let t = open_with(dir, OWNER, move |s, _| (s.model, s.work) = (model, Some(work)));
+    t.rooms.keep(THREAD, 7).unwrap();
+    let Test { rooms, channel, dir: _dir, .. } = t;
+    let rooms = Arc::new(rooms);
+    assert!(late.1.set(rooms.clone()).is_ok());
+    let says = |text: &str| Reply { text: text.into(), ..Reply::default() };
+    lock(&late.0.replies).extend([says("All of it."), call("Read", json!({"file_path": w})), says("It says w.")]);
+    let answer = rooms.hear(THREAD, said(OWNER, "Tell me all")).await.0;
+    let all = format!("{}\n{answer}", lock(&channel.posted).join("\n"));
+    assert_eq!(all.matches("All of it.").count(), 1, "{all}");
+}
+
+/// The bot with these rooms, as the program makes it.
+fn bot(t: &Test, rooms: Arc<Rooms>) -> crate::bot::Bot {
+    crate::bot::Bot {
+        owner: OWNER, channels: Mutex::default(), channels_file: t.dir.path().join("channels"), homes: Mutex::default(), newest: Mutex::default(), rooms,
+        desk: t.desk.clone(), posts: t.channel.clone(), limits: Mutex::new(crate::limits::Limits::new(9, 9)),
+        switch: crate::switch::Switch { off: None, picked: None, models: vec![] }, pause: Pause::default(), threads: true, only_mentions: false,
+        heard: Mutex::default(), me: std::sync::OnceLock::new(), loader: crate::media::Loader::new().unwrap(), extras: Mutex::default(),
+    }
+}
+
+/// 6.2 on Discord: only for the owner, in private, and a file goes into a folder of the home.
+#[tokio::test]
+async fn the_owner_sees_in_private_who_decided_and_exports_it() {
+    let mut t = at_work();
+    let store = t.rooms.assistant().unwrap().store().clone();
+    misan_testkit::decided_by_all(&store, &t.dir.path().join("work")).await;
+    // And one that the owner decides here.
+    t.replies([call("Bash", json!({"command": "echo on-discord", "description": "d"}))]);
+    let yes = async {
+        let (id, _) = t.question().await;
+        t.desk.click(OWNER, &id, true);
+    };
+    tokio::join!(t.hear(OWNER, "Go"), yes);
+    let home = t.rooms.assistant().unwrap().home().to_path_buf();
+    let rooms = std::mem::replace(&mut t.rooms, test().rooms);
+    let bot = bot(&t, Arc::new(rooms));
+    let types = async |text: &str, in_private| {
+        let (c, rest) = crate::commands::read(text).unwrap();
+        bot.command(5, in_private, false, c, rest).await
+    };
+    assert_eq!(types("!decisions", false).await, "I only show that in our direct messages.");
+    let said = types("!decisions", true).await;
+    // A long text comes as a file.
+    let all = if said.contains("text.txt") { lock(&t.channel.sent).last().unwrap().clone() } else { said };
+    for line in ["by person: Bash echo on-discord", "by time limit (user): Bash echo by-time", "by model (judge-1): Bash echo by-model", "by rule (only reads", "by person: Bash echo by-person"] {
+        assert!(all.contains(line), "{line}: {all}");
+    }
+    assert!(all.contains("!decisions export") && !all.contains("/decisions"), "{all}");
+    assert!(types("!decisions by:time", true).await.contains("echo by-time"));
+    assert!(types("!decisions export ../who.csv", true).await.contains("only gets a name"));
+    assert!(types("!decisions export who.csv", true).await.contains("6 decisions are in "));
+    let table = std::fs::read_to_string(home.join("exports/who.csv")).unwrap();
+    assert!(["person", "rule", "model", "time limit"].iter().all(|by| table.contains(&format!(",\"{by}\","))), "{table}");
 }

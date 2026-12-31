@@ -1,6 +1,8 @@
 //! Reaching an agent while it works, from the user and from other sessions.
 
 mod common;
+#[path = "common/stores.rs"]
+mod stores;
 use common::*;
 use futures::future::BoxFuture;
 use misan_harness::agent::{Agent, Ended, Event, Listener};
@@ -9,7 +11,7 @@ use misan_harness::model::*;
 use misan_harness::plugin::{Hooks, Plugin, Registry, Then, Told};
 use misan_harness::session::{self, Config};
 use misan_harness::settings::Settings;
-use misan_harness::steer::{Address, When};
+use misan_harness::steer::{Address, Steer, When};
 use misan_harness::tools::{Access, Output, Plan, Spec, Tool};
 use serde_json::{json, Value};
 use std::io;
@@ -379,6 +381,66 @@ async fn a_message_for_now_also_stops_the_calls_that_wait_to_run_beside_each_oth
 /// Ends the turn after the first call.
 struct Ender(Mutex<bool>);
 
+/// Says something with a stop, once as a reply ends, or once while the agent hears a message. The stop can also come by itself.
+struct Late(Arc<Mutex<Option<Steer>>>, bool, bool);
+
+impl Late {
+    fn speaks(&self) {
+        if let Some(s) = self.0.lock().unwrap().take() {
+            if self.2 {
+                s.say(When::Now, "do this instead");
+                s.stop();
+            } else {
+                s.stop_and_say("do this instead");
+            }
+        }
+    }
+}
+
+impl Hooks for Late {
+    fn user_message<'a>(&'a self, _: &'a Told<'a>) -> BoxFuture<'a, Then> {
+        Box::pin(async {
+            if !self.1 {
+                self.speaks();
+            }
+            Then::GoOn
+        })
+    }
+    fn turn_ending<'a>(&'a self, _: &'a misan_harness::plugin::Ending<'a>) -> BoxFuture<'a, Option<String>> {
+        Box::pin(async {
+            if self.1 {
+                self.speaks();
+            }
+            None
+        })
+    }
+}
+
+struct SpeaksLate(Arc<Mutex<Option<Steer>>>, bool, bool);
+
+impl Plugin for SpeaksLate {
+    fn name(&self) -> &str {
+        "late"
+    }
+    fn register(&self, to: &mut Registry) -> io::Result<()> {
+        to.hooks(Late(self.0.clone(), self.1, self.2));
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn a_message_with_a_stop_is_answered_however_late_it_comes() {
+    for (at_the_end, apart) in [(true, false), (true, true), (false, false)] {
+        let late = Arc::new(Mutex::new(None));
+        let by = late.clone();
+        let mut s = set(vec![says("one"), says("two")], |c| c.plugins.push(Arc::new(SpeaksLate(by, at_the_end, apart)))).await;
+        *late.lock().unwrap() = Some(s.agent.steer());
+        let end = s.go().await.unwrap();
+        assert_eq!(end, Ended::Answer(if at_the_end { "two" } else { "one" }.into()), "{at_the_end}");
+        assert!(matches!(s.last().last(), Some(Message::User(t)) if t == "do this instead"), "{:?}", s.last());
+    }
+}
+
 /// Never comes back from looking at the first call, and says that it began.
 struct Stuck(Arc<tokio::sync::Notify>, Mutex<bool>);
 
@@ -438,7 +500,7 @@ async fn an_end_of_the_turn_by_a_plugin_does_not_outlast_a_stop() {
 #[tokio::test]
 async fn a_no_that_reaches_an_idle_session_is_saved_there_at_once() {
     let folder = tempfile::tempdir().unwrap();
-    let store = || Some(misan_harness::store::Store::open(folder.path()).unwrap());
+    let store = || Some(stores::open(folder.path()));
     let mut b = set(vec![says("ok")], |c| c.store = store()).await;
     b.go().await.unwrap();
     let to = b.agent.address();
@@ -531,4 +593,31 @@ async fn a_stop_at_the_question_of_a_sub_agent_ends_the_work_of_both() {
     assert_eq!(s.model.sent.lock().unwrap().len(), 2, "neither of them begins another request");
     s.agent.say("you do it", &mut |_| {}).await.unwrap();
     assert_eq!(*user.asked.lock().unwrap(), [Why::NoReviewer, Why::DeclinedBefore]);
+}
+
+/// The report was in the conversation then, and nobody went on with it.
+#[tokio::test]
+async fn news_before_a_message_that_is_kept_back_are_still_to_be_told() {
+    let task = json!({"description": "d", "prompt": "first", "name": "scout", "run_in_background": true});
+    let replies = vec![calls(&[("Agent", task)]), says("x"), says("REPORT"), says("z")];
+    let mut s = set(replies, |c| c.plugins.push(Arc::new(NoPasswords))).await;
+    s.agent.say("go", &mut |_| {}).await.unwrap();
+    s.agent.notice().await;
+    let before = s.agent.messages().len();
+    s.agent.steer().say(When::Later, "my password");
+    assert!(matches!(s.agent.go_on(&mut |_| {}).await.unwrap(), Ended::EndedBy { .. }));
+    assert_eq!(s.agent.messages().len(), before);
+    tokio::time::timeout(std::time::Duration::from_secs(9), s.agent.notice()).await.expect("nobody was told to go on");
+    s.agent.go_on(&mut |_| {}).await.unwrap();
+    let all = format!("{:?}", s.agent.messages());
+    assert_eq!(all.matches("scout (task 1) is done").count(), 1, "{all}");
+}
+
+/// What the user said can be taken back without what another agent wrote, which must never pass for theirs.
+#[test]
+fn only_what_the_user_said_is_taken_back_at_once() {
+    let steer = misan_harness::steer::Steer::default();
+    steer.say(When::Later, "one");
+    steer.say(When::Now, "two");
+    assert_eq!((steer.take_said(), steer.unread().len()), (vec!["one".to_string(), "two".into()], 0));
 }

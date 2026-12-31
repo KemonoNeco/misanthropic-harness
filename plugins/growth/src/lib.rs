@@ -32,8 +32,9 @@ use learned::{By, Change, Learned, Why};
 use misan_harness::guard::Job;
 use misan_harness::layers::day;
 use misan_harness::plugin::{Called, Hooks, Plugin, Registry, Section, Skills, Then, Told};
+use misan_harness::settings::{display, Decision, Paths, Settings, Subject};
 use misan_harness::talk::Talk;
-use misan_harness::tools::{Output, Plan, Spec, Tool};
+use misan_harness::tools::{Access, Output, Plan, Spec, Tool};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::io;
@@ -170,6 +171,7 @@ impl Default for Growth {
 }
 
 /// What the tools of one session share.
+#[derive(Clone)]
 pub(crate) struct Here {
     pub learned: Learned,
     pub limits: Limits,
@@ -181,9 +183,10 @@ pub(crate) struct Here {
     pub utc_offset: i32,
     pub events: misan_harness::plugin::Events,
     /// Changes of `SELF.md` in this session.
-    pub shaped: AtomicUsize,
+    pub shaped: Arc<AtomicUsize>,
     /// A change of the character came back since it only said what not to do.
-    pub turned: AtomicBool,
+    pub turned: Arc<AtomicBool>,
+    pub settings: Arc<Settings>,
 }
 
 impl Here {
@@ -294,8 +297,9 @@ impl Growth {
             session: to.session().into(),
             utc_offset: to.utc_offset(),
             events: to.events(),
-            shaped: AtomicUsize::new(0),
-            turned: AtomicBool::new(false),
+            shaped: Arc::default(),
+            turned: Arc::default(),
+            settings: to.settings().clone(),
         });
         // Only the tools here change this unasked.
         to.guard(&folder.join(learned::SELF));
@@ -374,9 +378,9 @@ fn new_drafts(here: &Here) -> Result<Option<String>, String> {
         t.drafts.extend(new.iter().map(|d| d.id));
     })?;
     for d in &new {
-        here.events.tell(&format!("I would like to keep this, if you agree. {}", d.says()), json!(d));
+        here.events.tell(&format!("I would like to keep this, if you agree. {}", d.says(&here.learned)), json!(d));
     }
-    let all = drafts::list(here, &new, 5);
+    let all = drafts::list(here, &new, 5, 300);
     Ok(Some(format!(
         "Going over earlier conversations left drafts, which only count once the user agrees. The user was shown them. If they agree, \
          SelfChange with what=draft puts one into effect. If they don't want it, LearnedUndo with drop_draft drops it.{all}"
@@ -462,7 +466,8 @@ impl Hooks for NewDay {
     }
 }
 
-type PlanOf = fn(&Here, &Value) -> Result<Plan, String>;
+/// Also gives the files that it can change.
+type PlanOf = fn(&Here, &Value) -> Result<(Plan, Vec<String>), String>;
 type RunOf = fn(&Here, &Job) -> Result<String, String>;
 
 /// A tool of this plugin.
@@ -483,11 +488,23 @@ impl Tool for GrowthTool {
     fn spec(&self) -> &Spec {
         &self.spec
     }
-    fn plan(&self, input: &Value, _: &Path) -> Result<Plan, String> {
-        (self.plan)(&self.here, input)
+    fn plan(&self, input: &Value, project: &Path) -> Result<Plan, String> {
+        let (mut plan, files) = (self.plan)(&self.here, input)?;
+        // The user can keep one elsewhere, with a link to it. There it is their file, for which their rules hold.
+        let outside: Vec<_> = self.here.learned.outside(&files).iter().map(|p| display(p)).collect();
+        if !outside.is_empty() {
+            let (paths, all) = (Paths::of(project, outside.iter().map(String::as_str))?, outside.join(", "));
+            if ["Edit", "Write"].iter().any(|t| self.here.settings.decide(t, &Subject::Paths(&paths), &[]) == Decision::Deny) {
+                return Err(format!("The user's settings let no agent change {all}, where a link in your folder leads. Tell the user."));
+            }
+            let more = plan.says.take().map(|s| format!("\n\n{s}")).unwrap_or_default();
+            plan.says = Some(format!("A link in the agent's folder leads to {all}, so this changes that file.{more}"));
+            (plan.access, plan.always_ask) = (Access::Change(paths), true);
+        }
+        Ok(plan)
     }
     fn run(&self, job: Job) -> BoxFuture<'static, Output> {
-        let (here, run) = (self.here.clone(), self.run);
+        let (here, run) = (Here { learned: self.here.learned.with_yes(job.paths()), ..(*self.here).clone() }, self.run);
         misan_harness::tools::blocking(move || match run(&here, &job) {
             Ok(text) => Output::ok(text),
             Err(e) => Output::error(e),

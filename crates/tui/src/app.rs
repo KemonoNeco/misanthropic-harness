@@ -1,12 +1,13 @@
 //! What the window knows, and what keys and news do to it. How it looks is in `view`.
 
-use crate::ask::{field, type_in, Open};
+use crate::ask::{field, type_in, Open, QUIET};
 use crate::command::{self, Command, Needs, Typed};
-use crate::link::{Call, News, Side, Wish};
+use crate::link::{Call, Left, News, Side, Wish};
 use crate::menu::{Menu, Of, Row, Then};
 use crate::terminal::Pressed;
 use crossterm::event::{Event as Input, KeyCode, KeyModifiers};
 use misan_harness::agent::{Agent, Compacting, Ended, Event};
+use misan_harness::local::LocalOnly;
 use misan_harness::model::Message;
 use misan_harness::plugin::Who;
 use misan_harness::settings::display;
@@ -71,6 +72,8 @@ pub struct App {
     pub effort: Option<String>,
     /// The model that the user chose here, for the sessions after this one.
     pub chosen: Option<String>,
+    /// The switch for local models only, if the session is under it.
+    pub local: Option<LocalOnly>,
     pub project: String,
     /// The id of the session, if it has a store.
     pub session: Option<String>,
@@ -84,6 +87,8 @@ pub struct App {
     /// Which of them is in the input, counted from the newest.
     recalled: usize,
     pub open: Option<Open>,
+    /// A question for a password closed. The keys that still come are meant for that, until none came for a while.
+    hush: Option<Instant>,
     pub menu: Option<Menu>,
     /// The command under the cursor, of those that fit what is typed.
     pub hint: usize,
@@ -116,10 +121,12 @@ pub struct App {
 
 impl App {
     pub fn new(agent: &Agent, side: Side, wishes: UnboundedSender<Wish>) -> App {
+        side.beside.iter().for_each(|b| b.shown());
         let mut app = App {
             model: agent.model().name().into(),
             effort: side.program.as_ref().and_then(|p| p.effort()),
             chosen: None,
+            local: agent.local_only().cloned(),
             project: side.project.file_name().unwrap_or_default().to_string_lossy().into(),
             session: agent.is_saved().map(|_| agent.address().session().to_string()),
             items: vec![],
@@ -129,6 +136,7 @@ impl App {
             sent: vec![],
             recalled: 0,
             open: None,
+            hush: None,
             menu: None,
             hint: 0,
             wants: None,
@@ -195,10 +203,11 @@ impl App {
         (self.sent, self.full) = (sent, old.full);
         (self.effort, self.chosen) = (old.effort.take(), old.chosen.take());
         self.input = std::mem::replace(&mut old.input, field(""));
+        self.hush = if let Some(Open::Typing(_)) = old.open { Some(Instant::now() + QUIET) } else { old.hush };
     }
 
     /// Says that another session is here now. `before` tells of the last one whether it was saved, if anything was said in it.
-    pub fn begins(&mut self, before: Option<bool>, worktree: Option<&Path>) {
+    pub fn begins(&mut self, before: Option<bool>, left: &Left) {
         let new = if self.spoken() { "" } else { "A new session. " };
         match before {
             Some(true) => self.note(format!("{new}The one before is saved, and /resume leads back to it.")),
@@ -206,8 +215,10 @@ impl App {
             None if !new.is_empty() => self.note(new.trim()),
             None => {}
         }
-        if let Some(folder) = worktree {
-            self.note(format!("The agent of the one before was still in the worktree {}.", folder.display()));
+        match left {
+            Left::Nothing => {}
+            Left::In(folder) => self.note(format!("The agent of the one before was still in the worktree {}.", folder.display())),
+            Left::Unsure => self.note("Git was still making or removing a worktree for the one before. If it is there, it stays in .claude/worktrees."),
         }
     }
 
@@ -230,7 +241,9 @@ impl App {
 
     /// Notices what ended by itself.
     pub fn tidy(&mut self) {
-        self.open.take_if(|o| o.over());
+        if let Some(Open::Typing(_)) = self.open.take_if(|o| o.over()) {
+            self.hush = Some(Instant::now() + QUIET);
+        }
         self.quits.take_if(|q| q.elapsed() > TWICE);
         if !self.waiting.is_empty() {
             let unread = self.steer.unread();
@@ -277,6 +290,7 @@ impl App {
             News::Replied => self.writes = None,
             News::Event(e) => self.event(e),
             News::Ask(q, to) => self.open = Some(Open::asks(&q, to, Instant::now())),
+            News::Password(ask, to) => self.open = Some(Open::password(&ask, to, !self.input.is_empty(), Instant::now())),
             News::Choose(choices, to) => self.open = Some(Open::picks(choices, to, Instant::now())),
             News::Ended { how, size, limit } => {
                 (self.busy, self.writes, self.tokens) = (None, None, (size, limit));
@@ -316,6 +330,8 @@ impl App {
                 self.note(said);
             }
             News::Models(found) => self.choose_model(found),
+            // Nothing is what the program says in another way.
+            News::Said(Ok(text)) if text.is_empty() => {}
             News::Said(Ok(text)) => self.note(text),
             News::Said(Err(why)) => self.add(What::Error(why)),
             News::TookBack(None) => self.note("There is no message without an answer."),
@@ -363,6 +379,11 @@ impl App {
     }
 
     pub fn press(&mut self, Pressed { event, pasted }: Pressed, now: Instant) {
+        let stops = matches!(&event, Input::Key(k) if k.code == KeyCode::Char('c') && k.modifiers == KeyModifiers::CONTROL);
+        if self.open.is_none() && !stops && self.hush.take_if(|t| now >= *t).is_none() && self.hush.is_some() {
+            self.hush = Some(now + QUIET);
+            return;
+        }
         let key = match event {
             Input::Key(k) => k,
             Input::Paste(_) => {
@@ -391,7 +412,7 @@ impl App {
         if let Some(open) = &mut self.open {
             match (open, key.code) {
                 // Whoever asked goes on without an answer.
-                (Open::Picking(p), KeyCode::Esc) if p.may_skip() => self.open = None,
+                (Open::Picking(p), KeyCode::Esc) if p.may_skip() || p.is_of_others() => self.open = None,
                 // There is no answer to give, so the turn ends.
                 (Open::Picking(_), KeyCode::Esc) => {
                     // First, or whoever asked could go on before it.
@@ -465,20 +486,20 @@ impl App {
     }
 
     /// The commands that fit what is typed so far.
-    pub fn hints(&self) -> Vec<&'static Command> {
+    pub fn hints(&self) -> Vec<Command> {
         let [line] = self.input.lines() else { return vec![] };
         let Some(start) = line.strip_prefix('/') else { return vec![] };
-        self.commands().filter(|c| c.name.starts_with(start)).collect()
+        self.commands().into_iter().filter(|c| c.name.starts_with(start)).collect()
     }
 
     /// The commands of the program.
-    fn own(&self) -> &'static [Command] {
-        self.side.program.as_ref().map_or(&[], |p| p.commands())
+    fn own(&self) -> Vec<Command> {
+        self.side.program.as_ref().map_or(vec![], |p| p.commands())
     }
 
-    fn commands(&self) -> impl Iterator<Item = &'static Command> + '_ {
-        let is_new = |c: &&Command| command::ALL.iter().all(|o| o.name != c.name);
-        command::ALL.iter().chain(self.own().iter().filter(is_new)).filter(|c| self.offers(c))
+    fn commands(&self) -> Vec<Command> {
+        let is_new = |c: &Command| command::ALL.iter().all(|o| o.name != c.name);
+        command::ALL.iter().copied().chain(self.own().into_iter().filter(is_new)).filter(|c| self.offers(c)).collect()
     }
 
     fn complete(&mut self) {
@@ -507,8 +528,15 @@ impl App {
             match self.open.take() {
                 // Its no must still be heard, so the stop goes with it.
                 Some(Open::Asking(a)) => a.stop(self.steer.clone()),
+                // The session has nothing to do with it.
+                Some(Open::Picking(p)) if p.is_of_others() => {}
                 // Before the question closes, or whoever asked could go on.
-                _open => self.steer.stop(),
+                open => {
+                    self.steer.stop();
+                    if let Some(Open::Typing(_)) = open {
+                        self.hush = Some(now + QUIET);
+                    }
+                }
             }
         } else if !self.input.is_empty() {
             self.write("");
@@ -554,10 +582,10 @@ impl App {
         if self.starting.is_some() {
             return;
         }
-        match command::read(&text, self.own()) {
+        match command::read(&text, &self.own()) {
             Typed::Known(c, rest) => {
                 self.top = None;
-                if self.command(c, rest) {
+                if self.command(&c, rest) {
                     self.write("");
                 }
                 return;
@@ -629,8 +657,8 @@ impl App {
     }
 
     fn help(&mut self) {
-        let offered: Vec<_> = self.commands().collect();
-        let line = |c: &&Command| format!("{:<24}{}\n", format!("/{} {}", c.name, c.takes), c.about);
+        let offered = self.commands();
+        let line = |c: &Command| format!("{:<24}{}\n", format!("/{} {}", c.name, c.takes), c.about);
         self.note(format!("{}\n{KEYS}", offered.iter().map(line).collect::<String>()));
     }
 
@@ -646,8 +674,13 @@ impl App {
         };
         let effort = self.effort.as_deref().unwrap_or(DEFAULT);
         let project = display(&self.side.project);
+        let local = match self.local.as_ref().map(|l| l.also()) {
+            None => String::new(),
+            Some(also) if also.is_empty() => "\nLocal only    on: only models on this computer".into(),
+            Some(also) => format!("\nLocal only    on: only models on this computer and {}", also.join(", ")),
+        };
         self.note(format!(
-            "Model         {}\nEffort        {effort}\nProject       {project}\nSession       {session}\nConversation  {full}",
+            "Model         {}\nEffort        {effort}\nProject       {project}\nSession       {session}\nConversation  {full}{local}",
             self.model
         ));
     }
@@ -680,10 +713,14 @@ impl App {
     /// The service answers in its own time, and the window goes on meanwhile.
     fn ask_for_models(&mut self) {
         let Some(program) = self.side.program.clone() else { return };
-        let to = self.side.to.clone();
+        let (to, local) = (self.side.to.clone(), self.local.clone());
         self.note("Asks the service for its models.");
         tokio::spawn(async move {
-            let _ = to.send(News::Models(program.models().await));
+            let models = match local {
+                Some(l) => l.hold(program.models()).await,
+                None => program.models().await,
+            };
+            let _ = to.send(News::Models(models));
         });
     }
 

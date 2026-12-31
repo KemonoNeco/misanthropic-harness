@@ -1,0 +1,27 @@
+[package]
+name = "misan-database"
+version = "0.1.0"
+edition.workspace = true
+publish.workspace = true
+description = "PostgreSQL for the harness: a private server that the program brings along, connections, numbered table changes, locks, claims and wake-ups."
+
+[features]
+# A server and an empty database for each test, for the tests of all crates.
+testing = []
+
+[dependencies]
+flate2 = "1.1.11"
+futures = { version = "0.3.34", default-features = false, features = ["std"] }
+getrandom = "0.4.4"
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "stream"] }
+sha2 = "0.11.3"
+tar = { version = "0.4", default-features = false }
+tokio = { version = "1.55.0", features = ["rt", "time", "net"] }
+tokio-postgres = "0.7.19"
+
+[dev-dependencies]
+misan-database = { path = ".", features = ["testing"] }
+tempfile = "3.27.0"
+
+[lints.rust]
+unsafe_code = "forbid"

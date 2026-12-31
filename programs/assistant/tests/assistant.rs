@@ -1,7 +1,10 @@
 //! The parts together: a conversation, what is learned from it later, and the next conversation.
 
+mod common;
+
+use common::serves;
 use futures::future::BoxFuture;
-use misan_assistant::{Assistant, Choices, Part};
+use misan_assistant::{Assistant, Base, Choices, Part};
 use misan_harness::guard::{Answer, Approver, Choice, Question};
 use misan_harness::model::{Heard, Message, Model, ModelError, Reply, Request, Usage};
 use misan_harness::session;
@@ -37,8 +40,13 @@ fn choices(home: &Path) -> Choices {
     Choices { url: Some("https://models.example/v1".into()), model: Some("friend".into()), cleared: vec![own.canonicalize().unwrap()], ..Choices::default() }
 }
 
+/// The database of this home, on the server of the tests. Whoever asks again gets the same, as another program would.
+fn base(home: &Path) -> Base {
+    Base::at(home, misan_database::testing::place(&home.join("sessions"))).unwrap()
+}
+
 fn open(home: &Path, choices: Choices, model: &Arc<Friend>) -> Assistant {
-    Assistant::open(home, choices, None, model.clone(), None, Reviews { rest: Duration::ZERO, ..Reviews::default() }).unwrap()
+    Assistant::open(&base(home), choices, None, model.clone(), None, Reviews { rest: Duration::ZERO, ..Reviews::default() }).unwrap()
 }
 
 async fn say(a: &Assistant, resume: Option<&str>, text: &str) {
@@ -91,7 +99,7 @@ async fn it_tells_by_the_folder_of_a_conversation_whether_it_learns_from_it() {
     let gone = home.path().join("gone");
     let c = Choices { cleared: vec![notes.path().into(), gone], ..choices(home.path()) };
     let how = || Reviews { rest: Duration::ZERO, ..Reviews::default() };
-    let there = Assistant::open(home.path(), c.clone(), None, model.clone(), Some(notes.path()), how()).unwrap();
+    let there = Assistant::open(&base(home.path()), c.clone(), None, model.clone(), Some(notes.path()), how()).unwrap();
     say(&there, None, "I bought a boat!").await;
     let id = there.store().list(&Default::default()).unwrap()[0].id.clone();
     let here = open(home.path(), c, &model);
@@ -223,7 +231,8 @@ async fn a_service_gets_nothing_in_a_proof_from_folders_that_are_not_cleared() {
     let proof = Proof::fix(&at("p"), &t).unwrap();
     file("skill/SKILL.md", "NEW WAY");
     proof.start().unwrap();
-    let book = Clearance::open(&at("home/clearance"), &[at("home")]).unwrap();
+    let base = base(&at("home"));
+    let book = Clearance::open(base.shared(), "clearance", Some(&at("home/clearance")), &[at("home")]).unwrap();
     let model = Arc::new(Curious(at("private/a.txt"), Mutex::default()));
     // The user named the command, which is no yes to the folder.
     let next = async |cleared| misan_assistant::trial::next(&at("p"), model.clone(), None, vec![lowers(&model.0)], cleared).await;
@@ -231,20 +240,23 @@ async fn a_service_gets_nothing_in_a_proof_from_folders_that_are_not_cleared() {
 
     // The proof, its tasks and the file that is tried lie in three folders.
     for folder in ["p", "skill", "tasks"] {
-        let why = next(Some((&book, "S"))).await.unwrap_err();
+        let why = next(Some((base.shared(), &book, "S"))).await.unwrap_err();
         assert!(why.contains("misan-assistant clear S") && why.contains(&format!("{folder}\"")) && sent().is_empty(), "{folder}: {why}");
+        let why = misan_assistant::trial::next_in(Some(&at("home")), &at("p"), model.clone(), None, vec![], Some((base.shared(), &book, "S"))).await.unwrap_err();
+        assert!(why.ends_with(&format!("{folder}\" --home \"{}\"", misan_harness::settings::display(&at("home")))), "{why}");
         book.allow("S", &at(folder)).unwrap();
     }
     let before = (book.cleared().unwrap(), book.read().unwrap());
-    let run = next(Some((&book, "S"))).await.unwrap().unwrap();
+    let run = next(Some((base.shared(), &book, "S"))).await.unwrap().unwrap();
     let all = sent();
     assert!(run.said == "I did it" && all.contains(" WAY") && !all.contains("UARTZ"), "{all}");
     // The run leaves nothing in the list of the conversations.
     assert_eq!((book.cleared().unwrap(), book.read().unwrap()), before);
-    assert!(std::fs::read_dir(book.folder()).unwrap().all(|e| !e.unwrap().file_name().to_string_lossy().starts_with("proof")));
+    let place = misan_database::testing::place(&at("home/sessions"));
+    assert_eq!(misan_database::testing::ask(&place, "SELECT name FROM misan.shared"), ["clearance"]);
     // Once the folder is cleared, it gets that. A model here gets it at once.
     book.allow("S", &at("private")).unwrap();
-    for cleared in [Some((&book, "S")), None] {
+    for cleared in [Some((base.shared(), &book, "S")), None] {
         next(cleared).await.unwrap().unwrap();
         let all = sent();
         assert!(all.contains("QUARTZ") && all.contains("qUARTZ"), "by the tool and by the command: {all}");
@@ -268,10 +280,10 @@ async fn a_service_gets_nothing_in_a_proof_from_folders_that_are_not_cleared() {
     let settings = misan_harness::settings::Settings::new(&at("elsewhere")).unwrap();
     let c = misan_harness::session::Config::new(model.clone(), settings, Arc::new(misan_plugin_outcomes::proof::Commands(vec![])));
     drop(session::start(book.session(true).guards(c, |_| None)).await.unwrap());
-    next(Some((&book, "S"))).await.unwrap().unwrap();
+    next(Some((base.shared(), &book, "S"))).await.unwrap().unwrap();
     assert!(!sent().is_empty(), "the other proof has nothing that was learned");
     std::fs::remove_dir(at("elsewhere")).unwrap();
-    let learned = async || misan_assistant::trial::next(&at("home/p"), model.clone(), None, vec![], Some((&book, "S"))).await;
+    let learned = async || misan_assistant::trial::next(&at("home/p"), model.clone(), None, vec![], Some((base.shared(), &book, "S"))).await;
     // Doing what the message says is enough, also for a folder that is gone by now, but not for one that never was.
     let mut named = vec![];
     while let Err(why) = learned().await {
@@ -336,7 +348,7 @@ fn refuses() -> String {
 async fn a_service_sees_no_folder_that_was_not_cleared_and_not_what_was_learned_there() {
     let (home, project, model) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap(), Arc::new(Friend::default()));
     let how = || Reviews { rest: Duration::ZERO, ..Reviews::default() };
-    let at = |c: &Choices, p: Option<&Path>| Assistant::open(home.path(), c.clone(), None, model.clone(), p, how()).unwrap();
+    let at = |c: &Choices, p: Option<&Path>| Assistant::open(&base(home.path()), c.clone(), None, model.clone(), p, how()).unwrap();
     // Here, a conversation in a private folder that is gone over.
     let local = Choices { url: Some("http://127.0.0.1:1/v1".into()), cleared: vec![], ..choices(home.path()) };
     let a = at(&local, Some(project.path()));
@@ -349,6 +361,8 @@ async fn a_service_sees_no_folder_that_was_not_cleared_and_not_what_was_learned_
     assert_eq!(a.missing(None).unwrap().0, Some(private.clone()));
     let Err(e) = a.conversation(None) else { panic!("it began") };
     assert!(e.contains("models.example may not see"), "{e}");
+    // In this home, and not in the usual one.
+    assert!(e.ends_with(&format!("{}\" --home \"{}\"", misan_harness::settings::display(&private), misan_harness::settings::display(home.path()))), "{e}");
     // In its own folder, which is cleared, it is what it learned.
     let a = at(&far, None);
     assert_eq!(a.missing(None).unwrap(), (None, vec![private.clone()]));
@@ -368,9 +382,11 @@ async fn a_service_sees_no_folder_that_was_not_cleared_and_not_what_was_learned_
     // It is there again at the next start, and for no other service.
     let c = Choices { cleared: vec![], ..far };
     std::fs::write(home.path().join("choices.json"), serde_json::to_vec(&c).unwrap()).unwrap();
-    assert!(Choices::read(home.path()).unwrap().cleared.contains(&private));
+    let mut again = Choices::read(home.path()).unwrap();
+    again.share(&base(home.path())).unwrap();
+    assert!(again.cleared.contains(&private));
     let other = Choices { url: Some("https://other.example/v1".into()), ..c };
-    assert!(other.cleared_before(home.path()).unwrap().is_empty());
+    assert!(other.cleared_before(&base(home.path())).unwrap().is_empty());
 }
 
 /// Says what it was told to call, and keeps all that it was sent.
@@ -394,7 +410,7 @@ impl Model for Sees {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_skill_from_a_folder_that_is_not_cleared_reaches_no_service() {
     let (home, project, model) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap(), Arc::new(Sees::default()));
-    let at = |c: &Choices, p: Option<&Path>| Assistant::open(home.path(), c.clone(), None, model.clone(), p, Reviews::default()).unwrap();
+    let at = |c: &Choices, p: Option<&Path>| Assistant::open(&base(home.path()), c.clone(), None, model.clone(), p, Reviews::default()).unwrap();
     let will = |all: Vec<Reply>| *model.0.lock().unwrap() = all;
     let sent = || std::mem::take(&mut *model.1.lock().unwrap());
     let local = Choices { url: Some("http://127.0.0.1:1/v1".into()), cleared: vec![], ..choices(home.path()) };
@@ -437,60 +453,31 @@ async fn a_skill_from_a_folder_that_is_not_cleared_reaches_no_service() {
     assert!(at(&other, None).conversation(None).is_err() && sent().is_empty());
 }
 
-/// A server for models on this computer, as `llama-server` is one. It says that its model is loaded, so nobody asks about the graphics card. In
-/// a review, the model calls one tool.
-fn serves() -> (String, Arc<Mutex<Vec<String>>>) {
-    use std::io::{BufRead, BufReader, Read, Write};
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let (url, heard) = (format!("http://{}/v1", listener.local_addr().unwrap()), Arc::new(Mutex::new(vec![])));
-    let all = heard.clone();
-    std::thread::spawn(move || {
-        for mut c in listener.incoming().flatten() {
-            let mut from = BufReader::new(c.try_clone().unwrap());
-            let (mut head, mut length) = (String::new(), 0);
-            while from.read_line(&mut head).is_ok_and(|n| n > 2) {
-                let last = head.lines().last().unwrap_or_default().to_lowercase();
-                length = last.strip_prefix("content-length:").map_or(length, |n| n.trim().parse().unwrap());
-            }
-            let mut body = vec![0; length];
-            from.read_exact(&mut body).unwrap();
-            let body = String::from_utf8(body).unwrap();
-            let (code, answer) = if head.starts_with("GET /v1/models ") {
-                ("200 OK", json!({"data": [{"id": "m", "owned_by": "llamacpp"}]}).to_string())
-            } else if head.starts_with("POST /v1/chat/completions ") {
-                let input = json!({"what": "together", "text": "We talked about boats.", "reason": "It was fun."}).to_string();
-                let call = json!({"tool_calls": [{"index": 0, "id": "a", "function": {"name": "SelfChange", "arguments": input}}]});
-                let (delta, end) = if body.contains("\"role\":\"tool\"") { (json!({"content": "Done."}), "stop") } else { (call, "tool_calls") };
-                let piece = json!({"choices": [{"index": 0, "delta": delta, "finish_reason": end}], "usage": {"prompt_tokens": 500, "completion_tokens": 20}});
-                ("200 OK", format!("data: {piece}\n\ndata: [DONE]\n\n"))
-            } else {
-                ("404 Not Found", "{}".to_string())
-            };
-            all.lock().unwrap().push(format!("{} {body}", head.lines().next().unwrap_or_default()));
-            let _ = write!(c, "HTTP/1.1 {code}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{answer}", answer.len());
-        }
-    });
-    (url, heard)
-}
-
 /// K4. What Windows would start each hour, started here with exactly that line, from another folder. The Task Scheduler itself is left alone.
-#[cfg(windows)]
+/// Other systems have no such line, so they get the same words one by one.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_line_that_windows_starts_each_hour_does_what_is_due() {
-    use std::os::windows::process::CommandExt;
-    let (dir, elsewhere) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (dir, elsewhere) = (misan_testkit::home(), tempfile::tempdir().unwrap());
     let home = dir.path().join("my & own home");
+    misan_database::testing::bring_programs(&home.join("sessions-database")).unwrap();
     let (url, heard) = serves();
     let c = Choices { url: Some(url), model: Some("m".into()), ..Choices::default() };
     std::fs::create_dir_all(&home).unwrap();
     c.save(&home).unwrap();
-    let a = Assistant::open(&home, c, None, Arc::new(Friend::default()), None, Reviews::default()).unwrap();
+    // The database of the program itself.
+    let own = Base::start(&home, None, &[], &|_| ()).unwrap();
+    let a = Assistant::open(&own, c, None, Arc::new(Friend::default()), None, Reviews::default()).unwrap();
     say(&a, None, "I bought a boat!").await;
     drop(a);
     let start = || {
         let (program, line) = misan_assistant::hourly(Path::new(env!("CARGO_BIN_EXE_misan-assistant")), &home).unwrap().starts().unwrap();
         assert!(line.starts_with("upkeep --due --home \""), "{line}");
-        let done = std::process::Command::new(program).raw_arg(line).current_dir(&elsewhere).stdin(std::process::Stdio::null()).output().unwrap();
+        let mut program = std::process::Command::new(program);
+        #[cfg(windows)]
+        std::os::windows::process::CommandExt::raw_arg(&mut program, line);
+        #[cfg(not(windows))]
+        program.args(["upkeep", "--due", "--home"]).arg(&home);
+        let done = program.current_dir(&elsewhere).stdin(std::process::Stdio::null()).output().unwrap();
         assert!(done.status.success(), "{}", String::from_utf8_lossy(&done.stderr));
         String::from_utf8_lossy(&done.stdout).into_owned()
     };
@@ -499,9 +486,9 @@ async fn the_line_that_windows_starts_each_hour_does_what_is_due() {
     assert!(heard.lock().unwrap().is_empty());
     // An hour later.
     let id = {
-        let db = rusqlite::Connection::open(home.join("sessions/sessions.db")).unwrap();
-        db.execute("UPDATE sessions SET created = created - 3600000, updated = updated - 3600000", []).unwrap();
-        db.query_row("SELECT id FROM sessions", [], |r| r.get::<_, String>(0)).unwrap()
+        let place = own.shared().place();
+        misan_database::testing::beside(place, "UPDATE misan.sessions SET created = created - 3600000, updated = updated - 3600000");
+        misan_database::testing::ask(place, "SELECT id FROM misan.sessions").remove(0)
     };
     let state = home.join("agents/assistant/learned/reviewed.json");
     let mut began: serde_json::Value = serde_json::from_slice(&std::fs::read(&state).unwrap()).unwrap();
@@ -519,8 +506,8 @@ async fn the_line_that_windows_starts_each_hour_does_what_is_due() {
 /// The program itself, with options that need no model.
 #[test]
 fn a_folder_that_was_taken_back_from_a_service_stays_so_at_the_next_start() {
-    let (home, folder) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-    let (at, dir) = (home.path().join("home"), folder.path().to_str().unwrap());
+    let (home, folder) = (misan_testkit::home(), tempfile::tempdir().unwrap());
+    let (at, dir) = (home.path().to_path_buf(), folder.path().to_str().unwrap());
     let run = |words: &[&str]| {
         let done = std::process::Command::new(env!("CARGO_BIN_EXE_misan-assistant")).args(words).arg("--home").arg(&at).output().unwrap();
         assert!(done.status.success(), "{words:?}: {}", String::from_utf8_lossy(&done.stderr));
@@ -533,6 +520,12 @@ fn a_folder_that_was_taken_back_from_a_service_stays_so_at_the_next_start() {
     run(&["report"]);
     let left = run(&["clear"]);
     assert!(!left.contains("far.example") && left.contains("other.example"), "{left}");
+    // The history has each of them once, also the one that was given as an option.
+    let store = misan_import::open(&at.join("sessions"), None, &|_| {}).unwrap().store;
+    let mut all = store.decisions(&misan_harness::decisions::Wanted::default(), None, 9).unwrap();
+    all.reverse();
+    let all: Vec<_> = all.iter().map(|d| (d.tool.as_str(), d.input["service"].as_str().unwrap(), d.decided.name(), d.decider.name())).collect();
+    assert_eq!(all, [("clear", "far.example", "allowed", "person"), ("clear", "other.example", "allowed", "person"), ("unclear", "far.example", "refused", "person")]);
 }
 
 /// Says what it was told to call.
@@ -560,7 +553,7 @@ async fn scripts_run_in_a_fence_and_what_they_did_can_be_taken_back() {
     let env = calls(&[("Read", json!({"file_path": project.path().join(".env")}))]);
     let model = Arc::new(Calls(Mutex::new(vec![env, draft, script]), Mutex::default()));
     let c = Choices { url: Some("http://127.0.0.1:1/v1".into()), off: vec![Part::Reviews], ..Choices::default() };
-    let a = Assistant::open(home.path(), c, None, model.clone(), Some(project.path()), Reviews::default()).unwrap();
+    let a = Assistant::open(&base(home.path()), c, None, model.clone(), Some(project.path()), Reviews::default()).unwrap();
     assert_eq!(a.no_fence(), None);
     let mut agent = session::start(a.conversation(None).unwrap()).await.unwrap();
     agent.say("go", &mut |_| {}).await.unwrap();
@@ -589,14 +582,14 @@ impl Approver for Second {
 /// G8. The fence can't start, since its folder can't be made. What it says then is the same for every reason.
 #[tokio::test(flavor = "multi_thread")]
 async fn without_a_fence_commands_ask_as_before_and_the_user_is_told_why() {
-    let (home, project) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (home, project) = (misan_testkit::home(), tempfile::tempdir().unwrap());
     std::fs::write(home.path().join("fence"), "in the way").unwrap();
     let run = |name: &str| calls(&[("Bash", json!({"command": format!("echo x > {name}")}))]);
     // The last call comes first.
     let script = calls(&[("Script", json!({"language": "powershell", "folder": ".", "script": "Set-Content script.txt x"}))]);
     let model = Arc::new(Calls(Mutex::new(vec![script, run("yes.txt"), run("no.txt")]), Mutex::default()));
     let c = Choices { url: Some("http://127.0.0.1:1/v1".into()), off: vec![Part::Reviews], ..Choices::default() };
-    let a = Assistant::open(home.path(), c, None, model.clone(), Some(project.path()), Reviews::default()).unwrap();
+    let a = Assistant::open(&base(home.path()), c, None, model.clone(), Some(project.path()), Reviews::default()).unwrap();
     let why = a.no_fence().unwrap();
     assert!(!why.is_empty() && !why.contains("switched off"), "{why}");
     let user = Arc::new(Second::default());
@@ -668,7 +661,7 @@ async fn a_task_goes_to_the_model_elsewhere_only_from_cleared_folders_and_its_co
     let (here, far) = (Arc::new(SendsOn::default()), Arc::new(Far::default()));
     let local = || {
         let c = Choices { url: Some("http://127.0.0.1:1/v1".into()), off: vec![Part::Reviews], ..Choices::default() };
-        Assistant::open(home.path(), c, None, here.clone(), Some(project.path()), Reviews::default()).unwrap()
+        Assistant::open(&base(home.path()), c, None, here.clone(), Some(project.path()), Reviews::default()).unwrap()
     };
     let open = || {
         let cloud = misan_assistant::cloud::Cloud::read(home.path(), |_| Ok("a-key".into())).unwrap().unwrap();
@@ -685,7 +678,7 @@ async fn a_task_goes_to_the_model_elsewhere_only_from_cleared_folders_and_its_co
     let told = here.0.lock().unwrap().pop().unwrap();
     assert!(told.contains("Nothing was sent") && told.contains("not cleared that for far.example"), "{told}");
     // The user clears what it asks for.
-    let clearance = misan_plugin_clearance::Clearance::open(&home.path().join("clearance"), &[]).unwrap();
+    let clearance = Choices::lists(&base(home.path())).unwrap();
     folders.iter().for_each(|f| clearance.allow("far.example", f).unwrap());
     let a = open();
     assert_eq!(a.cloud_waits(None).unwrap(), None);
@@ -694,8 +687,16 @@ async fn a_task_goes_to_the_model_elsewhere_only_from_cleared_folders_and_its_co
     let sent = far.0.lock().unwrap().clone();
     assert!(sent.len() == 1 && sent[0].contains("Do this: Hello") && !sent[0].contains("PRIVATE"), "{sent:?}");
     // $3 and $15 for a million: 1,000 tokens and 10.
-    let costs = misan_assistant::cloud::costs(home.path(), 0).unwrap();
+    let costs = misan_assistant::cloud::costs(home.path(), Some(&base(home.path())), &Choices::default(), 0).unwrap();
     assert!(costs.contains("cloud (far.example): $0.01 for 1 requests"), "{costs}");
+    // What the user says with an option holds for it too. The file allows a dollar.
+    let cloud = misan_assistant::cloud::Cloud::read(home.path(), |_| Ok("a-key".into())).unwrap().unwrap();
+    let c = Choices { url: Some("http://127.0.0.1:1/v1".into()), off: vec![Part::Reviews], dollars_a_month: Some(0), ..Choices::default() };
+    let a = Assistant::open(&base(home.path()), c, None, here.clone(), Some(project.path()), Reviews::default()).unwrap().with_cloud(cloud.with(far.clone()));
+    say(&a, None, "Hello").await;
+    let told = here.0.lock().unwrap().pop().unwrap();
+    assert!(told.contains("Nothing was sent") && far.0.lock().unwrap().len() == 1, "{told}");
+    drop(a);
     // Without the file, nothing is left of it, and a conversation starts as before.
     std::fs::remove_file(&file).unwrap();
     say(&local(), None, "Hello").await;
@@ -731,10 +732,10 @@ async fn the_model_elsewhere_may_do_no_more_than_the_one_here() {
     let open = |here: Arc<Calls>, far: Arc<Calls>| {
         let cloud = misan_assistant::cloud::Cloud::read(home.path(), |_| unreachable!()).unwrap().unwrap();
         let c = Choices { url: Some("http://127.0.0.1:1/v1".into()), off: vec![Part::Reviews], ..Choices::default() };
-        Assistant::open(home.path(), c, None, here, Some(project.path()), Reviews::default()).unwrap().with_cloud(cloud.with(far))
+        Assistant::open(&base(home.path()), c, None, here, Some(project.path()), Reviews::default()).unwrap().with_cloud(cloud.with(far))
     };
     let idle = || Arc::new(Calls(Mutex::default(), Mutex::default()));
-    let clearance = misan_plugin_clearance::Clearance::open(&home.path().join("clearance"), &[]).unwrap();
+    let clearance = Choices::lists(&base(home.path())).unwrap();
     for f in open(idle(), idle()).cloud_waits(None).unwrap().unwrap().1 {
         clearance.allow("far.example", &f).unwrap();
     }
@@ -763,7 +764,7 @@ fn an_agent_of_the_user_with_that_name_stays_as_it_is() {
     let theirs = home.path().join("agents/cloud/IDENTITY.md");
     std::fs::create_dir_all(theirs.parent().unwrap()).unwrap();
     std::fs::write(&theirs, "Watches the weather").unwrap();
-    let local = || Assistant::open(home.path(), Choices { url: Some("http://127.0.0.1:1/v1".into()), ..Choices::default() }, None, Arc::new(Far::default()), None, Reviews::default()).unwrap();
+    let local = || Assistant::open(&base(home.path()), Choices { url: Some("http://127.0.0.1:1/v1".into()), ..Choices::default() }, None, Arc::new(Far::default()), None, Reviews::default()).unwrap();
     assert!(local().conversation(None).is_ok());
     std::fs::write(home.path().join("cloud.json"), r#"{"model": "f", "url": "https://far.example", "window": 9000, "dollars": {"input": 1, "output": 1}}"#).unwrap();
     let cloud = misan_assistant::cloud::Cloud::read(home.path(), |_| unreachable!()).unwrap().unwrap();
@@ -799,7 +800,7 @@ fn whatever_state_the_agent_for_the_model_elsewhere_is_in_a_conversation_starts(
     let starts = |with: bool, service: &str| {
         let set = format!(r#"{{"model": "f", "url": "https://{service}", "window": 9000, "dollars": {{"input": 1, "output": 1}}}}"#);
         if with { std::fs::write(&file, set).unwrap() } else { std::fs::remove_file(&file).unwrap() }
-        let a = Assistant::open(home.path(), Choices { url: Some("http://127.0.0.1:1/v1".into()), ..Choices::default() }, None, Arc::new(Far::default()), None, Reviews::default()).unwrap();
+        let a = Assistant::open(&base(home.path()), Choices { url: Some("http://127.0.0.1:1/v1".into()), ..Choices::default() }, None, Arc::new(Far::default()), None, Reviews::default()).unwrap();
         let a = match misan_assistant::cloud::Cloud::read(home.path(), |_| unreachable!()).unwrap() {
             Some(c) => a.with_cloud(c),
             None => a,
@@ -908,7 +909,7 @@ async fn working(off: Vec<Part>) -> Vec<Part> {
     let c = Choices { off, passed: true, ..choices(home.path()) };
     // The tidy-up is due by its count too, since without a character no topic makes it so.
     let how = || Reviews { rest: Duration::ZERO, tidy_after: 3, ..Reviews::default() };
-    let open = |project: Option<&Path>| Assistant::open(home.path(), c.clone(), None, model.clone(), project, how()).unwrap();
+    let open = |project: Option<&Path>| Assistant::open(&base(home.path()), c.clone(), None, model.clone(), project, how()).unwrap();
     let a = open(None);
     let mut conversation = a.conversation(None).unwrap();
     let beside = a.beside();
@@ -956,8 +957,9 @@ async fn working(off: Vec<Part>) -> Vec<Part> {
     let write = calls(&[("Write", json!({"file_path": home.path().join("workspace/made/a.txt"), "content": "a"}))]);
     let works = Arc::new(Calls(Mutex::new(vec![command(), command(), command(), write]), Mutex::default()));
     let user = Arc::new(Agrees::default());
-    let third = Assistant::open(home.path(), c.clone(), None, works, None, how()).unwrap();
+    let third = Assistant::open(&base(home.path()), c.clone(), None, works, None, how()).unwrap();
     let mut conversation = third.conversation(None).unwrap();
+    let has_terminal = conversation.plugins.iter().any(|p| p.name() == "terminal");
     conversation.approver = third.beside().user(user.clone());
     session::start(conversation).await.unwrap().say("go", &mut |_| {}).await.unwrap();
     let offered = *user.0.lock().unwrap() > 0;
@@ -974,11 +976,13 @@ async fn working(off: Vec<Part>) -> Vec<Part> {
         Part::Rules => offered,
         Part::Git => home.path().join("workspace/made/.git").is_dir(),
         Part::Tasks => has("LongTask"),
+        Part::Tools => has("ToolScript"),
+        Part::Terminal => has_terminal,
         // Only a model that costs nothing does that.
         Part::Initiative => {
             let of = |url: &str| {
                 let c = Choices { url: Some(url.into()), ..c.clone() };
-                let a = Assistant::open(private.path(), c, None, model.clone(), None, how()).unwrap();
+                let a = Assistant::open(&base(private.path()), c, None, model.clone(), None, how()).unwrap();
                 a.heartbeat().is_some_and(|h| h.rhythm().initiative)
             };
             assert!(!of("https://models.example/v1"));
@@ -1004,7 +1008,7 @@ async fn each_part_can_be_off_alone_and_all_others_still_work() {
 
 fn with_tries(home: &Path, model: &Arc<Tries>) -> Assistant {
     let c = Choices { passed: true, ..choices(home) };
-    Assistant::open(home, c, None, model.clone(), None, Reviews { rest: Duration::ZERO, ..Reviews::default() }).unwrap()
+    Assistant::open(&base(home), c, None, model.clone(), None, Reviews { rest: Duration::ZERO, ..Reviews::default() }).unwrap()
 }
 
 fn done(looked: &misan_plugin_upkeep::Looked, job: &str) -> usize {
@@ -1079,7 +1083,7 @@ async fn a_learned_skill_is_listed_as_proven_once_it_passed_a_proof_and_goes_if_
         std::fs::write(at(&format!("rules/{t}.md")), "x").unwrap();
     }
     let model = Arc::new(Friend::default());
-    let a = Assistant::open(&at("home"), choices(&at("home")), None, model.clone(), None, Reviews::default()).unwrap();
+    let a = Assistant::open(&base(&at("home")), choices(&at("home")), None, model.clone(), None, Reviews::default()).unwrap();
     let learned = Learned::new(&at("home/agents/assistant"), 0);
     let name = "learned/skills/mails/SKILL.md";
     let text = |way: &str| format!("---\ndescription: mails to clients\n---\n{way}");
@@ -1162,6 +1166,41 @@ fn a_failed_proof_that_was_decided_elsewhere_is_noted_in_the_journal_once() {
     assert_eq!((learned.read(name).as_deref(), learned.journal().len()), (Some("A THIRD WAY"), 4));
 }
 
+/// The journal hears of the undo only after the proof has put the files back, which looks where each link leads.
+#[cfg(unix)]
+#[test]
+fn the_end_of_a_proof_changes_no_file_that_a_link_leads_to_only_since_then() {
+    use misan_plugin_outcomes::proof::{Proof, Try};
+    let home = tempfile::tempdir().unwrap();
+    let at = |n: &str| home.path().join(n);
+    std::fs::create_dir_all(at("rules")).unwrap();
+    for t in ["one", "two", "three"] {
+        std::fs::create_dir_all(at("tasks").join(t)).unwrap();
+        std::fs::write(at(&format!("tasks/{t}/task.md")), "x").unwrap();
+    }
+    let skill = at("home/agents/assistant/learned/skills/mails");
+    std::fs::create_dir_all(&skill).unwrap();
+    std::fs::write(skill.join("v1.md"), "old").unwrap();
+    std::fs::write(skill.join("v2.md"), "weeks of work").unwrap();
+    let turn = |to: &str| {
+        let _ = std::fs::remove_file(skill.join("SKILL.md"));
+        std::os::unix::fs::symlink(to, skill.join("SKILL.md")).unwrap();
+    };
+    turn("v1.md");
+    let (tasks, rules, files, aside) = (at("tasks"), at("rules"), [skill.join("SKILL.md")], ["three".to_string()]);
+    let t = Try { what: "w", expects: "e", with: "m", tasks: &tasks, rules: &rules, files: &files, aside: &aside, times: 1 };
+    let proof = Proof::fix(&at("p"), &t).unwrap();
+    std::fs::write(skill.join("v1.md"), "new").unwrap();
+    proof.start().unwrap();
+    while let Some(run) = proof.next().unwrap() {
+        proof.grade(&run.id, 5).unwrap();
+    }
+    turn("v2.md");
+    let _ = misan_assistant::trial::finish(&at("home"), &at("p"));
+    assert_eq!(std::fs::read_to_string(skill.join("v2.md")).unwrap(), "weeks of work");
+    assert_eq!(std::fs::read_to_string(skill.join("v1.md")).unwrap(), "old");
+}
+
 /// Keeps what it was told of the skills.
 struct Lists(Mutex<String>);
 
@@ -1195,7 +1234,7 @@ async fn it_works_on_a_long_task_when_it_is_due_and_the_next_conversation_tells(
     use misan_plugin_heartbeat::{Heartbeat, Rhythm, Status};
     let (home, model) = (tempfile::tempdir().unwrap(), Arc::new(Worker::default()));
     let c = Choices { quiet: Some((0, 0)), ..choices(home.path()) };
-    let a = Assistant::open(home.path(), c.clone(), None, model.clone(), None, Reviews::default()).unwrap();
+    let a = Assistant::open(&base(home.path()), c.clone(), None, model.clone(), None, Reviews::default()).unwrap();
     assert!(a.upkeep().unwrap().run_due().await.done.is_empty(), "with no task, a model that costs something does nothing");
     // The user agreed to it.
     let file = home.path().join("heartbeat/tasks/masts.json");
@@ -1217,10 +1256,76 @@ async fn it_works_on_a_long_task_when_it_is_due_and_the_next_conversation_tells(
     let mut task = task;
     task["folder"] = json!(other.path().canonicalize().unwrap());
     std::fs::write(&file, task.to_string()).unwrap();
-    let soon = Heartbeat::open(&home.path().join("heartbeat"), Rhythm { every: Duration::ZERO, quiet: (0, 0), ..Rhythm::default() }).unwrap();
+    let soon = Heartbeat::open(base(home.path()).shared(), &home.path().join("heartbeat"), Rhythm { every: Duration::ZERO, quiet: (0, 0), ..Rhythm::default() }).unwrap();
     assert!(!soon.due(std::time::SystemTime::now(), 0).unwrap().is_empty());
-    std::fs::remove_file(home.path().join("heartbeat/state.json")).unwrap();
+    // As if no round had been for long.
+    let place = misan_database::testing::place(&home.path().join("sessions"));
+    misan_database::testing::beside(&place, "UPDATE misan.shared SET data = '{}' WHERE name = 'heartbeat'");
     model.0.lock().unwrap().clear();
     let looked = a.upkeep().unwrap().run_due().await;
     assert!(looked.failed.len() == 1 && looked.failed[0].1.contains("not cleared") && model.0.lock().unwrap().is_empty(), "{looked:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_conversation_has_a_browser_and_proposed_servers_as_the_user_chose() {
+    let (home, model) = (tempfile::tempdir().unwrap(), Arc::new(Friend::default()));
+    let names = |c: &session::Config| c.mcp.iter().map(|s| s.name.clone()).collect::<Vec<_>>();
+    let c = open(home.path(), Choices { browser: true, ..choices(home.path()) }, &model).conversation(None).unwrap();
+    assert!(names(&c) == ["browser"] && c.mcp_add && c.mcp[0].exactly().replace(r"\\", "/").replace('\\', "/").contains("browser/profile"));
+    assert!(!Choices::default().browser);
+    let a = open(home.path(), Choices { off: vec![Part::Tools], ..choices(home.path()) }, &model);
+    let c = a.conversation(None).unwrap();
+    assert!(names(&c).is_empty() && !c.mcp_add && a.keep().is_none());
+}
+
+/// Gives the agent these calls, one after another, and keeps the results.
+struct Does(Mutex<std::vec::IntoIter<Reply>>, Mutex<Vec<misan_harness::model::ToolResult>>);
+
+impl Model for Does {
+    fn name(&self) -> &str {
+        "does"
+    }
+    fn reply<'a>(&'a self, r: Request<'a>, _: &'a mut Heard<'a>) -> BoxFuture<'a, Result<Reply, ModelError>> {
+        let of = |m: &Message| if let Message::Results(r) = m { r.clone() } else { vec![] };
+        *self.1.lock().unwrap() = r.messages.iter().flat_map(of).collect();
+        let reply = self.0.lock().unwrap().next().unwrap_or_else(|| says("done"));
+        Box::pin(async { Ok(reply) })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tool_of_its_own_is_kept_by_the_user_in_the_window_and_by_no_agent() {
+    let home = tempfile::tempdir().unwrap();
+    let go = async |list: Vec<Reply>, user: Arc<dyn Approver>| {
+        let does = Arc::new(Does(Mutex::new(list.into_iter()), Mutex::default()));
+        let c = Choices { off: vec![Part::Reviews], ..choices(home.path()) };
+        let a = Assistant::open(&base(home.path()), c, None, does.clone(), None, Reviews::default()).unwrap();
+        let mut c = a.conversation(None).unwrap();
+        c.approver = user;
+        session::start(c).await.unwrap().say("go", &mut |_| {}).await.unwrap();
+        let results = does.1.lock().unwrap().clone();
+        (a, results)
+    };
+    let one = |tool: &str, input: serde_json::Value| calls(&[(tool, input)]);
+    let load = |what: &str| one("ToolSearch", json!({"query": format!("select:{what}")}));
+    let draft = json!({"name": "it", "about": "Gives a word.", "script": "return 'walnut'"});
+    let make = vec![load("ToolDraft,ToolOffer"), one("ToolDraft", draft), one("ToolOffer", json!({"draft": 1}))];
+    let (a, r) = go(make, Arc::new(Agrees::default())).await;
+    assert!(!r[2].error, "{}", r[2].text);
+    let usage = || vec![load("own_it"), one("own_it", json!({}))];
+    struct No;
+    impl Approver for No {
+        fn ask<'a>(&'a self, _: &'a Question) -> BoxFuture<'a, Answer> {
+            Box::pin(async { Answer::No })
+        }
+    }
+    assert!(go(usage(), Arc::new(No)).await.1[1].error);
+    let keep = a.keep().unwrap();
+    assert!(keep.for_tools("").unwrap().contains("own_it, version 1, asks once in each session"));
+    (0..2).for_each(|_| drop(keep.for_tools("keep it").unwrap()));
+    assert_eq!(go(usage(), Arc::new(No)).await.1[1].text, "walnut");
+    // No agent gets there, whatever the user says.
+    let write = one("Write", json!({"file_path": home.path().join("kept/tools.txt"), "content": "x"}));
+    let r = go(vec![write], Arc::new(Agrees::default())).await.1;
+    assert!(r[0].error && r[0].text.contains("no agent changes"), "{}", r[0].text);
 }

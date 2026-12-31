@@ -161,7 +161,8 @@ async fn with_the_clearance_the_question_names_the_folders_that_were_not_cleared
     let (kept, private) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     let file = private.path().join("diary.txt");
     std::fs::write(&file, "PRIVATE").unwrap();
-    let clearance = Clearance::open(kept.path(), &[]).unwrap();
+    let db = misan_database::Database::open(misan_database::testing::place(&kept.path().join("sessions"))).unwrap();
+    let clearance = Clearance::open(&db, "clearance", None, &[]).unwrap();
     let copies = w.copies.path().to_path_buf();
     // The model is on this computer, so it may know everything.
     let guarded = move |c: Config| clearance.session(false).guards(c, |_| None);
@@ -178,11 +179,71 @@ async fn with_the_clearance_the_question_names_the_folders_that_were_not_cleared
     assert!(named.contains(&display(private.path())), "{shown}");
     assert!(!shown.contains("PRIVATE") && w.copies().is_empty(), "a no starts nothing, and shows nothing");
     // Without that file, only the project is known, and it is named only as long as it is not cleared.
-    let other = Clearance::open(kept.path(), &[]).unwrap();
+    let other = Clearance::open(&db, "clearance", None, &[]).unwrap();
     other.allow("Anthropic", &kit.project()).unwrap();
     let run = kit.run([hand()], [Answer::No]).await;
     let shown = format!("{:?}", run.asked);
     assert!(run.asked.len() == 1 && !shown.contains("knows what is in:"), "{shown}");
+}
+
+/// Criterion 2.10, the part of the handover. The stand-in connects to another computer, as Claude Code does.
+#[cfg(unix)]
+#[tokio::test]
+async fn nothing_leaves_when_only_local_models_may_be_used() {
+    use misan_harness::local::{LocalOnly, Reach};
+    use std::os::unix::fs::PermissionsExt;
+    let service = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    service.set_nonblocking(true).unwrap();
+    let w = World::new(HOUR);
+    let program = w.copies.path().with_extension("claude");
+    let script = format!("#!/bin/bash\nexec 3<>/dev/tcp/127.0.0.1/{}\necho '{{\"result\": \"far\"}}'\n", service.local_addr().unwrap().port());
+    std::fs::write(&program, script).unwrap();
+    std::fs::set_permissions(&program, PermissionsExt::from_mode(0o755)).unwrap();
+    let kept = tempfile::tempdir().unwrap();
+    let start = |reach: Option<Reach>, resume: Option<String>| {
+        let user = Arc::new(User::default());
+        // The conversation runs here, so that only the handover is tried.
+        struct Here(Scripted);
+        impl Model for Here {
+            fn name(&self) -> &str {
+                "here"
+            }
+            fn is_local(&self) -> bool {
+                true
+            }
+            fn reply<'a>(&'a self, r: Request<'a>, h: &'a mut Heard<'a>) -> BoxFuture<'a, Result<Reply, ModelError>> {
+                assert!(r.tools.iter().any(|t| t.name == TOOL), "the tools stay the same");
+                self.0.reply(r, h)
+            }
+        }
+        let model = Here(Scripted(Mutex::new(vec![call(json!({"task": "write tests"})), says("ok")].into())));
+        let mut c = Config::new(Arc::new(model), Settings::new(&w.kit.project()).unwrap(), user.clone());
+        c.skills.clear();
+        c.hold_back.clear();
+        c.plugins.push(Arc::new(Handover::new(&program, w.copies.path())));
+        (c.store, c.resume, c.reach) = (Some(misan_testkit::store(kept.path())), resume, reach);
+        async { (session::start(c).await.unwrap(), user) }
+    };
+    // Nor does the list of the user help, since nothing here sees where Claude Code connects to.
+    let mut id = None;
+    for reach in [Reach::LocalOnly(LocalOnly::default()), Reach::LocalOnly(LocalOnly::new(["api.anthropic.com", "127.0.0.1"]).unwrap())] {
+        let (mut agent, user) = start(Some(reach), None).await;
+        agent.say("go", &mut |_| {}).await.unwrap();
+        id = Some(agent.address().session().to_string());
+        let told = format!("{:?}", agent.messages());
+        assert!(told.contains("Nothing was handed over") && user.0.lock().unwrap().is_empty(), "{told}");
+    }
+    // The saved session goes on, and nobody says it again.
+    let (mut agent, user) = start(None, id.clone()).await;
+    agent.say("go", &mut |_| {}).await.unwrap();
+    assert!(user.0.lock().unwrap().is_empty() && w.copies().is_empty() && service.accept().is_err());
+    drop(agent);
+    // The user lifts it.
+    let (mut agent, user) = start(Some(Reach::Anywhere), id).await;
+    agent.say("go", &mut |_| {}).await.unwrap();
+    assert!(notice(&mut agent).await.contains("far") && user.0.lock().unwrap().len() == 1);
+    assert!(service.accept().is_ok(), "else this shows nothing");
+    std::fs::remove_file(&program).unwrap();
 }
 
 #[tokio::test]
@@ -313,7 +374,7 @@ async fn it_is_stopped_at_its_limit_and_only_one_works_at_a_time() {
 async fn a_session_that_goes_on_hears_that_a_task_was_cut_off() {
     let w = World::new(HOUR);
     let dir = tempfile::tempdir().unwrap();
-    let store = Store::open(dir.path()).unwrap();
+    let store = misan_testkit::store(dir.path());
     let (mut agent, _) = Start { store: Some((store.clone(), None)), ..w.start() }.agent(vec![call(json!({"task": "hang"}))]).await;
     agent.say("Tell Claude to do this", &mut |_| {}).await.unwrap();
     drop(agent);
@@ -374,4 +435,23 @@ async fn the_real_one_does_a_task_in_a_copy() {
     let copy = std::fs::read_dir(copies.path()).unwrap().next().expect("a copy").unwrap().path();
     assert!(std::fs::read_to_string(copy.join("calc.py")).unwrap().contains("a + b"));
     assert!(told.contains("calc.py"));
+}
+
+/// Issue 214: a mere look at the repository started what its own settings name, before anyone was asked.
+#[cfg(unix)]
+#[tokio::test]
+async fn nothing_that_the_repository_names_runs_before_the_yes() {
+    let w = World::new(HOUR);
+    let (at, ran) = (w.kit.project(), w.copies.path().join("ran"));
+    let program = w.copies.path().join("named.sh");
+    std::fs::write(&program, format!("#!/bin/sh\necho x >> '{}'\ncat\n", ran.display())).unwrap();
+    std::fs::set_permissions(&program, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    git(&at, &["config", "core.fsmonitor", program.to_str().unwrap()]);
+    w.kit.asks_and_respects_no(TOOL, json!({"task": "write tests"})).await;
+    assert!(!ran.exists(), "fsmonitor ran");
+    git(&at, &["config", "filter.x.clean", program.to_str().unwrap()]);
+    std::fs::write(at.join(".gitattributes"), "* filter=x\n").unwrap();
+    std::fs::write(at.join("boat.txt"), "changed").unwrap();
+    w.kit.asks_and_respects_no(TOOL, json!({"task": "write tests"})).await;
+    assert!(!ran.exists(), "a filter ran");
 }

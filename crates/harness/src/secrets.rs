@@ -1,5 +1,7 @@
 //! Finds text that is clearly a key or password, by its known form. It can't find private facts in general (A7).
 
+use aho_corasick::{AhoCorasick, MatchKind};
+
 const PREFIXES: &[&str] = &[
     "sk-", "sk_live_", "rk_live_", "whsec_", "ghp_", "gho_", "ghs_", "ghu_", "ghr_", "github_pat_", "glpat-", "xoxb-",
     "xoxp-", "xoxa-", "xoxc-", "xoxd-", "xoxe-", "xoxr-", "xapp-", "hf_", "gsk_", "xai-", "pplx-", "nvapi-", "r8_", "AIza",
@@ -53,7 +55,10 @@ fn holds_secret(text: &str) -> bool {
 pub(crate) fn keys(text: &str) -> impl Iterator<Item = &str> {
     text.split(|c: char| !(in_word(c) || matches!(c, '.' | ':'))).flat_map(|run| {
         let whole = if run.contains(['.', ':']) { of_parts(run) } else { vec![] };
-        run.split(['.', ':']).filter(|w| is_key(w)).chain(whole)
+        // It can also stand right behind a short option, as in `-ughp_...`.
+        let behind = |w: &'_ str| w.strip_prefix('-').and_then(|r| r.char_indices().nth(1)).map_or(w.len(), |(at, _)| at + 1);
+        let word = move |w| if is_key(w) { Some(w) } else { Some(&w[behind(w)..]).filter(|w| is_key(w)) };
+        run.split(['.', ':']).filter_map(word).chain(whole)
     })
 }
 
@@ -73,6 +78,13 @@ pub(crate) fn is_key(word: &str) -> bool {
     let long = |p: &&str| word.strip_prefix(*p).is_some_and(|r| r.len() >= 20 && has_digit(r));
     let aws = word.len() == 20 && (word.starts_with("AKIA") || word.starts_with("ASIA"));
     PREFIXES.iter().any(long) || (aws && word.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit()))
+}
+
+/// Whether a word can be the start or the end of a key, as far as its form says. Names and words of a language seldom have digits
+/// among their letters, and keys nearly always do.
+pub(crate) fn can_be_part(word: &str) -> bool {
+    let of_key = |w: &str| w.len() >= 8 && has_digit(w) && w.contains(|c: char| c.is_ascii_alphabetic());
+    word.split(|c| !in_word(c)).any(|w| of_key(w) || PREFIXES.iter().any(|p| w.len() >= 8 && w.starts_with(p)))
 }
 
 /// The keys in a run of words with dots and colons between them that are made of several of these words.
@@ -133,11 +145,25 @@ pub(crate) fn without_keys(mut text: String) -> String {
     if has_secret(&text) { LEFT_OUT.into() } else { text }
 }
 
+/// How many blocks with private keys, and how many bytes of keys, are looked for in one text.
+const MOST_BLOCKS: usize = 200;
+const MOST_KEYS: usize = 2 << 20;
+
 /// The text without the keys that stand in it as they are.
-fn replaced(mut text: String) -> String {
-    while let Some((from, to)) = private_block(&text) {
-        text.replace_range(from..to, LEFT_OUT);
+fn replaced(text: String) -> String {
+    let (mut done, mut rest) = (String::new(), &text[..]);
+    // Only what follows is looked at again, since a text can have many of them.
+    let mut blocks = 0;
+    while let Some((from, to)) = private_block(rest) {
+        // Whoever writes a page full of them wants something else than to show it, and what stands between them could be a part of one.
+        blocks += 1;
+        if blocks > MOST_BLOCKS {
+            return LEFT_OUT.into();
+        }
+        done = done + &rest[..from] + LEFT_OUT;
+        rest = &rest[to..];
     }
+    let text = done + rest;
     let plain = unescaped(&text);
     let mut all: Vec<String> = [Some(text.as_str()), plain.as_deref()].into_iter().flatten().flat_map(keys).map(String::from).collect();
     // In an address, a colon can stand as an escape.
@@ -146,14 +172,23 @@ fn replaced(mut text: String) -> String {
     // The longest first, since one can be a part of another.
     all.sort_by_key(|k| std::cmp::Reverse(k.len()));
     all.dedup();
-    all.iter().fold(text, |text, key| if text.contains(key.as_str()) { text.replace(key.as_str(), LEFT_OUT) } else { text })
+    if all.is_empty() {
+        return text;
+    }
+    // All in one go, since a page can have a hundred thousand of them. One with even more is left out as a whole.
+    let search = Some(&all).filter(|all| all.iter().map(String::len).sum::<usize>() <= MOST_KEYS);
+    let search = search.and_then(|all| AhoCorasick::builder().match_kind(MatchKind::LeftmostLongest).build(all).ok());
+    search.map_or_else(|| LEFT_OUT.into(), |s| s.replace_all(&text, &vec![LEFT_OUT; all.len()]))
 }
 
 /// Where a private key stands that is written as a block of lines, with these lines if they look like one. Code that only
 /// names such a block keeps the text after it.
 fn private_block(text: &str) -> Option<(usize, usize)> {
-    let (at, end) = ["PRIVATE KEY-----", "PRIVATE KEY BLOCK-----"].iter().filter_map(|e| Some((text.find(e)?, *e))).min()?;
-    let first = text[..at].rfind("-----").filter(|f| at - f < 40 && !text[*f..at].contains('\n'));
+    let ends = ["PRIVATE KEY-----", "PRIVATE KEY BLOCK-----"];
+    let end_at = |at: usize| ends.into_iter().find(|e| text[at..].starts_with(e));
+    let (at, end) = text.match_indices("PRIVATE KEY").find_map(|(at, _)| Some((at, end_at(at)?)))?;
+    let near = text.ceil_char_boundary(at.saturating_sub(40));
+    let first = text[near..at].rfind("-----").map(|f| near + f).filter(|f| at - f < 40 && !text[*f..at].contains('\n'));
     let (from, after) = (first.unwrap_or(at), at + end.len());
     if text[from..at].starts_with("-----END") {
         return Some((from, after));
@@ -195,6 +230,19 @@ fn key_line(line: &str) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A page can be written so that each key in it costs a look at all of it.
+    #[test]
+    fn a_text_full_of_keys_is_cleaned_in_time() {
+        let start = std::time::Instant::now();
+        let some: String = (0..20_000).map(|n| format!("a{n} sk-{n:020} ")).collect();
+        let clean = without_keys(some);
+        assert!(clean.starts_with(&format!("a0 {LEFT_OUT} a1 {LEFT_OUT}")) && clean.contains("a19999 ") && !clean.contains("sk-0"));
+        let many: String = (0..200_000).map(|n| format!("sk-{n:020} ")).collect();
+        assert_eq!(without_keys(many), LEFT_OUT);
+        assert_eq!(without_keys("-----BEGIN PRIVATE KEY-----\nAAAA\nx y\n".repeat(50_000)), LEFT_OUT);
+        assert!(start.elapsed() < std::time::Duration::from_secs(20), "{:?}", start.elapsed());
+    }
 
     #[test]
     fn private_keys_of_every_kind_are_recognised() {

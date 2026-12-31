@@ -1,11 +1,13 @@
 //! Work that goes on in the background, and the notices that tell the agent about it.
 
 use super::*;
+use crate::record::{Entry, Recorder};
 use serde::Deserialize;
 use serde_json::json;
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Weak;
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 use tokio::task::AbortHandle;
 
@@ -38,6 +40,8 @@ type Running = Arc<Mutex<BTreeMap<u64, (String, Option<AbortHandle>)>>>;
 pub struct Jobs {
     running: Running,
     next: AtomicU64,
+    /// Where it is counted if one fails.
+    record: Weak<Recorder>,
 }
 
 /// Takes a task off the list when it ends, in whatever way.
@@ -55,11 +59,22 @@ fn lock(r: &Running) -> std::sync::MutexGuard<'_, BTreeMap<u64, (String, Option<
 
 impl Default for Jobs {
     fn default() -> Jobs {
-        Jobs { running: Running::default(), next: AtomicU64::new(1) }
+        Jobs { running: Running::default(), next: AtomicU64::new(1), record: Weak::new() }
     }
 }
 
 impl Jobs {
+    pub(crate) fn counted_in(record: &Arc<Recorder>) -> Jobs {
+        Jobs { record: Arc::downgrade(record), ..Jobs::default() }
+    }
+
+    /// The work that a call of this tool started has failed. The record of the call itself only says that it was started.
+    pub(crate) fn failed(&self, tool: &str, how: &str) {
+        if let Some(r) = self.record.upgrade() {
+            r.write(|| Entry::FailedLater { name: tool.into(), error: how.into() });
+        }
+    }
+
     /// A number for a task that is about to start.
     pub fn number(&self) -> u64 {
         self.next.fetch_add(1, Ordering::Relaxed)

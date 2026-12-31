@@ -5,6 +5,7 @@
 //! to offer stands in its file in [`servers`]. [`bench`] and [`lab`] measure, [`home`] keeps the files, and [`engine`] puts it all
 //! together for the program `misan-engine`. [`Engine`] is the plugin that keeps an agent away from all of it.
 
+pub mod room;
 pub mod bench;
 pub mod cli;
 pub mod computer;

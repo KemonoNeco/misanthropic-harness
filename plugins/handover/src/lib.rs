@@ -69,7 +69,8 @@ impl Plugin for Handover {
             state.set(json!({}));
         }
         let (jobs, notices) = (to.jobs(), to.notices());
-        to.main_tool(HandToClaude { spec: spec(), with: self.clone(), jobs, notices, state, running: Arc::default() });
+        let local_only = to.local_only().is_some();
+        to.main_tool(HandToClaude { spec: spec(), with: self.clone(), local_only, jobs, notices, state, running: Arc::default() });
         Ok(())
     }
 }
@@ -77,6 +78,8 @@ impl Plugin for Handover {
 struct HandToClaude {
     spec: Spec,
     with: Handover,
+    /// The user wants no model from elsewhere, and nothing here can see where Claude Code connects to.
+    local_only: bool,
     jobs: Arc<Jobs>,
     notices: Notices,
     /// Where the task that runs now has its copy.
@@ -152,6 +155,11 @@ impl Tool for HandToClaude {
     }
 
     fn plan(&self, input: &Value, project: &Path) -> Result<Plan, String> {
+        if self.local_only {
+            return Err("Nothing was handed over, since only local models may be used here, and Claude Code asks one elsewhere. Only the user can \
+                        change that."
+                .into());
+        }
         let a: Args = args(NAME, input)?;
         if a.task.trim().is_empty() {
             return Err("The task is empty.".into());
@@ -169,8 +177,11 @@ impl Tool for HandToClaude {
         }
         let start = copy::start(project)?;
         let left = match start.left_behind {
-            0 => String::new(),
-            n => format!(" Not in it: changes in {n} files that are not committed."),
+            None => " Not in it: changes that are not committed. How many there are is not known, since the repository names programs of its own that \
+                Git would start to find out."
+                .into(),
+            Some(0) => String::new(),
+            Some(n) => format!(" Not in it: changes in {n} files that are not committed."),
         };
         let what = match start.prefix.as_str() {
             "" => display(project),
@@ -187,6 +198,7 @@ impl Tool for HandToClaude {
             hands_over: Some(message.clone()),
             sends: Some(message),
             says: Some(says),
+            in_full: true,
             ..Access::Outside.into()
         })
     }

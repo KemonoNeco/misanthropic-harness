@@ -1,6 +1,8 @@
 //! Sessions that are saved, and that go on after the program ended.
 
 mod common;
+#[path = "common/stores.rs"]
+mod stores;
 use common::*;
 use futures::future::BoxFuture;
 use misan_harness::agent::{Agent, Ended, Event, Listener};
@@ -10,7 +12,7 @@ use misan_harness::plugin::{Called, Hooks, Look, Plugin, Registry, State, Then, 
 use misan_harness::record::{Recorder, Summary};
 use misan_harness::session::{self, Config};
 use misan_harness::settings::Settings;
-use misan_harness::store::{Store, Which};
+use misan_harness::store::Which;
 use misan_harness::tools::{Access, Output, Plan, Spec, Tool};
 use serde_json::{json, Value};
 use std::io;
@@ -40,7 +42,7 @@ impl Place {
         let mut c = Config::new(model, Settings::new(&self.root).unwrap(), self.user.clone());
         c.skills.clear();
         c.options = no_retries();
-        c.store = Some(Store::open(folder).unwrap());
+        c.store = Some(stores::open(folder));
         c.resume = resume.map(String::from);
         c
     }
@@ -52,7 +54,7 @@ impl Place {
         self.root.join(name).to_str().unwrap().into()
     }
     fn only(&self) -> String {
-        let all = Store::open(&self.folder).unwrap().list(&Which::default()).unwrap();
+        let all = stores::open(&self.folder).list(&Which::default()).unwrap();
         assert_eq!(all.len(), 1);
         all[0].id.clone()
     }
@@ -66,14 +68,6 @@ fn sent(m: &Fake) -> String {
     format!("{:?}", m.sent.lock().unwrap().last().unwrap())
 }
 
-fn copy(from: &Path, to: &Path) {
-    std::fs::create_dir_all(to).unwrap();
-    for e in std::fs::read_dir(from).unwrap().map(Result::unwrap) {
-        let to = to.join(e.file_name());
-        if e.path().is_dir() { copy(&e.path(), &to) } else { std::fs::copy(e.path(), to).map(|_| ()).unwrap() }
-    }
-}
-
 /// Copies the store at each step, as a power cut would leave it.
 struct Snaps {
     store: PathBuf,
@@ -84,7 +78,7 @@ struct Snaps {
 impl Snaps {
     fn take(&self, when: &'static str) {
         let mut taken = self.taken.lock().unwrap();
-        copy(&self.store, &self.to.join(taken.len().to_string()));
+        stores::copy(&self.store, &self.to.join(taken.len().to_string()));
         taken.push(when);
     }
 }
@@ -271,11 +265,11 @@ async fn only_one_can_go_on_with_a_session_and_others_can_run_beside_it() {
     let p = place();
     let (mut a, _) = p.start(vec![says("1"), says("2")], None).await;
     let (mut b, _) = p.start(vec![says("1")], None).await;
-    assert!(Store::open(&p.folder).unwrap().list(&Which::default()).unwrap().is_empty(), "a session begins with its first message");
+    assert!(stores::open(&p.folder).list(&Which::default()).unwrap().is_empty(), "a session begins with its first message");
     say(&mut a, "first").await;
     let id = p.only();
     say(&mut b, "second").await;
-    let store = Store::open(&p.folder).unwrap();
+    let store = stores::open(&p.folder);
     let model = Arc::new(Fake::default());
     let e = session::start(p.config(model.clone(), Some(&id))).await.err().unwrap();
     assert_eq!(e.kind(), io::ErrorKind::WouldBlock);
@@ -291,7 +285,7 @@ async fn sessions_are_listed_named_found_branched_archived_and_deleted() {
     let (mut a, _) = p.start(vec![says("The answer is marzipan.")], None).await;
     say(&mut a, "a question about walnuts").await;
     drop(a);
-    let store = Store::open(&p.folder).unwrap();
+    let store = stores::open(&p.folder);
     let id = p.only();
     let s = store.get(&id).unwrap();
     assert_eq!((s.first.as_deref(), s.messages, s.name), (Some("a question about walnuts"), 2, None));
@@ -315,10 +309,7 @@ async fn sessions_are_listed_named_found_branched_archived_and_deleted() {
     store.delete(&id).unwrap();
     assert!(store.get(&id).is_err() && found("marzipan").is_empty());
     // Not even in the files.
-    for e in std::fs::read_dir(&p.folder).unwrap().map(Result::unwrap).filter(|e| e.path().is_file()) {
-        let bytes = std::fs::read(e.path()).unwrap();
-        assert!(!String::from_utf8_lossy(&bytes).contains("marzipan"), "{:?}", e.path());
-    }
+    nowhere_in(&p.folder, "marzipan");
 }
 
 #[tokio::test]
@@ -332,12 +323,11 @@ async fn a_session_that_can_not_be_saved_says_so_and_catches_up() {
     let mut a = session::start(c).await.unwrap();
     say(&mut a, "one").await;
     assert_eq!(a.is_saved(), Some(true));
-    let db = rusqlite::Connection::open(p.folder.join("sessions.db")).unwrap();
-    db.execute_batch("ALTER TABLE events RENAME TO away").unwrap();
+    stores::beside(&p.folder, "ALTER TABLE events RENAME TO away");
     assert_eq!(say(&mut a, "two").await, Ended::Answer("2".into()));
     assert_eq!(a.is_saved(), Some(false));
     assert!(matches!(&events.lock().unwrap()[..], [Event::NotSaved { .. }]));
-    db.execute_batch("ALTER TABLE away RENAME TO events").unwrap();
+    stores::beside(&p.folder, "ALTER TABLE away RENAME TO events");
     say(&mut a, "three").await;
     assert_eq!(a.is_saved(), Some(true));
     drop(a);
@@ -356,14 +346,12 @@ async fn the_files_are_private_hold_no_known_key_and_never_lie_in_the_project() 
     let mut a = session::start(c).await.unwrap();
     say(&mut a, "the key is Zebra-77-stripes").await;
     #[cfg(unix)]
-    for f in ["sessions.db", "sessions.db-wal"] {
+    for f in stores::files(&p.folder) {
         use std::os::unix::fs::PermissionsExt;
-        assert_eq!(std::fs::metadata(p.folder.join(f)).unwrap().permissions().mode() & 0o777, 0o600, "{f}");
+        assert_eq!(std::fs::metadata(&f).unwrap().permissions().mode() & 0o777, 0o600, "{f:?}");
     }
     drop(a);
-    for e in std::fs::read_dir(&p.folder).unwrap().map(Result::unwrap).filter(|e| e.path().is_file()) {
-        assert!(!String::from_utf8_lossy(&std::fs::read(e.path()).unwrap()).contains("Zebra-77"), "{:?}", e.path());
-    }
+    nowhere_in(&p.folder, "Zebra-77");
     let e = session::start(p.config_in(&p.root.join("store"), model, None)).await.err().unwrap();
     assert!(e.to_string().contains("must not lie in the project"), "{e}");
 }
@@ -387,7 +375,7 @@ async fn a_session_outlasts_summaries_and_keeps_the_whole_history() {
     assert!(now.contains("summary") && now.contains(&id), "{now}");
     let (a, _) = p.start(vec![], Some(&id)).await;
     assert_eq!(format!("{:?}", a.messages()), now);
-    assert_eq!(Store::open(&p.folder).unwrap().search("message", 10).unwrap().len(), 4);
+    assert_eq!(stores::open(&p.folder).search("message", 10).unwrap().len(), 4);
 }
 
 #[tokio::test]
@@ -429,10 +417,14 @@ impl Plugin for Wary {
     }
 }
 
-/// Fails if a file of this folder holds the text.
+/// Fails if a file of this folder holds the text, or of the store that is there.
 fn nowhere_in(folder: &Path, text: &str) {
-    for e in std::fs::read_dir(folder).unwrap().map(Result::unwrap).filter(|e| e.path().is_file()) {
-        assert!(!String::from_utf8_lossy(&std::fs::read(e.path()).unwrap()).contains(text), "{text} in {:?}", e.path());
+    for f in stores::files(folder) {
+        match std::fs::read(&f) {
+            Ok(b) => assert!(!String::from_utf8_lossy(&b).contains(text), "{text} in {f:?}"),
+            // The database runs, and deletes files of its own meanwhile.
+            Err(e) => assert_eq!(e.kind(), std::io::ErrorKind::NotFound, "{f:?}: {e}"),
+        }
     }
 }
 
@@ -448,7 +440,7 @@ async fn a_message_that_a_hook_keeps_back_leaves_no_trace() {
     say(&mut a, "hello").await;
     assert!(matches!(say(&mut a, "password walnut").await, Ended::EndedBy { .. }));
     say(&mut a, "bye").await;
-    let store = Store::open(&p.folder).unwrap();
+    let store = stores::open(&p.folder);
     assert_eq!(store.get(&p.only()).unwrap().first.as_deref(), Some("hello"));
     assert!(store.search("walnut", 10).unwrap().is_empty());
     drop(a);
@@ -468,10 +460,9 @@ async fn a_message_that_is_taken_back_is_removed_from_the_store() {
     let mut c = p.config(model, None);
     c.options.compact_at = Some(2_000);
     let mut a = session::start(c).await.unwrap();
-    let db = rusqlite::Connection::open(p.folder.join("sessions.db")).unwrap();
     // The only message, and so the one that the list shows.
     assert!(a.say("walnut one", &mut |_| {}).await.is_err());
-    let store = Store::open(&p.folder).unwrap();
+    let store = stores::open(&p.folder);
     assert_eq!(a.take_back().as_deref(), Some("walnut one"));
     assert_eq!(store.get(&p.only()).unwrap().first, None);
     say(&mut a, "hello").await;
@@ -480,17 +471,17 @@ async fn a_message_that_is_taken_back_is_removed_from_the_store() {
     assert!(a.take_back().is_some());
     // Taken back while saving fails.
     assert!(a.say("walnut three", &mut |_| {}).await.is_err());
-    db.execute_batch("ALTER TABLE events RENAME TO away").unwrap();
+    stores::beside(&p.folder, "ALTER TABLE events RENAME TO away");
     assert!(a.take_back().is_some() && a.is_saved() == Some(false));
     // Not saved yet when it is taken back.
     assert!(a.say("walnut four", &mut |_| {}).await.is_err());
     assert!(a.take_back().is_some());
-    db.execute_batch("ALTER TABLE away RENAME TO events").unwrap();
+    stores::beside(&p.folder, "ALTER TABLE away RENAME TO events");
     say(&mut a, "bye").await;
     assert!(store.search("walnut", 10).unwrap().is_empty());
     assert_eq!(store.get(&p.only()).unwrap().first.as_deref(), Some("hello"));
     let now = format!("{:?}", a.messages());
-    drop((a, db));
+    drop(a);
     nowhere_in(&p.folder, "walnut");
     let (a, _) = p.start(vec![], Some(&p.only())).await;
     let resumed = format!("{:?}", a.messages());
@@ -521,8 +512,7 @@ async fn what_is_gone_is_told_after_quiet_restarts_and_only_once() {
     say(&mut a, "go").await;
     drop(a);
     let id = p.only();
-    let db = rusqlite::Connection::open(p.folder.join("sessions.db")).unwrap();
-    db.execute("UPDATE state SET data = '\"/x/tree\"' WHERE key = 'worktree'", []).unwrap();
+    stores::beside(&p.folder, "UPDATE state SET data = '\"/x/tree\"' WHERE key = 'worktree'");
     for _ in 0..2 {
         p.start(vec![], Some(&id)).await;
     }
@@ -608,7 +598,7 @@ async fn a_session_is_free_as_soon_as_its_agent_is_dropped_though_another_still_
     drop(a);
     // At once: the thread sleeps rather than yields, so the sub-agent's task can't end meanwhile. It only tries again since a
     // program that another test starts just now holds every lock for a moment.
-    let store = Store::open(&p.folder).unwrap();
+    let store = stores::open(&p.folder);
     let again = (0..100).any(|_| {
         std::thread::sleep(Duration::from_millis(10));
         store.delete(&id).is_ok()
@@ -635,8 +625,7 @@ async fn a_no_to_a_sub_agent_outlives_a_restart_though_the_main_agent_takes_no_s
     a.notice().await;
     assert_eq!(p.user.count(), 1);
     drop(a);
-    let db = rusqlite::Connection::open(p.folder.join("sessions.db")).unwrap();
-    let state = |key: &str| db.query_row("SELECT data FROM state WHERE key = ?1", [key], |r| r.get::<_, String>(0)).unwrap();
+    let state = |key: &str| stores::ask(&p.folder, &format!("SELECT data FROM state WHERE key = '{key}'"));
     // What is the main agent's own stays its own.
     assert_eq!(state("words"), r#"["go"]"#);
 

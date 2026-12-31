@@ -1,5 +1,6 @@
 //! What holds in a conversation without a folder for work, whoever speaks there: it looks, and changes nothing.
 
+use misan_harness::local;
 use misan_harness::plugin::{Look, Registry};
 use misan_harness::tools::Access;
 use std::net::IpAddr;
@@ -17,6 +18,8 @@ pub(super) fn only_look(to: &mut Registry, posting: &'static [&'static str]) {
         Access::Web(url) if !is_public(url) => Some("Addresses in the network of this computer can't be loaded.".into()),
         Access::Web(_) | Access::Own => None,
         Access::Outside if posting.contains(&look.tool) => None,
+        // Goes only to the service that the owner set up, and they are asked each time.
+        Access::Outside if look.tool == "WebSearch" => None,
         _ => Some("This agent runs no commands and changes nothing.".into()),
     });
 }
@@ -34,14 +37,8 @@ fn is_public(url: &str) -> bool {
         Some(v6) => v6.split(']').next().unwrap_or_default(),
         None => host.split(':').next().unwrap_or_default(),
     };
-    match host.parse::<IpAddr>().map(|ip| ip.to_canonical()) {
-        Ok(IpAddr::V4(ip)) => {
-            let [a, b, ..] = ip.octets();
-            let shared = a == 100 && (64..128).contains(&b);
-            !(a == 0 || shared || ip.is_loopback() || ip.is_private() || ip.is_link_local() || ip.is_multicast() || ip.is_broadcast())
-        }
-        // Only what is given out for the internet.
-        Ok(IpAddr::V6(ip)) => ip.segments()[0] & 0xe000 == 0x2000,
+    match host.parse::<IpAddr>() {
+        Ok(ip) => local::is_public(ip),
         Err(_) => {
             let name = host.trim_end_matches('.').to_ascii_lowercase();
             let local = [".localhost", ".local", ".internal", ".lan", ".home.arpa"];
@@ -62,6 +59,7 @@ mod tests {
         for url in [
             "http://localhost/", "https://router/", "https://a.local/", "https://a.internal./", "https://10.0.0.1/", "https://169.254.169.254/x",
             "https://100.64.0.1/", "https://0.0.0.0/", "http://[::1]/", "https://[fe80::1]/", "https://[fd00::1]/", "https://[::ffff:10.0.0.1]/",
+            "https://[2002:a00:1::]/", "https://198.18.0.1/", "https://192.0.0.1/",
         ] {
             assert!(!is_public(url), "{url}");
         }

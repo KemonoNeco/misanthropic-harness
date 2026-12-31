@@ -26,6 +26,27 @@ async fn read_says_plainly_what_went_wrong() {
     assert!(!out.error && out.text.contains("empty"));
 }
 
+/// An old file can have a letter in another encoding. It is read to its end, and nothing changes it without a word.
+#[tokio::test]
+async fn a_text_with_a_damaged_letter_is_read_but_not_edited() {
+    let mut r = Rig::new();
+    let mut utf16 = vec![0xff, 0xfe];
+    utf16.extend("one\r\n".encode_utf16().chain([0xd800]).chain("two\r\n".encode_utf16()).flat_map(u16::to_le_bytes));
+    for (name, bytes) in [("old.cs", &b"// Entw\xfcrfe\nclass A {}\n"[..]), ("wide.cs", &utf16)] {
+        std::fs::write(r.root.join(name), bytes).unwrap();
+        let out = r.read(name).await;
+        assert!(!out.error && out.text.starts_with("[1 letter of this file is damaged") && out.text.contains("\n1\t"), "{}", out.text);
+        assert!(out.text.lines().nth(2).unwrap().starts_with("2\t") && out.text.contains('\u{fffd}'), "{}", out.text);
+        let edit = json!({"file_path": r.root.join(name), "old_string": "class", "new_string": "struct"});
+        let out = r.call("Edit", edit).await.unwrap();
+        assert!(out.error && out.text.contains("would be lost"), "{}", out.text);
+        assert_eq!(std::fs::read(r.root.join(name)).unwrap(), bytes);
+    }
+    // One in which nearly nothing can be read is no text.
+    std::fs::write(r.root.join("all.txt"), [0xcf, 0xf0, 0xe8, 0xe2, 0xe5, 0xf2, b'\n']).unwrap();
+    assert!(r.read("all.txt").await.text.contains("not text"));
+}
+
 #[tokio::test]
 async fn a_long_file_is_cut_with_a_way_to_go_on() {
     let mut r = Rig::new();
@@ -360,7 +381,8 @@ async fn shell(r: &mut Rig, tool: &str, command: &str) -> misan_harness::tools::
 async fn shells_run_in_the_project_and_report_the_exit_code() {
     let mut r = Rig::new();
     r.put("here.txt", "x");
-    for (tool, list, fail) in [("Bash", "ls", "echo no >&2; exit 3"), ("PowerShell", "ls -Name", "exit 3")] {
+    let all = [("Bash", "ls", "echo no >&2; exit 3"), ("PowerShell", "ls -Name", "exit 3")];
+    for (tool, list, fail) in all.into_iter().filter(|(tool, ..)| cfg!(windows) || *tool == "Bash") {
         let out = shell(&mut r, tool, list).await;
         assert!(!out.error && out.text.contains("here.txt"), "{tool}: {}", out.text);
         let out = shell(&mut r, tool, fail).await;
@@ -372,7 +394,9 @@ async fn shells_run_in_the_project_and_report_the_exit_code() {
 async fn shells_keep_quotes_and_other_alphabets() {
     let mut r = Rig::new();
     assert_eq!(shell(&mut r, "Bash", "printf '%s' \"a 'b' \\\"c\\\" é日\"").await.text, "a 'b' \"c\" é日");
-    assert_eq!(shell(&mut r, "PowerShell", "Write-Output \"a 'b' é日\"").await.text.trim(), "a 'b' é日");
+    if cfg!(windows) {
+        assert_eq!(shell(&mut r, "PowerShell", "Write-Output \"a 'b' é日\"").await.text.trim(), "a 'b' é日");
+    }
 }
 
 #[tokio::test]
@@ -445,10 +469,30 @@ async fn long_output_is_not_cut_inside_a_character() {
 }
 
 #[tokio::test]
+async fn a_command_can_not_go_back_to_where_the_user_was_before() {
+    let mut r = Rig::with(|s| s.allow("Bash").unwrap());
+    let before = tempfile::tempdir().unwrap();
+    std::fs::write(before.path().join("k.txt"), "private word").unwrap();
+    // As the shell of the user leaves it, here for the whole test program.
+    std::env::set_var("OLDPWD", before.path());
+    r.put("sub/k.txt", "mine");
+    for c in ["cat ~-/k.txt", "cat $OLDPWD/k.txt", "cd - && cat k.txt"] {
+        let out = shell(&mut r, "Bash", c).await;
+        assert!(out.error && !out.text.contains("private word"), "{c}: {}", out.text);
+    }
+    assert!(shell(&mut r, "Bash", "cd sub; cd ..; cat ~-/k.txt").await.text.contains("mine"));
+}
+
+#[tokio::test]
 async fn bash_gets_exactly_the_text_that_was_approved() {
     let mut r = Rig::with(|s| s.allow("Bash").unwrap());
     r.put("s.sh", "echo one");
     r.put("t.sh", "echo two");
+    #[cfg(unix)]
+    for name in ["s.sh", "t.sh"] {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(r.root.join(name), std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
     let mut run = async |c: &str| r.call("Bash", json!({ "command": c })).await.unwrap().text;
     assert_eq!(run(". ./s.sh\n. ./t.sh").await, "one\ntwo\n");
     assert_eq!(run("./s.sh\n./t.sh").await, "one\ntwo\n");
@@ -700,6 +744,36 @@ async fn null_stands_for_an_argument_that_is_not_given() {
     // A needed argument that is null is missing.
     let e = r.call("Grep", json!({"pattern": null})).await.unwrap_err();
     assert!(e.message.contains("missing field `pattern`"), "{}", e.message);
+}
+
+#[tokio::test]
+async fn write_keeps_the_line_ends_of_a_file() {
+    let mut r = Rig::new();
+    for (old, new, then, says) in [
+        ("a\r\nb\r\n", "c\nd\n", "c\r\nd\r\n", true),
+        ("a\nb\n", "c\nd\n", "c\nd\n", false),
+        // Which one a mixed file wants is not known, and one that says it itself is right.
+        ("a\r\nb\n", "c\nd\n", "c\nd\n", false),
+        ("a\r\nb\r\n", "c\r\nd\n", "c\r\nd\n", false),
+        ("a", "c\nd\n", "c\nd\n", false),
+    ] {
+        let p = r.put("a.txt", old);
+        r.call("Read", json!({"file_path": p})).await.unwrap();
+        let out = r.call("Write", json!({"file_path": p, "content": new})).await.unwrap();
+        assert_eq!((r.text("a.txt").as_str(), out.text.contains("CRLF")), (then, says), "{old:?} {new:?}: {}", out.text);
+    }
+}
+
+#[tokio::test]
+async fn a_notebook_with_many_keys_is_read_soon() {
+    let mut r = Rig::new();
+    let keys: String = (0..200_000).map(|i| format!("\"k{i}\": 1, ")).collect();
+    let cell = r##"{"cell_type": "markdown", "metadata": {}, "source": ["old"], "id": "a", "source": ["# New"]}"##;
+    r.put("a.ipynb", &format!("{{{keys}\"cells\": [{cell}], \"metadata\": {{}}, \"nbformat\": 4, \"nbformat_minor\": 5}}"));
+    let since = std::time::Instant::now();
+    let out = r.call("Read", json!({"file_path": "a.ipynb"})).await.unwrap().text;
+    assert!(out.contains("# New") && !out.contains("old"), "{out}");
+    assert!(since.elapsed().as_secs() < 20, "{:?}", since.elapsed());
 }
 
 #[tokio::test]
@@ -1023,6 +1097,340 @@ async fn a_page_that_keeps_copies_of_a_large_colour_space_ends() {
     assert!(out.contains("could not be read"), "{out}");
 }
 
+/// A PDF of these objects, with their numbers, whose table of places is a stream with these rows: a kind and a place.
+fn pdf_by_stream(objects: &[(usize, String)], rows: impl Fn(&dyn Fn(usize) -> usize) -> Vec<(u8, usize)>) -> Vec<u8> {
+    pdf_by_rows(objects, "", rows)
+}
+
+/// The same with more in the dictionary of the table.
+fn pdf_by_rows(objects: &[(usize, String)], more: &str, rows: impl Fn(&dyn Fn(usize) -> usize) -> Vec<(u8, usize)>) -> Vec<u8> {
+    let mut all = String::from("%PDF-1.5\n");
+    let mut places = std::collections::HashMap::new();
+    for (n, text) in objects {
+        places.insert(*n, all.len());
+        all += &format!("{n} 0 obj\n{text}\nendobj\n");
+    }
+    let rows: Vec<u8> = rows(&|n| places[&n]).iter().flat_map(|(kind, at)| [&[*kind][..], &(*at as u32).to_be_bytes(), &[0]].concat()).collect();
+    let (start, size, rows) = (all.len(), rows.len() / 6, packed(&rows));
+    let mut all = all.into_bytes();
+    let says = format!("<</Type/XRef/Size {size}/W[1 4 1]/Root 1 0 R{more}/Filter/FlateDecode/Length {}>>", rows.len());
+    all.extend(format!("{} 0 obj\n{says}stream\n", size + 1).bytes());
+    all.extend(rows);
+    all.extend(format!("\nendstream\nendobj\nstartxref\n{start}\n%%EOF\n").bytes());
+    all
+}
+
+const PAGE: [&str; 4] = [
+    "<</Type/Catalog/Pages 2 0 R>>", "<</Type/Pages/Kids[4 0 R]/Count 1/MediaBox[0 0 300 300]>>",
+    "<</Type/Font/Subtype/Type1/BaseFont/Helvetica/Encoding/WinAnsiEncoding>>",
+    "<</Type/Page/Parent 2 0 R/Contents 5 0 R/Resources<</Font<</F1 3 0 R>>>>>>",
+];
+const WORDS: &str = "BT /F1 12 Tf 20 200 Td (Its words.) Tj ET";
+
+fn page() -> Vec<(usize, String)> {
+    PAGE.iter().enumerate().map(|(i, t)| (i + 1, t.to_string())).collect()
+}
+
+async fn read_pdf(file: Vec<u8>) -> (bool, String) {
+    let mut r = Rig::new();
+    std::fs::write(r.root.join("a.pdf"), file).unwrap();
+    let out = r.call("Read", json!({"file_path": "a.pdf"})).await.unwrap();
+    (out.error, out.text)
+}
+
+/// A PDF of these objects, whose table has these rows too, for objects that are there already.
+fn table(objects: &[(usize, String)], more: &str) -> Vec<u8> {
+    let mut all = String::from("%PDF-1.4\n");
+    let mut rows = String::from("0000000000 65535 f \n");
+    for (n, text) in objects {
+        rows += &format!("{:010} 00000 n \n", all.len());
+        all += &format!("{n} 0 obj\n{text}\nendobj\n");
+    }
+    let (start, size) = (all.len(), objects.len() + 1);
+    format!("{all}xref\n0 {size}\n{rows}{more}trailer<</Size {size}/Root 1 0 R>>\nstartxref\n{start}\n%%EOF\n").into_bytes()
+}
+
+/// Each length stands in the next stream, which is so many calls deep in the library that the program would end.
+#[tokio::test]
+async fn a_pdf_whose_lengths_lead_from_stream_to_stream_does_not_end_the_program() {
+    let table = |objects: &[(usize, String)]| table(objects, "");
+    let stream = |length: usize| format!("<</Length {length} 0 R>>stream\n{WORDS}\nendstream");
+    let mut objects = page();
+    objects.push((5, stream(6)));
+    // A length that stands by itself is fine.
+    let mut plain = objects.clone();
+    plain.push((6, WORDS.len().to_string()));
+    let (error, text) = read_pdf(table(&plain)).await;
+    assert!(!error && text.contains("Its words."), "{text}");
+    objects.extend((6..20_000).map(|n| (n, stream(n + 1))));
+    objects.push((20_000, "5".into()));
+    let (error, text) = read_pdf(table(&objects)).await;
+    assert!(error && text.contains("from one stream to another"), "{text}");
+    // The library leaves out places with such a number behind them, so these hide nothing.
+    let harmless = format!("5 19996\n{}", "0000000009 70000 n \n".repeat(19_996));
+    let (error, text) = read_pdf(self::table(&objects, &harmless)).await;
+    assert!(error && text.contains("from one stream to another"), "{text}");
+}
+
+/// Names that only the look at the file searches for.
+#[tokio::test]
+async fn a_pdf_full_of_one_name_is_read_soon() {
+    let mut objects = page();
+    objects.push((5, format!("<</Length {}>>stream\n{WORDS}\nendstream", WORDS.len())));
+    let names = "/ObjStm".repeat(150_000);
+    objects.push((6, format!("<</Length {}>>stream\n{names}\nendstream", names.len())));
+    let since = std::time::Instant::now();
+    let (error, text) = read_pdf(table(&objects, "")).await;
+    assert!(!error && text.contains("Its words.") && since.elapsed().as_secs() < 20, "{:?} {text}", since.elapsed());
+}
+
+/// Each empty list has room for four objects at once, and numbers need nothing between them.
+#[tokio::test]
+async fn a_small_pdf_that_takes_much_memory_is_not_read() {
+    let content = format!("<</Length {}>>stream\n{WORDS}\nendstream", WORDS.len());
+    let index: String = (10..610).map(|n| format!("{n} 0 ")).collect();
+    for part in ["[]", "+1"] {
+        let mut objects = page();
+        let inside = format!("{index}[{}]", part.repeat(40_000));
+        objects.push((5, content.clone()));
+        objects.push((6, format!("<</Type/ObjStm/N 600/First {}/Length {}>>stream\n{inside}\nendstream", index.len(), inside.len())));
+        let (error, text) = read_pdf(pdf_by_stream(&objects, |at| [vec![(0, 0)], (1..7).map(|n| (1, at(n))).collect()].concat())).await;
+        assert!(error && text.contains("too much"), "{part}: {text}");
+    }
+    // By itself, and as the drawing of a page.
+    let mut objects = page();
+    objects.push((5, content));
+    objects.push((6, format!("[{}]", "[]".repeat(4_000_000))));
+    let (error, text) = read_pdf(table(&objects, "")).await;
+    assert!(error && text.contains("too much"), "{text}");
+    let steps = format!("{}{WORDS}", "1 w ".repeat(4_000_000));
+    objects.truncate(4);
+    objects.push((5, format!("<</Length {}>>stream\n{steps}\nendstream", steps.len())));
+    let (_, text) = read_pdf(table(&objects, "")).await;
+    assert!(text.contains("could not be read"), "{text}");
+}
+
+#[tokio::test]
+async fn a_pdf_whose_lengths_go_round_through_packed_objects_does_not_end_the_program() {
+    let build = |length: &str| {
+        let mut objects = page();
+        objects.push((5, format!("<</Length 6 0 R>>stream\n{WORDS}\nendstream")));
+        let inside = format!("6 0 {}", WORDS.len());
+        objects.push((7, format!("<</Type/ObjStm/N 1/First 4/Length {length}>>stream\n{inside}\nendstream")));
+        // Object 6 is packed in 7.
+        pdf_by_stream(&objects, |at| vec![(0, 0), (1, at(1)), (1, at(2)), (1, at(3)), (1, at(4)), (1, at(5)), (2, 7), (1, at(7))])
+    };
+    let (error, text) = read_pdf(build("6")).await;
+    assert!(!error && text.contains("Its words."), "{text}");
+    let (error, text) = read_pdf(build("6 0 R")).await;
+    assert!(error && text.contains("from one stream to another"), "{text}");
+}
+
+#[tokio::test]
+async fn a_pdf_with_many_entries_for_one_place_is_not_read() {
+    let content = format!("<</Length {}>>stream\n{WORDS}\nendstream", WORDS.len());
+    let build = |more: usize, object: &str| {
+        let mut objects = page();
+        objects.push((5, object.into()));
+        pdf_by_stream(&objects, |at| [vec![(0, 0)], (1..6).map(|n| (1, at(n))).collect(), vec![(1, at(5)); more]].concat())
+    };
+    let (error, text) = read_pdf(build(1, &content)).await;
+    assert!(!error && text.contains("Its words."), "{text}");
+    for (more, object) in [(5_000_000, content.clone()), (4_000, format!("({})", "a".repeat(1_000_000)))] {
+        let since = std::time::Instant::now();
+        let (error, text) = read_pdf(build(more, &object)).await;
+        assert!(error && text.contains("is not read, since it would") && since.elapsed().as_secs() < 60, "{more} {:?}: {text}", since.elapsed());
+    }
+    // The same within a stream of objects.
+    let index: String = (10..5_000).map(|n| format!("{n} 0 ")).collect();
+    let inside = format!("{index}[{}]", "0 ".repeat(500_000));
+    let mut objects = page();
+    objects.push((5, content));
+    objects.push((6, format!("<</Type/ObjStm/N 4990/First {}/Length {}>>stream\n{inside}\nendstream", index.len(), inside.len())));
+    let (error, text) = read_pdf(pdf_by_stream(&objects, |at| [vec![(0, 0)], (1..7).map(|n| (1, at(n))).collect()].concat())).await;
+    assert!(error && text.contains("too much"), "{text}");
+}
+
+/// Where the look at a file could differ from what the library does.
+#[tokio::test]
+async fn the_look_at_a_pdf_sees_what_the_library_would_read() {
+    let refused = async |file: Vec<u8>, says: &str| {
+        let (error, text) = read_pdf(file).await;
+        assert!(error && text.contains(says), "{says}: {}", cut(&text));
+    };
+    let content = format!("<</Length {}>>stream\n{WORDS}\nendstream", WORDS.len());
+    let all = |to: usize| move |at: &dyn Fn(usize) -> usize| [vec![(0, 0)], (1..to).map(|n| (1, at(n))).collect()].concat();
+    // Of two entries for a number in one table, the last one counts.
+    let stream = |length: usize| format!("<</Length {length} 0 R>>stream\n{WORDS}\nendstream");
+    let n = 20_000;
+    let mut objects = page();
+    objects.extend((5..n).map(|n| (n, stream(n + 1))));
+    objects.push((n, "5".into()));
+    let twice = pdf_by_rows(&objects, &format!("/Index[0 {} 0 {}]", n + 1, n + 1), |at| {
+        (0..=n).map(|i| (1, at(if i < 5 { i.max(1) } else { 3 }))).chain((0..=n).map(|i| (1, at(i.max(1))))).collect()
+    });
+    refused(twice, "from one stream to another").await;
+    // Streams whose length stands elsewhere, in the table or only at the object itself, have a size too.
+    let body = format!("{WORDS}{}", " ".repeat(1_000_000));
+    for number in [6, 50_001] {
+        let mut objects = page();
+        objects.push((5, format!("<</Length {number} 0 R>>stream\n{body}\nendstream")));
+        objects.push((number, body.len().to_string()));
+        let file = pdf_by_stream(&objects, |at| [(0..7).map(|n| (1, at(if n == 6 { number } else { n.max(1) }))).collect(), vec![(1, at(5)); 4_000]].concat());
+        refused(file, "too much").await;
+    }
+    // Numbers take far more room than their bytes, and text in hex goes on behind a space.
+    let mut objects = page();
+    objects.push((5, content.clone()));
+    let pack = |inside: String, first: usize, count: usize| format!("<</Type/ObjStm/N {count}/First {first}/Length {}>>stream\n{inside}\nendstream", inside.len());
+    objects.push((6, pack(format!("10 0 [{}]", "0 ".repeat(16_000_000)), 5, 1)));
+    refused(pdf_by_stream(&objects, all(7)), "too much").await;
+    let index: String = (10..2_010).map(|n| format!("{n} 0 ")).collect();
+    objects[5] = (6, pack(format!("{index}<{}>", "4 1 ".repeat(500_000)), index.len(), 2_000));
+    refused(pdf_by_stream(&objects, all(7)), "too much").await;
+    // A length that is only another reference, and the pieces that an encrypted file is cut into first.
+    let mut round = page();
+    round.extend([(5, stream(6)), (6, "6 0 R".into())]);
+    refused(pdf_by_stream(&round, all(7)), "from one stream to another").await;
+    objects[5] = (6, format!("7 x{}", " ".repeat(1_000_000)));
+    refused(pdf_by_rows(&objects, "/Encrypt 9 0 R", |at| [all(6)(at), vec![(1, at(6)); 4_000]].concat()), "too much").await;
+    // Each entry that names a place has it read again, also if nothing comes of it.
+    objects[5] = (6, format!("[{}}}", "0 ".repeat(1_000_000)));
+    let since = std::time::Instant::now();
+    refused(pdf_by_stream(&objects, |at| [all(6)(at), vec![(1, at(6)); 2_000_000]].concat()), "take too long").await;
+    assert!(since.elapsed().as_secs() < 60, "{:?}", since.elapsed());
+}
+
+/// A table can name a second one beside it, which only programs that know such streams read.
+#[tokio::test]
+async fn the_look_at_a_pdf_sees_the_second_table_beside_the_first() {
+    let n = 20_000;
+    let mut objects = page();
+    objects.extend((5..n).map(|n| (n, format!("<</Length {} 0 R>>stream\n{WORDS}\nendstream", n + 1))));
+    objects.push((n, "5".into()));
+    // All that this one names is only there.
+    let mut file = pdf_by_stream(&objects, |at| (0..=n).map(|i| (1, at(i.max(1)))).collect());
+    let text = String::from_utf8_lossy(&file[file.len() - 40..]).into_owned();
+    let beside = text.split("startxref\n").nth(1).unwrap().lines().next().unwrap().to_string();
+    let old = file.len();
+    file.extend(b"xref\n0 1\n0000000000 65535 f \ntrailer<</Size 1>>\n");
+    let start = file.len();
+    let trailer = format!("trailer<</Size {}/Root 1 0 R/Prev {old}/XRefStm {beside}>>", n + 1);
+    file.extend(format!("xref\n0 1\n0000000000 65535 f \n{trailer}\nstartxref\n{start}\n%%EOF\n").bytes());
+    let (error, text) = read_pdf(file).await;
+    assert!(error && text.contains("from one stream to another"), "{text}");
+}
+
+/// Where a length stands can lead the look away from what the library reads.
+#[tokio::test]
+async fn a_small_pdf_is_not_read_however_the_length_of_its_packed_objects_is_given() {
+    let content = format!("<</Length {}>>stream\n{WORDS}\nendstream", WORDS.len());
+    let index: String = (20..620).map(|n| format!("{n} 0 ")).collect();
+    let much = format!("{index}[{}]", "[]".repeat(40_000));
+    // Objects 6 and 7 hold others. Those in 6 would take too much.
+    let of = |length: &str, inside: &str, more: &str| {
+        let mut objects = page();
+        objects.push((5, content.clone()));
+        objects.push((6, format!("<</Type/ObjStm/N 600/First {}/Length {length}>>stream\n{much}\nendstream", index.len())));
+        objects.push((7, format!("<</Type/ObjStm/N 1/First 5/Length {}>>stream\n{inside}\nendstream", inside.len())));
+        objects.push((8, more.into()));
+        objects
+    };
+    let rows = |last: (u8, usize)| move |at: &dyn Fn(usize) -> usize| [vec![(0, 0)], (1..9).map(|n| (1, at(n))).collect(), vec![last]].concat();
+    let n = much.len();
+    // In a stream that comes later, also as the library reads it, with space and a sign before it.
+    for length in [n.to_string(), format!("\n+{n}"), format!("\n +{n}")] {
+        let (error, text) = read_pdf(pdf_by_stream(&of("9 0 R", &format!("9 0  {length}"), "7"), rows((2, 7)))).await;
+        assert!(error && text.contains("too much"), "{length:?}: {text}");
+    }
+    // The number stands there twice, once with one that leads behind the end of the file.
+    let twice = |wrong: usize| of("8 0 R", "9 0  7", &format!("{n}\nendobj\n8 0 obj\n{wrong}"));
+    let second = format!("8 0 obj\n{n}\nendobj\n").len();
+    for wrong in [n + 200, 90_000_000] {
+        let file = pdf_by_stream(&twice(wrong), |at| rows((1, at(8) + second))(at));
+        let (error, text) = read_pdf(file).await;
+        assert!(error && text.contains("too much"), "{wrong}: {text}");
+    }
+    // Harmless ones are read in all these ways.
+    let words = |length: &str, inside: &str| {
+        let mut objects = of("9 0 R", inside, "7");
+        objects[4] = (5, content.replace(&format!("/Length {}", WORDS.len()), &format!("/Length {length}")));
+        objects.remove(5);
+        objects
+    };
+    for inside in [format!("9 0  {}", WORDS.len()), format!("9 0  \n+{}", WORDS.len())] {
+        let file = pdf_by_stream(&words("9 0 R", &inside), |at| (0..10).map(|n| match n { 0 | 6 => (0, 0), 9 => (2, 7), _ => (1, at(n)) }).collect());
+        let (error, text) = read_pdf(file).await;
+        assert!(!error && text.contains("Its words."), "{inside:?}: {text}");
+    }
+}
+
+/// The library passes over what it does not find, and reads the rest.
+#[tokio::test]
+async fn a_pdf_with_a_wrong_place_in_its_table_is_still_read() {
+    let content = |length: &str| format!("<</Length {length}>>stream\n{WORDS}\nendstream");
+    let mut objects = page();
+    objects.extend([(5, content(&WORDS.len().to_string())), (6, content("7 0 R")), (7, WORDS.len().to_string())]);
+    // The place of 7 is that of another stream, or it is packed in one that is not there, or in one with another number.
+    for last in [(1, 6), (2, 60), (2, 3)] {
+        let file = pdf_by_stream(&objects, |at| [vec![(0, 0)], (1..7).map(|n| (1, at(n))).collect(), vec![if last.0 == 1 { (1, at(last.1)) } else { last }]].concat());
+        let (error, text) = read_pdf(file).await;
+        assert!(!error && text.contains("Its words."), "{last:?}: {text}");
+    }
+}
+
+fn cut(text: &str) -> String {
+    text.chars().take(200).collect()
+}
+
+#[tokio::test]
+async fn a_page_that_names_a_colour_again_and_again_is_done_soon() {
+    let mut r = Rig::new();
+    let bytes = packed(&vec![b' '; 20_000_000]);
+    let mut read = async |space: &str, uses: usize, says: &str| {
+        let is_mask = space.starts_with("<<");
+        let page = |uses: usize| format!("{}BT /F1 12 Tf 20 200 Td (Hi) Tj ET", if is_mask { "/C gs " } else { "/C cs " }.repeat(uses)).into_bytes();
+        let named = if is_mask { format!("/ExtGState<</C<</SMask {space}>>>>") } else { format!("/ColorSpace<</C[{space}]>>") };
+        let file = pdf_of("5 0 R", &[("", page(uses)), (says, bytes.clone())]);
+        let part = b"/Resources<<";
+        let at = file.windows(part.len()).position(|w| w == part).unwrap() + part.len();
+        let file = [&file[..at], named.as_bytes(), &file[at..]].concat();
+        // The places moved, and so did the table.
+        let moved = file.len() - pdf_of("5 0 R", &[("", page(uses)), (says, bytes.clone())]).len();
+        let table = file.windows(7).rposition(|w| w == b"xref\n0 ").unwrap();
+        let text = String::from_utf8(file[table..].to_vec()).unwrap();
+        let fixed: String = text.lines().enumerate().map(|(i, l)| match l.split_once(" 00000 n") {
+            // Those after object 4, which holds this.
+            Some((place, _)) if i >= 7 => format!("{:010} 00000 n \n", place.parse::<usize>().unwrap() + moved),
+            _ if l.parse::<usize>().is_ok() => format!("{table}\n"),
+            _ => format!("{l}\n"),
+        }).collect();
+        std::fs::write(r.root.join("a.pdf"), [&file[..table], fixed.as_bytes()].concat()).unwrap();
+        r.call("Read", json!({"file_path": "a.pdf"})).await.unwrap().text
+    };
+    let since = std::time::Instant::now();
+    let out = read("/ICCBased 6 0 R", 20_000, "/N 3/Filter/FlateDecode").await;
+    assert!(out.contains("Hi") && !out.contains("could not be read"), "{out}");
+    // The library also unpacks the function of a colour each time.
+    let function = "/FunctionType 0/Domain[0 1]/Range[0 1]/Size[2]/BitsPerSample 8/Filter/FlateDecode";
+    let out = read("/Separation/Spot/DeviceGray 6 0 R", 20_000, function).await;
+    assert!(out.contains("could not be read"), "{out}");
+    let out = read("/Separation/Spot/DeviceGray 6 0 R", 2, function).await;
+    assert!(out.contains("Hi") && !out.contains("could not be read"), "{out}");
+    // One that names it in many places is only unpacked once to weigh it.
+    let many = format!("/Separation/Spot[{}]", format!("[{}]", "6 0 R ".repeat(8)).repeat(8));
+    let before = std::time::Instant::now();
+    let out = read(&many, 1, function).await;
+    assert!(out.contains("could not be read") && before.elapsed().as_secs() < 10, "{:?} {out}", before.elapsed());
+    // A mask is copied with each state, and all that is in it.
+    let mask = format!("<</S/Alpha/K[{}]>>", "0 ".repeat(20_000));
+    let out = read(&mask, 20_000, "/Filter/FlateDecode").await;
+    assert!(out.contains("could not be read"), "{out}");
+    let out = read(&mask, 2, "/Filter/FlateDecode").await;
+    assert!(out.contains("Hi") && !out.contains("could not be read"), "{out}");
+    assert!(since.elapsed().as_secs() < 60, "{:?}", since.elapsed());
+}
+
 #[tokio::test]
 async fn a_folder_that_ignores_itself_is_searched_when_it_is_named() {
     let mut r = Rig::new();
@@ -1282,4 +1690,24 @@ async fn null_counts_as_not_used_inside_the_arguments_too() {
     let out = cleared.run().await;
     let out = r.guard.finished(out);
     assert!(!out.error && out.text.contains("Answer: a"), "{}", out.text);
+}
+
+/// Issue 191: such a program wrote over the window, was stopped by the system, and the call never came to an end.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_command_has_no_terminal_to_ask_on() {
+    let mut r = Rig::with(|s| s.allow("Bash").unwrap());
+    let out = r.call("Bash", json!({"command": "(read x < /dev/tty) 2>/dev/null && echo asked; echo \"$GIT_TERMINAL_PROMPT\"; ps -o pid=,sid= -p $$"})).await.unwrap();
+    let words: Vec<_> = out.text.split_whitespace().collect();
+    assert!(!out.text.contains("asked") && words[0] == "0" && words[1] == words[2], "{}", out.text);
+}
+
+/// Of issue 206: that a program crashed read like any unknown end.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_signal_that_ended_a_command_is_named() {
+    let mut r = Rig::with(|s| s.allow("Bash").unwrap());
+    r.user.will(Answer::Yes);
+    let out = r.call("Bash", json!({"command": "kill -SEGV $$"})).await.unwrap();
+    assert!(out.error && out.text.contains("signal 11 (segmentation fault)"), "{}", out.text);
 }

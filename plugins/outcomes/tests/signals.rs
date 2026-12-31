@@ -5,12 +5,13 @@ mod common;
 use common::*;
 use futures::future::BoxFuture;
 use misan_harness::agent::Ended;
-use misan_harness::guard::{Answer, Question};
+use misan_harness::guard::{Answer, Approver, Question, Secret, SecretAsk};
 use misan_harness::model::{Reply, Request};
 use misan_harness::settings::Settings;
 use misan_harness::talk::What;
 use misan_plugin_outcomes::log::{Signal, Task, Turned};
-use misan_plugin_outcomes::words::Said;
+use misan_plugin_outcomes::Outcomes;
+use misan_plugin_outcomes::words::{Kind, Said};
 use serde_json::json;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -205,6 +206,73 @@ async fn thirty_corrections_point_to_the_answers_before_and_after_and_go_with_th
     assert!(ids[..10].iter().all(|id| !text.contains(id) && log.session(id).unwrap().tasks.is_empty()));
 }
 
+/// One look at the store fails here, as it can when its server goes away. Nothing of the turn may be missing afterwards.
+#[tokio::test]
+async fn what_can_not_be_looked_up_now_is_looked_up_later() {
+    let rig = Rig::new();
+    let mut s = rig.start().await;
+    // Only a look at a whole session reads this, and it can't be read.
+    let row = format!("session = '' AND key = 'taken in {}'", s.id);
+    rig.beside(&format!(
+        "ALTER TABLE misan.state ALTER data DROP NOT NULL; INSERT INTO misan.state VALUES('', 'taken in {}', NULL)",
+        s.id
+    ));
+    assert!(rig.store.talk(&s.id).is_err());
+    s.say("Write a poem", [says("wrong")]).await;
+    s.say("No, a shorter one", [says("right")]).await;
+    assert!(s.kept().corrections.is_empty());
+    rig.beside(&format!("DELETE FROM misan.state WHERE {row}"));
+    s.say("Explain the compiler flags to me", [says("There are many.")]).await;
+
+    let (kept, text) = (s.kept(), |id: Option<i64>| text_of(&rig, &s.id, id.unwrap()));
+    let p = kept.corrections.values().next().expect("the correction");
+    assert_eq!((text(Some(p.before)), text(Some(p.words)), text(p.right)), ("wrong".into(), "No, a shorter one".into(), "right".into()));
+    let tasks: Vec<_> = kept.tasks.values().map(|t| (text(t.from), text(t.to))).collect();
+    let want = [("Write a poem", "right"), ("Explain the compiler flags to me", "There are many.")];
+    assert_eq!(tasks, want.map(|(a, b)| (a.to_string(), b.to_string())));
+}
+
+/// They can wait long, if the first try to take them over broke off. Until then the store seems to have deleted them.
+#[tokio::test]
+async fn nothing_is_deleted_while_old_sessions_wait() {
+    let rig = Rig::new();
+    let mut s = rig.start().await;
+    s.say("Write a poem", [says("one")]).await;
+    s.kept();
+    let (id, old) = (s.id.clone(), rig.store.folder().join("sessions.db"));
+    drop(s);
+    rig.store.delete(&id).unwrap();
+    std::fs::write(&old, "").unwrap();
+    assert_eq!((rig.log().tidy(&rig.store).unwrap(), rig.log().sessions(&rig.store).unwrap().len()), (0, 1));
+    // As crates/import notes it.
+    let name = old.canonicalize().unwrap().to_string_lossy().into_owned();
+    rig.store.keep("taken over", [(name, "done".to_string())].into()).unwrap();
+    assert_eq!((rig.log().tidy(&rig.store).unwrap(), rig.log().sessions(&rig.store).unwrap().len()), (1, 0));
+}
+
+/// Saving goes on beside the agent. A look at the store in the middle of it must not miss the answer that is just being saved.
+#[tokio::test]
+async fn the_last_answer_is_found_although_saving_it_is_slow() {
+    let rig = Rig::new();
+    let mut s = rig.start().await;
+    s.say("Write a poem", [says("one")]).await;
+    s.kept();
+    *s.model.takes.lock().unwrap() = Duration::from_secs(1);
+    let store = rig.dir.path().join("store");
+    let slow = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(400));
+        // Reading goes on meanwhile.
+        let sql = "BEGIN; LOCK TABLE misan.sessions, misan.events IN SHARE MODE; SELECT pg_sleep(3); COMMIT";
+        misan_database::testing::beside(&misan_database::testing::place(&store), sql);
+    });
+    let start = Instant::now();
+    s.say("yes, go on", [says("two")]).await;
+    assert!(start.elapsed() > Duration::from_secs(2), "nothing held up the saving");
+    let to = s.kept().tasks[&1].to.unwrap();
+    assert_eq!(text_of(&rig, &s.id, to), "two");
+    slow.join().unwrap();
+}
+
 #[tokio::test]
 async fn a_session_that_goes_on_later_still_knows_its_task_and_its_open_correction() {
     let rig = Rig::new();
@@ -224,6 +292,28 @@ async fn a_session_that_goes_on_later_still_knows_its_task_and_its_open_correcti
     assert_eq!(kept.tasks.len(), 1);
     assert_eq!(kept.tasks[&1].signals, [Corrected, SaidRight]);
     assert!(kept.corrections.values().all(|p| p.right.is_some() && p.said_right));
+}
+
+#[tokio::test]
+async fn a_task_that_goes_on_after_a_restart_keeps_its_kind() {
+    for (file, is) in [("src/a.rs", Kind::Feature), ("notes.md", Kind::Docs), ("", Kind::Run)] {
+        let rig = Rig::new();
+        rig.fake_tests();
+        let mut s = rig.start().await;
+        let work = if file.is_empty() { call("Bash", json!({"command": "./pytest 0"})) } else { write(file, "x") };
+        s.say("Do the thing", [work, says("ok")]).await;
+        assert_eq!(s.kept().tasks[&1].kind, is);
+        let id = s.id.clone();
+        drop(s);
+        let mut s = rig
+            .start_with("m-1", rig.options(), |mut c, _| {
+                c.resume = Some(id.clone());
+                c
+            })
+            .await;
+        s.say("yes", [says("done")]).await;
+        assert_eq!((s.kept().tasks.len(), s.kept().tasks[&1].kind), (1, is), "{file}");
+    }
 }
 
 #[tokio::test]
@@ -323,8 +413,9 @@ async fn recording_takes_less_than_five_milliseconds_of_a_turn() {
         paths: vec![],
         effects: vec![],
         says: None,
+        declined: vec![],
     };
-    let question = Question { tool: "Bash".into(), input: input.clone(), effects: vec![], why: Why::NoReviewer, paths: vec![], says: None, heard_others: false };
+    let question = Question { tool: "Bash".into(), input: input.clone(), effects: vec![], why: Why::NoReviewer, paths: vec![], says: None, heard_others: false, ..Question::new("", json!({}), Why::NoReviewer) };
     let mut took = vec![];
     for _ in 0..50 {
         let (start, mut asked) = (Instant::now(), Duration::ZERO);
@@ -350,7 +441,7 @@ async fn recording_takes_less_than_five_milliseconds_of_a_turn() {
             hooks.after_call(&c).await;
         }
         model.reply(ask(), &mut |_| {}).await.unwrap();
-        hooks.turn_ending(&Ending { agent: &who, project: &project, answer: "done", rounds_left: 5 }).await;
+        hooks.turn_ending(&Ending { agent: &who, project: &project, answer: "done", rounds_left: 5, caller: None }).await;
         s.outcomes.ended(&Ended::Answer("done".into()));
         let all = start.elapsed();
         took.push([all, all - asked, asked]);
@@ -477,7 +568,7 @@ async fn the_time_of_a_task_is_that_of_the_work() {
 /// Takes long to say yes.
 struct Slow;
 
-impl misan_harness::guard::Approver for Slow {
+impl Approver for Slow {
     fn ask<'a>(&'a self, _: &'a Question) -> BoxFuture<'a, Answer> {
         Box::pin(async {
             tokio::time::sleep(Duration::from_secs(3)).await;
@@ -502,4 +593,25 @@ async fn the_time_in_which_the_user_thinks_is_not_that_of_the_model() {
     assert!(start.elapsed() > Duration::from_secs(3) && rig.project().join("a.rs").exists());
     let ms = s.kept().tasks[&1].ms;
     assert!((400..2_500).contains(&ms), "{ms}");
+}
+
+/// Types a password when asked for one.
+struct Types;
+
+impl Approver for Types {
+    fn ask<'a>(&'a self, _: &'a Question) -> BoxFuture<'a, Answer> {
+        Box::pin(async { Answer::No })
+    }
+    fn secret<'a>(&'a self, ask: &'a SecretAsk) -> BoxFuture<'a, Option<Secret>> {
+        Box::pin(async { Some(Secret::new(format!("for {}", ask.program))) })
+    }
+}
+
+/// Else a terminal would say that nobody wanted to type it.
+#[tokio::test]
+async fn a_question_for_a_password_gets_to_the_user() {
+    let rig = Rig::new();
+    let user = Outcomes::new(&rig.project(), rig.options()).unwrap().waits(Arc::new(Types));
+    let ask = SecretAsk { what: "a test".into(), program: "sudo ls".into(), sent: vec![], agent_wrote: vec![], may_show: false, heard_others: false };
+    assert_eq!(user.secret(&ask).await.map(|s| s.reveal().to_string()).as_deref(), Some("for sudo ls"));
 }

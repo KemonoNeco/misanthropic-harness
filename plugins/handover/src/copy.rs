@@ -15,6 +15,8 @@ pub fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
     // Else a mere look at the state writes into the repository of the user.
     c.arg("--no-optional-locks");
     // The user's settings can hide new files, or leave out those with a long path on Windows. Then they would be lost.
+    // The settings of a repository can name a program that is started for a mere look.
+    c.args(["-c", "core.fsmonitor=false"]);
     c.args(["-c", "status.showUntrackedFiles=all", "-c", "core.longpaths=true"]).args(args).current_dir(native(dir)).env("GIT_TERMINAL_PROMPT", "0").stdin(Stdio::null());
     #[cfg(windows)]
     std::os::windows::process::CommandExt::creation_flags(&mut c, 0x0800_0000); // no console window
@@ -29,14 +31,25 @@ pub struct Start {
     /// The folder of the whole repository, which the copy has, and where the project is in it.
     pub top: PathBuf,
     pub prefix: String,
-    /// Files that were changed and not committed, which the copy does not have.
-    pub left_behind: usize,
+    /// Files that were changed and not committed, which the copy does not have. Not known if looking for them could start a program that the
+    /// repository names, since the user has said yes to nothing yet.
+    pub left_behind: Option<usize>,
+}
+
+/// Whether the settings of the repository itself, and not those of the user, name filters. Git runs these to compare a file. In doubt, they do.
+fn names_filters(project: &Path) -> bool {
+    match git(project, &["config", "--includes", "--show-scope", "--name-only", "--list"]) {
+        Ok(all) => all.lines().any(|l| l.split_once('\t').is_none_or(|(scope, name)| !matches!(scope, "global" | "system" | "command") && name.to_lowercase().starts_with("filter."))),
+        Err(_) => true,
+    }
 }
 
 pub fn start(project: &Path) -> Result<Start, String> {
     let commit = git(project, &["rev-parse", "--verify", "HEAD"])
         .map_err(|_| "This only works in a Git repository with a commit, since the task is done in a copy of the last one.".to_string())?;
-    let left_behind = git(project, &["status", "--porcelain"])?.lines().count();
+    // Not into submodules, since their settings can name filters too.
+    let status = ["status", "--porcelain", "--ignore-submodules=dirty"];
+    let left_behind = if names_filters(project) { None } else { Some(git(project, &status)?.lines().count()) };
     let top = git(project, &["rev-parse", "--show-toplevel"])?.into();
     Ok(Start { commit, top, prefix: git(project, &["rev-parse", "--show-prefix"])?, left_behind })
 }

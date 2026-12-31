@@ -2,9 +2,14 @@
 
 use super::http::{LISTS, STALL};
 use super::*;
+use crate::requests::Note;
+use crate::wire::Open;
+use anthropic::middleware::from_fn;
+use anthropic::transport::Body;
 use anthropic::types::messages::{ContentBlock, MessageCreateParams, MessageParam, StopDetails, StopReason};
 use anthropic::types::models::ModelListParams;
 use anthropic::{ApiErrorKind, CallError, StreamError};
+use futures::StreamExt;
 use serde_json::json;
 use std::collections::HashSet;
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -58,6 +63,10 @@ impl Claude {
 
     /// The models that the service has, the newest first.
     pub async fn models(&self) -> Result<Vec<String>, ModelError> {
+        // The library connects by itself, so nothing here could hold it to the switch.
+        if let Some(e) = refused() {
+            return Err(e);
+        }
         let list = self.client.models().list(ModelListParams::new()).max_retries(0).timeout(LISTS).await;
         Ok(list.map_err(call_failed)?.iter().map(|m| m.id.clone()).collect())
     }
@@ -237,10 +246,10 @@ fn why(details: Option<&StopDetails>) -> String {
 fn kind(k: ApiErrorKind) -> ErrorKind {
     match k {
         ApiErrorKind::Authentication | ApiErrorKind::PermissionDenied => ErrorKind::Auth,
+        ApiErrorKind::PaymentRequired => ErrorKind::Credit,
         ApiErrorKind::RateLimit => ErrorKind::RateLimit,
         // As `Http` takes these statuses: the same request would fail again.
         ApiErrorKind::BadRequest
-        | ApiErrorKind::PaymentRequired
         | ApiErrorKind::NotFound
         | ApiErrorKind::Conflict
         | ApiErrorKind::PreconditionFailed
@@ -255,9 +264,23 @@ fn failed(kind: ErrorKind, e: impl std::fmt::Display) -> ModelError {
     ModelError::new(kind, e.to_string())
 }
 
+/// The same with the words of the service, which has the status of a wrong request for an account without credit.
+fn failed_with(k: ApiErrorKind, e: impl std::fmt::Display) -> ModelError {
+    let e = failed(kind(k), e);
+    match e.kind {
+        ErrorKind::Rejected if says_no_credit(&e.message) => ModelError { kind: ErrorKind::Credit, ..e },
+        _ => e,
+    }
+}
+
 fn call_failed(e: CallError) -> ModelError {
     match &e {
-        CallError::Api(a) => ModelError { retry_after: a.retry_after(), ..failed(kind(a.kind()), &e) },
+        CallError::Api(a) => {
+            let error = failed_with(a.kind(), &e);
+            // As `Http` has it: at a fault of its own, the service may have been at work already, unless it was too busy to begin.
+            let unread = error.kind != ErrorKind::Service || matches!(a.kind(), ApiErrorKind::ServiceUnavailable | ApiErrorKind::Overloaded);
+            ModelError { retry_after: a.retry_after(), unread, ..error }
+        }
         CallError::Timeout(_) | CallError::Connection(_) => failed(ErrorKind::Connection, &e),
         _ => failed(ErrorKind::Rejected, &e),
     }
@@ -265,10 +288,16 @@ fn call_failed(e: CallError) -> ModelError {
 
 fn stream_failed(e: StreamError) -> ModelError {
     match &e {
-        StreamError::Event(a) => ModelError { retry_after: a.retry_after(), ..failed(kind(a.kind()), &e) },
+        StreamError::Event(a) => ModelError { retry_after: a.retry_after(), ..failed_with(a.kind(), &e) },
         StreamError::Timeout(_) | StreamError::Connection(_) => failed(ErrorKind::Connection, &e),
         _ => failed(ErrorKind::Service, &e),
     }
+}
+
+/// Under the switch for local models only, this is never asked, whatever the list of the user says.
+fn refused() -> Option<ModelError> {
+    let why = "Nothing was sent, since only local models may be used here, and Claude through its own API is none. Only the user can change that.";
+    LocalOnly::now().map(|_| ModelError::new(ErrorKind::NotAllowed, why))
 }
 
 impl Model for Claude {
@@ -281,7 +310,10 @@ impl Model for Claude {
     }
 
     fn reply<'a>(&'a self, r: Request<'a>, heard: &'a mut Heard<'a>) -> BoxFuture<'a, Result<Reply, ModelError>> {
-        Box::pin(async move {
+        Box::pin(Note::keeps(&self.model, async move |note| {
+            if let Some(e) = refused() {
+                return Err(e);
+            }
             let start = Instant::now();
             let rejected = |e: serde_json::Error| failed(ErrorKind::Rejected, e);
             let (body, after) = self.body(&r);
@@ -292,6 +324,27 @@ impl Model for Claude {
             if adds {
                 call = call.header("anthropic-beta", TOOL_CHANGES);
             }
+            if note.is_on() {
+                let note = note.clone();
+                call = call.middleware(from_fn(move |q, next| async move {
+                    let body = q.body().as_bytes().map(|b| &b[..]).unwrap_or_default();
+                    note.sent(q.method().as_str(), &q.uri().to_string(), q.headers(), body, std::iter::empty());
+                    next.run(q).await
+                }));
+            }
+            if let Some(asker) = Asker::now().filter(|a| a.wire.is_some()) {
+                call = call.middleware(from_fn(move |q, next| {
+                    let size = q.body().as_bytes().map_or(0, |b| b.len());
+                    let mut open = Open::to_model(asker.clone(), q.method().as_str(), &q.uri().to_string(), size);
+                    async move {
+                        let answer = next.run(q).await?;
+                        open.iter_mut().for_each(|o| o.answered(answer.status().as_u16()));
+                        let mut hears = move |b: &[u8]| open.iter_mut().for_each(|o| o.hears(b));
+                        let body = |b: Body| b.into_stream().inspect(move |piece| piece.iter().for_each(|b| hears(b)));
+                        Ok(answer.map(|b| Body::from_stream(body(b))))
+                    }
+                }));
+            }
             let mut stream = call.accumulate().await.map_err(call_failed)?;
             let mut first = None;
             while let Some(event) = stream.try_next().await.map_err(stream_failed)? {
@@ -299,6 +352,7 @@ impl Model for Claude {
                     first.get_or_insert_with(|| start.elapsed());
                 }
                 if let Some(t) = event.text_delta() {
+                    note.hears(t);
                     heard(t);
                 }
             }
@@ -338,6 +392,6 @@ impl Model for Claude {
             let value = json!({"after": after, "message": message});
             let native = Some(Native { format: FORMAT.into(), model: self.model.clone(), value });
             Ok(Reply { text, calls, stop, usage, speed: None, first, native, full })
-        })
+        }))
     }
 }

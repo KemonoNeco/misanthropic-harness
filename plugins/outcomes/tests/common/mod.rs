@@ -2,6 +2,7 @@
 #![allow(dead_code)]
 
 use futures::future::BoxFuture;
+use misan_database::testing;
 use misan_harness::agent::{Agent, Ended};
 use misan_harness::guard::{Answer, Approver, Case, Choice, Question, Reviewer, Verdict};
 use misan_harness::model::{ErrorKind, Heard, Model, ModelError, Reply, Request, Stop, ToolCall, Usage};
@@ -99,6 +100,7 @@ impl Approver for User {
 pub enum Does {
     Allow,
     Block,
+    Ask,
     Fail,
     Panic,
     Hang,
@@ -125,6 +127,7 @@ impl Reviewer for Judge {
             match self.does {
                 Does::Allow => Some(Verdict::Allow),
                 Does::Block => Some(Verdict::Block("it looks odd".into())),
+                Does::Ask => Some(Verdict::Ask("is it wanted?".into())),
                 Does::Fail => Some(Verdict::Failed("no connection".into())),
                 Does::Panic => panic!("a bug in the reviewer"),
                 Does::Hang => std::future::pending().await,
@@ -157,7 +160,7 @@ impl Rig {
     pub fn new() -> Rig {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir(dir.path().join("project")).unwrap();
-        let store = Store::open(&dir.path().join("store")).unwrap();
+        let store = misan_testkit::store(&dir.path().join("store"));
         Rig { dir, store }
     }
     pub fn project(&self) -> PathBuf {
@@ -188,6 +191,11 @@ impl Rig {
         let agent = session::start(change(c, &outcomes)).await.unwrap();
         let id = agent.address().session().to_string();
         Running { agent, model, outcomes, id }
+    }
+
+    /// Changes the tables behind the back of the store.
+    pub fn beside(&self, sql: &str) {
+        testing::beside(&testing::place(&self.dir.path().join("store")), sql);
     }
 
     pub fn recorder(&self) -> Recorder {

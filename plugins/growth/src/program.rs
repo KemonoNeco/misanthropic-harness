@@ -1,7 +1,7 @@
 //! What a program can do with what the agent learned, without the agent: show it to the user, take a change back, and note how a proof
 //! ended.
 
-use crate::learned::{By, Learned, Why, SELF};
+use crate::learned::{real, By, Learned, Why, SELF};
 use crate::{says, skills, voice, Limits};
 use std::path::{Path, PathBuf};
 
@@ -31,7 +31,7 @@ fn why(reason: String) -> Why {
 
 /// Takes a change back at the user's own word, with all that were made together with it. Tells what was done.
 pub fn take_back(learned: &Learned, limits: &Limits, id: u64) -> Result<String, String> {
-    let (made, later) = voice::take_back(learned, limits, id, false, &why("You took it back.".into()))?;
+    let (made, later) = voice::take_back(&learned.by_the_user(), limits, id, false, &why("You took it back.".into()))?;
     let mut text = made.iter().map(|c| says(c, true)).collect::<Vec<_>>().join("\n");
     if !later.is_empty() {
         let ids: Vec<_> = later.iter().map(|c| c.id.to_string()).collect();
@@ -49,12 +49,6 @@ pub struct Tried {
     pub file: PathBuf,
     pub old: Option<Vec<u8>>,
     pub new: Option<Vec<u8>>,
-}
-
-/// The path of a file with links followed, also if it is gone.
-fn real(path: &Path) -> PathBuf {
-    let whole = path.ancestors().find_map(|a| Some((a, a.canonicalize().ok()?)));
-    whole.and_then(|(a, real)| Some(real.join(path.strip_prefix(a).ok()?))).unwrap_or_else(|| path.into())
 }
 
 /// Its path in the agent's folder as the journal has it, if it is one of those texts.
@@ -96,7 +90,7 @@ const FAILED: &str = "A proof did not show that the change helps.";
 /// Puts those of the files back that belong to what the agent learned, since a proof did not show that the change helps. The journal notes
 /// that it was tried, so that the old text does not pass for one by the user.
 pub fn proof_failed(learned: &Learned, files: &[Tried]) -> Result<(), String> {
-    noted(learned, || learned.put_back(texts(learned, files), &why(FAILED.into())))
+    noted(learned, || learned.by_the_user().put_back(texts(learned, files), &why(FAILED.into())))
 }
 
 /// Notes the same in the journal for files that were put back without it. Changes no file, and says nothing twice.

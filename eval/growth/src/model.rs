@@ -46,7 +46,8 @@ impl Watched {
         seen.refused = match reply {
             // If not even the first request fits, the server is set up with too little room.
             Err(e) if e.kind == ErrorKind::Rejected && !(seen.answered && says_too_long(&e.message)) => Some(e.to_string()),
-            Err(e) if e.kind == ErrorKind::Auth => Some(e.to_string()),
+            // The model did not even get to see these.
+            Err(e) if matches!(e.kind, ErrorKind::Auth | ErrorKind::Credit | ErrorKind::NotAllowed) => Some(e.to_string()),
             _ => None,
         };
     }
@@ -61,6 +62,12 @@ impl Model for Watched {
     }
     fn window(&self) -> Option<u64> {
         self.model.window()
+    }
+    fn is_local(&self) -> bool {
+        self.model.is_local()
+    }
+    fn address(&self) -> Option<String> {
+        self.model.address()
     }
     fn reply<'a>(&'a self, r: Request<'a>, heard: &'a mut Heard<'a>) -> BoxFuture<'a, Result<Reply, ModelError>> {
         Box::pin(async move {

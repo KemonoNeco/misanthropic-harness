@@ -14,6 +14,8 @@ use std::sync::{Arc, PoisonError, RwLock};
 pub struct Env {
     /// A variable, and the program that it is for. Without one it goes to all.
     pass: Vec<(Option<String>, String)>,
+    /// What commands get besides.
+    more: Vec<(String, String)>,
     pub(crate) hidden: Hidden,
 }
 
@@ -26,8 +28,14 @@ fn same(a: &str, b: &str) -> bool {
     if cfg!(windows) { a.eq_ignore_ascii_case(b) } else { a == b }
 }
 
+/// Whether this can be the name of a variable. The standard library panics when one that can't is removed. An error about it should not
+/// repeat it, since somebody may have put the key itself there, such as with `NAME=KEY`.
+pub fn is_variable(name: &str) -> bool {
+    !name.is_empty() && !name.contains(['=', '\0'])
+}
+
 /// Whether a variable of this name usually holds a key or password.
-fn named_like_a_key(name: &str) -> bool {
+pub fn named_like_a_key(name: &str) -> bool {
     const WORDS: &[&str] = &[
         "KEY", "KEYS", "APIKEY", "TOKEN", "TOKENS", "SECRET", "SECRETS", "PASSWORD", "PASSWD", "PASSPHRASE", "PASS",
         "CREDENTIAL", "CREDENTIALS", "PAT",
@@ -73,6 +81,11 @@ fn lossy(s: &OsStr) -> Cow<'_, str> {
 }
 
 impl Env {
+    /// The same without any key that the user passes on, for a program that they did not choose themselves.
+    pub(crate) fn bare(&self) -> Env {
+        Env { pass: vec![], more: vec![], hidden: self.hidden.clone() }
+    }
+
     /// Learns which keys the program itself has.
     pub(crate) fn new() -> Env {
         let env = Env::default();
@@ -109,12 +122,30 @@ impl Env {
         names
     }
 
+    /// Gives commands this variable too.
+    pub(crate) fn give(&mut self, name: String, value: String) {
+        if holds_key(&name, &value) {
+            self.hidden.learn(&name, &value);
+        }
+        self.more.push((name, value));
+    }
+
+    /// Sets what commands get besides. Call this after [`strip`](Self::strip).
+    pub(crate) fn add_to(&self, c: &mut tokio::process::Command) {
+        c.envs(self.more.iter().map(|(n, v)| (n, v)));
+    }
+
     /// Takes the keys out of what a program is started with. Call this before the variables are set that it should have.
     pub(crate) fn strip(&self, c: &mut tokio::process::Command, programs: &[String]) {
         for name in self.left_out(programs) {
             c.env_remove(name);
         }
     }
+}
+
+/// Whether this can be hidden in any text. One that is short, or a plain word, would take other text with it.
+pub(crate) fn can_be_hidden(value: &str) -> bool {
+    value.len() >= SHORTEST && (value.len() >= PLAIN_WORD || !value.chars().all(|c| c.is_ascii_lowercase()))
 }
 
 /// What stands where a key was.
@@ -133,6 +164,17 @@ impl std::fmt::Debug for Hidden {
 }
 
 impl Hidden {
+    /// The same for a variable or header of an MCP server, if its name or form says that it is a key.
+    pub(crate) fn learn_if_key(&self, name: &str, value: &str) {
+        let low = name.to_lowercase();
+        // Not `AUTHOR` or `AUTH_MODE`.
+        let is_login = low.contains("authorization") || low.split(['-', '_']).next_back().is_some_and(|w| matches!(w, "auth" | "cookie"));
+        if is_login || holds_key(name, value) {
+            // As in `Authorization: Bearer x`.
+            self.learn(name, value.split_once(' ').filter(|(kind, _)| kind.chars().all(char::is_alphabetic)).map_or(value, |(_, key)| key));
+        }
+    }
+
     /// Learns what to hide of a variable with a key. Of an address with a password, the rest stays readable.
     fn learn(&self, name: &str, value: &str) {
         match &passwords(value)[..] {
@@ -151,7 +193,7 @@ impl Hidden {
     /// One that is short, or a plain word, would take other text with it and stays.
     fn add_one(&self, name: &str, value: &str) {
         let value = value.trim();
-        if value.len() < SHORTEST || (value.len() < PLAIN_WORD && value.chars().all(|c| c.is_ascii_lowercase())) {
+        if !can_be_hidden(value) {
             return;
         }
         let mut all = self.0.write().unwrap_or_else(PoisonError::into_inner);
@@ -171,6 +213,23 @@ impl Hidden {
         Arc::ptr_eq(&self.0, &other.0)
     }
 
+    /// Whether nobody else has this list any more, so that nothing can be added to it.
+    pub(crate) fn is_left(&self) -> bool {
+        Arc::strong_count(&self.0) == 1
+    }
+
+    /// Takes over what the other hides and this does not yet.
+    pub(crate) fn joins(&self, other: &Hidden) {
+        let new = other.0.read().unwrap_or_else(PoisonError::into_inner).clone();
+        let mut all = self.0.write().unwrap_or_else(PoisonError::into_inner);
+        for (name, value) in new {
+            if !all.iter().any(|(_, v)| *v == value) {
+                all.push((name, value));
+            }
+        }
+        all.sort_by_key(|(_, v)| std::cmp::Reverse(v.len()));
+    }
+
     /// What `hide` can put in place of a key.
     pub(crate) fn marks(&self) -> Vec<String> {
         self.0.read().unwrap_or_else(PoisonError::into_inner).iter().map(|(name, _)| mark(name)).collect()
@@ -185,11 +244,22 @@ impl Hidden {
     }
 
     /// How many bytes at the end may be the start of a key.
-    fn begun(&self, text: &str) -> usize {
+    pub(crate) fn begun(&self, text: &str) -> usize {
         let all = self.0.read().unwrap_or_else(PoisonError::into_inner);
         let part = |value: &str| {
             let most = text.len().min(value.len() - 1);
             (1..=most).rev().find(|n| value.is_char_boundary(*n) && text.ends_with(&value[..*n])).unwrap_or(0)
+        };
+        all.iter().map(|(_, v)| part(v)).max().unwrap_or(0)
+    }
+
+    /// How many bytes at the start may be the end of a key.
+    pub(crate) fn ended(&self, text: &str) -> usize {
+        let all = self.0.read().unwrap_or_else(PoisonError::into_inner);
+        let part = |value: &str| {
+            let most = text.len().min(value.len() - 1);
+            let fits = |n: &usize| value.is_char_boundary(value.len() - n) && text.starts_with(&value[value.len() - n..]);
+            (1..=most).rev().find(fits).unwrap_or(0)
         };
         all.iter().map(|(_, v)| part(v)).max().unwrap_or(0)
     }

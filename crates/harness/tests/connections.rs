@@ -1,5 +1,7 @@
 //! Each connection against a stand-in server on this computer. No outside service is contacted.
 mod common;
+#[path = "common/stores.rs"]
+mod stores;
 use misan_harness::model::http::{Api, Http, Sizes};
 use misan_harness::model::*;
 use misan_harness::retry::{Patient, Retries};
@@ -248,6 +250,45 @@ async fn cut_off_and_refused_replies_say_so() {
     assert!(matches!(ask(&m, &hi).await.0.unwrap().stop, Stop::Refused(_)));
 }
 
+/// Issue 164. Half an answer or half a summary would count as whole.
+#[tokio::test]
+async fn a_reply_that_ended_for_an_unknown_reason_counts_as_cut_off() {
+    let hi = [Message::User("hi".into())];
+    let whole = ["stop", "STOP", "end_turn", "eos_token", "COMPLETE"].map(|r| (r, Stop::Done));
+    for (reason, want) in whole.into_iter().chain(["error", "abort", "model_length", "something_new", ""].map(|r| (r, Stop::MaxTokens))) {
+        // An empty one with each part is no end yet.
+        let all = [chat(json!({"content": "half"}), json!("")), chat(json!({"content": ""}), json!(reason))];
+        let s = server(vec![(200, events(&all))]).await;
+        let r = ask(&Http::new(Api::ChatCompletions, &s.url, "x"), &hi).await.0.unwrap();
+        assert_eq!((r.stop, r.text.as_str()), (want, "half"), "{reason:?}");
+    }
+    let ended = |kind: &str, more: Value| {
+        let mut response = json!({"output": [{"type": "message", "content": [{"type": "output_text", "text": "half"}]}]});
+        response.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        events(&[json!({"type": kind, "response": response})])
+    };
+    for (body, want) in [
+        (ended("response.completed", json!({"status": "completed", "incomplete_details": null})), Stop::Done),
+        (ended("response.incomplete", json!({"incomplete_details": null})), Stop::MaxTokens),
+        (ended("response.completed", json!({"status": "incomplete"})), Stop::MaxTokens),
+    ] {
+        let s = server(vec![(200, body)]).await;
+        assert_eq!(ask(&Http::new(Api::Responses, &s.url, "x"), &hi).await.0.unwrap().stop, want);
+    }
+}
+
+/// Issue 184. Such a key made each request fail, and the error did not say why.
+#[tokio::test]
+async fn a_line_break_at_the_end_of_a_key_does_no_harm_and_one_in_it_is_named() {
+    let hi = [Message::User("hi".into())];
+    let s = server(vec![(200, CHAT_OK.into())]).await;
+    ask(&Http::new(Api::ChatCompletions, &s.url, "x").key("sk-one-two\r\n"), &hi).await.0.unwrap();
+    assert!(s.got.lock().unwrap()[0].0.to_lowercase().contains("bearer sk-one-two\r\n"), "{}", s.got.lock().unwrap()[0].0);
+    let e = ask(&Http::new(Api::ChatCompletions, &s.url, "x").key("sk-one\ntwo"), &hi).await.0.unwrap_err();
+    assert!(e.kind == ErrorKind::Auth && e.message.contains("line break") && !e.message.contains("sk-one"), "{e:?}");
+    assert_eq!(s.got.lock().unwrap().len(), 1);
+}
+
 /// By then the status has said that all is well, so only the error itself tells what is wrong.
 #[tokio::test]
 async fn an_error_inside_the_stream_is_told_apart_like_a_status() {
@@ -271,6 +312,32 @@ async fn an_error_inside_the_stream_is_told_apart_like_a_status() {
     for (sent, want) in cases {
         let e = ask(&Http::new(Api::Responses, &s.url, "m"), &[Message::User("hi".into())]).await.0.unwrap_err();
         assert_eq!(e.kind, want, "{sent}");
+    }
+}
+
+/// Else a program can't tell that another service may do, or that the user has to pay.
+#[tokio::test]
+async fn an_account_without_credit_is_told_apart_from_a_wrong_request() {
+    let quota = json!({"error": {"message": "You exceeded your current quota", "type": "insufficient_quota", "code": "insufficient_quota"}});
+    let too_low = json!({"error": {"type": "invalid_request_error", "message": "Your credit balance is too low to access the API."}});
+    let cases = [
+        (402, "Insufficient Balance".to_string(), ErrorKind::Credit),
+        (402, String::new(), ErrorKind::Credit),
+        (429, quota.to_string(), ErrorKind::Credit),
+        (400, too_low.to_string(), ErrorKind::Credit),
+        (200, events(&[json!({"error": {"code": 402, "message": "pay first"}})]), ErrorKind::Credit),
+        (200, events(&[json!({"type": "response.failed", "response": quota.clone()})]), ErrorKind::Credit),
+        // These say something else, whatever they talk about.
+        (429, "{\"error\": \"slow down, your quota is 5 requests a minute\"}".into(), ErrorKind::RateLimit),
+        (400, "no credit card number in the text, please".into(), ErrorKind::Rejected),
+        (401, "your credit balance is too low".into(), ErrorKind::Auth),
+        (503, "insufficient_quota of the server".into(), ErrorKind::Service),
+    ];
+    let s = server(cases.iter().map(|(status, text, _)| (*status, text.clone())).collect()).await;
+    for (status, text, want) in cases {
+        let e = ask(&Http::new(Api::Responses, &s.url, "m"), &[Message::User("hi".into())]).await.0.unwrap_err();
+        assert_eq!((e.kind, e.unread), (want, status != 200), "{status} {text}");
+        assert!(want != ErrorKind::Credit || !e.may_pass());
     }
 }
 
@@ -337,6 +404,20 @@ async fn claude_keeps_thinking_blocks_and_caches_the_conversation() {
     assert_eq!(sent["messages"][1]["content"][0]["signature"], "SIG");
     assert_eq!(sent["messages"][2]["content"][0]["is_error"], true);
     assert_eq!(sent["cache_control"]["type"], "ephemeral");
+}
+
+/// Else a budget would not see what a try took that the service gave up only later.
+#[cfg(feature = "claude")]
+#[tokio::test]
+async fn claude_only_calls_a_request_unread_that_was_turned_away() {
+    let cases = [(400, true), (402, true), (429, true), (503, true), (529, true), (408, false), (500, false), (502, false), (504, false)];
+    let s = server(cases.iter().map(|(status, _)| (*status, String::new())).collect()).await;
+    let client = anthropic::Client::builder().api_key("k").base_url(&s.url).max_retries(0).build().unwrap();
+    let m = misan_harness::model::claude::Claude::new(client, "claude-opus-5-6");
+    for (status, unread) in cases {
+        let e = ask(&m, &[Message::User("hi".into())]).await.0.unwrap_err();
+        assert_eq!(e.unread, unread, "{status}: {e:?}");
+    }
 }
 
 /// Asks for tools in turn: Read, then ToolSearch, then the tool that it loaded. Gives the requests, with their beta.
@@ -1071,7 +1152,7 @@ mod claude {
     /// The same for a whole session that loads a tool, goes on after a restart and is summed up.
     #[tokio::test]
     async fn a_loaded_tool_stays_where_it_came_in_until_the_conversation_is_summed_up() {
-        use misan_harness::store::{Store, Which};
+        use misan_harness::store::Which;
         use misan_harness::{session, settings::Settings};
         let (dir, saved) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let api = MockHttpClient::new();
@@ -1080,7 +1161,7 @@ mod claude {
             let settings = Settings::new(dir.path()).unwrap();
             let mut config = session::Config::new(model, settings, Arc::new(super::common::Script::default()));
             config.skills.clear();
-            config.store = Some(Store::open(saved.path()).unwrap());
+            config.store = Some(super::stores::open(saved.path()));
             config.resume = resume;
             session::start(config)
         };
@@ -1090,7 +1171,7 @@ mod claude {
         let mut agent = start(None).await.unwrap();
         agent.say("go", &mut |_| {}).await.unwrap();
         drop(agent);
-        let id = Store::open(saved.path()).unwrap().list(&Which::default()).unwrap()[0].id.clone();
+        let id = super::stores::open(saved.path()).list(&Which::default()).unwrap()[0].id.clone();
         let mut agent = start(Some(id)).await.unwrap();
         api.push_events(reply("two", "end_turn"));
         agent.say("go on", &mut |_| {}).await.unwrap();
@@ -1098,7 +1179,7 @@ mod claude {
         api.push_events(thinks("S3", "t3", "Glob", json!({"pattern": "*"}), size));
         api.push_events(reply("SUMMARY", "end_turn"));
         api.push_events(reply("three", "end_turn"));
-        agent.options.compact_at = Some(size as u64);
+        agent.options.compact_at = Some(size);
         agent.say("more", &mut |_| {}).await.unwrap();
 
         let sent: Vec<_> = api.requests().iter().map(|r| r.json()).collect();
@@ -1330,13 +1411,17 @@ mod claude {
         let api = MockHttpClient::new();
         let m = Claude::new(api.client(), "m");
         let hi = [Message::User("hi".into())];
-        let rejected = [400, 402, 404, 409, 412, 413, 422, 431].map(|s| (s, ErrorKind::Rejected));
+        let rejected = [400, 404, 409, 412, 413, 422, 431].map(|s| (s, ErrorKind::Rejected));
         let passing = [408, 500, 503, 529].map(|s| (s, ErrorKind::Service));
-        for (status, kind) in rejected.into_iter().chain(passing) {
+        for (status, kind) in rejected.into_iter().chain([(402, ErrorKind::Credit)]).chain(passing) {
             api.push_json(status, json!({"type": "error", "error": {"type": "error", "message": "no"}}).to_string());
             let e = ask(&m, &hi).await.unwrap_err();
-            assert_eq!((e.kind, e.may_pass()), (kind, kind != ErrorKind::Rejected), "{status}: {e}");
+            assert_eq!((e.kind, e.may_pass()), (kind, kind == ErrorKind::Service), "{status}: {e}");
         }
+        // The one status that says both.
+        let message = "Your credit balance is too low to access the Anthropic API.";
+        api.push_json(400, json!({"type": "error", "error": {"type": "invalid_request_error", "message": message}}).to_string());
+        assert_eq!(ask(&m, &hi).await.unwrap_err().kind, ErrorKind::Credit);
     }
 
     #[tokio::test]

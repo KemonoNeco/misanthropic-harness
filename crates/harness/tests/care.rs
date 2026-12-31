@@ -1,6 +1,8 @@
 //! Output that is too long, commands that take too long, keys, dangerous commands, loops, and hooks for the user's messages.
 
 mod common;
+#[path = "common/stores.rs"]
+mod stores;
 use common::*;
 use futures::future::BoxFuture;
 use misan_harness::agent::{Agent, Ended};
@@ -11,7 +13,7 @@ use misan_harness::model::*;
 use misan_harness::plugin::{Hooks, Plugin, Registry, Then, Told, XEffect};
 use misan_harness::session::{self, Config};
 use misan_harness::settings::Settings;
-use misan_harness::store::{Store, Which};
+use misan_harness::store::Which;
 use serde_json::{json, Value};
 use std::io;
 use std::path::PathBuf;
@@ -303,7 +305,7 @@ async fn a_no_to_a_call_that_held_a_key_outlives_a_restart() {
         let mut c = Config::new(model.clone(), settings, user.clone());
         c.skills.clear();
         c.options = no_retries();
-        c.store = Some(Store::open(&dir.path().join("store")).unwrap());
+        c.store = Some(stores::open(&dir.path().join("store")));
         c.resume = resume;
         (session::start(c).await.unwrap(), model)
     };
@@ -311,7 +313,7 @@ async fn a_no_to_a_call_that_held_a_key_outlives_a_restart() {
     let (mut a, _) = start(vec![calls(&[bash(&held)]), says("ok")], None, None).await;
     a.say("go", &mut |_| {}).await.unwrap();
     drop(a);
-    let id = Store::open(&dir.path().join("store")).unwrap().list(&Which::default()).unwrap()[0].id.clone();
+    let id = stores::open(&dir.path().join("store")).list(&Which::default()).unwrap()[0].id.clone();
 
     user.asked.lock().unwrap().clear();
     let task = ("Agent", json!({"description": "d", "prompt": format!("Run `{held}`")}));
@@ -334,4 +336,48 @@ async fn calls_made_at_once_do_not_end_the_turn_before_the_warning_was_seen() {
     let mut s = set(vec![five(), calls(&[bash("cat gone")]), says("done")], |_| {}).await;
     let end = s.go().await;
     assert!(matches!(&end, Ended::EndedBy { plugin, .. } if plugin == loops::NAME), "{end:?}");
+}
+
+/// Of issue 206: `-` is a part of many keys, so one right behind a short option was no key.
+#[test]
+fn a_key_right_behind_a_short_option_is_seen() {
+    let key = format!("ghp_{}", "a1b2".repeat(9));
+    for text in [format!("curl -u{key} x"), format!("x -p{key}"), format!("x -H{key}")] {
+        assert!(misan_harness::secrets::has_secret(&text), "{text}");
+    }
+    assert!(!misan_harness::secrets::has_secret("-uno-name-that-only-looks-like-one-at-all"));
+}
+
+/// Issue 189: a new description or time limit made it another call, and so did the name of the file with a long output.
+#[tokio::test]
+async fn the_same_command_with_other_words_beside_it_is_a_circle_too() {
+    let long = |i: usize| calls(&[("Bash", json!({"command": "seq 9000", "description": format!("Try {i}"), "timeout": 9_000 + i}))]);
+    let mut s = set((0..9).map(long).collect(), |c| c.settings = c.settings.clone().allow("Bash").unwrap()).await;
+    assert!(matches!(s.go().await, Ended::EndedBy { .. }));
+    assert_eq!(s.model.sent.lock().unwrap().len(), 5);
+    // The same failure of other commands too, although each output is in a file of its own.
+    let fails = |i: usize| calls(&[("Bash", json!({"command": format!("seq 9000; exit 3 # {i}")}))]);
+    let mut s = set((0..9).map(fails).collect(), |c| c.settings = c.settings.clone().allow("Bash").unwrap()).await;
+    assert!(matches!(s.go().await, Ended::EndedBy { .. }));
+    // Another command is none, nor is the same one with another result.
+    let other = |i: usize| calls(&[("Bash", json!({"command": format!("seq {}", 9_000 + i), "description": "Count"}))]);
+    let mut s = set((0..7).map(other).chain([says("done")]).collect(), |c| c.settings = c.settings.clone().allow("Bash").unwrap()).await;
+    assert_eq!(s.go().await, Ended::Answer("done".into()));
+}
+
+/// Of issue 206: a search from above the kept outputs gave text by others as if it were the project's.
+#[tokio::test]
+async fn a_search_from_above_the_kept_outputs_is_marked() {
+    let store = tempfile::tempdir().unwrap();
+    let place = store.path().canonicalize().unwrap().to_string_lossy().replace('\\', "/");
+    std::fs::write(store.path().join("a.txt"), "24999").unwrap();
+    let grep = |path: &str| calls(&[("Grep", json!({"pattern": "24999", "path": path, "output_mode": "content"}))]);
+    let list = vec![calls(&[bash("seq 1 50000")]), grep(&place), calls(&[bash(&format!("grep -r 24999 {place}"))]), grep(&format!("{place}/a.txt")), says("end")];
+    let mut s = set(list, |c| c.store = Some(stores::open(store.path()))).await;
+    (0..9).for_each(|_| s.user.will(Answer::Yes));
+    s.go().await;
+    let sent = s.sent();
+    let texts: Vec<_> = sent.iter().flat_map(|m| if let Message::Results(r) = m { r.clone() } else { vec![] }).map(|r| r.text).collect();
+    let marked: Vec<_> = texts.iter().map(|t| t.contains("text from outside")).collect();
+    assert!(texts[1..].iter().all(|t| t.contains("24999")) && marked == [false, true, true, false], "{marked:?} {:?}", &texts[1..]);
 }

@@ -3,14 +3,21 @@
 #[cfg(feature = "claude")]
 pub mod claude;
 pub mod http;
+pub mod ollama;
 
+use crate::local::LocalOnly;
+use crate::record::Counts;
+use crate::requests::Requests;
 use crate::tools::{Image, Spec};
+use crate::wire::Wire;
 use futures::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::borrow::Cow;
+use std::future::Future;
 use std::hash::{BuildHasher, RandomState};
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 /// One tool call by the model. `input` is an object, or a string holding what was sent if that was not valid JSON.
@@ -158,11 +165,16 @@ pub struct Request<'a> {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum ErrorKind {
     Auth,
+    /// The account has no credit left, or its quota for good. Neither the same request nor another one is of use until it is paid.
+    Credit,
     RateLimit,
     /// The service did not accept the request, for example because the conversation is too long.
     Rejected,
     Connection,
     Service,
+    /// The user does not want this model to be asked, see [`LocalOnly`], or not about this. Nothing was sent, so it says nothing about
+    /// the request itself.
+    NotAllowed,
 }
 
 #[derive(Clone, Debug)]
@@ -171,11 +183,13 @@ pub struct ModelError {
     pub message: String,
     /// How long the service asked to be left alone.
     pub retry_after: Option<Duration>,
+    /// No model read the request, since it never got there or was turned away before. Not set where that is not sure.
+    pub unread: bool,
 }
 
 impl ModelError {
     pub fn new(kind: ErrorKind, message: impl Into<String>) -> ModelError {
-        ModelError { kind, message: message.into(), retry_after: None }
+        ModelError { kind, message: message.into(), retry_after: None, unread: false }
     }
 
     /// Whether the same request may succeed later. What the service rejects for good stays rejected.
@@ -209,7 +223,110 @@ pub trait Model: Send + Sync {
         None
     }
 
+    /// Whether it runs on this computer, as far as that is known. One that passes requests on says what the other says.
+    fn is_local(&self) -> bool {
+        false
+    }
+
+    /// Where its service is, for one on another computer that can be [listed](crate::local::LocalOnly) by the user. One that passes
+    /// requests on says what the other says. Only a connection that keeps to [`LocalOnly::now`] by itself may say this.
+    fn address(&self) -> Option<String> {
+        None
+    }
+
+    /// The same model for this part, if that makes a difference to it. A session asks it when an `agent.toml` names a model for one, since
+    /// whoever put it into [`Config::models`](crate::session::Config::models) could not know what it will do.
+    fn taking(&self, _part: Part) -> Option<Arc<dyn Model>> {
+        None
+    }
+
     fn reply<'a>(&'a self, r: Request<'a>, heard: &'a mut Heard<'a>) -> BoxFuture<'a, Result<Reply, ModelError>>;
+}
+
+/// What a model does in a session.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Part {
+    /// It talks to the user.
+    Talks,
+    /// It judges calls before they run.
+    Reviews,
+}
+
+tokio::task_local! {
+    static ASKER: Asker;
+}
+
+/// Who asks a model, for the few connections that have to know. The model itself gets none of it.
+#[derive(Clone, Debug, Default)]
+pub struct Asker {
+    /// The same for all requests of a session, also after a restart, and different for each session.
+    pub session: Option<Arc<str>>,
+    /// Someone waits for the reply, so it goes before work that can wait.
+    pub urgent: bool,
+    /// How many wait for it by now, for work that began without anyone. A request that stands in a line already goes first once this
+    /// is not 0.
+    pub awaited: Option<Arc<AtomicUsize>>,
+    /// Where the request is kept as it goes out, if the user wants that.
+    pub requests: Option<Requests>,
+    /// Where a model that a reviewer of its own asks is counted, since the session doesn't ask that one itself.
+    pub counts: Option<Counts>,
+    /// What the user said about models elsewhere, which holds for all that is asked here.
+    pub local: Option<LocalOnly>,
+    /// Who hears of the web requests that are made here.
+    pub wire: Option<Arc<dyn Wire>>,
+}
+
+impl Asker {
+    /// Does this work as this one. Within work that someone waits for, it is urgent too, as with a sub-agent, and its
+    /// requests are kept where those of that work are. A [`LocalOnly`] around it holds on. What it starts as tasks of their own
+    /// does not count.
+    pub async fn asks<T>(mut self, work: impl Future<Output = T>) -> T {
+        if let Some(outer) = Asker::now() {
+            self.urgent |= outer.urgent;
+            self.awaited = self.awaited.or(outer.awaited);
+            self.requests = self.requests.or(outer.requests);
+            self.counts = self.counts.or(outer.counts);
+            self.wire = self.wire.or(outer.wire);
+            self.local = match (outer.local, self.local) {
+                (Some(a), Some(b)) => Some(a.and(&b)),
+                (a, b) => a.or(b),
+            };
+        }
+        ASKER.scope(self, work).await
+    }
+
+    /// For work that starts beside this and may go on after it, and that nobody waits for, such as a second reviewer. Its requests
+    /// are kept where those of this work are, and count under this name. It is held to the same switch for local models only.
+    pub fn beside(role: &str) -> Asker {
+        let now = Asker::now().unwrap_or_default();
+        Asker { requests: now.requests, counts: now.counts.map(|c| c.named(role)), local: now.local, wire: now.wire, ..Asker::default() }
+    }
+
+    /// Whether someone waits for the reply, at this moment.
+    pub fn is_urgent(&self) -> bool {
+        self.urgent || self.awaited.as_ref().is_some_and(|n| n.load(Ordering::SeqCst) > 0)
+    }
+
+    pub fn now() -> Option<Asker> {
+        ASKER.try_with(Clone::clone).ok()
+    }
+}
+
+/// What a service gets as the ID of a session. The session can't be found by it, and it does not tell when it began.
+fn session_id(session: &str) -> String {
+    format!("ses_{:016x}", crate::guard::stamp(session.as_bytes()))
+}
+
+/// The id of a call, or a new one if the service gave none. Ids must differ within a conversation, not only within one reply, and
+/// a saved one can go on in another run of the program.
+fn or_made_up(id: String) -> String {
+    static RUN: OnceLock<u64> = OnceLock::new();
+    static NUMBER: AtomicU64 = AtomicU64::new(0);
+    if !id.is_empty() {
+        return id;
+    }
+    let run = RUN.get_or_init(|| RandomState::new().hash_one("run")) >> 32;
+    format!("call_misan_{run:08x}_{}", NUMBER.fetch_add(1, Ordering::Relaxed))
 }
 
 /// The input of a call that arrived as text. No text means no arguments.
@@ -264,6 +381,13 @@ pub(crate) fn says_no_pictures(message: &str) -> bool {
     let said =
         ["image input is not supported", "required for image input", "does not support image", "not a multimodal model"];
     said.iter().any(|w| m.contains(w))
+}
+
+/// Whether a service says that the account can't pay, where its status means something else as well: OpenAI has the one for too many
+/// requests, and Claude the one for a wrong request.
+pub(crate) fn says_no_credit(message: &str) -> bool {
+    let m = message.to_lowercase();
+    ["\"insufficient_quota\"", "credit balance is too low"].iter().any(|w| m.contains(w))
 }
 
 /// Services know no sender apart from the user, so the text itself has to say who it is from, and where it ends.

@@ -20,7 +20,7 @@ mod kind;
 
 use futures::future::BoxFuture;
 use kind::Kind;
-use misan_harness::guard::{Answer, Approver, Choice, Pick, Question, Why};
+use misan_harness::guard::{Answer, Approver, Choice, Offers, Pick, PutOff, Question, Secret, SecretAsk, Why};
 use misan_harness::plugin::{Events, Plugin, Registry};
 use misan_harness::settings::{display, Settings};
 use serde::{Deserialize, Serialize};
@@ -71,7 +71,7 @@ struct Book {
     counted: Vec<(String, u32)>,
 }
 
-type Now = Option<(Arc<Settings>, Events)>;
+type Now = Option<(Arc<Settings>, Events, Offers)>;
 
 /// The plugin. It is for one session, so make a new one for each. Copies share it.
 #[derive(Clone)]
@@ -161,7 +161,19 @@ impl Habits {
         })
     }
 
-    async fn offer(&self, user: &dyn Approver, kind: &Kind, times: u32) {
+    /// The user had no time to decide, so they are asked once more after their next yes.
+    fn put_off(&self, kind: &Kind, times: u32) {
+        // Else it is just never offered again.
+        let _ = self.change(|b| {
+            b.offered.retain(|k| *k != kind.name);
+            if !b.counted.iter().any(|(k, _)| *k == kind.name) {
+                b.counted.push((kind.name.clone(), times));
+            }
+        });
+    }
+
+    async fn offer(&self, kind: &Kind, times: u32) {
+        let Some((settings, events, offers)) = self.now() else { return };
         let place = display(&self.folder.join(FILE));
         let question = format!(
             "You allowed this {times} times: {}. Should it run without a question from now on, also in later conversations{}? \
@@ -173,12 +185,12 @@ impl Habits {
         let pick = |label: &str, about: String| Pick { label: label.into(), description: about, preview: None };
         // The careful answer comes first, for a user who presses Enter without reading.
         let options = vec![pick(KEEP_ASKING, "You are not asked about a rule for this again.".into()), pick(ALLOW, format!("Adds: {}", kind.rules.join(", ")))];
-        let choice = Choice { question, options, multi_select: false, header: Some("Rule".into()), may_skip: true };
-        let answers = user.choose(&[choice]).await.unwrap_or_default();
-        if answers != [ALLOW] {
-            return;
+        let choice = Choice { question, options, by: None, multi_select: false, header: Some("Rule".into()), may_skip: true };
+        match offers.make(choice).await {
+            Ok(answers) if answers.as_deref().is_some_and(|a| a == [ALLOW]) => {}
+            Ok(_) => return,
+            Err(PutOff) => return self.put_off(kind, times),
         }
-        let Some((settings, events)) = self.now() else { return };
         let kept = self.change(|b| b.rules.extend(kind.agreed().filter(|r| !b.rules.contains(r)).collect::<Vec<_>>()));
         let done = kept.map_err(|e| e.to_string()).and_then(|()| kind.rules.iter().try_for_each(|r| settings.allow_now(r)));
         match done {
@@ -208,7 +220,7 @@ impl Plugin for Habits {
                 events.tell(&format!("A rule in {FILE} does not count: {e}"), json!({}));
             }
         }
-        *self.now.lock().unwrap_or_else(PoisonError::into_inner) = Some((settings, events));
+        *self.now.lock().unwrap_or_else(PoisonError::into_inner) = Some((settings, events, to.offers()));
         Ok(())
     }
 }
@@ -225,11 +237,13 @@ impl Approver for Counts {
             // The user decided only since no rule did. All other questions are there to be asked each time.
             let counts = matches!(q.why, Why::NoReviewer | Why::NoVerdict | Why::ReviewerStuck) && q.effects.is_empty() && !q.heard_others;
             if answer == Answer::Yes && counts {
-                let kind = self.habits.now().and_then(|(settings, _)| Kind::of(q, &settings));
+                let kind = self.habits.now().and_then(|(settings, ..)| Kind::of(q, &settings));
                 if let Some(kind) = kind {
                     // If it can't be counted, the user is just asked again.
                     if let Ok(Some(times)) = self.habits.count(&kind) {
-                        self.habits.offer(self.user.as_ref(), &kind, times).await;
+                        // Beside the work: what they allowed must not wait for their word about a rule.
+                        let habits = self.habits.clone();
+                        tokio::spawn(async move { habits.offer(&kind, times).await });
                     }
                 }
             }
@@ -239,5 +253,9 @@ impl Approver for Counts {
 
     fn choose<'a>(&'a self, questions: &'a [Choice]) -> BoxFuture<'a, Option<Vec<String>>> {
         self.user.choose(questions)
+    }
+
+    fn secret<'a>(&'a self, ask: &'a SecretAsk) -> BoxFuture<'a, Option<Secret>> {
+        self.user.secret(ask)
     }
 }

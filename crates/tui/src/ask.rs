@@ -3,7 +3,7 @@
 use crate::link::{Answered, Stops};
 use crate::text::clean;
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
-use misan_harness::guard::{Answer, Choice, Question, Why};
+use misan_harness::guard::{Answer, Choice, Question, Secret, SecretAsk, Why};
 use misan_harness::steer::Steer;
 use ratatui::style::Style;
 use ratatui_textarea::TextArea;
@@ -12,7 +12,7 @@ use tokio::sync::oneshot::Sender;
 
 /// A question can come up while the user types a message, and those keys must not answer it. So it takes keys only after
 /// none was pressed for this long.
-const QUIET: Duration = Duration::from_millis(500);
+pub const QUIET: Duration = Duration::from_millis(500);
 
 /// A field for typing. AltGr counts as Ctrl and Alt on Windows, so signs such as `@` need care.
 pub fn type_in(field: &mut TextArea, event: Event) {
@@ -42,6 +42,19 @@ fn one_line(field: &TextArea) -> String {
 pub enum Open {
     Asking(Asking),
     Picking(Picking),
+    Typing(Typing),
+}
+
+/// A password that the user types for a program. It is never drawn, not even how long it is.
+pub struct Typing {
+    /// The question above it, which is read like that about a call.
+    pub about: Asking,
+    text: String,
+    /// Keys came before it took any, so the user may have typed the beginning in vain.
+    pub missed: bool,
+    /// The user was writing a message, and could go on with that without looking. So this begins only with an Enter.
+    pub waits: bool,
+    to: Option<Sender<Option<Secret>>>,
 }
 
 /// Whether the agent may make a call.
@@ -61,6 +74,8 @@ pub struct Asking {
     pub reason: Option<TextArea<'static>>,
     to: Option<Sender<Answered>>,
     ready: Instant,
+    /// It comes from work beside the session that the window shows.
+    of_others: bool,
 }
 
 /// Something that only the user can decide.
@@ -86,23 +101,17 @@ impl Open {
             (_, Why::DeclinedBefore) => "Allow this now? You declined it before",
             (_, Why::AskRule) => "Allow this? One of your rules says to ask",
             (_, Why::ReviewerStuck) => "Allow this? The reviewer blocked too much",
+            (_, Why::ReviewerAsks) => "Allow this? The reviewer leaves it to you",
             (_, Why::NoVerdict) => "Allow this? The reviewer gave no clear answer",
             _ => "Allow this?",
         };
-        Open::Asking(Asking {
-            title: title.into(),
-            // The harness writes out what could hide a part of it.
-            body: clean(&q.to_string()),
-            scroll: 0,
-            most: 0,
-            shown: 0,
-            width: 0,
-            page: 1,
-            seen: false,
-            reason: None,
-            to: Some(to),
-            ready: now + QUIET,
-        })
+        // The harness writes out what could hide a part of it.
+        Open::Asking(Asking { of_others: q.by.is_some(), ..Asking::new(title, clean(&q.to_string()), Some(to), now) })
+    }
+
+    pub fn password(ask: &SecretAsk, to: Sender<Option<Secret>>, writes: bool, now: Instant) -> Open {
+        let about = Asking::new("Type a password?", clean(&ask.to_string()), None, now);
+        Open::Typing(Typing { about, text: String::new(), missed: false, waits: writes, to: Some(to) })
     }
 
     pub fn picks(choices: Vec<Choice>, to: Sender<Option<Vec<String>>>, now: Instant) -> Open {
@@ -116,6 +125,7 @@ impl Open {
         match self {
             Open::Asking(a) => a.to.as_ref().is_none_or(Sender::is_closed),
             Open::Picking(p) => p.to.as_ref().is_none_or(Sender::is_closed),
+            Open::Typing(t) => t.to.as_ref().is_none_or(Sender::is_closed),
         }
     }
 
@@ -124,6 +134,7 @@ impl Open {
         match self {
             Open::Asking(a) => a.reason.is_some(),
             Open::Picking(p) => p.on == p.choice().options.len(),
+            Open::Typing(_) => true,
         }
     }
 
@@ -131,26 +142,75 @@ impl Open {
         let ready = match self {
             Open::Asking(a) => &mut a.ready,
             Open::Picking(p) => &mut p.ready,
+            Open::Typing(t) => &mut t.about.ready,
         };
         if now < *ready {
             *ready = now + QUIET;
+            if let Open::Typing(t) = self {
+                t.missed = true;
+            }
             return;
         }
         match self {
             Open::Asking(a) => a.press(event),
             Open::Picking(p) => p.press(event, now),
+            Open::Typing(t) => t.press(event),
+        }
+    }
+}
+
+impl Typing {
+    pub fn is_empty(&self) -> bool {
+        self.text.is_empty()
+    }
+
+    fn press(&mut self, event: Event) {
+        let key = match event {
+            // The end of the line is not a part of it.
+            Event::Paste(text) if self.about.seen && !self.waits => return self.text.push_str(text.split(['\r', '\n']).next().unwrap_or_default()),
+            Event::Key(k) => k,
+            _ => return,
+        };
+        // AltGr counts as Ctrl and Alt on Windows.
+        let alt_gr = key.modifiers.contains(KeyModifiers::CONTROL | KeyModifiers::ALT);
+        let plain = alt_gr || !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+        match key.code {
+            KeyCode::Esc => self.give(None),
+            KeyCode::Enter if self.waits => self.waits = !self.about.seen,
+            KeyCode::Enter if !self.text.is_empty() => {
+                let text = std::mem::take(&mut self.text);
+                self.give(Some(Secret::new(text)));
+            }
+            KeyCode::Backspace => drop(self.text.pop()),
+            KeyCode::Char('u') if !plain => self.text.clear(),
+            // Who asks for it stands in the question, so that has to be read first.
+            KeyCode::Char(c) if plain && self.about.seen && !self.waits => self.text.push(c),
+            KeyCode::Up | KeyCode::Down | KeyCode::PageUp | KeyCode::PageDown => self.about.press(Event::Key(key)),
+            _ => {}
+        }
+    }
+
+    fn give(&mut self, secret: Option<Secret>) {
+        if let Some(to) = self.to.take() {
+            let _ = to.send(secret);
         }
     }
 }
 
 impl Asking {
+    fn new(title: &str, body: String, to: Option<Sender<Answered>>, now: Instant) -> Asking {
+        let (title, ready) = (title.into(), now + QUIET);
+        Asking { title, body, scroll: 0, most: 0, shown: 0, width: 0, page: 1, seen: false, reason: None, to, ready, of_others: false }
+    }
+
     fn answer(&mut self, answer: Answer) {
         self.give(Answered { answer, stops: None });
     }
 
-    /// Says no and ends the turn.
+    /// Says no and ends the turn, if it is that of the session that asked.
     pub fn stop(mut self, steer: Steer) {
-        self.give(Answered { answer: Answer::No, stops: Some(Stops(steer)) });
+        let stops = (!self.of_others).then(|| Stops(steer));
+        self.give(Answered { answer: Answer::No, stops });
     }
 
     fn give(&mut self, a: Answered) {
@@ -198,6 +258,11 @@ impl Asking {
 }
 
 impl Picking {
+    /// It comes from work beside the session that the window shows.
+    pub fn is_of_others(&self) -> bool {
+        self.choices.iter().any(|c| c.by.is_some())
+    }
+
     pub fn choice(&self) -> &Choice {
         &self.choices[self.at]
     }

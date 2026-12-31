@@ -18,7 +18,7 @@ Only the owner, known by their Discord user id.
 | Have it [look after the server](#looking-after-servers), with `--work` | yes | no |
 | Answer the questions of the guard, with buttons | yes | no |
 | [Commands](#commands), direct messages | yes | no |
-| Limit | none | 20 messages an hour each, 500 a day together |
+| Limit | none, but without `--work` also 3 questions for each message | 20 messages an hour each, 500 a day together, and 3 questions to the owner for each message. The answer to a fourth is no, and the bot says so |
 
 With `--work DIR`, all in a channel talk to the same agent, which has all tools of the harness. It is told your Discord user id, and to
 trust nobody else. **That is an instruction and no lock:** someone may talk the model into using a tool for them. Then only the guard is left. It asks
@@ -35,7 +35,7 @@ only let people in the channel whom you would let near your computer, or leave o
 With `--work`, it is the [assistant that learns](../../README.md#an-assistant-that-learns): it has a character, skills and a memory, and goes over each conversation
 once it rested for half an hour. That holds for all conversations. A review reads all that was said, also by others and in messages that the bot fetched with a tool of an MCP server, so
 that the bot can learn how people talk there. What others wrote never counts as your word: with it, changes to its character and skills are drafts until
-you agree, unless you start it with `--trust-reviews`: then they count at once, `!learned` lists them and `!undo-learned NUMBER` takes one back. Of the memories, only your profile can change, which needs your own words. If you said nothing there, nothing goes to memory. `--off PART` leaves out a part, such as `reviews`.
+you agree, which it shows you in your direct messages, unless you start it with `--trust-reviews`: then they count at once, `!learned` lists them and `!undo-learned NUMBER` takes one back. Of the memories, only your profile can change, which needs your own words. If you said nothing there, nothing goes to memory. `--off PART` leaves out a part, such as `reviews`.
 
 ## It works by itself
 
@@ -57,6 +57,8 @@ and is done again later. `!tasks` lists the tasks, `!tasks stop NAME` ends one, 
 cargo run --release -p misan-discord -- --owner YOUR_ID --model your-model --work FOLDER
 ```
 
+The first start fetches PostgreSQL once (about 30 MB) and puts it beside the conversations in `--data`. After that it needs no network.
+
 For Claude, build with `--features claude`, pass `--claude`, and set `ANTHROPIC_API_KEY`. `--help` lists all options, among them:
 
 | Option | What for |
@@ -74,7 +76,10 @@ For Claude, build with `--features claude`, pass `--claude`, and set `ANTHROPIC_
 | `--switch FILE` | Lets you write `!off` and `!on` in a channel or thread of the bot, to free the memory of a local model. The file is there while it is off: whatever runs the model has to look at it, and stop or start the model. The bot stays connected |
 | `--gpu-pause FILE` | The model gives way while another program, such as a game, needs the graphics card, see [below](#while-you-play). The file is there meanwhile: whatever runs the model has to look at it, and stop or start the model |
 | `--picked FILE`, `--choice NAME` | Lets you write `!model` to see the models that you named with `--choice`, and `!model NAME` to change. The file holds the name of the one in use. What runs the models has to follow it, and let each answer to the name in `--model` |
-| `--web` | Lets it load web pages. You are asked each time. At work it always can |
+| `--database DIR` | Another folder for the database, if it can't be started beside the conversations. If you moved the database, name the folder where it is now. It is remembered |
+| `--accept-database` | Goes on with a database that is not the one that was there so far, and only does that. Then the service has to be cleared anew for what the assistant knows, with `misan-assistant` |
+| `--web` | Lets it load web pages, and search the web if you set a service. You are asked each time. At work it always can |
+| `--api ollama`, `--local-only`, `--database ADDRESS` | Ollama's own interface, local models only, and a PostgreSQL server of your own: see [settings that all programs share](../../README.md#settings-that-all-programs-share), also for the search |
 
 With another `--owner`, `--project` or `--about`, the bot goes on in its old threads, but without what was said there before. In threads
 of a channel that you no longer list, it does not answer.
@@ -92,10 +97,12 @@ They have the names of the [window in the terminal](../../README.md#in-the-termi
 | `!effort [level]` | how much the model thinks in this thread. Needs `--effort` |
 | `!resume [id]`, `!branch`, `!rename name` | go on with a saved conversation, go on in a copy, name this one |
 | `!status` | the model, the conversation and how full it is |
+| `!decisions` | [who decided about each call](../../README.md#who-decided). Only for you, in direct messages. `!decisions export NAME` writes a file into the folder `exports` of the bot |
 | `!continue`, `!undo` | go on after an error, take the last message back if nothing answered it |
 | `!channels [all or this]` | where it talks: in the whole server, or only in this channel |
 | `!auto [on or off]` | auto mode: you are only asked about what the model takes for dangerous and you did not allow. If you told it that it may do something, that holds until you take it back. Shutting down or wiping a drive needs your plain word, and for money and weakened protection you are always asked. All else runs, also deleting, sending and installing things. For what someone else's message led to, you are still asked if the harness wants a yes. The model can be wrong, and it is the same model that does the work. Off at first |
 | `!learned`, `!undo-learned NUMBER` | what it learned lately, and taking one of these back |
+| `!traffic [id]` | the newest web requests, or one of them, if you [recorded](../../README.md#what-was-sent-to-the-web) them. For the owner, in direct messages |
 | `!off`, `!on` | unload the model and load it again. Needs `--switch` |
 | `!help` | all of them |
 
@@ -139,15 +146,20 @@ With `--work`, it has tools for the servers that you are in, from [plugins/disco
 
 - In a channel, it shows its steps only when it works for you with tools. If it takes longer than ten seconds without a word, it says so there too. If others wrote meanwhile, its answer says which message it is for. In threads and direct
   messages, it puts 👀 on a message until that is answered, and shows the text so far.
-- What it says between its steps is posted right away.
+- What it says between its steps is posted right away. If a message does not get through, it is sent again for about eight minutes. If Discord refuses one for good, the answer says so.
 - While the model still loads, it waits for up to ten minutes instead of giving up.
-- A message that you write while it works for you reaches it at its next step (📨).
+- A message that you write while it works for you reaches it at its next step (📨). One with something that has to load waits for the end of the
+  work: files, stickers, previews of links and messages that you pass on. What you write after it still reaches the work at once, and is told to it again
+  after that one, so that your newest word stays the newest.
+- For the limit of questions, it counts who caused the work and not who wrote last. Each message begins the count anew, also one by you, so what you write in the
+  middle of the work of someone else brings three more. If both you and someone else had it begin something in the
+  background, it can't tell whose news there is, and then the limit holds.
 - It gets up to 20 messages from the channel that it did not hear yet, as text by others.
 - When a background task ends, it goes on by itself.
-- Text files that people post are read, up to 30,000 characters.
+- Text files that people post are read, up to 30,000 characters. So are messages that they pass on, as text by others.
 - It can ask the owner a question with buttons, and the owner can answer in their own words. A no can have a reason, too.
 - It can post polls.
-- It sets reminders, also daily or weekly ones, and pings whoever asked. While the bot is not running they wait, and come once it is back. A reminder posts
+- It sets reminders, also daily or weekly ones, and pings whoever asked. While the bot is not running they wait, and come once it is back. One that can't be posted is tried for a day. A reminder posts
   its text. With `--work`, it can also set itself a task for a time, such as each morning, and then works on it. Only you can have it do that. Tasks
   wait while the model is off. A reminder or task can be cancelled by whoever asked for it, and by you.
 

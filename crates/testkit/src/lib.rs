@@ -14,19 +14,61 @@
 //! # }
 //! ```
 
+pub mod stand_in;
+
 use futures::future::BoxFuture;
+use misan_database::testing;
 use misan_harness::agent::Ended;
 use misan_harness::guard::{Answer, Approver, Choice, Question};
 use misan_harness::model::{Heard, Message, Model, ModelError, Reply, Request, Stop, ToolCall, ToolResult};
 use misan_harness::plugin::Plugin;
 use misan_harness::session::{self, Config};
 use misan_harness::settings::Settings;
+use misan_harness::store::Store;
 use serde_json::Value;
 use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 const TASK: &str = "Do the work.";
+
+/// The store of this folder, on the server of the tests. Whoever opens the same folder again gets the same store, also in another
+/// program.
+pub fn store(folder: &Path) -> Store {
+    Store::in_database(folder, testing::place(folder)).expect("the store of a test")
+}
+
+/// An address that counts as another computer and still leads to this one: its own in its network, or without a network the
+/// one that means all of them.
+pub fn elsewhere() -> std::net::IpAddr {
+    let me = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+    // Sends nothing.
+    let ip = me.connect("192.0.2.1:9").and_then(|()| me.local_addr()).map(|a| a.ip()).ok();
+    ip.filter(|ip| !ip.is_loopback()).unwrap_or(std::net::Ipv4Addr::UNSPECIFIED.into())
+}
+
+/// A new home for a program that a test starts, with a server of its own as the user has it. The program files are there already,
+/// so nothing is fetched. This holds for sessions in `sessions`, whose server lies in `sessions-database`.
+pub fn home() -> tempfile::TempDir {
+    let _server = testing::server();
+    let mut new = tempfile::Builder::new();
+    // Not in the folder of the build: that mostly lies in the repository, and then all in it counts as the project of an agent.
+    // As root, the server runs as another user, who has to be able to enter this.
+    #[cfg(unix)]
+    new.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o711));
+    let home = new.prefix("home-").tempdir().expect("a home");
+    testing::bring_programs(&home.path().join("sessions-database")).expect("the program files");
+    home
+}
+
+/// The tools as a model gets them, without the name of the folder that each session has for its scripts on Windows.
+pub fn of_any_session(tools: &Value) -> Value {
+    let text = tools.to_string();
+    let mut parts = text.split("fence/drafts/");
+    let first = parts.next().unwrap_or_default().to_string();
+    let rest = parts.map(|p| format!("fence/drafts/{}", p.trim_start_matches(|c: char| c.is_ascii_hexdigit() || c == '-')));
+    serde_json::from_str(&(first + &rest.collect::<String>())).expect("tools")
+}
 
 /// A reply that calls these tools.
 pub fn calls(list: &[(&str, Value)]) -> Reply {
@@ -225,4 +267,47 @@ impl Approver for User {
     fn choose<'a>(&'a self, _: &'a [Choice]) -> BoxFuture<'a, Option<Vec<String>>> {
         Box::pin(async { None })
     }
+}
+
+/// The files below a folder that have this text in them, also in their names.
+pub fn holds(folder: &Path, text: &str) -> Vec<String> {
+    let mut found = vec![];
+    for path in std::fs::read_dir(folder).unwrap().map(|e| e.unwrap().path()) {
+        let is_named = path.to_string_lossy().contains(text);
+        if path.is_dir() {
+            found.extend(holds(&path, text));
+        }
+        // A socket or the like can't be read.
+        let has_it = || path.is_file() && std::fs::read(&path).is_ok_and(|b| b.windows(text.len()).any(|w| w == text.as_bytes()));
+        if is_named || has_it() {
+            found.push(path.display().to_string());
+        }
+    }
+    found
+}
+
+/// Runs a session in which one call each is decided by a person, a rule, a model and a time limit, and saves it here. For the tests of programs
+/// that show who decided. The calls are `echo by-person`, the reading of `by-rule`, `echo by-model` and `echo by-time`.
+pub async fn decided_by_all(store: &Store, project: &Path) {
+    struct Judge;
+    impl misan_harness::guard::Reviewer for Judge {
+        fn review<'a>(&'a self, case: &'a misan_harness::guard::Case) -> BoxFuture<'a, Option<misan_harness::guard::Verdict>> {
+            let is_its = case.input["command"] == "echo by-model";
+            Box::pin(async move { is_its.then_some(misan_harness::guard::Verdict::Allow) })
+        }
+        fn model(&self) -> String {
+            "judge-1".into()
+        }
+    }
+    let bash = |c: &str| calls(&[("Bash", serde_json::json!({"command": c}))]);
+    let read = calls(&[("Read", serde_json::json!({"file_path": project.join("by-rule")}))]);
+    let model = Arc::new(Scripted::default());
+    model.replies.lock().unwrap().extend([bash("echo by-person"), read, bash("echo by-model"), bash("echo by-time"), says("done")]);
+    let user = Arc::new(User { answers: Mutex::new([Answer::Yes, Answer::Late].into()), asked: Mutex::default() });
+    let settings = Settings::new(project).expect("the project").ask("Bash(echo by-person)").and_then(|s| s.ask("Bash(echo by-time)")).expect("the rules");
+    let mut c = Config::new(model, settings, user);
+    c.reviewer = Some(Arc::new(Judge));
+    c.store = Some(store.clone());
+    c.skills.clear();
+    session::start(c).await.expect("a session").say(TASK, &mut |_| {}).await.expect("a turn");
 }

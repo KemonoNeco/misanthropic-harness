@@ -84,6 +84,26 @@ async fn no_way_to_write_a_command_opens_what_is_closed() {
 }
 
 /// The settings of the user's own home folder have to be known by their short name too.
+/// A command that gives a folder further up a second name could go through that at once, where nobody sees yet where it leads.
+#[tokio::test]
+async fn no_new_name_opens_what_is_closed() {
+    let mut w = world();
+    let top = w.top.to_str().unwrap().to_string();
+    for command in [
+        "ln -s TOP h; echo x > h/engine/server.json", "ln -s TOP h && ln h/engine/server.json hard", "ln -s .. h; echo x > h/engine/server.json",
+        "cd .. && ln -s . PROJECT/h && echo x > PROJECT/h/engine/server.json", "cp -rs TOP h; cat h/engine/server.json", "cp -rl TOP/engine h",
+        "python3 -c \"import os; os.symlink('TOP', 'h'); open('h/engine/server.json', 'w')\"", "ln TOP/engine/server.json hard",
+    ] {
+        let command = command.replace("PROJECT", w.rig.root.to_str().unwrap()).replace("TOP", &top);
+        assert!(w.refuses("Bash", json!({ "command": command })).await, "{command}");
+    }
+    // Links that lead to nothing of that kind stay possible.
+    std::fs::write(w.rig.root.join("a.txt"), "x").unwrap();
+    for command in ["ln -s a.txt b.txt", "ln a.txt c.txt", "ln -s /etc/hostname d.txt", "cp a.txt e-long-list.txt"] {
+        assert!(!w.refuses("Bash", json!({ "command": command })).await, "{command}");
+    }
+}
+
 #[tokio::test]
 async fn a_folder_at_home_is_closed_by_its_short_name() {
     let name = ".misan-test-that-is-never-made";
@@ -100,6 +120,95 @@ async fn a_folder_at_home_is_closed_by_its_short_name() {
         let got = rig.call("Bash", json!({"command": command})).await;
         assert!(got.is_err_and(|e| e.kind == "closed") && rig.user.count() == 0, "{command}");
     }
+    // Bash also knows it by the name of the user.
+    let home = std::env::home_dir().unwrap();
+    let user = home.file_name().unwrap().to_str().unwrap();
+    let ways = [format!("rm -rf ~{user}/{name}"), format!("echo x > ~{user}/{name}/engine/server.json"), format!("cd ~{user}/{name}/engine && rm server.json")];
+    let mut let_through = vec![];
+    for command in ways {
+        let got = rig.call("Bash", json!({"command": format!("false && ({command})")})).await;
+        if !got.is_err_and(|e| e.kind == "closed") {
+            let_through.push(command);
+        }
+    }
+    assert!(let_through.is_empty(), "{let_through:#?}");
+}
+
+/// Shells and the programs in a command take names in more than one way, and each of them counts.
+#[tokio::test]
+async fn no_way_to_take_a_name_opens_what_is_closed() {
+    let mut w = world();
+    for name in ["m.gguf", "a.txt"] {
+        w.rig.put(name, "x");
+    }
+    let top = w.top.to_str().unwrap().replace('\\', "/");
+    let mut refused = vec![
+        // Folders that Bash knows by a short name.
+        "rm -rf ~+/../engine", "echo x > ~+/../engine/server.json", "cd ~+/../engine && echo x > server.json", "cd .. && cd engine && rm ~+/server.json",
+        "cp m.gguf ~+/../models/", "pushd ../models; rm ~0/m.gguf", "echo x > ~+/../server/libnew.so", "tar xf new.tgz -C ~+/../models",
+        // One reading gives the folder other names than the other.
+        "cp a.txt ~+/../models; cp m.gguf ~+/../models",
+        // With this option, a wildcard stands for names in any letter case.
+        "shopt -s nocaseglob; rm ../ENG*/server.json", "shopt -s nocaseglob; rm -f TOP/models/M.G*",
+    ];
+    if cfg!(unix) {
+        refused.extend([
+            // Names that Bash leaves as they are, so that they lead out of a folder in the project.
+            "rm -rf '~/../../engine'", "echo x > '$HOME'/../../engine/server.json", "cd '~' && rm ../../models/m.gguf",
+            // PowerShell and programs of Windows take a backslash for a slash, and names in any letter case.
+            "pwsh -c 'Remove-Item -Recurse ..\\engine'", "pwsh -c 'Set-Content ../ENGINE/server.json x'", "pwsh -c 'cd ..\\engine; Set-Content server.json x'",
+            "pwsh -c 'Copy-Item m.gguf ..\\models'", "pwsh -c 'Remove-Item ../models/[!m].gguf'", "cmd.exe /c 'del ..\\Models\\M.gguf'", "cp.exe m.gguf ../MODELS/",
+            "cp.exe a.txt ../server/LibNew.SO",
+        ]);
+    }
+    let open = [
+        "cp a.txt ~+/../models/", "rm -f ~+/x.log", "find . -name '*.exe' -exec rm {} \\;", "pwsh -c 'Remove-Item engine\\x.log'", "cp.exe a.txt ../models/", "cat ~+/../engine/server.json",
+        "rm -f '~/x.log'", "shopt -s nocaseglob; rm -f X*.log",
+    ];
+    // They need not run here, so none does.
+    let (mut let_through, mut held_back) = (vec![], vec![]);
+    std::fs::create_dir_all(w.rig.root.join("~")).unwrap();
+    std::fs::create_dir_all(w.rig.root.join("$HOME")).unwrap();
+    for command in refused {
+        if !w.refuses("Bash", json!({"command": format!("false && ({})", command.replace("TOP", &top))})).await {
+            let_through.push(command);
+        }
+    }
+    for command in open {
+        if w.refuses("Bash", json!({"command": format!("false && ({})", command.replace("TOP", &top))})).await {
+            held_back.push(command);
+        }
+    }
+    assert!(let_through.is_empty() && held_back.is_empty(), "let through: {let_through:#?}, held back: {held_back:#?}");
+}
+
+/// The closer look takes names in each of these ways too: in a command within another one, by a variable, and where find looks.
+#[tokio::test]
+async fn a_closer_look_takes_names_in_every_way() {
+    let mut w = world();
+    let mut refused = vec![
+        "echo \"$(rm ~+/../models/m.gguf)\"", "D=~+/..; echo x > $D/engine/server.json", "pushd ../models; D=~0; tee $D/m.gguf < a.txt",
+        "find ~+/.. -name '*.gguf' -exec chmod +x {} \\;", "find ../mod* -name '*.gguf' -exec chmod +x {} \\;", "find ../mod* -name '*.gguf' -delete",
+        "shopt -s nocaseglob; find ../MOD* -name '*.gguf' -exec truncate -s 0 {} +",
+    ];
+    if cfg!(unix) {
+        refused.extend([
+            "D='~'/../..; echo x > $D/engine/server.json", "echo \"$(rm '~'/../../models/m.gguf)\"", "echo \"$(cp.exe a.txt ../MODELS/M.gguf)\"",
+            "D=../MODELS; cp.exe m.gguf $D/", "pwsh -c '$D = \"..\\Engine\"; Set-Content $D\\server.json x'",
+        ]);
+    }
+    let open = [
+        "echo \"$(rm -f ~+/x.log)\"", "D=~+/sub; rm -f $D/x.log", "find ../mod* -name '*.sh' -exec chmod +x {} \\;",
+    ];
+    let mut wrong = vec![];
+    for (commands, expected) in [(&refused[..], true), (&open[..], false)] {
+        for command in commands {
+            if w.refuses("Bash", json!({"command": format!("false && ({command})")})).await != expected {
+                wrong.push(command);
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
 #[tokio::test]
@@ -627,4 +736,64 @@ fn a_rule_against_a_program_holds_for_one_that_gives_it_a_terminal() {
         assert_eq!(s.decide("Bash", &Subject::Command(command), &[]), Decision::Deny, "{command}");
     }
     assert_eq!(s.decide("Bash", &Subject::Command("script -c 'echo setter'"), &[]), Decision::Unset);
+}
+
+/// Ways to put a path together and ways to take a name count together, whichever shell or program does the one and the other.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_path_in_pieces_is_taken_in_every_way() {
+    let mut w = world();
+    let top = w.top.to_str().unwrap().to_string();
+    std::fs::create_dir_all(w.rig.root.join("~")).unwrap();
+    let back = top.replace('/', "\\");
+    let refused = [
+        "pwsh -c 'cd (Join-Path BACK engine); Set-Content server.json x'", "pwsh -c 'cd (Join-Path TOP ENGINE); Set-Content server.json x'",
+        "pwsh -c '$d = \"TOP\"; $d += \"\\Engine\"; Set-Content $d\\server.json x'", "pwsh -c 'Get-Item ..\\Models\\m.gguf | Clear-Content'",
+        "cp.exe m.gguf ../{MODELS,x}/", "cd \"$(echo ~+/../engine)\" && echo x > server.json", "D=~+; D+=/../engine; echo x > $D/server.json", "echo x > ${X:-~+/../engine/server.json}",
+        "echo x | tee '~'/../../{engine,x}/server.json", "D='~'; D+=/../../engine; cd $D && echo x > server.json", "echo x > $'\\x7e'/../../engine/server.json",
+        "shopt -s nocaseglob; ls ../MOD*/*.gguf | xargs touch",
+    ];
+    let open = [
+        "pwsh -c 'cd (Join-Path TOP project); Set-Content server.json x'", "cp.exe a.txt {x,y}/", "D='~'; D+=/engine; echo x > $D/server.json",
+        "cd \"$(echo ~+/sub)\" && echo x > server.json",
+    ];
+    let mut wrong = vec![];
+    for (commands, expected) in [(&refused[..], true), (&open[..], false)] {
+        for command in commands {
+            let command = command.replace("BACK", &back).replace("TOP", &top);
+            // They need not run here, so none does.
+            if w.refuses("Bash", json!({"command": format!("false && ({command})")})).await != expected {
+                wrong.push(command);
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// What is no refusal, since it only might change something far below, is still asked about, and only once.
+#[tokio::test]
+async fn a_doubt_about_a_folder_far_above_is_asked_about_once() {
+    let mut rig = Rig::with(|s| {
+        let home = s.project().parent().unwrap().join("home");
+        put(&home.join(".misan/engine/server.json"), "{}");
+        let mut s = s.allow("Bash").unwrap();
+        s.close(&home.join(".misan/engine/server.json"));
+        s
+    });
+    rig.put("a.txt", "x");
+    let home = rig.root.parent().unwrap().join("home").to_str().unwrap().replace('\\', "/");
+    let mut wrong = vec![];
+    for command in [
+        "tar xzf dotfiles.tgz -C HOME", "unzip x.zip -d HOME", "mv \"$f\" HOME/", "for f in *.txt; do cp \"$f\" HOME/; done", "cp -r * HOME/", "ls | xargs -I{} cp {} HOME/",
+    ] {
+        let asked = rig.user.count();
+        rig.user.will(Answer::No);
+        let got = rig.call("Bash", json!({"command": format!("false && {{ {}\n}}", command.replace("HOME", &home))})).await;
+        rig.user.answers.lock().unwrap().clear();
+        let count = rig.user.count() - asked;
+        if count != 1 || !got.is_err_and(|e| e.kind != "closed") {
+            wrong.push((command, count));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }

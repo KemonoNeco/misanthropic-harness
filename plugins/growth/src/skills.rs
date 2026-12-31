@@ -178,8 +178,15 @@ pub fn is_the_users(here: &Here, input: &Value) -> bool {
     is_theirs(&a.name) || a.joins.iter().any(is_theirs)
 }
 
-pub fn plan(here: &Here, input: &Value) -> Result<Plan, String> {
+/// The files that a call can change.
+pub fn changes(input: &Value) -> Vec<String> {
+    let names = |a: Args| a.joins.into_iter().chain([a.name]).filter(|n| is_name(n)).map(|n| file(&n)).collect();
+    args::<Args>(NAME, input).map(names).unwrap_or_default()
+}
+
+pub fn plan(here: &Here, input: &Value) -> Result<(Plan, Vec<String>), String> {
     let a: Args = args(NAME, input)?;
+    drafts::has_no_key(input)?;
     if !a.joins.iter().chain([&a.name]).all(|n| is_name(n)) {
         return Err("A skill has a short name of small letters, digits and hyphens.".into());
     }
@@ -190,7 +197,7 @@ pub fn plan(here: &Here, input: &Value) -> Result<Plan, String> {
     let texts = [&a.name, &a.description, &a.when, &a.steps, &a.corrected, &a.check, &a.reason];
     plan.shapes_self = Some(texts.map(String::as_str).join("\n"));
     plan.always_ask = is_the_users(here, input);
-    Ok(plan)
+    Ok((plan, changes(input)))
 }
 
 pub fn run(here: &Here, job: &Job) -> Result<String, String> {
@@ -285,7 +292,12 @@ fn evidence(here: &Here, job: &Job, a: &Args) -> Result<String, String> {
 }
 
 fn text(a: &Args) -> String {
-    let mut text = format!("---\ndescription: {}\n---\n", crate::topics::line(&a.description));
+    let about = crate::topics::line(&a.description);
+    // As it is, it would end at a ` #`, and lose quotes around it.
+    let is_plain = !about.contains(" #") && !about.starts_with(['"', '\'', '#']);
+    let quote = if about.contains('"') && !about.contains('\'') { '\'' } else { '"' };
+    let about = if is_plain { about } else { format!("{quote}{}{quote}", if quote == '"' { about.replace('"', "'") } else { about }) };
+    let mut text = format!("---\ndescription: {about}\n---\n");
     let parts = [
         ("When to use it", &a.when),
         ("Steps", &a.steps),
@@ -332,8 +344,13 @@ pub fn apply(here: &Here, a: &Args, evidence: String, others: bool, draft: Optio
     let (made, is_new) = {
         let _held = here.learned.hold()?;
         let is_new = !names(&here.learned).contains(&a.name);
-        let why = Why { draft, ..here.why(&a.reason, evidence, others) };
-        (here.learned.change_held(files(here, a)?, &why, None)?, is_new)
+        let mut why = Why { draft, ..here.why(&a.reason, evidence, others) };
+        let files = files(here, a)?;
+        if files.len() > 1 {
+            // One undo brings all of them back.
+            why.batch.get_or_insert_with(|| here.learned.next_joined());
+        }
+        (here.learned.change_held(files, &why, None)?, is_new)
     };
     here.tell(&made, false);
     if a.retire {

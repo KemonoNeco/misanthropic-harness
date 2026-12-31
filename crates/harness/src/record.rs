@@ -6,18 +6,22 @@
 
 use crate::env::Hidden;
 use crate::secrets::{is_key, without_keys};
-use crate::model::{ModelError, Reply, Speed, Stop};
+use crate::model::{Asker, ErrorKind, ModelError, Reply, Request, Speed, Stop};
+use crate::plugin::JUDGE;
+use crate::used;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::fmt;
+use std::future::Future;
 use std::io::{self, BufRead, BufReader, BufWriter, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{sync_channel, SyncSender};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::thread::JoinHandle;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -67,8 +71,18 @@ pub enum Entry {
         /// The model that reviewed, if the reviewer names one.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         model: Option<String>,
+        /// All that a model saw which judged this call, for the reviewer or in the place of the user.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        saw: Option<String>,
         took_ms: f64,
     },
+    /// A call that went on in the background failed there. Its own entry is older, and only says that it was started.
+    FailedLater { name: String, error: String },
+}
+
+/// What a request says that nobody waited for any more, such as when the user stops a turn or a time limit is over.
+pub(crate) fn stopped() -> ModelError {
+    ModelError::new(ErrorKind::Connection, "It was stopped before the reply was there.")
 }
 
 /// What a request to a model was for.
@@ -101,6 +115,10 @@ pub enum Decided {
     Failed,
     /// No user was there.
     Nobody,
+    /// The user gave no answer in time.
+    Late,
+    /// The reviewer left it to the user.
+    Asked,
 }
 
 impl Entry {
@@ -137,6 +155,7 @@ impl Entry {
                 speed: _, about: _, attempt: _,
             } => [model, said, stop].into_iter().for_each(text),
             Entry::ModelError { model, error, took_ms: _ } => [model, error].into_iter().for_each(text),
+            Entry::FailedLater { name, error } => [name, error].into_iter().for_each(text),
             Entry::Tool { name, input, output, error: _, took_ms: _ } => {
                 [name, output].into_iter().for_each(text);
                 hide_in(input, hide);
@@ -145,16 +164,122 @@ impl Entry {
                 [name, why, message].into_iter().for_each(text);
                 hide_in(input, hide);
             }
-            Entry::Decision { by: _, decided: _, name, input, call: _, asked, said, model, took_ms: _ } => {
-                [Some(name), asked.as_mut(), said.as_mut(), model.as_mut()].into_iter().flatten().for_each(text);
+            Entry::Decision { by: _, decided: _, name, input, call: _, asked, said, model, saw, took_ms: _ } => {
+                if let Some(s) = saw {
+                    *s = without_halves(std::mem::take(s));
+                }
+                [Some(name), asked.as_mut(), said.as_mut(), model.as_mut(), saw.as_mut()].into_iter().flatten().for_each(text);
                 hide_in(input, hide);
             }
         }
     }
 }
 
+/// One request to a model, and what came of it.
+pub(crate) struct Asked<'a> {
+    pub model: &'a str,
+    pub about: About,
+    /// Counts the tries of the same request, from 1.
+    pub attempt: u32,
+    pub request: &'a Request<'a>,
+    pub result: &'a Result<Reply, ModelError>,
+    pub took: Duration,
+    /// How many bytes of the reply arrived, also if it broke off.
+    pub heard: usize,
+}
+
+/// What the main agent of a session is, for the counts of a program with several sessions. See [`Config::counts_as`](crate::session::Config::counts_as).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum CountsAs {
+    /// The user talks with it.
+    #[default]
+    Talk,
+    /// What it works as, such as `planner`.
+    Named(Arc<str>),
+    /// Its [judge](crate::session::Config::judge) works as this, and it only repeats what was said, with no model behind it. Such a reply is
+    /// written down, but not counted, since nobody was asked.
+    Judge(Arc<str>),
+}
+
+impl CountsAs {
+    /// How a reply of this agent is marked in the record, if its own name doesn't say what it counts as. Empty if it isn't counted.
+    fn mark(&self, agent: Option<&str>, result: &Result<Reply, ModelError>) -> Option<Arc<str>> {
+        match (self, agent) {
+            (CountsAs::Named(name), None) | (CountsAs::Judge(name), Some(JUDGE)) => Some(name.clone()),
+            // Whatever took tokens is counted.
+            (CountsAs::Judge(_), None) if result.as_ref().is_ok_and(|r| r.usage.input == 0 && r.usage.output == 0) => Some("".into()),
+            _ => None,
+        }
+    }
+}
+
+/// Who asked, as the counts call them. `named` is what the line says that it counts as.
+fn role(about: Option<About>, agent: Option<&str>, named: Option<&str>) -> String {
+    match (about, agent) {
+        (Some(About::Summary), _) => "summaries".into(),
+        (Some(About::Helper), Some(name)) => named.unwrap_or(name).into(),
+        (_, None) => named.unwrap_or("talk").into(),
+        (Some(About::Talk), Some(_)) => "sub-agents".into(),
+        (None, Some(_)) => "sub-agents and side tasks".into(),
+    }
+}
+
+/// Which side of a cut a text is on.
+pub(crate) enum Side {
+    Before,
+    After,
+}
+
+/// Leaves out what stands right before and after a cut in a text and can be a part of a key: a word, or lines of a private key.
+/// Without the rest of it, nothing would recognise that as one.
+pub(crate) fn without_halves(text: String) -> String {
+    halves(text, &|_, word, _| if word.len() < 8 { 0 } else { word.len() })
+}
+
+/// The same, but `half` says how many bytes beside a cut go. It gets all of the text on that side, and the word at the cut.
+pub(crate) fn halves(text: String, half: &dyn Fn(&str, &str, Side) -> usize) -> String {
+    const CUT: &str = " bytes were left out here]";
+    const HALF: &str = "[a part of a word]";
+    let of_key = |c: char| c.is_ascii_alphanumeric() || "+/=_-.:".contains(c);
+    // Within a call, the line break stands as an escape.
+    let breaks = ["\\n", "\n"];
+    let (mut all, mut left) = (String::with_capacity(text.len()), text.as_str());
+    while let Some(at) = left.find(CUT) {
+        let (before, after) = left.split_at(at + CUT.len());
+        let mark = before[..at].rfind('[').filter(|m| before[m + 1..at].bytes().all(|b| b.is_ascii_digit())).unwrap_or(at);
+        let mark = breaks.iter().find_map(|b| before[..mark].strip_suffix(b)).map_or(mark, str::len);
+        let start = before[..mark].trim_end_matches(of_key).len();
+        let gone = half(&before[..mark], &before[start..mark], Side::Before);
+        all += &before[..mark - gone];
+        if gone > 0 {
+            all += HALF;
+        }
+        all += &before[mark..];
+        let line = breaks.iter().find_map(|b| after.strip_prefix(b)).unwrap_or(after);
+        all += &after[..after.len() - line.len()];
+        // The end of a private key whose beginning is gone.
+        let key = line.split_once("-----END ").filter(|(lines, end)| {
+            let in_lines = |c: char| of_key(c) || c.is_whitespace() || c == '\\';
+            let is_private = end.split("-----").next().is_some_and(|t| t.contains("PRIVATE KEY"));
+            is_private && lines.chars().all(in_lines) && !lines.contains("-----BEGIN ")
+        });
+        let word = line.len() - line.trim_start_matches(of_key).len();
+        let gone = key.map_or(0, |(lines, _)| lines.len()).max(half(line, &line[..word], Side::After));
+        if gone > 0 {
+            all += HALF;
+        }
+        left = &line[gone..];
+    }
+    all + left
+}
+
 /// The same for each text and number of a JSON value and each name of a field, so that it stays valid JSON.
 pub(crate) fn hide_in(v: &mut Value, hide: &dyn Fn(String) -> String) {
+    hide_each(v, hide, true);
+}
+
+/// The same. Without `pictures`, a text counts as any other, though it seems to be a picture: what a model sends can only look so.
+pub(crate) fn hide_each(v: &mut Value, hide: &dyn Fn(String) -> String, pictures: bool) {
     match v {
         Value::String(s) => *s = hide(std::mem::take(s)),
         Value::Number(n) => {
@@ -164,16 +289,17 @@ pub(crate) fn hide_in(v: &mut Value, hide: &dyn Fn(String) -> String) {
                 *v = clean.into();
             }
         }
-        Value::Array(all) => all.iter_mut().for_each(|v| hide_in(v, hide)),
+        Value::Array(all) => all.iter_mut().for_each(|v| hide_each(v, hide, pictures)),
         Value::Object(all) => {
             // A picture can hold the letters of a key by chance, and one that was changed is refused by every service.
             let in_base64 = |d: &str| d.bytes().all(|b| b.is_ascii_alphanumeric() || b"+/=".contains(&b)) && !is_key(d);
-            let picture = all.len() == 2
+            let picture = pictures
+                && all.len() == 2
                 && all.get("media").and_then(Value::as_str).is_some_and(|m| m.starts_with("image/"))
                 && all.get("data").and_then(Value::as_str).is_some_and(in_base64);
             let one = |(name, mut v): (String, Value)| {
                 if !(picture && name == "data") {
-                    hide_in(&mut v, hide);
+                    hide_each(&mut v, hide, pictures);
                 }
                 (hide(name), v)
             };
@@ -190,6 +316,10 @@ struct Line {
     /// The sub-agent this is about. Nothing for the main agent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     agent: Option<Arc<str>>,
+    /// What a reply counts as, if `agent` doesn't say so. Empty if no model gave it. A summary
+    /// has it too, but counts as that.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    role: Option<Arc<str>>,
     #[serde(flatten)]
     entry: Entry,
 }
@@ -203,13 +333,17 @@ pub struct Recorder {
     lost: Arc<AtomicU64>,
     /// The keys to hide, of each agent that writes here.
     keys: Mutex<Vec<Hidden>>,
+    /// The tokens of all requests that are told here, also if nothing is kept.
+    used: used::Used,
+    /// What the main agent is.
+    main: CountsAs,
 }
 
 pub fn ms(d: Duration) -> f64 {
     d.as_secs_f64() * 1000.0
 }
 
-fn now() -> u64 {
+pub(crate) fn now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
 }
 
@@ -254,12 +388,23 @@ impl Recorder {
                 }
             }
         })?;
-        Ok(Recorder { to: Some(to), thread: Some(thread), lost, keys: Mutex::default() })
+        Ok(Recorder { to: Some(to), thread: Some(thread), lost, keys: Mutex::default(), used: used::Used::default(), main: CountsAs::Talk })
     }
 
     /// Keeps nothing.
     pub fn off() -> Recorder {
-        Recorder { to: None, thread: None, lost: Arc::default(), keys: Mutex::default() }
+        Recorder { to: None, thread: None, lost: Arc::default(), keys: Mutex::default(), used: used::Used::default(), main: CountsAs::Talk }
+    }
+
+    /// What the main agent is that writes here.
+    pub(crate) fn of(mut self, main: CountsAs) -> Recorder {
+        // In a line, an empty name says that nobody was asked.
+        self.main = match main {
+            CountsAs::Named(name) if name.is_empty() => CountsAs::Talk,
+            CountsAs::Judge(name) if name.is_empty() => CountsAs::Judge(JUDGE.into()),
+            main => main,
+        };
+        self
     }
 
     /// Hides these keys in all entries from here on, also those that become known later.
@@ -277,13 +422,31 @@ impl Recorder {
 
     /// The same for a sub-agent.
     pub fn write_for(&self, agent: Option<&Arc<str>>, entry: impl FnOnce() -> Entry) {
+        self.write_as(agent, None, entry);
+    }
+
+    fn write_as(&self, agent: Option<&Arc<str>>, role: Option<Arc<str>>, entry: impl FnOnce() -> Entry) {
         let Some(to) = &self.to else { return };
         let mut entry = entry();
         self.keys.lock().unwrap_or_else(PoisonError::into_inner).iter().for_each(|k| entry.hide(&|t| k.hide(t)));
         entry.hide(&without_keys);
-        if to.try_send(Line { at: now(), agent: agent.cloned(), entry }).is_err() {
+        if to.try_send(Line { at: now(), agent: agent.cloned(), role, entry }).is_err() {
             self.lost.fetch_add(1, Ordering::Relaxed);
         }
+    }
+
+    /// Counts a request to a model and writes it down. All requests of a session come here.
+    pub(crate) fn asked(&self, who: Option<&Arc<str>>, a: Asked) {
+        let agent = who.map(|name| &**name);
+        let named = self.main.mark(agent, a.result);
+        if named.as_deref() != Some("") {
+            self.used.add(role(Some(a.about), agent, named.as_deref()), a.request, a.result, a.heard);
+        }
+        self.write_as(who, named, || Entry::reply(a.model, a.about, a.attempt, a.result, a.took));
+    }
+
+    pub(crate) fn used(&self) -> used::Used {
+        self.used.clone()
     }
 
     /// How many entries could not be kept, at most.
@@ -298,6 +461,82 @@ impl Drop for Recorder {
         self.to = None;
         if let Some(t) = self.thread.take() {
             let _ = t.join();
+        }
+    }
+}
+
+/// Where a reviewer's model is counted when the session doesn't ask it itself, and as what. It does not keep the record open, so what
+/// is answered after the end of the session is missing in it.
+#[derive(Clone)]
+pub struct Counts {
+    record: Weak<Recorder>,
+    role: Arc<str>,
+}
+
+tokio::task_local! {
+    /// Whether the request that runs now is in the record already.
+    static COUNTED: Cell<bool>;
+}
+
+impl fmt::Debug for Counts {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        write!(f, "Counts({})", self.role)
+    }
+}
+
+impl Counts {
+    pub(crate) fn of(record: &Arc<Recorder>, role: &str) -> Counts {
+        Counts { record: Arc::downgrade(record), role: role.into() }
+    }
+
+    pub(crate) fn named(self, role: &str) -> Counts {
+        Counts { role: role.into(), ..self }
+    }
+
+    /// The request that runs now is written down by whoever says this.
+    pub(crate) fn is_done() {
+        let _ = COUNTED.try_with(|c| c.set(true));
+    }
+
+    /// Does this one request to the model with this name, and writes down what it took, if it runs for a session and nobody else
+    /// does that.
+    pub(crate) async fn one(
+        model: String,
+        request: Request<'_>,
+        ask: impl Future<Output = Result<Reply, ModelError>>,
+    ) -> Result<Reply, ModelError> {
+        let Some(to) = Asker::now().and_then(|a| a.counts) else { return ask.await };
+        let start = Instant::now();
+        let asked = async {
+            let mut open = Open(Some(|result: &Result<Reply, ModelError>| {
+                if let Some(record) = to.record.upgrade().filter(|_| !COUNTED.with(Cell::get)) {
+                    let (model, request, took) = (model.as_str(), &request, start.elapsed());
+                    record.asked(Some(&to.role), Asked { model, about: About::Helper, attempt: 1, request, result, took, heard: 0 });
+                }
+            }));
+            let reply = ask.await;
+            open.ends(&reply);
+            reply
+        };
+        COUNTED.scope(Cell::new(false), asked).await
+    }
+}
+
+/// A request on its way. If it is dropped before it ends, it counts as failed: it took tokens, and nobody knows how many.
+pub(crate) struct Open<F: FnMut(&Result<Reply, ModelError>)>(pub Option<F>);
+
+impl<F: FnMut(&Result<Reply, ModelError>)> Open<F> {
+    pub fn ends(&mut self, how: &Result<Reply, ModelError>) {
+        if let Some(mut told) = self.0.take() {
+            told(how);
+        }
+    }
+}
+
+impl<F: FnMut(&Result<Reply, ModelError>)> Drop for Open<F> {
+    fn drop(&mut self) {
+        if self.0.is_some() {
+            self.ends(&Err(stopped()));
         }
     }
 }
@@ -318,10 +557,51 @@ impl Times {
     }
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct ToolSummary {
     pub time: Times,
+    /// Calls that failed, also those that did so later in the background.
     pub errors: usize,
+    /// Calls that did not run, such as those that were declined or blocked.
+    pub not_run: usize,
+}
+
+/// The tokens that one role took.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Tokens {
+    pub replies: usize,
+    pub input: u64,
+    /// What of the input came from the cache, as far as services said so.
+    pub cached: u64,
+    pub output: u64,
+    /// Replies whose service did not count, so that their tokens are missing here.
+    pub uncounted: usize,
+}
+
+impl Tokens {
+    fn add(&mut self, input: u64, cached: Option<u64>, output: u64) {
+        self.replies += 1;
+        self.input += input;
+        self.cached += cached.unwrap_or(0);
+        self.output += output;
+        // No request is without input.
+        self.uncounted += (input == 0) as usize;
+    }
+}
+
+impl fmt::Display for Tokens {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        write!(f, "{} in, ", self.input)?;
+        if self.cached > 0 {
+            write!(f, "{} of them from the cache, ", self.cached)?;
+        }
+        write!(f, "{} out", self.output)?;
+        match self.uncounted {
+            0 => Ok(()),
+            1 => write!(f, ", and 1 reply whose service did not count"),
+            n => write!(f, ", and {n} replies whose service did not count"),
+        }
+    }
 }
 
 /// How one model did at one kind of work.
@@ -398,15 +678,19 @@ impl fmt::Display for Work {
 }
 
 /// Figures over all sessions in a folder.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Summary {
     pub replies: Times,
     pub first: Times,
     pub input_tokens: u64,
     pub cached_tokens: u64,
     pub output_tokens: u64,
-    /// By model, and by what it worked at: `talk`, `summaries`, `sub-agents` or the name of a side task.
+    /// By model, and by what it worked at: `talk` or what the session [is for](crate::session::Config::counts_as), `summaries`,
+    /// `sub-agents` or the name of a side task.
     pub work: BTreeMap<(String, String), Work>,
+    /// The tokens by role, whatever model it had: the same names as in `work`. Together they are the three figures above.
+    pub roles: BTreeMap<String, Tokens>,
+    /// Requests that failed, or were stopped before the reply was there.
     pub model_errors: usize,
     /// How often a conversation was summed up to make room.
     pub compactions: usize,
@@ -445,18 +729,14 @@ impl Summary {
                     continue;
                 }
                 match line.entry {
+                    Entry::Reply { .. } if line.role.as_deref() == Some("") => {}
                     Entry::Prompt { .. } | Entry::Notice { .. } => {}
                     Entry::Compacted { .. } => s.compactions += 1,
                     Entry::Reply { model, refused, input, cached, output, first_ms, took_ms, speed, about, attempt, .. } => {
                         // Before there were attempts, 0 was also written when the service did not say.
                         let cached = cached.filter(|n| *n > 0 || attempt.is_some());
-                        let at = match (about, line.agent) {
-                            (Some(About::Summary), _) => "summaries".into(),
-                            (Some(About::Helper), Some(name)) => name.to_string(),
-                            (_, None) => "talk".into(),
-                            (Some(About::Talk), Some(_)) => "sub-agents".into(),
-                            (None, Some(_)) => "sub-agents and side tasks".into(),
-                        };
+                        let at = role(about, line.agent.as_deref(), line.role.as_deref());
+                        s.roles.entry(at.clone()).or_default().add(input, cached, output);
                         s.work.entry((model, at)).or_default().add(input, cached, speed, attempt.is_some_and(|n| n > 1));
                         replies.push(took_ms);
                         first.extend(first_ms);
@@ -470,7 +750,11 @@ impl Summary {
                         s.tools.entry(name.clone()).or_default().errors += error as usize;
                         tools.entry(name).or_default().push(took_ms);
                     }
-                    Entry::Refusal { why, .. } => *s.refusals.entry(why).or_default() += 1,
+                    Entry::FailedLater { name, .. } => s.tools.entry(name).or_default().errors += 1,
+                    Entry::Refusal { name, why, .. } => {
+                        s.tools.entry(name).or_default().not_run += 1;
+                        *s.refusals.entry(why).or_default() += 1;
+                    }
                     Entry::Decision { by: By::Reviewer, decided, .. } => *s.reviews.entry(decided).or_default() += 1,
                     Entry::Decision { by: By::User, .. } => {}
                 }
@@ -484,7 +768,50 @@ impl Summary {
     }
 }
 
-/// How fast the models were and what came from the cache.
+/// The tokens of each role, and how often each tool ran and failed.
+pub struct Used<'a>(&'a Summary);
+
+impl Summary {
+    /// Only these counts, for a report that has more to say.
+    pub fn used(&self) -> Used<'_> {
+        Used(self)
+    }
+}
+
+impl fmt::Display for Used<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        let s = self.0;
+        if !s.roles.is_empty() {
+            write!(f, "\nTokens by role:")?;
+            let mut all = Tokens::default();
+            for (role, t) in &s.roles {
+                write!(f, "\n  {role}: {t}")?;
+                all = Tokens {
+                    replies: all.replies + t.replies,
+                    input: all.input + t.input,
+                    cached: all.cached + t.cached,
+                    output: all.output + t.output,
+                    uncounted: all.uncounted + t.uncounted,
+                };
+            }
+            write!(f, "\n  all: {all}")?;
+        }
+        if !s.tools.is_empty() {
+            write!(f, "\nTools:")?;
+        }
+        for (name, t) in &s.tools {
+            write!(f, "\n  {name}: {} {}", t.time.count, if t.time.count == 1 { "call" } else { "calls" })?;
+            for (n, what) in [(t.errors, "failed"), (t.not_run, "not run")] {
+                if n > 0 {
+                    write!(f, ", {n} {what}")?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// How fast the models were and what came from the cache, the tokens of each role, and how often each tool ran and failed.
 impl fmt::Display for Summary {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         if self.work.is_empty() {
@@ -498,8 +825,9 @@ impl fmt::Display for Summary {
             }
             write!(f, "\n  {at}: {work}")?;
         }
+        write!(f, "{}", self.used())?;
         if self.model_errors > 0 {
-            write!(f, "\nRequests that failed: {}", self.model_errors)?;
+            write!(f, "\nRequests that failed: {}, with those that were stopped. No service said what they took", self.model_errors)?;
         }
         if self.compactions > 0 {
             write!(f, "\nConversations summed up: {}", self.compactions)?;
@@ -508,5 +836,31 @@ impl fmt::Display for Summary {
             write!(f, "\nLines that can't be read: {}", self.unreadable)?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_stands_at_a_cut_and_can_be_half_a_key_is_left_out() {
+        let cut = |a: &str, b: &str| format!("{a}\n[12 bytes were left out here]\n{b}");
+        let half = "[a part of a word]";
+        for (a, b, to) in [
+            ("the end", "of it", ("the end", "of it")),
+            ("k=hunter2hunter", "2hunter2 and", (half, &format!("{half} and"))),
+            ("say \"sk-a1b2a1b2", "x", (&format!("say \"{half}"), "x")),
+            ("", "Zm9vZm9v\nZm9v\n-----END RSA PRIVATE KEY----- \u{e9}", ("", &format!("{half}-----END RSA PRIVATE KEY----- \u{e9}"))),
+            ("a", "b -----BEGIN PRIVATE KEY----- x -----END PRIVATE KEY-----", ("a", "b -----BEGIN PRIVATE KEY----- x -----END PRIVATE KEY-----")),
+        ] {
+            assert_eq!(without_halves(cut(a, b)), cut(to.0, to.1), "{a:?} {b:?}");
+            // As it stands in a call, twice.
+            let json = |a: &str, b: &str| cut(a, b).replace('\n', "\\n");
+            assert_eq!(without_halves(json(a, b) + " \u{e9} " + &json(a, b)), json(to.0, to.1) + " \u{e9} " + &json(to.0, to.1), "{a:?} {b:?}");
+        }
+        for same in ["", " bytes were left out here]", "[ bytes were left out here]", "[x bytes were left out here]\u{e9}", "\n[1 bytes were left out here]\n"] {
+            assert_eq!(without_halves(same.into()), same);
+        }
     }
 }

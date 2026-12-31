@@ -4,7 +4,7 @@
 use crate::worker::Event;
 use crate::Inner;
 use futures::future::BoxFuture;
-use misan_harness::guard::{Answer, Approver, Choice, Question};
+use misan_harness::guard::{Answer, Approver, Choice, Question, Secret, SecretAsk};
 use misan_harness::model::{Heard, Model, ModelError, Reply, Request};
 use std::sync::Arc;
 use std::time::Instant;
@@ -35,6 +35,12 @@ impl Model for Counted {
     }
     fn window(&self) -> Option<u64> {
         self.model.window()
+    }
+    fn is_local(&self) -> bool {
+        self.model.is_local()
+    }
+    fn address(&self) -> Option<String> {
+        self.model.address()
     }
     fn reply<'a>(&'a self, r: Request<'a>, heard: &'a mut Heard<'a>) -> BoxFuture<'a, Result<Reply, ModelError>> {
         Box::pin(async move {
@@ -77,6 +83,13 @@ impl Approver for Waits {
         Box::pin(async move {
             let _asking = Asking(&self.to, Instant::now());
             self.user.choose(questions).await
+        })
+    }
+
+    fn secret<'a>(&'a self, ask: &'a SecretAsk) -> BoxFuture<'a, Option<Secret>> {
+        Box::pin(async move {
+            let _asking = Asking(&self.to, Instant::now());
+            self.user.secret(ask).await
         })
     }
 }

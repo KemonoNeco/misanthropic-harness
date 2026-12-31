@@ -2,6 +2,7 @@
 
 use crate::agent::shorten;
 use crate::model::{end_mark, Message};
+use std::borrow::Cow;
 
 /// For guessing the size of text that no service has counted yet.
 pub(crate) const BYTES_PER_TOKEN: usize = 3;
@@ -60,6 +61,9 @@ impl Room {
         }
     }
 }
+
+/// No block gets smaller than this. With less, nothing of use is left in it.
+pub(crate) const SMALLEST: usize = 1_500;
 
 /// How many bytes one of the texts of these sizes may take, if all have this much room: an equal share, and what shorter
 /// ones leave of theirs.
@@ -207,6 +211,7 @@ pub(crate) fn steps(messages: &[Message], room: usize) -> String {
 }
 
 /// What is known about the part of the conversation that goes.
+#[derive(Clone)]
 pub(crate) enum Gist {
     Summary(String),
     /// No model could sum up, so these are the newest steps.
@@ -218,7 +223,7 @@ pub(crate) struct Block<'a> {
     /// What comes through whole: whose it is, and the text.
     pub carried: Vec<(String, String)>,
     pub facts: String,
-    pub gist: &'a Gist,
+    pub gist: Cow<'a, Gist>,
     /// The last summary that a model made, if the gist is none. Empty if there is nothing to carry along.
     pub earlier: String,
     /// Where the whole conversation is.
@@ -226,6 +231,22 @@ pub(crate) struct Block<'a> {
 }
 
 impl Block<'_> {
+    /// Cuts the parts until they take no more than about this many bytes together, the longest first. For a model that
+    /// holds so little that it did not take the block as it was. `words` are the messages of the user.
+    pub fn within(&mut self, most: usize, words: &[String]) {
+        let (Gist::Summary(gist) | Gist::Steps(gist)) = self.gist.to_mut();
+        let parts = [&mut self.said, &mut self.facts, &mut self.earlier, gist].into_iter();
+        let mut parts: Vec<_> = parts.chain(self.carried.iter_mut().map(|(_, what)| what)).collect();
+        let share = most_of_each(parts.iter().map(|p| p.len()).collect(), most);
+        if parts[0].len() > share {
+            // So that no long message hides the others.
+            *parts[0] = in_short(words, share);
+        }
+        for p in parts {
+            *p = shorten(p, share);
+        }
+    }
+
     pub fn text(self) -> String {
         let mut text = format!(
             "[The conversation so far was summed up to make room. The files and results in it are no longer visible to you. {}]\n\n\
@@ -248,7 +269,7 @@ impl Block<'_> {
             let mark = end_mark(&self.earlier);
             text += &format!("Your earlier summary, up to the mark {mark}:\n{}\n[{mark}]\n\n", self.earlier);
         }
-        let (title, gist) = match self.gist {
+        let (title, gist) = match &*self.gist {
             Gist::Summary(s) => ("Your summary, up to the mark", s),
             Gist::Steps(s) => ("No summary could be made. The newest steps instead, not from me, up to the mark", s),
         };

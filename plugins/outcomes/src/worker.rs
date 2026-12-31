@@ -3,13 +3,14 @@
 
 use crate::commands::{passed, Check};
 use crate::judge;
-use crate::log::{is_gone, now, By, Clean, Judged, Line, Log, Pointer, Reviewed, Signal, Task, Understood};
-use crate::words::{guess, kind, Did, Said};
+use crate::log::{now, By, Clean, Judged, Line, Log, Pointer, Reviewed, Signal, Task, Understood};
+use crate::words::{guess, kind, Did, Kind, Said};
 use misan_harness::model::{Model, Usage};
 use misan_harness::store::Store;
-use misan_harness::talk::{Part, What};
+use misan_harness::talk::{Part, Talk, What};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashSet};
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, SyncSender};
 use std::sync::Arc;
@@ -91,8 +92,8 @@ pub(crate) struct About {
     pub log: Log,
     pub session: String,
     pub project: PathBuf,
-    /// The folder of the store.
-    pub store: Option<PathBuf>,
+    /// The one of the session. So a look at it comes after what the session is saving just then.
+    pub store: Option<Store>,
     pub judge: Option<Arc<dyn Model>>,
     pub version: Option<Arc<Version>>,
     pub clean: Clean,
@@ -116,7 +117,6 @@ struct Heard {
 
 pub(crate) struct Worker {
     a: About,
-    store: Option<Store>,
     tasks: BTreeMap<u32, Task>,
     /// The number of the task that goes on now.
     n: Option<u32>,
@@ -185,10 +185,8 @@ impl Worker {
     /// Also learns where an earlier run of the session left off. So it has to be made before the first message of this run is saved,
     /// or the last answer looks as if the user had already said something after it.
     pub(crate) fn new(a: About) -> Worker {
-        let store = a.store.as_ref().and_then(|s| Store::open(s).ok());
         let before = a.log.session(&a.session).unwrap_or_default();
         let mut w = Worker {
-            store,
             tasks: BTreeMap::new(),
             n: None,
             begun: false,
@@ -208,7 +206,7 @@ impl Worker {
             a,
         };
         let Some((n, task)) = before.tasks.last_key_value() else { return w };
-        let talk = w.store.as_ref().and_then(|s| s.talk(&w.a.session).ok()).unwrap_or_default();
+        let talk = w.a.store.as_ref().and_then(|s| s.talk(&w.a.session).ok()).unwrap_or_default();
         // Without the messages it can't be told what a new one is about.
         let Some(from) = task.from else {
             w.tasks = before.tasks;
@@ -228,6 +226,12 @@ impl Worker {
         (w.n, w.model, w.version) = (Some(*n), task.model.clone(), task.version.clone());
         // Files of an earlier run count once more if they are written again.
         w.did.wrote = task.files > 0;
+        if w.did.wrote {
+            // Which ones they were is only known from what the task was taken for.
+            (w.did.only_docs, w.did.only_tests) = (task.kind == Kind::Docs, task.kind == Kind::Tests);
+        }
+        // Without a file, it is only taken for one of these if a command ran.
+        w.did.ran = !w.did.wrote && matches!(task.kind, Kind::Feature | Kind::Refactor | Kind::Run);
         w.open = before.corrections.into_values().filter(|p| p.right.is_none() && p.words >= from).collect();
         w.tasks = before.tasks;
         w
@@ -456,8 +460,15 @@ impl Worker {
 
     /// Finds the numbers of the messages that came since the last look, and what they point to. By now, all are saved.
     fn find_messages(&mut self) {
+        let talk = match self.a.store.as_ref().map(|s| s.talk(&self.a.session)) {
+            None => Talk::default(),
+            Some(Ok(talk)) => talk,
+            // It was deleted, so there is nothing to point to.
+            Some(Err(e)) if e.kind() == ErrorKind::NotFound => Talk::default(),
+            // The database can't be asked just now. What was heard waits for the next look.
+            Some(Err(_)) => return,
+        };
         let heard = std::mem::take(&mut self.heard);
-        let talk = self.store.as_ref().and_then(|s| s.talk(&self.a.session).ok()).unwrap_or_default();
         let parts = talk.parts();
         for h in heard {
             let new = |p: &&Part| p.id > self.seen;
@@ -522,7 +533,7 @@ impl Worker {
         r.says.as_mut().map(clean);
         for v in [Some(&mut r.first), r.second.as_mut(), r.spot.as_mut()].into_iter().flatten() {
             clean(&mut v.model);
-            if let Opinion::Block(why) | Opinion::Failed(why) = &mut v.opinion {
+            if let Opinion::Block(why) | Opinion::Ask(why) | Opinion::Failed(why) = &mut v.opinion {
                 clean(why);
             }
         }
@@ -533,8 +544,8 @@ impl Worker {
 impl Drop for Worker {
     /// A session that was deleted while the last things were written must leave nothing behind.
     fn drop(&mut self) {
-        if let Some(store) = &self.store {
-            if is_gone(store, &self.a.session).unwrap_or(false) {
+        if let Some(store) = &self.a.store {
+            if store.was_deleted(&self.a.session).unwrap_or(false) {
                 let _ = self.a.log.forget(&self.a.session);
             }
         }

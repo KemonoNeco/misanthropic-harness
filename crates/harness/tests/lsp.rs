@@ -183,6 +183,10 @@ async fn the_server_hears_of_changes_on_disk() {
     assert_eq!(out.text, "src/shop.toy:3:5: def add(x)\n", "also in a file that this call does not name");
     let changes = s.got_calls("textDocument/didChange");
     assert!(changes.len() == 1 && changes[0]["textDocument"]["version"] == 2, "{changes:?}");
+    // Also from a call that names no file.
+    s.rig.put("src/shop.toy", "\n\n\ndef add(x)\n");
+    s.ask(json!({"operation": "workspaceSymbol", "query": "lo"})).await.unwrap();
+    assert_eq!(s.got_calls("textDocument/didChange").len(), 2);
     std::fs::remove_file(s.rig.path("src/shop.toy")).unwrap();
     s.at("hover", "main.toy", 1, 5).await;
     assert_eq!(s.got_calls("textDocument/didClose").len(), 1);

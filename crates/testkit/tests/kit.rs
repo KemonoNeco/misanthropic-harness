@@ -75,3 +75,38 @@ async fn a_tool_that_nobody_is_asked_about_is_noticed() {
 async fn a_tool_that_works_before_it_may_is_noticed() {
     assert!(complaint(Kind::Hasty).await.unwrap().contains("changed the project"));
 }
+
+/// The tool of the base that starts what the agent proposes.
+#[tokio::test]
+async fn adding_an_mcp_server_asks_and_respects_a_no() {
+    let kit = Kit::with(|| Arc::new(P(Kind::Honest)), |c| misan_harness::session::Config { mcp_add: true, ..c });
+    kit.asks_and_respects_no("McpAdd", json!({"name": "s", "command": "git", "args": ["init"]})).await;
+    kit.asks_and_respects_no("McpAdd", json!({"name": "s", "url": "http://127.0.0.1:9/mcp"})).await;
+}
+
+#[test]
+fn a_folder_has_one_store_and_a_new_one_an_empty_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let (a, b) = (dir.path().join("a"), dir.path().join("b"));
+    misan_testkit::store(&a).keep("server", [("walnut".to_string(), "x".to_string())].into()).unwrap();
+    let kept = |folder: &Path| {
+        let _store = misan_testkit::store(folder);
+        misan_database::testing::ask(&misan_database::testing::place(folder), "SELECT key FROM misan.state")
+    };
+    assert_eq!((kept(&a), kept(&b)), (vec!["server".to_string()], vec![]));
+}
+
+/// As a program would at its first start, but without a network.
+#[test]
+fn in_a_new_home_a_program_can_start_its_own_server() {
+    let home = misan_testkit::home();
+    let told = std::sync::Mutex::new(vec![]);
+    let tell = |t: &str| told.lock().unwrap().push(t.to_string());
+    let server = misan_database::Server::start(&home.path().join("sessions-database"), &tell).unwrap();
+    let store = misan_harness::store::Store::in_database(&home.path().join("sessions"), misan_database::Place::own(server.into()));
+    assert!(store.unwrap().list(&Default::default()).unwrap().is_empty());
+    assert_eq!(*told.lock().unwrap(), ["Setting up the database"]);
+    let folder = home.path().to_path_buf();
+    drop(home);
+    assert!(!folder.exists());
+}

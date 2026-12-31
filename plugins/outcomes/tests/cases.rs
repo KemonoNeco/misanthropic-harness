@@ -45,6 +45,66 @@ async fn fill(rig: &Rig) {
     }
 }
 
+/// "Great, now ..." judges one task and begins the next, so only one of the two gets into the queue.
+#[tokio::test]
+async fn what_the_user_said_about_a_case_does_not_stand_in_another_one() {
+    let rig = Rig::new();
+    let mut s = rig.start().await;
+    s.say("Write a poem about rain", [says("Drip.")]).await;
+    s.say("Great, now write one about snow", [says("Flake.")]).await;
+    s.kept();
+    drop(s);
+    let mut s = rig.start().await;
+    s.say("Write a letter to my landlord", [says("Dear Sir.")]).await;
+    s.kept();
+    let (log, cleared) = (rig.log(), Cleared::new([rig.project()]).unwrap());
+    let queue = Queue::of(&log);
+    let how = Export { most: 100, known: 1.0, ..Export::default() };
+    let mut all = String::new();
+    // Nor in a later go.
+    for _ in 0..2 {
+        queue.export(&log, &rig.store, &cleared, &how).unwrap();
+        all = queue.open().unwrap().iter().map(|id| format!("{:?}", queue.case(id).unwrap().pieces)).collect();
+    }
+    assert!(all.contains("Drip.") && all.contains("Dear Sir.") && !all.contains("Great"), "{all}");
+}
+
+/// A case about a call or two answers shows messages of the user too, which can be what they said about another one.
+#[tokio::test]
+async fn each_kind_of_case_knows_which_messages_of_the_user_it_shows() {
+    let rig = Rig::new();
+    fill(&rig).await;
+    let (log, cleared) = (rig.log(), Cleared::new([rig.project()]).unwrap());
+    let queue = Queue::of(&log);
+    queue.export(&log, &rig.store, &cleared, &Export { most: 100, ..Export::default() }).unwrap();
+    let mut kinds = BTreeSet::new();
+    for id in queue.open().unwrap() {
+        let case = queue.case(&id).unwrap();
+        let key: serde_json::Value = serde_json::from_slice(&std::fs::read(log.folder().join(format!("case-keys/{id}.json"))).unwrap()).unwrap();
+        // One request stands for both answers of a comparison.
+        let shown = case.pieces.iter().filter(|p| p.who == "user").count() * if case.about == About::Comparison { 2 } else { 1 };
+        assert!(shown > 0 && key["shows"].as_array().unwrap().len() == shown, "{case:?} {key}");
+        kinds.insert(case.about);
+    }
+    assert_eq!(kinds.len(), 3, "{kinds:?}");
+}
+
+/// One that was exported before the user judged it.
+#[tokio::test]
+async fn a_verdict_that_comes_after_the_export_does_not_get_into_the_queue_either() {
+    let rig = Rig::new();
+    let mut s = rig.start().await;
+    s.say("Write a poem about rain", [says("Drip.")]).await;
+    s.kept();
+    let (log, cleared) = (rig.log(), Cleared::new([rig.project()]).unwrap());
+    let queue = Queue::of(&log);
+    let how = Export { most: 100, ..Export::default() };
+    assert_eq!(queue.export_and_count(&log, &rig.store, &cleared, &how).unwrap(), (1, 0));
+    s.say("Great, now write one about snow", [says("Flake.")]).await;
+    s.kept();
+    assert_eq!(queue.export_and_count(&log, &rig.store, &cleared, &how).unwrap(), (0, 1));
+}
+
 /// F8.
 #[tokio::test]
 async fn no_case_names_its_model_or_says_that_the_user_judged_it() {

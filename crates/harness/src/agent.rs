@@ -1,24 +1,31 @@
 //! The core loop: ask the model, run the tools it calls, give it the results, until it answers.
 
 use crate::compact::{self, bytes, whole_bytes, Block, Gist, Room, BYTES_PER_TOKEN, LARGE};
+use crate::decisions::PartOf;
 use crate::facts::Facts;
 use crate::guard::{Cleared, Finished, Guard, Refused};
+use crate::local::LocalOnly;
 use crate::model::{says_no_pictures, stopped, ErrorKind, Message, Model, ModelError, Reply, Request, Stop, ToolCall, ToolResult};
-use crate::plugin::{hooks, Answered, Ask, Called, Caller, Ending, Hooks, Next, Then, Told, CARRIED_BYTES};
-use crate::record::{self, ms, Entry, Recorder};
+use crate::plugin::{hooks, Agreed, Answered, Ask, Called, Caller, Ending, Hooks, Next, Then, Told, CARRIED_BYTES};
+use crate::record::{self, ms, Asked, Entry, Recorder};
 use crate::origin::LETTER;
-use crate::retry::{self, Retries, Tries};
+use crate::retry::{self, Retries, Tries, Try};
 use crate::layers::{self, Source};
 use crate::steer::{Address, Steer, Word};
-use crate::store::{self, Line, Old, Saved, Saver, States};
+use crate::store::{self, json, Line, Old, Saved, Saver, States, Trouble, LONGEST_PAUSE, PAUSE};
 use crate::tools::jobs::Jobs;
-use crate::tools::worktree::Place;
-use crate::tools::{cut, todo, Spec, Tool};
+use crate::tools::mcp;
+use crate::tools::shelf::Shelves;
+use crate::tools::worktree::{free, Place};
+use crate::tools::{cut, todo, Access, Spec, Tool};
+use crate::used::Used;
 use futures::future::BoxFuture;
 use futures::stream::{FuturesUnordered, StreamExt};
-use misan_gate::XOrigin;
+use misan_gate::{XEffect, XOrigin};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::borrow::Cow;
+use std::future::Future;
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -35,6 +42,14 @@ pub struct Options {
     pub max_output: Option<u32>,
     /// Replies per turn, as a stop for a model that loops.
     pub max_steps: u32,
+    /// Replies on top, for saving what there is once a turn reached its limit of steps or time. Only calls run then that save
+    /// something in the harness itself, such as a memory or a task, and those that a plugin
+    /// [named](crate::plugin::Registry::saves). With 0, the turn just ends. Sub-agents always get at least [`WRAP_UP`].
+    pub wrap_up: u32,
+    /// How long a turn may take. What still runs then is stopped, also a question to the user, and the turn ends like at its limit of
+    /// steps. Background tasks go on. The replies for saving get [a bit more](wrap_up_time) on top. A message by the user begins
+    /// the time and the steps anew. A sub-agent that another agent waits for ends sooner, so that its report still arrives.
+    pub max_time: Option<Duration>,
     /// Sums up the conversation before a request of about this many tokens. Unset, that follows from what the
     /// [model](Model::window) can hold: an eighth of it stays free, and it is never more than 256,000. `u64::MAX` waits
     /// until the service rejects the conversation as too long.
@@ -54,7 +69,9 @@ pub enum Event {
     /// The conversation was summed up to make room. Without a summary, no model could make one, and the agent goes on
     /// with a note about its newest steps.
     Compacted { summary: bool },
-    /// The session could not be saved. It goes on, and what is missing is saved once that works again.
+    /// The session could not be saved, and why. It comes again when the reason becomes another one. What is missing is saved once
+    /// that works again. As long as the database can't be reached or is busy, the turn waits. If another program took the
+    /// session over, the turn ends with an error, and so does each later one.
     NotSaved { why: String },
     /// A plugin kept back a message that waited when [`Agent::say`] was called. The model never gets it and it is not saved.
     /// `say` goes on with the rest, so this is the only way to hear of it. Elsewhere the turn ends with [`Ended::EndedBy`].
@@ -96,13 +113,30 @@ pub struct Summaries {
 
 impl Default for Options {
     fn default() -> Options {
-        Options { system: String::new(), max_output: None, max_steps: 200, compact_at: None, retries: Retries::default(), events: None }
+        Options {
+            system: String::new(),
+            max_output: None,
+            max_steps: 200,
+            wrap_up: 0,
+            max_time: None,
+            compact_at: None,
+            retries: Retries::default(),
+            events: None,
+        }
     }
 }
 
+/// The replies for saving that a sub-agent gets at its limit.
+pub const WRAP_UP: u32 = 3;
 /// Bytes of notices that the model is told at once.
 const NEWS: usize = 100_000;
+/// The tools of the base that the model is told of when only saving is left.
+const SAVERS: [&str; 3] = ["MemorySave", "TaskCreate", "TaskUpdate"];
+/// Those that touch only the harness's own state, but wait for the user or change how the agent works.
+const NO_SAVERS: [&str; 2] = ["AskUserQuestion", "EnterPlanMode"];
+const WRAPPED_UP: &str = "The wrap-up of your last turn is over. All your tools work again, also for calls that did not run then.";
 const SKIPPED: &str = "This call did not start, since a new message arrived. Make it again if it still fits what is wanted.";
+const STOPPED: &str = "The turn was stopped before this call, so it did not start.";
 /// What a hook's remark says that it is about.
 const MESSAGE: &str = "about the last message";
 /// How long a service is taken to keep a conversation in its cache. Claude's does for this long, and few for less.
@@ -110,6 +144,34 @@ const CACHED: Duration = Duration::from_secs(5 * 60);
 /// Room for the instructions of a summary and the summary itself, in tokens.
 const SUMMARY_TOKENS: u64 = 6_000;
 const INTERRUPTED: &str = "The call was interrupted. It may have done part of its work.";
+
+/// The time that the replies for saving get after a [limit of time](Options::max_time): a tenth of it, but at least 3 seconds and at
+/// most 5 minutes.
+pub fn wrap_up_time(max: Duration) -> Duration {
+    (max / 10).clamp(Duration::from_secs(3), Duration::from_secs(5 * 60))
+}
+
+tokio::task_local! {
+    /// When the step ends in which this runs, if it has an end. An agent that the step waits for looks here.
+    static STEP_ENDS: Option<tokio::time::Instant>;
+}
+
+/// The time for an agent that another one waits for: when its work ends, and when its wrap-up does. Both come before the step of the
+/// other one ends, since everything that is still at work then is dropped, with what it found.
+fn within_step() -> Option<(tokio::time::Instant, tokio::time::Instant)> {
+    let ends = STEP_ENDS.try_with(|t| *t).ok().flatten()?;
+    let left = ends.saturating_duration_since(tokio::time::Instant::now());
+    let wrap_up = wrap_up_time(left).min(left / 2);
+    Some((ends - wrap_up, ends - wrap_up / 10))
+}
+
+/// What the work gives, or nothing if the time is over before. Dropping it stops what it waits for.
+async fn within<T>(until: Option<tokio::time::Instant>, work: impl Future<Output = T>) -> Option<T> {
+    match until {
+        Some(t) => tokio::time::timeout_at(t, work).await.ok(),
+        None => Some(work.await),
+    }
+}
 
 /// The model of a session. Sub-agents and other helpers look here when they start.
 pub type Slot = Arc<Mutex<Arc<dyn Model>>>;
@@ -124,6 +186,7 @@ pub enum Ended {
     Refused(String),
     /// The reply reached its longest length. Calls in it were not run.
     CutOff,
+    /// The turn reached its limit of steps or time, with or without replies for saving after it.
     StepLimit,
     /// The turn was stopped with [`Steer::stop`].
     Stopped,
@@ -234,10 +297,10 @@ impl Drop for AtWork {
 
 /// A call on its way through [`Agent::finish`].
 struct Ran {
-    /// Its place in the reply. Nothing for one that a tool made.
+    /// Its place in the reply. Nothing for one that a tool or a hook made.
     at: Option<usize>,
     call: AtWork,
-    /// Nothing if the tool that made it no longer wants it.
+    /// Nothing if whoever made it no longer wants it.
     done: Option<Finished>,
     to: Option<oneshot::Sender<Answered>>,
 }
@@ -265,20 +328,61 @@ fn says_too_long(message: &str) -> bool {
         &["context", "window"], &["maximum", "tokens"], &["exceeds", "tokens"], &["reduce", "length"]].into_iter().any(is)
 }
 
+/// Why a call must wait for a later turn, while the agent may only save what it has. Decided before the guard hears of the call, so
+/// that it counts as no refusal there and nobody is asked. What passes here still goes to the guard.
+fn waits(guard: &Guard, tool: &dyn Tool, call: &ToolCall) -> Option<Refused> {
+    let name = tool.spec().name.as_str();
+    if guard.hooks().saves.contains(name) {
+        return None;
+    }
+    // Without a plan, the guard has the better words for what is wrong, and runs nothing.
+    let plan = tool.plan(&call.input, &guard.project()).ok()?;
+    let saves = matches!(plan.access, Access::Own)
+        && !NO_SAVERS.contains(&name)
+        && !plan.always_ask
+        // Another agent could do what this one may not.
+        && plan.hands_over.is_none()
+        && plan.stops.is_none()
+        && plan.effects.iter().all(|e| matches!(e, XEffect::ShapeSelf));
+    (!saves).then(|| Refused {
+        kind: "wrap-up",
+        message: format!(
+            "Your turn is at its limit, and only calls that save something in the harness itself run now, so this {name} call did not \
+             run. It is not a no by the user: make it in a later turn if it still fits."
+        ),
+    })
+}
+
 /// Decides about a call. It borrows only what that needs, so that calls at work can be noted meanwhile.
 async fn clear(
     guard: &mut Guard,
+    wraps: bool,
     tool: Option<Arc<dyn Tool>>,
     specs: &[Spec],
     call: &ToolCall,
     msg: u64,
+    agreed: Option<&Agreed>,
 ) -> Result<Cleared, Refused> {
     match tool {
-        Some(t) => guard.clear(t, call, msg).await,
+        Some(t) => match waits(guard, t.as_ref(), call).filter(|_| wraps) {
+            Some(no) => {
+                guard.turned_down(call, &no);
+                Err(no)
+            }
+            None => guard.clear_agreed(t, call, msg, agreed).await,
+        },
         None => {
             let names: Vec<_> = specs.iter().map(|s| s.name.as_str()).collect();
+            if names.contains(&call.name.as_str()) {
+                let message = format!("The tool {} is gone, so this call did not run. Go on without it.", call.name);
+                let no = Refused { kind: "unknown tool", message };
+                guard.turned_down(call, &no);
+                return Err(no);
+            }
             let message = format!("There is no tool called {}. The tools are: {}.", call.name, names.join(", "));
-            Err(Refused { kind: "unknown tool", message })
+            let no = Refused { kind: "unknown tool", message };
+            guard.turned_down(call, &no);
+            Err(no)
         }
     }
 }
@@ -302,17 +406,25 @@ pub struct Agent {
     /// Where the rest of the session looks for its model, and the worktree it is in. Only the main agent has these.
     session: Option<(Slot, Place)>,
     tools: Vec<Arc<dyn Tool>>,
+    /// Those that came since the session began, if any can.
+    shelves: Option<Arc<Shelves>>,
     specs: Vec<Spec>,
+    /// Tools that it had loaded in an earlier run and that are not there now, until the model heard so.
+    missing: Vec<String>,
     guard: Guard,
     record: Arc<Recorder>,
     /// The name of a sub-agent.
     name: Option<Arc<str>>,
+    /// It does a side task, and what it takes counts under its name.
+    is_helper: bool,
     /// The service said that the model can't see pictures, so none are sent to it.
     blind: bool,
     /// Only ever added to until it is summed up, so that a service can reuse its cache of the earlier part.
     messages: Vec<Message>,
     /// Each message that the user sent, as it was. After summing up, they are taken from here.
     words: Vec<String>,
+    /// The user waits for this turn, or for the one that broke off and may go on.
+    awaited: bool,
     /// The calls of the last reply, until the model gets their results.
     open: Vec<Open>,
     /// Calls that ended while the guard decided about another one. They stay here if the turn is dropped then.
@@ -331,6 +443,10 @@ pub struct Agent {
     summed: bool,
     /// The last summary that a model made, to carry along when a later one fails.
     last_summary: String,
+    /// What the block in the first message was made from.
+    gist: Option<Gist>,
+    /// See [`Agent::take_finished`].
+    finished: Vec<String>,
     /// What the model has to know about its last reply.
     halted: Option<Halted>,
     /// What it was told of that. It stands in the conversation as notices.
@@ -343,6 +459,8 @@ pub struct Agent {
     over: Vec<Over>,
     /// The plugin that ends this turn, and why.
     ended_by: Option<(String, String)>,
+    /// The answer that hooks look at while the turn would end, unless one of them sent it back, and the plugin that is at it.
+    looked_at: Option<(String, Option<String>)>,
     /// How often each hook sent the agent back since the last message to it.
     rounds: HashMap<usize, u32>,
     /// What was tried again in this turn.
@@ -362,13 +480,17 @@ pub struct Agent {
     steer: Steer,
     /// A message that the hooks have not decided on. It stays here if the turn is dropped meanwhile.
     unheard: Option<String>,
+    /// The turn is at its limit and only saves what it has. It stays set until the model hears that this is over.
+    wraps: bool,
+    /// What the agent said meanwhile.
+    last_words: String,
     /// Calls of the last reply were skipped for a new message.
     skipped: bool,
     /// Where the agent is saved, and what of it is not yet.
     keep: Option<Keep>,
     unsaved: Vec<Line>,
-    /// Saving failed the last time.
-    behind: bool,
+    /// Why saving failed the last time, if it did.
+    behind: Option<Trouble>,
     pub options: Options,
 }
 
@@ -384,6 +506,8 @@ pub(crate) struct Keep {
     pub more: Arc<More>,
     /// Whether to save what the user said without a message. Only plugins ask for that, so without any it is left out.
     pub said: bool,
+    /// For the history of decisions.
+    pub part_of: PartOf,
 }
 
 /// What an agent needs to go on after its program ended, besides its messages, the user's words and the facts.
@@ -402,6 +526,9 @@ struct Rest {
     told: Vec<Halted>,
     /// The tools that it loaded, in order.
     loaded: Vec<String>,
+    /// Left out if not, as in sessions that were saved before there was a wrap-up.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    wraps: bool,
 }
 
 impl Agent {
@@ -419,13 +546,17 @@ impl Agent {
         Agent {
             model,
             tools,
+            shelves: None,
             specs,
+            missing: vec![],
             guard,
             record,
             session: None,
             name: None,
+            is_helper: false,
             messages: vec![],
             words: vec![],
+            awaited: false,
             open: vec![],
             ended: vec![],
             replies: 0,
@@ -436,6 +567,8 @@ impl Agent {
             next_try: 0,
             summed: false,
             last_summary: String::new(),
+            gist: None,
+            finished: vec![],
             blind: false,
             halted: None,
             told: vec![],
@@ -443,6 +576,7 @@ impl Agent {
             untold: vec![],
             over: vec![],
             ended_by: None,
+            looked_at: None,
             rounds: HashMap::new(),
             tries: Tries::default(),
             facts: Facts::default(),
@@ -453,18 +587,33 @@ impl Agent {
             renew: None,
             steer: Steer::default(),
             unheard: None,
+            wraps: false,
+            last_words: String::new(),
             skipped: false,
             keep: None,
             unsaved: vec![],
-            behind: false,
+            behind: None,
             options,
         }
     }
 
-    /// Marks this as a sub-agent: what it is told comes from another agent and never counts as the user's word.
+    /// Marks this as a sub-agent: what it is told comes from another agent and never counts as the user's word. At its limit it can
+    /// still report what it has.
     pub fn sub_agent(mut self, name: &str) -> Agent {
+        self.options.wrap_up = self.options.wrap_up.max(WRAP_UP);
         self.name = Some(name.into());
         self.guard.who.name = self.name.clone();
+        self
+    }
+
+    /// The number by which hooks know this agent.
+    pub(crate) fn id(&self) -> u64 {
+        self.guard.who.id
+    }
+
+    /// Counts what this sub-agent takes for the side task of its name.
+    pub(crate) fn helps(mut self) -> Agent {
+        self.is_helper = true;
         self
     }
 
@@ -484,6 +633,28 @@ impl Agent {
     pub fn summaries(mut self, by: Option<Summaries>) -> Agent {
         self.summaries = by;
         self
+    }
+
+    /// Lets it find the tools that come while it works.
+    pub(crate) fn with_shelves(mut self, shelves: Option<Arc<Shelves>>) -> Agent {
+        self.shelves = shelves;
+        self
+    }
+
+    /// The MCP servers that were added while the session ran, each with the exact program or address that the user agreed to. They end
+    /// with the session. A program can offer its user to put one into [`Config::mcp`](crate::session::Config::mcp) from now on. That is
+    /// up to the user alone, never to the agent, and a program such as `npx` may load another version of the server each time.
+    pub fn added_servers(&self) -> Vec<mcp::Server> {
+        // From then on it is the user's own.
+        let plain = |s: mcp::Server| {
+            mcp::Server { name: s.name.strip_prefix(mcp::ADDED).unwrap_or(&s.name).into(), proposed: false, ..s }
+        };
+        self.shelves.iter().flat_map(|s| s.servers()).map(plain).collect()
+    }
+
+    fn find(&self, name: &str) -> Option<Arc<dyn Tool>> {
+        let own = self.tools.iter().find(|t| t.spec().name == name).cloned();
+        own.or_else(|| self.shelves.as_ref()?.find(name))
     }
 
     pub(crate) fn steered_by(mut self, steer: Steer) -> Agent {
@@ -516,6 +687,16 @@ impl Agent {
         Address { steer: self.steer.clone(), shared: self.guard.shared().clone(), saver }
     }
 
+    /// The switch for local models only, if the session is under it.
+    pub fn local_only(&self) -> Option<&LocalOnly> {
+        self.guard.shared().local()
+    }
+
+    /// How many tokens the session took so far, with those of its sub-agents and helpers.
+    pub fn used(&self) -> Used {
+        self.record.used()
+    }
+
     /// The way to reach the agent while a turn runs.
     pub fn steer(&self) -> Steer {
         self.steer.clone()
@@ -536,6 +717,11 @@ impl Agent {
         self.summed
     }
 
+    /// What the agent said after its last turn had reached its limit, while it saved what it had. Empty if it said nothing.
+    pub fn last_words(&self) -> &str {
+        &self.last_words
+    }
+
     /// The conversation as the model sees it now.
     pub fn messages(&self) -> &[Message] {
         &self.messages
@@ -543,11 +729,13 @@ impl Agent {
 
     /// Whether everything so far is saved. `None` if the session has no store.
     pub fn is_saved(&self) -> Option<bool> {
-        self.keep.as_ref().map(|_| !self.behind && self.unheard.is_none())
+        self.keep.as_ref().map(|k| (self.behind.is_none() || k.saver.has_saved(&self.unsaved)) && self.unheard.is_none())
     }
 
     /// Saves the agent from here on.
     pub(crate) fn kept_by(mut self, keep: Keep) -> Agent {
+        self.guard.decided = Some(vec![]);
+        self.guard.part_of = keep.part_of.clone();
         self.keep = Some(keep);
         self.save();
         self
@@ -564,7 +752,12 @@ impl Agent {
                 if self.specs.iter().all(|s| s.name != *name) {
                     self.specs.push(t.spec().clone());
                 }
+            } else {
+                self.missing.push(name.clone());
             }
+        }
+        if !self.missing.is_empty() {
+            self.first.push(format!("These tools that you loaded are not there any more: {}.", cut(&self.missing.join(", "), 2_000)));
         }
         let calls = match old.messages.last() {
             Some(Message::Assistant(r)) => r.calls.len(),
@@ -580,50 +773,81 @@ impl Agent {
         (self.messages, self.replies) = (old.messages, rest.replies);
         (self.tokens, self.counted, self.kept) = (rest.tokens, known, rest.kept);
         (self.next_try, self.summed, self.last_summary) = (rest.next_try, rest.summed, rest.last_summary);
-        (self.halted, self.told) = (rest.halted, rest.told);
+        (self.halted, self.told, self.wraps) = (rest.halted, rest.told, rest.wraps);
         Ok(self)
     }
 
-    /// Saves what is new. If that fails, the program hears of it, and the agent goes on.
+    /// Saves what is new. If that takes too long, it goes on beside the agent, and what comes next waits for it. If it fails, the
+    /// program hears of it, and the agent goes on.
     fn save(&mut self) {
         let Some(keep) = &self.keep else { return };
-        let at_start: BTreeSet<_> = self.tools.iter().filter(|t| !t.deferred()).map(|t| t.spec().name.as_str()).collect();
-        let loaded = self.specs.iter().map(|s| s.name.as_str()).filter(|n| !at_start.contains(n)).map(String::from).collect();
-        let rest = Rest {
-            replies: self.replies,
-            tokens: self.tokens,
-            counted: self.counted,
-            kept: self.kept,
-            next_try: self.next_try,
-            summed: self.summed,
-            last_summary: self.last_summary.clone(),
-            halted: self.halted.clone(),
-            told: self.told.clone(),
-            loaded,
-        };
-        let states = |saved: &Saved| {
-            let mut states = (keep.more)(!self.first.is_empty(), saved);
-            // No one goes on with a sub-agent.
-            if keep.saver.is_main() {
-                let text = |v: serde_json::Result<String>| v.unwrap_or_default();
-                states.push(("agent".into(), text(serde_json::to_string(&rest))));
-                states.push(("words".into(), text(serde_json::to_string(&self.words))));
-                states.push(("facts".into(), text(serde_json::to_string(&self.facts))));
-            }
-            states
-        };
-        // What can't be saved now waits for the next time.
-        match keep.saver.write(&self.unsaved, states) {
-            Ok(()) => {
-                self.behind = false;
-                self.unsaved.clear();
-            }
-            Err(why) => {
-                if !std::mem::replace(&mut self.behind, true) {
-                    self.tell(Event::NotSaved { why });
-                }
-            }
+        self.unsaved.extend(self.guard.decided.iter_mut().flat_map(std::mem::take).map(|d| Line::decided(&d)));
+        let (saver, more, untold) = (keep.saver.clone(), keep.more.clone(), !self.first.is_empty());
+        self.behind = saver.came_of(&mut self.unsaved).map_or(self.behind, Result::err);
+        let mut own = vec![];
+        // No one goes on with a sub-agent.
+        if saver.is_main() {
+            let at_start: BTreeSet<_> = self.tools.iter().filter(|t| !t.deferred()).map(|t| t.spec().name.as_str()).collect();
+            let loaded = self.specs.iter().map(|s| s.name.as_str()).filter(|n| !at_start.contains(n)).map(String::from);
+            // Until the model has heard that they are gone, the next run has to know it too.
+            let loaded = loaded.chain(self.missing.iter().filter(|_| untold).cloned()).collect();
+            let rest = Rest {
+                replies: self.replies,
+                tokens: self.tokens,
+                counted: self.counted,
+                kept: self.kept,
+                next_try: self.next_try,
+                summed: self.summed,
+                last_summary: self.last_summary.clone(),
+                halted: self.halted.clone(),
+                told: self.told.clone(),
+                loaded,
+                wraps: self.wraps,
+            };
+            own = vec![("agent".into(), json(&rest)), ("words".into(), json(&self.words)), ("facts".into(), json(&self.facts))];
         }
+        let states = Arc::new(move |saved: &Saved| more(untold, saved).into_iter().chain(own.iter().cloned()).collect());
+        // What can't be saved now waits for the next time.
+        saver.save(&self.unsaved, states);
+        self.behind = saver.came_of(&mut self.unsaved).unwrap_or(Err(Trouble::Away)).err();
+    }
+
+    /// Waits for what is saved beside the agent. The program was told if it failed.
+    async fn settle(&mut self) {
+        let Some(saver) = self.keep.as_ref().map(|k| k.saver.clone()) else { return };
+        saver.settled().await;
+        self.behind = saver.came_of(&mut self.unsaved).map_or(self.behind, Result::err);
+    }
+
+    /// The same at the end of a turn, but not longer than the user wants to wait.
+    async fn settle_unless_stopped(&mut self) {
+        let steer = self.steer.clone();
+        if steer.clone().unless_stopped(self.settle()).await.is_none() {
+            steer.begin();
+        }
+    }
+
+    /// Whether calls need not wait for the store. What it refused stays unsaved, however long one waits.
+    fn may_start(&self) -> bool {
+        matches!(self.behind, None | Some(Trouble::Refused))
+    }
+
+    /// If something is not saved yet, that comes first: until then no model is asked and no call runs, since what comes of it
+    /// could be lost. An error if another program has the session now, which waiting doesn't change.
+    async fn wait_for_store(&mut self) -> Result<(), ModelError> {
+        let mut pause = PAUSE;
+        self.settle().await;
+        // What it refused doesn't change by waiting either. The user knows, and the next step tries it again.
+        while let Some(saver) = self.keep.as_ref().filter(|_| !self.may_start()).map(|k| k.saver.clone()) {
+            saver.ready().await?;
+            self.save();
+            self.settle().await;
+            if let Some(Trouble::Away | Trouble::Busy) = self.behind {
+                tokio::time::sleep(pause).await;
+            }
+            pause = (pause * 2).min(LONGEST_PAUSE);
+        }
+        Ok(())
     }
 
     /// Tells the program that the text of the reply so far is void, since it is asked for again at once.
@@ -654,11 +878,15 @@ impl Agent {
     }
 
     /// The worktree that the agent is in. If it is still in one at the end, the user should hear of it, since nothing
-    /// removes it.
+    /// removes it. `None` too while a call that was stopped still makes or removes one, which nobody should wait for.
     pub fn worktree(&self) -> Option<PathBuf> {
         let (_, place) = self.session.as_ref()?;
-        let place = place.lock().unwrap_or_else(PoisonError::into_inner);
-        place.as_ref().map(|t| t.path().into())
+        free(place)?.as_ref().map(|t| t.path().into())
+    }
+
+    /// Whether a call that was stopped still makes or removes a worktree, so that nobody knows yet what will be there.
+    pub fn is_between_worktrees(&self) -> bool {
+        self.session.as_ref().is_some_and(|(_, place)| free(place).is_none())
     }
 
     /// Waits until there is news from a background task, or a message that came through [`Agent::steer`]. Then `go_on` tells
@@ -685,10 +913,16 @@ impl Agent {
         }
     }
 
-    fn tell_news(&mut self) {
+    /// Whether there is news from a background task that the model was not told yet.
+    pub fn has_news(&mut self) -> bool {
         while let Some(t) = self.news.as_mut().and_then(|n| n.from.try_recv().ok()) {
             self.untold.push(t);
         }
+        !self.untold.is_empty()
+    }
+
+    fn tell_news(&mut self) {
+        self.has_news();
         let mut news = std::mem::take(&mut self.untold);
         let mut room = NEWS.min(usize::try_from(self.limit()).unwrap_or(NEWS));
         let mut told = vec![];
@@ -775,7 +1009,8 @@ impl Agent {
             let (plugins, who, project) = (self.guard.hooks(), self.guard.who.clone(), self.guard.project());
             let told = Told { agent: &who, project: &project, text };
             for (plugin, hook) in &plugins.hooks {
-                match hooks::run(hook.as_ref(), async { hook.user_message(&told).await }).await {
+                let work = hooks::run(hook.as_ref(), async { hook.user_message(&told).await });
+                match self.guard.shared().asker(true).asks(work).await {
                     Ok(Then::GoOn) => {}
                     Ok(Then::Note(text)) => self.guard.remark(plugin, MESSAGE, &text),
                     Ok(Then::EndTurn(why)) => {
@@ -789,6 +1024,7 @@ impl Agent {
             }
             self.unheard = None;
             self.guard.new_turn(text);
+            self.awaited = true;
         }
         self.tell_halt();
         self.log(|| Entry::Prompt { text: text.into() });
@@ -827,6 +1063,11 @@ impl Agent {
         (any, None)
     }
 
+    /// What the agent had answered in this turn before a new message made it go on, the oldest first. The end of the turn doesn't have it.
+    pub fn take_finished(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.finished)
+    }
+
     /// Takes the user's last message out of the conversation, if nothing answered it yet. For one that the service
     /// rejects, because it is too long for example: every later request would hold it too. The store loses its text as well.
     pub fn take_back(&mut self) -> Option<String> {
@@ -840,6 +1081,7 @@ impl Agent {
         let text = self.words.pop()?;
         if self.name.is_none() {
             self.guard.take_back(&text);
+            self.awaited = false;
         }
         // A notice before the message is about an earlier one.
         self.untell(last, |_| true);
@@ -888,7 +1130,21 @@ impl Agent {
     pub async fn go_on(&mut self, heard: &mut (dyn FnMut(&str) + Send)) -> Result<Ended, ModelError> {
         self.close_open_calls();
         self.steer.begin();
+        // What the user wrote can be about the news that came before it.
+        let from = self.messages.len();
+        self.tell_news();
+        let to = self.messages.len();
         if let (_, Some(end)) = self.take_messages(true).await {
+            // The model heard nothing, so the news is still to be told.
+            let mut news = vec![];
+            for at in (from..to.min(self.messages.len())).rev() {
+                if let Message::Note(text) = &self.messages[at] {
+                    news.push(text.clone());
+                    self.leave_out(at);
+                }
+            }
+            news.reverse();
+            self.untold.splice(0..0, news);
             return Ok(end);
         }
         self.proceed(heard).await
@@ -896,9 +1152,13 @@ impl Agent {
 
     async fn proceed(&mut self, heard: &mut (dyn FnMut(&str) + Send)) -> Result<Ended, ModelError> {
         self.over.clear();
+        self.finished.clear();
         self.ended_by = None;
+        self.looked_at = None;
         self.tries = Tries::default();
+        self.last_words.clear();
         self.tell_halt();
+        self.end_wrap_up();
         let changed = layers::changed(&mut self.sources);
         if !changed.is_empty() {
             self.first.push(format!(
@@ -913,20 +1173,79 @@ impl Agent {
         if let Some(Message::Assistant(_)) = self.messages.last() {
             self.note("Go on from where you stopped.".into());
         }
-        let mut steps = 0;
+        let begin = |max: Option<Duration>| {
+            let own = max.and_then(|t| tokio::time::Instant::now().checked_add(t));
+            own.into_iter().chain(within_step().map(|(work, _)| work)).min()
+        };
+        let (mut steps, mut until, mut is_late) = (0, begin(self.options.max_time), false);
         let end = loop {
             match self.take_messages(false).await {
                 (_, Some(end)) => break Ok(end),
-                (true, None) => steps = 0,
+                (true, None) => {
+                    self.end_wrap_up();
+                    self.last_words.clear();
+                    (steps, until, is_late) = (0, begin(self.options.max_time), false);
+                }
                 _ => {}
             }
-            if steps == self.options.max_steps {
-                break Ok(Ended::StepLimit);
+            is_late |= until.is_some_and(|t| t <= tokio::time::Instant::now());
+            if is_late || steps == if self.wraps { self.options.wrap_up } else { self.options.max_steps } {
+                if self.wraps || self.options.wrap_up == 0 {
+                    break Ok(Ended::StepLimit);
+                }
+                self.begin_wrap_up(is_late);
+                let last = within_step().map(|(_, wrap_up)| wrap_up);
+                // From now on if the time is over, and else from when it would be.
+                let from = until.map(|t| t.max(tokio::time::Instant::now()));
+                let own = from.zip(self.options.max_time).and_then(|(t, max)| t.checked_add(wrap_up_time(max)));
+                until = own.into_iter().chain(last).min();
+                (steps, is_late) = (0, false);
             }
             steps += 1;
             self.save();
             let stopped = self.steer.clone();
-            let mut done = stopped.unless_stopped(self.step(heard)).await;
+            let mut some_text = false;
+            let mut hear = |t: &str| {
+                some_text |= !t.is_empty();
+                heard(t)
+            };
+            // On the heap, since agents that work for agents would else fill the stack.
+            let step = Box::pin(async {
+                self.wait_for_store().await?;
+                // Also for the reviewer, the helpers and the sub-agents that it waits for.
+                STEP_ENDS.scope(until, self.guard.shared().asker(self.awaited).asks(self.step(&mut hear))).await
+            });
+            let came = stopped.unless_stopped(within(until, step)).await;
+            let looked_at = self.looked_at.take();
+            let mut done = match came {
+                Some(Some(done)) => Some(done),
+                // The answer was there in time, so what still looked at it has failed, as if it took too long by itself.
+                Some(None) if let Some((answer, plugin)) = looked_at => {
+                    if let Some(plugin) = plugin {
+                        let text = format!("The plugin {plugin} was broken off at the end of a turn, since the time for the turn was over.");
+                        self.log(|| Entry::Notice { text });
+                    }
+                    self.take_ended();
+                    self.tell_remarks();
+                    self.ended_by = None;
+                    Some(Ok(Some(Ended::Answer(answer))))
+                }
+                Some(None) => {
+                    // The reply that was under way is lost, and another one follows.
+                    let is_half = some_text && !matches!(self.messages.last(), Some(Message::Assistant(_)));
+                    if is_half && !self.wraps && self.options.wrap_up > 0 {
+                        self.void("The time for the turn was over.".into());
+                    }
+                    self.close_open_calls();
+                    // What hooks found before the time was over.
+                    self.tell_remarks();
+                    // What a plugin wanted to end is over anyway.
+                    self.ended_by = None;
+                    is_late = true;
+                    continue;
+                }
+                None => None,
+            };
             // A stop that came with the last answer in the step, which had to be heard first.
             if matches!(done, Some(Ok(None))) && self.is_stopped().await {
                 done = None;
@@ -935,12 +1254,34 @@ impl Agent {
                 Some(Ok(None)) => {}
                 Some(Ok(Some(end))) => {
                     // What the user said meanwhile may change what is wanted.
-                    if !self.steer.has_now() || matches!(end, Ended::EndedBy { .. }) {
+                    if self.steer.has_now() && !matches!(end, Ended::EndedBy { .. }) {
+                        // A stop that came with it was for the reply that has ended.
+                        self.steer.begin();
+                        self.tell_halt();
+                        // Only the last answer ends the turn, and nobody would hear of this one.
+                        if let Ended::Answer(text) = end {
+                            self.finished.extend(Some(text).filter(|t| !t.trim().is_empty()));
+                        }
+                    } else if !self.wraps {
                         break Ok(end);
+                    } else if end == Ended::CutOff {
+                        // It may have been the call that saves, so what is left of the replies is for a shorter one.
+                        self.tell_halt();
+                        if let Some(Message::Assistant(_)) = self.messages.last() {
+                            self.note("Your last reply reached the longest length for one reply. Save what is missing, in short.".into());
+                        }
+                    } else {
+                        break Ok(Ended::StepLimit);
                     }
-                    self.tell_halt();
                 }
-                Some(Err(e)) => break Err(e),
+                Some(Err(e)) => {
+                    // The turn is at its limit in any case, unless another program has the session now.
+                    if !self.wraps || matches!(within(until, self.wait_for_store()).await, Some(Err(_))) {
+                        break Err(e);
+                    }
+                    self.note(format!("The wrap-up of your turn broke off, so something may not be saved. {e}"));
+                    break Ok(Ended::StepLimit);
+                }
                 None => {
                     self.steer.begin();
                     self.close_open_calls();
@@ -952,8 +1293,42 @@ impl Agent {
                 }
             }
         };
+        // Else it is over, and the next one is the user's only if they say something.
+        self.awaited &= matches!(end, Err(_) | Ok(Ended::StepLimit | Ended::CutOff));
         self.save();
+        if !matches!(end, Ok(Ended::Stopped)) {
+            // A store that is away must not hold up a turn whose time is over. The next step saves what is left.
+            let until = until.map(|t| t.max(tokio::time::Instant::now() + wrap_up_time(Duration::ZERO)));
+            within(until, self.settle_unless_stopped()).await;
+        }
         end
+    }
+
+    /// Has the model save what it has with the replies that it gets for that.
+    fn begin_wrap_up(&mut self, is_late: bool) {
+        self.wraps = true;
+        let saves = &self.guard.hooks().saves;
+        let names = self.tools.iter().map(|t| t.spec().name.as_str());
+        let names: Vec<_> = names.filter(|n| SAVERS.contains(n) || saves.contains(*n)).collect();
+        let limit = match is_late {
+            true => "The time for this turn is over".into(),
+            false => format!("This turn reached its limit of {} steps", self.options.max_steps),
+        };
+        let how = match names.is_empty() {
+            true => "say in your answer what is worth keeping".into(),
+            false => format!("use {}", cut(&names.join(", "), 1_000)),
+        };
+        self.note(format!(
+            "{limit}. Replies that are left for you to save what you have: {}. Now {how}. Then end with a short answer: what is done, what \
+             you found, and what is missing. Other calls, such as commands and changes of files, don't run until your next turn.",
+            self.options.wrap_up
+        ));
+    }
+
+    fn end_wrap_up(&mut self) {
+        if std::mem::take(&mut self.wraps) {
+            self.note(WRAPPED_UP.into());
+        }
     }
 
     /// One request, and the calls of the reply. Says how the turn ends, if it does.
@@ -991,6 +1366,13 @@ impl Agent {
             }).await;
         }
         let mut reply = match asked {
+            // The block that stands for the conversation has no answer yet, so it can be what is too long.
+            Err(e) if e.kind == ErrorKind::Rejected && self.summed && self.answered().is_none() && says_too_long(&e.message) => {
+                if said {
+                    self.void(e.to_string());
+                }
+                self.ask_smaller(e, heard).await?
+            }
             Err(e) if e.kind == ErrorKind::Rejected => {
                 let too_long = self.size() >= self.limit() || says_too_long(&e.message);
                 // Else what is too long came last, and a summary makes no room.
@@ -1004,7 +1386,12 @@ impl Agent {
                 }
                 if too_long {
                     self.replace(shorter);
-                    self.ask(About::Talk, heard).await?
+                    match self.ask(About::Talk, heard).await {
+                        Err(new) if new.kind == ErrorKind::Rejected && (says_too_long(&new.message) || new.message == e.message) => {
+                            self.ask_smaller(new, heard).await?
+                        }
+                        r => r?,
+                    }
                 } else {
                     // It may have been rejected for something else, such as an unpaid account. So the conversation stays
                     // as it was unless the service takes the shorter one.
@@ -1028,6 +1415,10 @@ impl Agent {
             r => r?,
         };
         let stop = std::mem::take(&mut reply.stop);
+        if self.wraps && !matches!(stop, Stop::Refused(_)) && !reply.text.trim().is_empty() {
+            let before = if self.last_words.is_empty() { "" } else { "\n\n" };
+            self.last_words += &format!("{before}{}", reply.text.trim());
+        }
         if stop != Stop::Tools {
             self.halted = Halted::new(&reply, &stop);
             // Such calls may be incomplete. They must not run, and services reject calls without results.
@@ -1041,8 +1432,16 @@ impl Agent {
                 self.push(Message::Assistant(reply));
                 self.save();
             }
-            if stop == Stop::Done && self.sent_back(&text).await {
-                return Ok(None);
+            // At its limit, the turn ends whatever a hook has to say.
+            if stop == Stop::Done && !self.wraps {
+                self.looked_at = Some((text.clone(), None));
+                let back = self.sent_back(&text).await;
+                self.looked_at = None;
+                // A look at a call that a hook made then can end the turn as well. Without more work, the answer has ended it already.
+                let ended = self.ended_by.take().map(|(plugin, why)| self.is_ended_by(plugin, why));
+                if back {
+                    return Ok(ended);
+                }
             }
             return Ok(Some(match stop {
                 Stop::Refused(why) => Ended::Refused(why),
@@ -1056,13 +1455,16 @@ impl Agent {
         // Before anything runs, so that it is known that it may have.
         self.open = calls.iter().map(|_| Open::Waits).collect();
         self.save();
+        self.wait_for_store().await?;
         self.run(calls).await;
         self.close_open_calls();
-        if let Some((plugin, why)) = self.ended_by.take() {
-            self.note(format!("The plugin {plugin} ended your turn: {why}"));
-            return Ok(Some(Ended::EndedBy { plugin, why }));
-        }
-        Ok(None)
+        Ok(self.ended_by.take().map(|(plugin, why)| self.is_ended_by(plugin, why)))
+    }
+
+    /// Tells the model that a plugin ended its turn.
+    fn is_ended_by(&mut self, plugin: String, why: String) -> Ended {
+        self.note(format!("The plugin {plugin} ended your turn: {why}"));
+        Ended::EndedBy { plugin, why }
     }
 
     fn tell_halt(&mut self) {
@@ -1087,7 +1489,7 @@ impl Agent {
             Some(Open::Done(r)) => r,
             Some(Open::Started) => failed(c, INTERRUPTED),
             Some(Open::Waits) | None if skipped => failed(c, SKIPPED),
-            Some(Open::Waits) | None => failed(c, "The turn was stopped before this call, so it did not start."),
+            Some(Open::Waits) | None => failed(c, STOPPED),
         };
         let results = r.calls.iter().map(one).collect();
         self.push(Message::Results(results));
@@ -1104,13 +1506,23 @@ impl Agent {
 
     /// Lets hooks look at an answer that would end the turn. Says whether one of them sends the agent back to work.
     async fn sent_back(&mut self, answer: &str) -> bool {
+        self.settle().await;
         let (plugins, who, project) = (self.guard.hooks(), self.guard.who.clone(), self.guard.project());
         let mut back = false;
         for (i, (plugin, hook)) in plugins.hooks.iter().enumerate() {
             let used = self.rounds.get(&i).copied().unwrap_or(0);
             let rounds_left = hook.most_rounds().saturating_sub(used);
-            let turn = Ending { agent: &who, project: &project, answer, rounds_left };
-            match hooks::run(hook.as_ref(), async { hook.turn_ending(&turn).await }).await {
+            self.looked_at = (!back).then(|| (answer.into(), Some(plugin.clone())));
+            let (to, mut asks) = unbounded_channel::<Ask>();
+            let turn = Ending { agent: &who, project: &project, answer, rounds_left, caller: Some(Caller(to)) };
+            // Its calls run beside it. Whatever way it ends, those that are left end with it, and a caller that it kept is of no use.
+            let came = tokio::select! {
+                biased;
+                came = hooks::run(hook.as_ref(), async { hook.turn_ending(&turn).await }) => came,
+                () = self.serve(&mut asks, FuturesUnordered::new(), true) => Err("its calls ended before it did".into()),
+            };
+            self.take_ended();
+            match came {
                 Ok(None) => {}
                 Ok(Some(text)) if rounds_left > 0 => {
                     self.rounds.insert(i, used + 1);
@@ -1127,6 +1539,11 @@ impl Agent {
                     self.log(|| Entry::Notice { text });
                 }
             }
+            if back {
+                self.looked_at = None;
+            }
+            // After it is known what the hook said, or that would be lost if the time ends here.
+            self.look_back().await;
         }
         self.tell_remarks();
         back
@@ -1168,9 +1585,15 @@ impl Agent {
         // A failure here says nothing about the time when room is needed.
         let before = (std::mem::take(&mut self.no_summary), self.next_try);
         let steer = self.steer.clone();
-        let shorter = steer.unless_stopped(self.summed_up(None, keep)).await;
+        let shorter = async {
+            self.wait_for_store().await.ok()?;
+            // The user asked for it.
+            self.guard.shared().asker(true).asks(self.summed_up(None, keep)).await
+        };
+        let shorter = steer.unless_stopped(shorter).await;
         if let Some(Some(shorter)) = shorter {
             self.replace(shorter);
+            self.settle_unless_stopped().await;
             return Compacting::Done;
         }
         (self.no_summary, self.next_try) = before;
@@ -1201,13 +1624,17 @@ impl Agent {
     /// that is too long, else at the second try. `keep` is what the user wants kept above all, if they said so.
     async fn summed_up(&mut self, rejected: Option<bool>, keep: &str) -> Option<Shorter> {
         let old = self.answered()?;
-        let (limit, size) = (self.limit(), self.size());
+        let (mut limit, size) = (self.limit(), self.size());
         // An earlier summary is no step, and nothing that the user said.
         let first = (self.summed as usize).min(old);
         let over = size > limit.saturating_add(limit / 10);
         let cuts = rejected.is_some() || over;
         let fits = self.model.window().is_none_or(|w| size.saturating_add(SUMMARY_TOKENS) <= w);
         let whole = !cuts && fits && self.is_cached();
+        if rejected == Some(true) {
+            // The model holds less than was thought, or than anyone said.
+            limit = limit.min(size);
+        }
         let gist = match self.summary(old, rejected, cuts, whole, keep).await {
             Some(summary) => Gist::Summary(summary),
             None if rejected == Some(true) || (rejected.is_none() && self.no_summary) => {
@@ -1223,11 +1650,22 @@ impl Agent {
                 return None;
             }
         };
-        let room = Room::of(limit);
-        let unanswered = self.messages[old..].iter().filter(|m| matches!(m, Message::User(_))).count();
-        let said = compact::in_short(&self.words[..self.words.len() - unanswered], room.words);
         let mut facts = self.facts.clone();
         facts.collect(&self.messages[first..old], self.guard.hidden());
+        let mut messages = vec![Message::User(self.block(&gist, &facts, old, limit, None))];
+        messages.extend_from_slice(&self.messages[old..]);
+        let summary = matches!(gist, Gist::Summary(_));
+        let (Gist::Summary(gist) | Gist::Steps(gist)) = gist;
+        Some(Shorter { messages, facts, gist, summary })
+    }
+
+    /// What takes the place of the first messages, up to `old`, for a model with this limit. `most` is how many bytes its
+    /// parts may take together, if the service found it too long before.
+    fn block(&self, gist: &Gist, facts: &Facts, old: usize, limit: u64, most: Option<usize>) -> String {
+        let room = Room::of(limit);
+        let unanswered = self.messages[old..].iter().filter(|m| matches!(m, Message::User(_))).count();
+        let words = &self.words[..self.words.len() - unanswered];
+        let said = compact::in_short(words, room.words);
         let mut carried = vec![];
         for (plugin, hook) in &self.guard.hooks().hooks {
             // One that panics has nothing to bring along, but the summary goes on.
@@ -1255,12 +1693,42 @@ impl Agent {
             Gist::Summary(_) => String::new(),
             Gist::Steps(_) => shorten(&self.last_summary, room.summary),
         };
-        let block = Block { said, carried, facts: facts.list(room.facts), gist: &gist, earlier, history };
-        let mut messages = vec![Message::User(block.text())];
-        messages.extend_from_slice(&self.messages[old..]);
-        let summary = matches!(gist, Gist::Summary(_));
-        let (Gist::Summary(gist) | Gist::Steps(gist)) = gist;
-        Some(Shorter { messages, facts, gist, summary })
+        let mut block = Block { said, carried, facts: facts.list(room.facts), gist: Cow::Borrowed(gist), earlier, history };
+        if let Some(most) = most {
+            block.within(most, words);
+        }
+        block.text()
+    }
+
+    /// Asks with a smaller and smaller block in the place of the one that stands for the conversation, since the service
+    /// found that too long, and nothing was answered after it. Nothing changes unless it takes one: what is too long can
+    /// also be the last message.
+    async fn ask_smaller(&mut self, mut e: ModelError, heard: &mut (dyn FnMut(&str) + Send)) -> Result<Reply, ModelError> {
+        let Some(Message::User(block)) = self.messages.first() else { return Err(e) };
+        let mut most = block.len() / 2;
+        // After a restart, it is only known if a model wrote it.
+        let gist = self.gist.clone().unwrap_or_else(|| match &self.last_summary {
+            none if none.is_empty() => Gist::Steps("They are not known here any more.".into()),
+            known => Gist::Summary(known.clone()),
+        });
+        while most >= compact::SMALLEST {
+            let mut messages = vec![Message::User(self.block(&gist, &self.facts, 1, self.limit(), Some(most)))];
+            messages.extend_from_slice(&self.messages[1..]);
+            match self.ask(About::Shorter(&messages), heard).await {
+                Err(again) if again.kind == ErrorKind::Rejected => e = again,
+                Err(other) => return Err(other),
+                Ok(reply) => {
+                    let summary = matches!(gist, Gist::Summary(_));
+                    let (Gist::Summary(text) | Gist::Steps(text)) = &gist;
+                    // The facts and the summary stay whole for the next time.
+                    self.replace(Shorter { messages, facts: self.facts.clone(), gist: text.clone(), summary });
+                    self.count(&reply);
+                    return Ok(reply);
+                }
+            }
+            most /= 2;
+        }
+        Err(e)
     }
 
     /// Whether the service probably still has the conversation in its cache.
@@ -1308,12 +1776,14 @@ impl Agent {
             let request = Request { system: &system, tools: &[], messages: &messages, max_output: None };
             let (record, name) = (self.record.clone(), Some("summaries".into()));
             let mut attempt = 0;
-            let mut each = |r: &Result<Reply, ModelError>, took, _: Option<Duration>| {
+            let mut each = |Try { result, took, heard, .. }: Try<'_>| {
                 attempt += 1;
-                record.write_for(name.as_ref(), || Entry::reply(by.model.name(), record::About::Summary, attempt, r, took));
+                let (model, about, request) = (by.model.name(), record::About::Summary, &request);
+                record.asked(name.as_ref(), Asked { model, about, attempt, request, result, took, heard });
             };
             let (plan, mut tries) = (self.few_tries(), Tries::default());
-            let reply = retry::ask(by.model.as_ref(), request, &plan, &mut tries, &mut |_: &str| {}, &mut each).await;
+            let saver = self.keep.as_ref().map(|k| k.saver.as_ref());
+            let reply = retry::ask(saver, by.model.as_ref(), request, &plan, &mut tries, &mut |_: &str| {}, &mut each).await;
             let summary = reply.ok().and_then(useful);
             if summary.is_some() || !by.fall_back {
                 return summary;
@@ -1346,6 +1816,7 @@ impl Agent {
         if summary {
             self.last_summary = shorten(&gist, compact::KEPT_SUMMARY);
         }
+        self.gist = Some(if summary { Gist::Summary(gist.clone()) } else { Gist::Steps(gist.clone()) });
         self.log(|| Entry::Compacted { summary: gist });
         (self.messages, self.facts) = (messages, facts);
         (self.tokens, self.counted) = (0, 0);
@@ -1370,6 +1841,7 @@ impl Agent {
         about: About<'_>,
         heard: &mut (dyn FnMut(&str) + Send),
     ) -> Result<Reply, ModelError> {
+        self.wait_for_store().await?;
         let side = matches!(about, About::Summary(_));
         let plan = if side { self.few_tries() } else { self.options.retries.clone() };
         let messages = match about {
@@ -1385,18 +1857,20 @@ impl Agent {
         };
         let (model, record, name) = (self.model.clone(), self.record.clone(), self.name.clone());
         let events = self.options.events.clone().filter(|_| !side);
-        let purpose = if side { record::About::Summary } else { record::About::Talk };
+        let purpose = if side { record::About::Summary } else if self.is_helper { record::About::Helper } else { record::About::Talk };
         let mut attempt = 0;
-        let mut each = |r: &Result<Reply, ModelError>, took, wait: Option<Duration>| {
+        let mut each = |Try { result, took, heard, wait }: Try<'_>| {
             attempt += 1;
-            record.write_for(name.as_ref(), || Entry::reply(model.name(), purpose, attempt, r, took));
-            if let (Some(l), Err(e), Some(wait)) = (&events, r, wait) {
+            let (model, about, request) = (model.name(), purpose, &request);
+            record.asked(name.as_ref(), Asked { model, about, attempt, request, result, took, heard });
+            if let (Some(l), Err(e), Some(wait)) = (&events, result, wait) {
                 l.hear(&Event::Restarted { why: e.to_string(), wait });
             }
         };
         let since = Instant::now();
         let mut tries = std::mem::take(&mut self.tries);
-        let result = retry::ask(model.as_ref(), request, &plan, &mut tries, &mut |t: &str| heard(t), &mut each).await;
+        let saver = self.keep.as_ref().map(|k| k.saver.as_ref());
+        let result = retry::ask(saver, model.as_ref(), request, &plan, &mut tries, &mut |t: &str| heard(t), &mut each).await;
         self.tries = tries;
         self.replies += 1;
         if let (About::Talk, Ok(r)) = (about, &result) {
@@ -1421,7 +1895,7 @@ impl Agent {
 
     /// The tool of this name, and whether it may run beside others.
     fn tool(&self, name: &str) -> Option<(Arc<dyn Tool>, bool)> {
-        self.tools.iter().find(|t| t.spec().name == name).map(|t| (t.clone(), t.parallel()))
+        self.find(name).map(|t| (t.clone(), t.parallel()))
     }
 
     /// Records a refusal, and returns what the caller is told.
@@ -1477,6 +1951,10 @@ impl Agent {
             if self.ended_by.is_some() {
                 return;
             }
+            // The guard may ask a reviewer.
+            if self.wait_for_store().await.is_err() {
+                return;
+            }
             if self.steer.has_now() {
                 self.skipped = true;
                 break;
@@ -1485,8 +1963,14 @@ impl Agent {
                 break;
             }
             let tool = self.tool(&call.name).map(|(t, _)| t);
-            match clear(&mut self.guard, tool, &self.specs, &call, self.replies).await {
-                Ok(c) => ready.push((i, call, c)),
+            match clear(&mut self.guard, self.wraps, tool, &self.specs, &call, self.replies, None).await {
+                Ok(c) => {
+                    ready.push((i, call, c));
+                    // The next one can wait for an answer for long, and the program can end meanwhile.
+                    if parallel && self.guard.was_answered() {
+                        self.save();
+                    }
+                }
                 Err(e) => {
                     let id = call.id.clone();
                     let text = self.refused(call, e, false);
@@ -1503,7 +1987,7 @@ impl Agent {
 
     /// Runs these calls to their end, with those that they make themselves, and then the hooks.
     async fn finish(&mut self, ready: &mut Vec<(usize, ToolCall, Cleared)>) {
-        let mut at_work = FuturesUnordered::new();
+        let at_work = FuturesUnordered::new();
         let (to, mut asks) = unbounded_channel::<Ask>();
         // A message can arrive while the guard decides, which may take long. What it allowed has not started then, and
         // waits like the calls after it. A yes for it is used up all the same.
@@ -1514,18 +1998,63 @@ impl Agent {
                 ready.clear();
             }
         }
-        for (i, call, cleared) in ready.drain(..) {
-            self.open[i] = Open::Started;
-            if self.keep.is_some() {
-                self.unsaved.push(Line::started(i));
-            }
-            at_work.push(self.work(Some(i), call, cleared.with_caller(Caller(to.clone())), None));
+        if self.keep.is_some() {
+            self.unsaved.extend(ready.iter().map(|(i, ..)| Line::started(*i)));
         }
         self.save();
-        // Calls that tools make. One whose tool can't run beside others waits until it is alone among them.
+        // Until this is saved, they have not started. The turn can end meanwhile, or be stopped.
+        if self.wait_for_store().await.is_err() || self.is_stopped().await {
+            ready.clear();
+        }
+        // The same if one arrived meanwhile. That they start is saved already, so this is too.
+        if !ready.is_empty() && self.steer.has_now() {
+            self.skipped = true;
+            for (i, call, _) in ready.drain(..) {
+                self.give(i, ToolResult { id: call.id, text: SKIPPED.into(), error: true, images: vec![], loaded: vec![] });
+            }
+            self.save();
+        }
+        for (i, call, cleared) in ready.drain(..) {
+            self.open[i] = Open::Started;
+            at_work.push(self.work(Some(i), call, cleared.with_caller(Caller(to.clone())), None));
+        }
+        self.serve(&mut asks, at_work, false).await;
+        self.look_back().await;
+    }
+
+    /// Runs these calls to their end, with those that they ask for. With `goes_on` it also waits for more when none is left, and so
+    /// never ends by itself.
+    async fn serve(&mut self, asks: &mut UnboundedReceiver<Ask>, mut at_work: FuturesUnordered<BoxFuture<'static, Ran>>, goes_on: bool) {
+        // Calls that tools or hooks make. One whose tool can't run beside others waits until it is alone among them.
         let (mut waiting, mut inner, mut alone) = (VecDeque::<Ask>::new(), 0, false);
+        // Those that may run, but whose decision is not saved yet.
+        let mut cleared_ones = VecDeque::<(ToolCall, Cleared, oneshot::Sender<Answered>)>::new();
+        let mut back: Option<BoxFuture<'static, Result<(), ModelError>>> = None;
+        let no = |text: &str| Answered { text: text.into(), error: true, images: vec![], ran: false, in_plan_mode: false };
         loop {
-            while let Some(ask) = waiting.pop_front() {
+            // New calls can come faster than `back` gets to its end, so this doesn't wait for that.
+            if let (false, Some(keep)) = (self.may_start(), &self.keep) {
+                self.behind = keep.saver.came_of(&mut self.unsaved).map_or(self.behind, Result::err);
+            }
+            if self.may_start() {
+                // The answer to a question can bring a stop along, and nothing may start after it.
+                let is_stopped = !cleared_ones.is_empty() && self.is_stopped().await;
+                for (call, cleared, to) in cleared_ones.drain(..) {
+                    if is_stopped || to.is_closed() {
+                        inner -= 1;
+                        let _ = to.send(no(STOPPED));
+                    } else {
+                        at_work.push(self.work(None, call, cleared, Some(to)));
+                    }
+                }
+            }
+            // None starts before all is saved.
+            while let Some(ask) = self.may_start().then(|| waiting.pop_front()).flatten() {
+                // As with the calls of a reply: those that have not started wait for what the message wants.
+                if self.steer.has_now() {
+                    let _ = ask.to.send(no(SKIPPED));
+                    continue;
+                }
                 let parallel = self.tool(&ask.tool).is_some_and(|(_, parallel)| parallel);
                 if inner > 0 && (alone || !parallel) {
                     waiting.push_front(ask);
@@ -1538,7 +2067,7 @@ impl Agent {
                 let (mut to, tool) = (ask.to, self.tool(&call.name).map(|(t, _)| t));
                 // Calls at work go on meanwhile: one of them may have a question open, which this one's would wait for.
                 let cleared = {
-                    let clearing = clear(&mut self.guard, tool, &self.specs, &call, self.replies);
+                    let clearing = clear(&mut self.guard, self.wraps, tool, &self.specs, &call, self.replies, ask.agreed.as_ref());
                     tokio::pin!(clearing);
                     loop {
                         tokio::select! {
@@ -1552,23 +2081,65 @@ impl Agent {
                         }
                     }
                 };
+                // The answer to a question can bring a stop along, and nothing may start after it.
+                let is_stopped = self.is_stopped().await;
                 match cleared {
+                    // The stop or the message came while the guard decided. Who made the call hears which.
+                    Some(Ok(_)) if is_stopped || self.steer.has_now() => {
+                        let text = if is_stopped { STOPPED } else { SKIPPED };
+                        let _ = to.send(no(text));
+                    }
                     Some(Ok(cleared)) => {
                         (inner, alone) = (inner + 1, !parallel);
-                        at_work.push(self.work(None, call, cleared, Some(to)));
+                        cleared_ones.push_back((call, cleared, to));
                     }
                     Some(Err(e)) => {
+                        let in_plan_mode = e.kind == "plan mode";
                         let text = self.refused(call, e, true);
-                        let _ = to.send(Answered { text, error: true, images: vec![], ran: false });
+                        let _ = to.send(Answered { in_plan_mode, ..no(&text) });
                     }
                     None => {}
                 }
                 inner -= self.take_ended();
                 self.save();
+                if !cleared_ones.is_empty() {
+                    break;
+                }
             }
+            if !cleared_ones.is_empty() && self.may_start() {
+                continue;
+            }
+            let store = self.keep.as_ref().map(|k| k.saver.clone()).filter(|_| !(waiting.is_empty() && cleared_ones.is_empty() || self.may_start()));
+            back = match (store, back) {
+                (None, _) => None,
+                // It goes on also if new calls come meanwhile, or its pause would never end.
+                (Some(_), Some(goes)) => Some(goes),
+                (Some(s), None) => Some(Box::pin(async move {
+                    s.settled().await;
+                    tokio::time::sleep(PAUSE).await;
+                    s.ready().await
+                })),
+            };
             tokio::select! {
                 Some(ask) = asks.recv() => waiting.push_back(ask),
-                ran = at_work.next() => {
+                is_back = async { back.as_mut().expect("it is there").await }, if back.is_some() => {
+                    back = None;
+                    match is_back {
+                        Ok(()) => {
+                            self.settle().await;
+                            if !self.may_start() {
+                                self.save();
+                            }
+                        }
+                        Err(e) => {
+                            inner -= cleared_ones.len();
+                            for to in waiting.drain(..).map(|a| a.to).chain(cleared_ones.drain(..).map(|c| c.2)) {
+                                let _ = to.send(no(&e.message));
+                            }
+                        }
+                    }
+                }
+                ran = at_work.next(), if !(goes_on && at_work.is_empty()) => {
                     let Some(ran) = ran else { break };
                     inner -= ran.at.is_none() as usize;
                     self.take(ran);
@@ -1576,7 +2147,6 @@ impl Agent {
                 }
             }
         }
-        self.look_back().await;
     }
 
     /// One call at work. An inner one stops when the tool that made it no longer waits for it.
@@ -1628,7 +2198,7 @@ impl Agent {
         self.log(|| Entry::Tool { name, input, output: out.text.clone(), error: out.error, took_ms });
         let mut loaded = vec![];
         for (name, _) in &out.loaded {
-            let new = self.tools.iter().find(|t| t.spec().name == *name).map(|t| t.spec().clone());
+            let new = self.find(name).map(|t| t.spec().clone());
             if let Some(new) = new.filter(|s| self.specs.iter().all(|old| old.name != s.name)) {
                 loaded.push(new.name.clone());
                 self.specs.push(new);
@@ -1637,16 +2207,17 @@ impl Agent {
         if let Some(i) = at {
             self.give(i, ToolResult { id, text: out.text, error: out.error, images: out.images, loaded });
         } else if let Some(to) = to {
-            let _ = to.send(Answered { text: out.text, error: out.error, images: out.images, ran: true });
+            let _ = to.send(Answered { text: out.text, error: out.error, images: out.images, ran: true, in_plan_mode: false });
         }
     }
 
     /// Lets hooks look at the calls that are over. Their results are safe by now, also if the turn is dropped here.
     async fn look_back(&mut self) {
-        let over = std::mem::take(&mut self.over);
-        if over.is_empty() {
+        if self.over.is_empty() {
             return;
         }
+        self.settle().await;
+        let over = std::mem::take(&mut self.over);
         let (plugins, who, project) = (self.guard.hooks(), self.guard.who.clone(), self.guard.project());
         for o in &over {
             let call = Called {

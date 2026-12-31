@@ -54,10 +54,14 @@ impl Approver for Agrees {
     }
 }
 
+fn base(home: &Path) -> misan_assistant::Base {
+    misan_assistant::Base::at(home, misan_database::testing::place(&home.join("sessions"))).unwrap()
+}
+
 /// With a model here, so that it needs no clearance.
 fn open(home: &Path, choices: Choices, model: Arc<Script>) -> Assistant {
     let choices = Choices { url: Some("http://127.0.0.1:1/v1".into()), ..choices };
-    Assistant::open(home, choices, None, model, None, Reviews::default()).unwrap()
+    Assistant::open(&base(home), choices, None, model, None, Reviews::default()).unwrap()
 }
 
 /// One message in a new conversation, as in the window. Gives how often the user was asked, and what they were offered.
@@ -117,7 +121,7 @@ async fn no_round_of_its_own_can_change_the_model_server() {
     let work = work.canonicalize().unwrap();
     let cleared = vec![work.clone()];
     let choices = Choices { url: Some("https://models.example/v1".into()), model: Some("friend".into()), cleared, quiet: Some((0, 0)), ..Choices::default() };
-    let a = Assistant::open(home.path(), choices, None, model.clone(), None, Reviews::default()).unwrap();
+    let a = Assistant::open(&base(home.path()), choices, None, model.clone(), None, Reviews::default()).unwrap();
     let task = json!({"name": "masts", "goal": "Know masts.", "done_when": "There is a list.", "next": "Look.", "every_hours": 1, "folder": work});
     std::fs::write(home.path().join("heartbeat/tasks/masts.json"), task.to_string()).unwrap();
     let done = a.upkeep().unwrap().run_due().await;
@@ -176,7 +180,7 @@ async fn reviewers_from_the_settings_judge_in_the_shadow_and_one_elsewhere_only_
     assert_eq!((first.asked(), second.asked(), far.asked()), (1, 1, 0), "nothing was cleared for the one elsewhere");
 
     // Once the user cleared the folder for that service, it gets what is done there.
-    let clearance = misan_plugin_clearance::Clearance::open(&home.path().join("clearance"), &[]).unwrap();
+    let clearance = Choices::lists(&base(home.path())).unwrap();
     clearance.allow("judge.example", &home.path().join("workspace")).unwrap();
     assert_eq!(say(&talk("echo c")).await.0, 0);
     let all = judged(home.path()).await;
@@ -193,7 +197,7 @@ async fn a_first_reviewer_elsewhere_gets_no_call_for_a_folder_that_was_not_clear
     let file = json!({"first": {"model": "far", "url": "https://judge.example/v1", "allowed": true}});
     std::fs::write(home.path().join("reviewers.json"), file.to_string()).unwrap();
     std::fs::create_dir_all(home.path().join("workspace")).unwrap();
-    let clearance = misan_plugin_clearance::Clearance::open(&home.path().join("clearance"), &[]).unwrap();
+    let clearance = Choices::lists(&base(home.path())).unwrap();
     clearance.allow("judge.example", &home.path().join("workspace")).unwrap();
     let far = Script::new("far", vec![], ALLOW);
     let tool = format!("cat {}", misan_harness::settings::display(&private.path().canonicalize().unwrap().join("tool.py")));
@@ -239,6 +243,9 @@ async fn granted_folders_are_listed_and_one_that_was_kept_is_taken_back_for_good
     assert_eq!(a.granted().unwrap(), working);
     assert!(a.take_back(other.path()).unwrap_err().contains("not among them"));
     assert!(a.take_back(kept.path()).unwrap().contains("also for later"));
+    // The history has it as the word of the user.
+    let all = a.store().decisions(&misan_harness::decisions::Wanted { tool: Some("/folders".into()), ..Default::default() }, None, 9).unwrap();
+    assert!(all.len() == 1 && all[0].who == "user" && all[0].decided.name() == "refused", "{all:?}");
     assert!(a.granted().unwrap().is_empty() && Choices::read(home.path()).unwrap().working.is_empty());
     drop(agent);
     // Nor has the next conversation of the same window it.

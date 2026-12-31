@@ -525,12 +525,12 @@ fn found(parts: &[Part], whole: &str) -> Vec<Reads> {
             if places.is_empty() {
                 places.push(".".into());
             }
-            Reads { places, only, runs: runs }
+            Reads { places, only, runs }
         }));
     }
     // What is in a variable can be any word of the line, and one of them may be where the line goes.
     let is_open = |w: &String| w.contains(['$', '`']);
-    let goes_open = parts.iter().any(|p| command(p) != "" && p.words.iter().any(|w| is(w, GO)) && p.words.iter().any(is_open));
+    let goes_open = parts.iter().any(|p| !command(p).is_empty() && p.words.iter().any(|w| is(w, GO)) && p.words.iter().any(is_open));
     if all.iter().any(|r: &Reads| r.places.iter().any(is_open)) || (goes_open && !all.is_empty()) {
         let words = parts.iter().flat_map(|p| &p.words).map(|w| w.split_once('=').map_or(w.as_str(), |(_, v)| v));
         let places = words.filter(|w| !w.is_empty() && !w.starts_with('-')).map(String::from).chain(["$".into()]).collect();
@@ -549,8 +549,9 @@ fn looped(parts: &[Part]) -> Vec<(&str, Vec<String>)> {
             p.words.iter().enumerate().filter(|(i, _)| Some(*i) != header).any(|(i, w)| {
                 let is_part = |c: char| c.is_alphanumeric() || c == '_';
                 let next_sets = p.words.get(i + 1).is_some_and(|n| n.contains('='));
-                w.to_lowercase().match_indices(&name.to_lowercase()).any(|(at, _)| {
-                    let low = w.to_lowercase();
+                // In lower case, a name can be longer or shorter than it was.
+                let (low, name) = (w.to_lowercase(), name.to_lowercase());
+                low.match_indices(&name).any(|(at, _)| {
                     let (before, after) = (&low[..at], &low[at + name.len()..]);
                     if before.ends_with(is_part) || after.starts_with(is_part) {
                         return false;

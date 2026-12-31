@@ -1,5 +1,7 @@
-//! The files: one for each task, and one for what holds for all of them.
+//! A file for each task, since the user agreed to it, and one text in the database for what holds for all of them.
 
+use crate::OWN;
+use misan_database::{random, Database, Error, Shared};
 use misan_harness::layers::day;
 use misan_harness::settings::display;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
@@ -8,6 +10,13 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+/// The name of the state in the database.
+const NAME: &str = "heartbeat";
+/// Where earlier versions kept it, and where one goes that can't be read.
+const OLD: &str = "state.json";
+const BROKEN: &str = "state.broken.json";
+/// What came of rounds while the database was away.
+const LATE: &str = "unsaved.json";
 /// Steps that a log keeps.
 const LOG: usize = 200;
 /// What it did without a task, so that it does not come up with the same again.
@@ -67,7 +76,8 @@ pub struct Task {
     pub failures: u32,
     /// A round began and did not end.
     pub running: bool,
-    /// Rounds could read web pages at some time, so the log and the next step can hold what a page said.
+    /// The log and the next step can hold text by others: rounds could read web pages at some time, or a conversation where others were
+    /// heard changed them.
     pub had_web: bool,
 }
 
@@ -142,9 +152,63 @@ pub(crate) struct State {
     pub told: (String, u32),
     pub reports: Vec<Report>,
     pub next_report: u64,
+    /// The last round that ended, by a name that no other has.
+    pub round: String,
+}
+
+/// How a round ended, as far as it goes into the state.
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(default)]
+pub(crate) struct Over {
+    pub round: String,
+    pub at: i64,
+    /// The day on the user's calendar.
+    pub today: String,
+    /// The name of the task, or [`OWN`].
+    pub key: String,
+    pub did: String,
+    pub tell: Option<String>,
+    /// How often in a day it may tell about what it did without a task.
+    pub tells: u32,
+}
+
+impl Over {
+    pub fn new(key: &str, at: i64, utc_offset: i32) -> Over {
+        Over { round: random(), at, today: date(at, utc_offset), key: key.into(), ..Over::default() }
+    }
 }
 
 impl State {
+    pub fn first() -> State {
+        State { began: seconds(SystemTime::now()), ..State::default() }
+    }
+
+    /// How often it may still tell something today without a task.
+    pub fn left(&self, tells: u32, today: &str) -> u32 {
+        tells.saturating_sub(if self.told.0 == today { self.told.1 } else { 0 })
+    }
+
+    /// Notes how a round ended, once.
+    pub fn end(&mut self, over: &Over) {
+        if self.round == over.round {
+            return;
+        }
+        (self.round, self.last) = (over.round.clone(), over.at);
+        if over.key != OWN {
+            return over.tell.iter().for_each(|t| self.report(over.at, &over.key, t));
+        }
+        (self.last_own, self.own_running) = (over.at, false);
+        match &over.tell {
+            Some(t) if self.left(over.tells, &over.today) > 0 => {
+                let before = if self.told.0 == over.today { self.told.1 } else { 0 };
+                self.told = (over.today.clone(), before + 1);
+                self.did(over.at, &format!("{} (The user was told.)", over.did));
+                self.report(over.at, OWN, t);
+            }
+            _ => self.did(over.at, &over.did),
+        }
+    }
+
     pub fn did(&mut self, at: i64, text: &str) {
         self.own.push(Entry { at, text: text.trim().into() });
         self.own.drain(..self.own.len().saturating_sub(OWN_LOG));
@@ -157,7 +221,11 @@ impl State {
     }
 }
 
-pub(crate) struct Files(PathBuf);
+pub(crate) struct Files {
+    pub db: Database,
+    folder: PathBuf,
+    state: Shared,
+}
 
 /// Whether this can be the name of a task, and so of its file.
 pub(crate) fn is_name(name: &str) -> bool {
@@ -166,25 +234,30 @@ pub(crate) fn is_name(name: &str) -> bool {
 }
 
 impl Files {
-    pub fn open(folder: &Path) -> io::Result<Files> {
+    /// The state of an earlier version is taken over once. Its file stays as it is.
+    pub fn open(db: &Database, folder: &Path) -> io::Result<Files> {
         std::fs::create_dir_all(folder.join("tasks"))?;
-        let files = Files(folder.canonicalize()?);
-        files.change(|s| if s.began == 0 { s.began = seconds(SystemTime::now()) }).map_err(io::Error::other)?;
-        Ok(files)
+        let folder = folder.canonicalize()?;
+        // Kept until all is saved, so that an earlier version changes nothing meanwhile.
+        let mut _alone = None;
+        let state = db.shared(NAME, || {
+            _alone = None;
+            _alone = Some(lock(&folder).map_err(Error::Other)?);
+            take_over(&folder)
+        })?;
+        Ok(Files { db: db.clone(), folder, state })
     }
 
     pub fn folder(&self) -> &Path {
-        &self.0
+        &self.folder
     }
 
     fn file(&self, name: &str) -> Result<PathBuf, String> {
-        if is_name(name) { Ok(self.0.join("tasks").join(format!("{name}.json"))) } else { Err("A name has only a to z, 0 to 9 and hyphens, and up to 60 of them.".into()) }
+        if is_name(name) { Ok(self.folder.join("tasks").join(format!("{name}.json"))) } else { Err("A name has only a to z, 0 to 9 and hyphens, and up to 60 of them.".into()) }
     }
 
-    /// Other programs with the same folder wait until this is dropped.
     fn lock(&self) -> Result<File, String> {
-        let open = OpenOptions::new().create(true).truncate(false).write(true).open(self.0.join("lock"));
-        open.and_then(|f| f.lock().map(|()| f)).map_err(|e| format!("The long tasks are in use: {e}."))
+        lock(&self.folder)
     }
 
     fn read<T: DeserializeOwned>(path: &Path) -> Result<Option<T>, String> {
@@ -199,7 +272,7 @@ impl Files {
     /// The file is there whole or as it was, whatever happens meanwhile.
     fn write<T: Serialize>(&self, path: &Path, what: &T) -> Result<(), String> {
         let put = || -> io::Result<()> {
-            let mut new = tempfile::NamedTempFile::new_in(&self.0)?;
+            let mut new = tempfile::NamedTempFile::new_in(&self.folder)?;
             new.write_all(&serde_json::to_vec_pretty(what)?)?;
             new.as_file().sync_all()?;
             new.persist(path).map(drop).map_err(|e| e.error)
@@ -208,39 +281,81 @@ impl Files {
     }
 
     pub fn state(&self) -> Result<State, String> {
-        let _lock = self.lock()?;
-        self.read_state()
-    }
-
-    /// Only a damaged disk or a hand breaks this file. The program has to start all the same, so it begins anew. Call this with the lock.
-    fn read_state(&self) -> Result<State, String> {
-        let path = self.0.join("state.json");
-        let cant = |e: io::Error| format!("{} can't be read: {e}.", display(&path));
-        let text = match std::fs::read(&path) {
-            Ok(text) => text,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(State::default()),
-            Err(e) => return Err(cant(e)),
-        };
-        match serde_json::from_slice(&text) {
+        self.catch_up()?;
+        match serde_json::from_str(&self.state.read().map_err(cant)?) {
             Ok(state) => Ok(state),
-            Err(_) => {
-                std::fs::rename(&path, self.0.join("state.broken.json")).map_err(cant)?;
-                Ok(State { began: seconds(SystemTime::now()), ..State::default() })
-            }
+            // Begins anew.
+            Err(_) => self.change(|s| s.clone()),
         }
     }
 
-    pub fn change<T>(&self, change: impl FnOnce(&mut State) -> T) -> Result<T, String> {
-        let (_lock, path) = (self.lock()?, self.0.join("state.json"));
-        let mut state = self.read_state()?;
-        let done = change(&mut state);
-        self.write(&path, &state)?;
-        Ok(done)
+    /// No other program can change it in between. If the line to the database breaks off, `change` can run again, but it counts once.
+    pub fn change<T>(&self, mut change: impl FnMut(&mut State) -> T) -> Result<T, String> {
+        let mut done = None;
+        let step = |before: &str| {
+            let mut state = match serde_json::from_str(before) {
+                Ok(state) => state,
+                // Only a hand or another version breaks it. The program has to go on all the same.
+                Err(_) => {
+                    put_away(&self.folder, before.as_bytes())?;
+                    State::first()
+                }
+            };
+            done = Some(change(&mut state));
+            let after = json(&state)?;
+            // What was done is not given as the answer, since the database keeps those for a day.
+            Ok(((after != before).then_some(after), String::new()))
+        };
+        self.state.change(step).map_err(cant)?;
+        done.ok_or_else(|| "Nothing was changed.".into())
+    }
+
+    /// Saves how a round ended. If the database is away, it lies in a file until that is back, since the round can't be done over.
+    pub fn end(&self, over: Over) -> Result<(), String> {
+        let Err(why) = self.change(|s| s.end(&over)) else { return Ok(()) };
+        let _lock = self.lock()?;
+        let mut all = self.late();
+        all.push(over);
+        self.write(&self.folder.join(LATE), &all).map_err(|e| format!("{why} {e}"))
+    }
+
+    /// The rounds that ended while the database was away. Call this with the lock.
+    fn late(&self) -> Vec<Over> {
+        let path = self.folder.join(LATE);
+        Files::read(&path).map(Option::unwrap_or_default).unwrap_or_else(|e| {
+            // Only a damaged disk or a hand does that. It keeps no later round from its end.
+            eprintln!("{e} It is unsaved.broken.json now.");
+            let _ = std::fs::rename(&path, self.folder.join("unsaved.broken.json"));
+            vec![]
+        })
+    }
+
+    /// Notes the rounds that ended while the database was away.
+    fn catch_up(&self) -> Result<(), String> {
+        let path = self.folder.join(LATE);
+        if !path.exists() {
+            return Ok(());
+        }
+        let _lock = self.lock()?;
+        let all = self.late();
+        self.change(|s| all.iter().for_each(|o| s.end(o)))?;
+        std::fs::remove_file(&path).or_else(|e| if e.kind() == io::ErrorKind::NotFound { Ok(()) } else { Err(e) })
+            .map_err(|e| format!("{} can't be deleted: {e}.", display(&path)))
+    }
+
+    /// What the user was not told yet, for whoever tells it now. It counts as told from then on.
+    pub fn take_reports(&self) -> Vec<Report> {
+        let mut taken = vec![];
+        if self.state().is_ok_and(|s| !s.reports.is_empty()) {
+            // If it is not known whether this was saved, it is told, rather twice than never.
+            let _ = self.change(|s| taken = std::mem::take(&mut s.reports));
+        }
+        taken
     }
 
     pub fn tasks(&self) -> Result<Vec<Task>, String> {
         let _lock = self.lock()?;
-        let all = std::fs::read_dir(self.0.join("tasks")).map_err(|e| format!("The long tasks can't be read: {e}."))?;
+        let all = std::fs::read_dir(self.folder.join("tasks")).map_err(|e| format!("The long tasks can't be read: {e}."))?;
         let mut files: Vec<_> = all.filter_map(|e| Some(e.ok()?.path())).filter(|p| p.extension().is_some_and(|x| x == "json")).collect();
         files.sort();
         // One that is broken leaves the others as they are.
@@ -264,4 +379,40 @@ impl Files {
         self.write(&path, &task)?;
         Ok(done)
     }
+}
+
+/// Other programs with the same folder wait until this is dropped, also those of an earlier version.
+fn lock(folder: &Path) -> Result<File, String> {
+    let open = OpenOptions::new().create(true).truncate(false).write(true).open(folder.join("lock"));
+    open.and_then(|f| f.lock().map(|()| f)).map_err(|e| format!("The long tasks are in use: {e}."))
+}
+
+/// The first state: that of the old file, if there is one.
+fn take_over(folder: &Path) -> Result<String, Error> {
+    let path = folder.join(OLD);
+    let state = match std::fs::read(&path) {
+        Ok(text) => match serde_json::from_slice(&text) {
+            Ok(state) => state,
+            Err(_) => {
+                put_away(folder, &text)?;
+                State::first()
+            }
+        },
+        Err(e) if e.kind() == io::ErrorKind::NotFound => State::first(),
+        Err(e) => return Err(Error::Other(format!("{} can't be read: {e}.", display(&path)))),
+    };
+    json(&state)
+}
+
+fn put_away(folder: &Path, text: &[u8]) -> Result<(), Error> {
+    let path = folder.join(BROKEN);
+    std::fs::write(&path, text).map_err(|e| Error::Other(format!("{} can't be written: {e}.", display(&path))))
+}
+
+fn json(state: &State) -> Result<String, Error> {
+    serde_json::to_string(state).map_err(|e| Error::Other(e.to_string()))
+}
+
+pub(crate) fn cant(e: Error) -> String {
+    format!("Can't use the state of the long tasks. {e}")
 }

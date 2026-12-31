@@ -2,29 +2,41 @@
 //!
 //! A plugin is a crate of its own, in `plugins/`, that the program puts into [`Config::plugins`]. When the session
 //! starts, the plugin registers what it adds. Everything it adds still takes the one path of every call: the guard
-//! checks its tools like any other, and its rules and hooks can refuse a call but never allow one. See docs/plugins.md.
+//! checks its tools like any other, and its rules and hooks can refuse a call but never allow one. It can only
+//! pass on the yes that the user gave in person to one exact command ([`Registry::agreed`]). See docs/plugins.md.
 //!
 //! Plugins are code that the program was built with. Nothing loads them from a project.
 //!
 //! [`Config::plugins`]: crate::session::Config::plugins
 
+use futures::future::BoxFuture;
+
 mod adds;
 mod calls;
 pub(crate) mod hooks;
+mod onlooker;
 
 pub use adds::{Events, Memories, MemoryKind, Rank, Remembered, Section, Shown, Skills};
-pub use calls::{Answered, Caller};
+pub use calls::{Agreed, Answered, Caller};
 pub(crate) use calls::Ask;
 pub use hooks::{Called, Ending, Hooks, Next, Then, Told, CARRIED_BYTES};
+pub use onlooker::Onlooker;
+pub(crate) use onlooker::{Unasked, LOOKS, NAME as JUDGE};
 
 use crate::agent::Listener;
+use crate::decisions::PartOf;
+use crate::local::LocalOnly;
 use crate::memory::Memory;
+use crate::guard::Offers;
 use crate::model::Model;
 use crate::settings::Settings;
 use crate::steer::Address;
 use crate::store::Saver;
 use crate::tools::jobs::{Jobs, Notices};
+pub use crate::tools::shelf::Shelf;
+use crate::tools::shelf::Shelves;
 use crate::tools::{Access, Tool};
+use crate::used::Used;
 pub use misan_gate::XEffect;
 use serde_json::Value;
 use std::collections::{BTreeMap, HashSet};
@@ -70,7 +82,18 @@ pub type Rule = dyn Fn(&Look) -> Option<String> + Send + Sync;
 
 /// Says why the user has to be asked before a call, for them to read, or `None`. It holds whatever the user's rules allow
 /// and also where a reviewer decides.
-pub type Asks = dyn Fn(&Look) -> Option<String> + Send + Sync;
+pub type Asks = dyn Fn(&Look) -> Option<Asked> + Send + Sync;
+
+/// Why the user has to be asked about a call.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Asked {
+    pub why: String,
+    /// What the plugin makes of a yes holds beyond this one call. Then only the user may give it, and no model for them.
+    pub lasts: bool,
+}
+
+/// Gives the yes of the user to just what this tool runs with these arguments, if they gave one in person that still holds.
+pub type YesTo = dyn Fn(&str, &Value) -> BoxFuture<'static, Option<Agreed>> + Send + Sync;
 
 /// Text by others on its way to an agent: a web page, a result of an MCP server or of another tool that reaches outside,
 /// the output of a command that may get something from another computer, or what an MCP tool says about itself.
@@ -89,8 +112,11 @@ pub type Screen = dyn Fn(&Incoming) -> Option<String> + Send + Sync;
 pub(crate) struct Say {
     pub rules: Vec<(String, Box<Rule>)>,
     pub asks: Vec<Box<Asks>>,
+    pub agreed: Vec<Box<YesTo>>,
     pub screens: Vec<(String, Box<Screen>)>,
     pub hooks: Vec<(String, Box<dyn Hooks>)>,
+    /// Tools that also run in a wrap-up.
+    pub saves: HashSet<String>,
 }
 
 #[derive(Default)]
@@ -142,7 +168,8 @@ impl State {
         };
         // Read again once it is this one's turn to write, so that another value set meanwhile is not undone.
         if let Some(s) = saver {
-            let _ = s.write(&[], |_| self.get().map(|v| (format!("{STATE}{}", self.plugin), v.to_string())).into_iter().collect());
+            let state = self.clone();
+            s.save_states(move || state.get().map(|v| (format!("{STATE}{}", state.plugin), v.to_string())).into_iter().collect());
         }
     }
 }
@@ -155,10 +182,17 @@ pub struct Registry {
     pub(crate) instructions: String,
     pub(crate) guarded: Vec<PathBuf>,
     pub(crate) closed: Vec<PathBuf>,
+    pub(crate) locked_away: Vec<PathBuf>,
+    pub(crate) hidden: Vec<PathBuf>,
     pub(crate) denied: Vec<String>,
+    pub(crate) command_env: Vec<(String, String)>,
     pub(crate) sections: Vec<Section>,
     pub(crate) skills: Vec<Skills>,
     pub(crate) kinds: Vec<MemoryKind>,
+    /// Names that the plugin gave which registers now.
+    saves: Vec<String>,
+    /// Whether a plugin adds tools while the session runs.
+    pub(crate) has_shelf: bool,
     base: Base,
     say: Say,
 }
@@ -177,6 +211,11 @@ pub(crate) struct Base {
     pub session: String,
     pub utc_offset: i32,
     pub memory: Option<Arc<Memory>>,
+    pub offers: Offers,
+    pub part_of: PartOf,
+    pub used: Used,
+    pub onlooker: Onlooker,
+    pub shelves: Arc<Shelves>,
 }
 
 impl Say {
@@ -197,17 +236,32 @@ impl Registry {
             instructions: String::new(),
             guarded: vec![],
             closed: vec![],
+            locked_away: vec![],
+            hidden: vec![],
             denied: vec![],
+            command_env: vec![],
             sections: vec![],
             skills: vec![],
             kinds: vec![],
+            saves: vec![],
+            has_shelf: false,
             say: Say::default(),
         }
     }
 
     pub(crate) fn add(&mut self, plugin: &dyn Plugin) -> io::Result<()> {
         self.plugin = plugin.name().into();
-        plugin.register(self).map_err(|e| io::Error::new(e.kind(), format!("The plugin {}: {e}", self.plugin)))
+        let failed = |e: io::Error| io::Error::new(e.kind(), format!("The plugin {}: {e}", plugin.name()));
+        let (tools, main_tools) = (self.tools.len(), self.main_tools.len());
+        plugin.register(self).map_err(failed)?;
+        let own: Vec<_> = self.tools[tools..].iter().chain(&self.main_tools[main_tools..]).map(|t| t.spec().name.as_str()).collect();
+        let saves = std::mem::take(&mut self.saves);
+        if let Some(name) = saves.iter().find(|n| !own.contains(&n.as_str())) {
+            let text = format!("It names {name} as a tool that saves, but adds none of that name.");
+            return Err(failed(io::Error::new(io::ErrorKind::InvalidInput, text)));
+        }
+        self.say.saves.extend(saves);
+        Ok(())
     }
 
     pub(crate) fn take_say(&mut self) -> Arc<Say> {
@@ -244,9 +298,26 @@ impl Registry {
         self.closed.push(file.into());
     }
 
+    /// Refuses to read what is in this folder, and asks before a change to it. For what holds a password. See [`Settings::lock_away`].
+    pub fn lock_away(&mut self, folder: &Path) {
+        self.locked_away.push(folder.into());
+    }
+
+    /// Keeps a folder out of searches and scripts that work in a folder above it. See [`Settings::hide`]. For calls that name the
+    /// folder itself, add a [rule](Registry::rule).
+    pub fn hide(&mut self, folder: &Path) {
+        self.hidden.push(folder.into());
+    }
+
     /// Refuses calls by a rule such as the user has them: `Bash(some-program *)`. It holds whatever the user allows.
     pub fn deny(&mut self, rule: &str) {
         self.denied.push(rule.into());
+    }
+
+    /// Gives each command of an agent this variable, in place of one that it would get from the user. MCP servers and language servers
+    /// don't get it. If it holds a password, that is hidden from here on.
+    pub fn command_env(&mut self, name: &str, value: &str) {
+        self.command_env.push((name.into(), value.into()));
     }
 
     /// The session's settings, such as its project folder.
@@ -257,6 +328,11 @@ impl Registry {
     /// The folder of the agent that the session is with, if it has one.
     pub fn agent_folder(&self) -> Option<&Path> {
         self.base.agent.as_deref()
+    }
+
+    /// The larger work that the session belongs to, for the history of decisions. Whoever leads such work sets it, and takes it back after.
+    pub fn part_of(&self) -> PartOf {
+        self.base.part_of.clone()
     }
 
     /// The id of the session.
@@ -310,10 +386,26 @@ impl Registry {
         self.base.address.clone()
     }
 
+    /// Set if only models and services on this computer may be used, or on the list in it. A plugin that asks a model by itself, or that
+    /// hands work to a program which does, has to keep to it.
+    pub fn local_only(&self) -> Option<&LocalOnly> {
+        self.base.address.local()
+    }
+
     /// The model that judges whether something is done: one that the user chose for this, or the session's. Its requests go
     /// into the record.
     pub fn judge(&self) -> Arc<dyn Model> {
         self.base.judge.clone()
+    }
+
+    /// Agents that judge with the same model and can look for themselves, but change nothing. There are some once the session has started.
+    pub fn onlooker(&self) -> Onlooker {
+        self.base.onlooker.clone()
+    }
+
+    /// How many tokens the session took so far, with those of its sub-agents and helpers. It goes on counting while the session runs.
+    pub fn used(&self) -> Used {
+        self.base.used.clone()
     }
 
     /// What this plugin keeps for the session. It is saved with it and there again when it goes on.
@@ -326,9 +418,22 @@ impl Registry {
         self.tools.push(Arc::new(tool));
     }
 
+    /// Lets this plugin add tools for the main agent while the session runs, once it has begun. The start of the prompt stays as it is.
+    pub fn shelf(&mut self) -> Shelf {
+        self.has_shelf = true;
+        Shelf::of(&self.base.shelves, &self.plugin)
+    }
+
     /// Adds a tool for the main agent alone, for example one that starts background tasks.
     pub fn main_tool(&mut self, tool: impl Tool + 'static) {
         self.main_tools.push(Arc::new(tool));
+    }
+
+    /// Names a tool of this plugin that saves what an agent has, so that it also runs once a turn is at its
+    /// [limit](crate::agent::Options::wrap_up). A tool that only touches the harness's own state does in any case, but the agent isn't
+    /// told of it. The guard decides about the call as always.
+    pub fn saves(&mut self, tool: &str) {
+        self.saves.push(tool.into());
     }
 
     /// Adds to the end of the system prompt of every agent. Keep it short: every request carries it.
@@ -348,7 +453,25 @@ impl Registry {
     /// Adds a look at calls that can have the user asked first, whatever they allowed for the tool. Several reasons stand in
     /// one question. A yes is for this call alone: what follows from it is up to the plugin, in [`Hooks::before_run`].
     pub fn asks(&mut self, asks: impl Fn(&Look) -> Option<String> + Send + Sync + 'static) {
+        self.asks_more(move |look| asks(look).map(|why| Asked { why, lasts: false }));
+    }
+
+    /// The same for a question whose yes can hold beyond the one call.
+    pub fn asks_more(&mut self, asks: impl Fn(&Look) -> Option<Asked> + Send + Sync + 'static) {
         self.say.asks.push(Box::new(asks));
+    }
+
+    /// The way to offer the user something, such as a rule. It takes turns with the questions of the session, so make an offer in a task
+    /// of its own: one that is awaited in a hook or an [`Approver`](crate::guard::Approver) holds up the work, or waits for itself.
+    pub fn offers(&self) -> Offers {
+        self.base.offers.clone()
+    }
+
+    /// Looks up whether the user agreed to a command before an agent of this session runs it. It is asked about each command that no rule of
+    /// theirs decides, and only an [`Agreed`] with just its tool, its words and its folder counts, as an allow rule would. Nothing of what
+    /// always asks, what was declined or what is closed becomes free by it.
+    pub fn agreed(&mut self, yes_to: impl Fn(&str, &Value) -> BoxFuture<'static, Option<Agreed>> + Send + Sync + 'static) {
+        self.say.agreed.push(Box::new(yes_to));
     }
 
     /// Adds a look at text by others before an agent gets it. If it finds something, the user is asked whether the agent
@@ -376,6 +499,7 @@ pub(crate) const RESERVED: &[&str] = &[
     "HistorySearch",
     "ListMcpResourcesTool",
     "LSP",
+    "McpAdd",
     "MemoryAdopt",
     "MemoryDelete",
     "MemoryRead",
@@ -402,7 +526,8 @@ mod tests {
     #[test]
     fn a_value_set_while_a_step_is_saved_is_not_overwritten_by_the_older_one() {
         let dir = tempfile::tempdir().unwrap();
-        let store = Store::open(&dir.path().join("s")).unwrap();
+        let folder = dir.path().join("s");
+        let store = Store::in_database(&folder, misan_database::testing::place(&folder)).unwrap();
         let saver = Arc::new(store.begin(dir.path(), None, Hidden::default()).unwrap());
         saver.write(&[Line::message(&Message::User("go".into()))], |_| vec![]).unwrap();
         let states = States::of(BTreeMap::new(), Some(&saver));
@@ -426,8 +551,7 @@ mod tests {
         });
         step.unwrap();
         setter.unwrap().join().unwrap();
-        let db = rusqlite::Connection::open(store.folder().join("sessions.db")).unwrap();
-        let kept: String = db.query_row("SELECT data FROM state WHERE key = 'plugin:p'", [], |r| r.get(0)).unwrap();
-        assert_eq!(kept, "2");
+        let kept = store.db().look(|t| t.rows("SELECT data FROM state WHERE key = 'plugin:p'", &[], |r| r.text(0)));
+        assert_eq!(kept.unwrap(), ["2"]);
     }
 }

@@ -1,6 +1,8 @@
 //! What plugins add to the prompt, the skills and the memory, and sessions that go over a saved one.
 
 mod common;
+#[path = "common/stores.rs"]
+mod stores;
 use common::*;
 use futures::future::BoxFuture;
 use misan_harness::guard::{Answer, Job};
@@ -78,7 +80,7 @@ impl Place {
         Place { dir, user: Arc::default(), sent: Arc::default() }
     }
     fn store(&self) -> Store {
-        Store::open(&self.dir.path().join("sessions")).unwrap()
+        stores::open(&self.dir.path().join("sessions"))
     }
     /// The model calls these tools one after the other, and then says "done".
     fn config(&self, list: &[(&'static str, Value)], adds: Adds) -> Config {

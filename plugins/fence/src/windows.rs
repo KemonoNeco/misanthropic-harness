@@ -4,6 +4,7 @@
 //! The rights are given to each file by itself. So files that the script must not have are just not named, and the lists of the
 //! user's files are never worked out anew from the folders above them.
 
+use crate::rights::Reach;
 use std::ffi::{c_void, OsStr, OsString};
 use std::fs::File;
 use std::io;
@@ -30,20 +31,6 @@ fn done(ok: i32) -> io::Result<()> {
 
 const READ: u32 = FILE_GENERIC_READ | FILE_GENERIC_EXECUTE;
 const WRITE: u32 = READ | FILE_GENERIC_WRITE;
-
-/// What a container may do with a file or folder.
-#[derive(Clone, Copy, PartialEq, Debug)]
-pub enum Reach {
-    Read,
-    /// The same, for a folder with all that is made in it later.
-    ReadAll,
-    /// Move or delete a file, but not write into it.
-    Move,
-    /// A file, or a folder with all that is made in it later.
-    All,
-    /// The same, but the folder can't be moved or deleted itself.
-    Stays,
-}
 
 impl Reach {
     /// The rights, and what gets them.

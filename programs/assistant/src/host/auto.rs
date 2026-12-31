@@ -1,13 +1,16 @@
 //! Auto mode: a model answers for the owner what is not dangerous, by what they wrote and nothing else.
 
-use super::lock;
+use super::{lock, order::Place};
 use futures::future::BoxFuture;
-use misan_harness::guard::{Answer, Approver, Case, Choice, Question, Reviewer, Verdict, Why};
+use misan_harness::decisions::Decider;
+use misan_harness::guard::{decided_by, passed_on_by, Answer, Approver, Case, Choice, Question, Reviewer, Secret, SecretAsk, Verdict, Why};
 use misan_harness::model::Model;
-use misan_harness::plugin::{Called, Hooks, Then, Told};
+use misan_harness::plugin::{Called, Hooks, Look, Then, Told};
 use misan_harness::review::ModelReviewer;
+use misan_harness::steer::Steer;
+use misan_harness::tools::jobs::Notices;
 use serde_json::Value;
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -58,7 +61,11 @@ fn is_for_the_owner(q: &Question) -> bool {
 
 /// Whether a call ends or wipes the computer or a drive, so that it needs the owner's word.
 pub(super) fn plainly_dangerous(q: &Question) -> bool {
-    let text = q.input["command"].as_str().unwrap_or_default().to_ascii_lowercase();
+    let mut text = q.input["command"].as_str().unwrap_or_default().to_ascii_lowercase();
+    // A line for an open shell can be harmless alone. This also has what was sent before it and the answers that come after it.
+    if q.tool == "TerminalSend" {
+        text += &format!("\n{}", q.says.as_deref().unwrap_or_default().to_ascii_lowercase());
+    }
     let words: Vec<&str> = text.split(|c: char| c.is_whitespace() || ";|&()'\"`{}".contains(c)).filter(|w| !w.is_empty()).collect();
     let name = |w: &str| w.rsplit(['/', '\\']).next().unwrap_or_default().trim_end_matches(".exe").to_string();
     let ends = ["shutdown", "reboot", "poweroff", "stop-computer", "restart-computer", "format-volume", "clear-disk", "remove-partition", "diskpart", "vssadmin", "cipher", "bcdedit"];
@@ -82,10 +89,11 @@ pub(super) fn speaks_of_it(said: &VecDeque<String>) -> bool {
 }
 
 /// Whether a judge may answer this question. Some calls always ask: those that can send something once the conversation knows a private folder, such
-/// as each web page, and a tool of an MCP server after it changed. `says` tells why. Other tools that do so are themselves a question to the owner.
+/// as each web page. `says` tells why. Other tools that do so are themselves a question to the owner. A yes that lasts beyond the one call is
+/// never a judge's to give, such as to a service that wants to see a folder, or to what a changed MCP server says.
 pub(super) fn is_for_judge(q: &Question, up_to_owner: &[&str]) -> bool {
     // The harness also asks about these for their effects, such as before something is deleted.
-    if up_to_owner.contains(&q.tool.as_str()) {
+    if q.lasts || up_to_owner.contains(&q.tool.as_str()) {
         return false;
     }
     match q.why {
@@ -103,12 +111,58 @@ pub(super) struct Known {
     /// By the owner in this conversation, the newest last.
     pub said: VecDeque<String>,
     calls: VecDeque<(String, Value)>,
+    /// The owner's message that the agent is about to hear, with its place and the way to the agent for what comes after it.
+    pub next: Option<(String, Place, Steer, Notices)>,
+    /// Who caused the turn of the main agent. Unlike the speaker, it stays when the owner says something in the middle of it.
+    pub cause: u64,
+    /// The same for each sub-agent.
+    agents: HashMap<String, u64>,
+    /// The same for each background task, by its number. The agents of a workflow have that in their names.
+    tasks: HashMap<String, u64>,
+    /// Calls that are starting agents.
+    starting: Vec<Starting>,
+    /// Someone other than the owner caused work that can go on in the background, so nobody can tell whose news there is.
+    pub others_began: bool,
+}
+
+struct Starting {
+    by: u64,
+    tool: String,
+    input: Value,
+    cause: u64,
 }
 
 impl Known {
     pub fn say(&mut self, text: &str) {
         self.said.push_back(text.into());
         self.said.drain(..self.said.len().saturating_sub(KNOWN));
+    }
+
+    /// Hands what the owner wrote after their message to the agent, which heard that one.
+    pub fn heard(&mut self) -> Option<impl FnOnce()> {
+        self.next.take().map(|(_, place, steer, others)| move || place.heard(&steer, &others))
+    }
+
+    /// Who caused what this agent does, or 0 if that is not known. It is the owner's as long as nobody else began anything.
+    pub fn cause_of(&self, agent: Option<&str>, owner: u64) -> u64 {
+        let Some(name) = agent else { return self.cause };
+        // As in `review 3/look`.
+        let task = name.split_once('/').map(|(of, _)| of.rsplit(' ').next().unwrap_or(of));
+        if let Some(who) = task.map_or_else(|| self.agents.get(name), |number| self.tasks.get(number)) {
+            return *who;
+        }
+        // One that has just begun.
+        let tool = if task.is_some() { "Workflow" } else { "Agent" };
+        let mut all = self.starting.iter().filter(|s| s.tool == tool).map(|s| s.cause);
+        let one = all.next();
+        one.filter(|w| all.all(|other| other == *w)).unwrap_or(if self.others_began { 0 } else { owner })
+    }
+
+    /// The main agent begins a turn for this user, or for nobody if it is 0.
+    pub fn begins(&mut self, cause: u64) {
+        self.cause = cause;
+        // Calls of a turn that was stopped never tell their end.
+        self.starting.clear();
     }
 
     /// The owner took their last message with this text back.
@@ -121,8 +175,11 @@ impl Known {
 
 pub(super) type Knows = Arc<Mutex<Known>>;
 
-/// Keeps the calls for the judge.
-pub(super) struct Calls(pub Knows);
+/// Keeps the calls for the judge, and who caused the work of each agent.
+pub(super) struct Calls {
+    pub owner: u64,
+    pub known: Knows,
+}
 
 /// A user's message is always by the owner. From when the agent hears it, they are the one who is answered, also in the middle of a turn for
 /// someone else.
@@ -132,19 +189,70 @@ pub(super) struct Hears {
 }
 
 impl Hooks for Hears {
-    fn user_message<'a>(&'a self, _: &'a Told<'a>) -> BoxFuture<'a, Then> {
-        lock(&self.known).speaker = self.owner;
+    fn user_message<'a>(&'a self, told: &'a Told<'a>) -> BoxFuture<'a, Then> {
+        let mut known = lock(&self.known);
+        known.speaker = self.owner;
+        // What the owner wrote after it can follow now. One from before, which the agent hears first, changes nothing.
+        let follows = if known.next.as_ref().is_some_and(|(text, ..)| text == told.text) { known.heard() } else { None };
+        drop(known);
+        if let Some(follows) = follows {
+            follows();
+        }
         Box::pin(async { Then::GoOn })
     }
 }
 
 impl Hooks for Calls {
+    fn before_run<'a>(&'a self, c: &'a Look<'a>) -> BoxFuture<'a, Result<(), String>> {
+        let mut known = lock(&self.known);
+        let cause = known.cause_of(c.agent.name.as_deref(), self.owner);
+        if matches!(c.tool, "Agent" | "Workflow") {
+            // A name can be used again.
+            c.input["name"].as_str().and_then(|name| known.agents.remove(name));
+            known.starting.push(Starting { by: c.agent.id, tool: c.tool.into(), input: c.input.clone(), cause });
+        }
+        if let (true, Some(to)) = (c.tool == "SendMessage", c.input["to"].as_str()) {
+            // An agent of someone else stays theirs, also if the owner has it go on.
+            let of = known.agents.entry(to.into()).or_insert(cause);
+            if cause != self.owner {
+                *of = cause;
+            }
+        }
+        drop(known);
+        Box::pin(async { Ok(()) })
+    }
+
     fn after_call<'a>(&'a self, c: &'a Called<'a>) -> BoxFuture<'a, Then> {
+        let mut known = lock(&self.known);
         if c.ran {
-            let calls = &mut lock(&self.0).calls;
+            let calls = &mut known.calls;
             calls.push_back((c.tool.into(), c.input.clone()));
             calls.drain(..calls.len().saturating_sub(KNOWN));
         }
+        let mut cause = known.cause_of(c.agent.name.as_deref(), self.owner);
+        if let Some(at) = known.starting.iter().position(|s| s.by == c.agent.id && s.tool == c.tool && s.input == *c.input) {
+            cause = known.starting.remove(at).cause;
+            // Else it is one that the harness made up, which has no spaces.
+            let made_up = || c.output.split_once("gent ").and_then(|(_, rest)| rest.split_once([' ', ':'])).map(|(name, _)| name);
+            if let Some(name) = c.input["name"].as_str().or_else(made_up).filter(|_| c.ran && c.tool == "Agent") {
+                known.agents.insert(name.into(), cause);
+            }
+        }
+        // Also a command that runs longer than it may goes on in the background. All of these say so in this way.
+        // What it put out can hold the same words, so each of them counts.
+        let digits = |rest: &str| rest.chars().take_while(char::is_ascii_digit).collect::<String>();
+        let begun = c.output.strip_prefix("Task ").filter(|rest| rest.trim_start_matches(|d: char| d.is_ascii_digit()).starts_with(" works in"));
+        let numbers = begun.into_iter().chain(c.output.split(" as task ").skip(1)).map(digits).filter(|n| !n.is_empty());
+        let starts = matches!(c.tool, "Agent" | "SendMessage" | "Workflow" | "Bash" | "PowerShell" | "Monitor");
+        for number in numbers.filter(|_| starts && c.ran) {
+            known.others_began |= cause != self.owner;
+            // What someone else began stays theirs, whatever an output says.
+            let of = known.tasks.entry(number).or_insert(cause);
+            if cause != self.owner {
+                *of = cause;
+            }
+        }
+        drop(known);
         Box::pin(async { Then::GoOn })
     }
 }
@@ -179,7 +287,14 @@ impl Reviewer for Auto {
     fn review<'a>(&'a self, case: &'a Case) -> BoxFuture<'a, Option<Verdict>> {
         Box::pin(async move {
             let by_owner = lock(&self.known).speaker == self.owner;
-            self.verdict(&self.judge, case).await.filter(|v| !(by_owner && matches!(v, Verdict::Block(_))))
+            if !self.on.load(Ordering::SeqCst) {
+                decided_by(Decider::Rule, "auto mode is off");
+            }
+            match self.verdict(&self.judge, case).await {
+                // Then the owner decides, and hears why they are asked.
+                Some(Verdict::Block(why)) if by_owner => Some(Verdict::Ask(format!("Auto mode takes this for dangerous: {why}"))),
+                other => other,
+            }
         })
     }
 }
@@ -200,13 +315,15 @@ impl Approver for Judged {
         Box::pin(async move {
             let case = {
                 let known = lock(&self.auto.known);
+                // The background agent of someone else stays theirs, also once the owner writes.
+                let is_owners = q.agent.is_none() || known.cause_of(q.agent.as_deref(), self.auto.owner) == self.auto.owner;
                 let is_known = !plainly_dangerous(q) || speaks_of_it(&known.said);
-                (is_for_judge(q, self.up_to_owner) && is_known && known.speaker == self.auto.owner && !known.said.is_empty()).then(|| Case {
+                (is_for_judge(q, self.up_to_owner) && is_known && known.speaker == self.auto.owner && is_owners && !known.said.is_empty()).then(|| Case {
                     user_messages: known.said.iter().cloned().collect(),
                     earlier_calls: known.calls.iter().cloned().collect(),
                     tool: q.tool.clone(),
                     input: q.input.clone(),
-                    files: vec![],
+                    files: q.files.clone(),
                     project: self.project.clone(),
                     paths: q.paths.clone(),
                     // The user did not agree to them yet.
@@ -215,22 +332,39 @@ impl Approver for Judged {
                         (Some(says), true) => says.clone(),
                         (says, _) => format!("{}\nThe harness takes it for one with these effects, which it guesses from the text: {:?}", says.as_deref().unwrap_or_default(), q.effects),
                     }),
+                    declined: q.declined.clone(),
                 })
             };
             let verdict = match &case {
                 Some(case) => self.auto.verdict(if plainly_dangerous(q) { &self.auto.allowed } else { &self.auto.judge }, case).await,
                 None => None,
             };
+            let says = |more: String| {
+                let says = format!("{}\n{more}", q.says.as_deref().unwrap_or_default());
+                Question { says: Some(says.trim_start().into()), ..q.clone() }
+            };
             let answer = match verdict {
                 Some(Verdict::Allow) => {
                     eprintln!("Auto mode said yes to {} with {:?}.", q.tool, q.effects);
-                    Answer::Yes
+                    // Named, since it is not the owner's own word.
+                    Answer::YesBy(self.auto.model())
                 }
                 Some(Verdict::Block(why)) => {
-                    let says = format!("{}\nAuto mode takes this for dangerous: {why}", q.says.as_deref().unwrap_or_default());
-                    self.owner.ask(&Question { says: Some(says.trim_start().into()), ..q.clone() }).await
+                    let why = format!("Auto mode takes this for dangerous: {why}");
+                    passed_on_by(&self.auto.model(), Some(&why));
+                    self.owner.ask(&says(why)).await
                 }
-                _ => self.owner.ask(q).await,
+                Some(Verdict::Ask(why)) => {
+                    let why = format!("Auto mode leaves this to you: {why}");
+                    passed_on_by(&self.auto.model(), Some(&why));
+                    self.owner.ask(&says(why)).await
+                }
+                _ => {
+                    if case.is_some() {
+                        passed_on_by(&self.auto.model(), None);
+                    }
+                    self.owner.ask(q).await
+                }
             };
             // So that the next calls are judged by it, too.
             if let Answer::NoBecause(why) = &answer {
@@ -238,6 +372,10 @@ impl Approver for Judged {
             }
             answer
         })
+    }
+    // No judge types a password, and none hears of it.
+    fn secret<'a>(&'a self, ask: &'a SecretAsk) -> BoxFuture<'a, Option<Secret>> {
+        self.owner.secret(ask)
     }
     fn choose<'a>(&'a self, questions: &'a [Choice]) -> BoxFuture<'a, Option<Vec<String>>> {
         self.owner.choose(questions)

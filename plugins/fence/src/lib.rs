@@ -4,6 +4,10 @@
 //!
 //! So far only for Windows. Elsewhere there is no such tool, and commands ask as they always do.
 
+#[cfg(any(windows, test))]
+mod programs;
+#[cfg(any(windows, test))]
+mod rights;
 #[cfg(windows)]
 mod run;
 #[cfg(windows)]
@@ -18,6 +22,7 @@ use std::path::{Path, PathBuf};
 #[derive(Clone)]
 pub struct Fence {
     folder: PathBuf,
+    #[cfg_attr(not(windows), allow(dead_code))] // There is no fence elsewhere yet.
     store: Store,
 }
 

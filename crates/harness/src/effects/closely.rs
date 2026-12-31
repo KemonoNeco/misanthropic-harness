@@ -2,7 +2,6 @@
 //! user does, since no question follows here that shows the command to someone.
 
 use super::*;
-use crate::settings::fold;
 
 /// Ends the name of a variable whose values are known, in the text that is looked at. No command holds this character.
 const END: char = '\u{e001}';
@@ -14,24 +13,11 @@ const MOST_OPEN: usize = 50;
 /// The most names that the variables of one command stand for.
 const MOST_VALUES: usize = 10_000;
 
-/// What a command and those within it may change.
-pub(crate) struct Closely {
-    pub each: Vec<Written>,
-    /// The folders that the command goes to, as `goes_to` gives them.
-    pub goes: Vec<Vec<String>>,
-    /// If it also goes to folders that are not known, the words that say which, as in `cd "$(dirname a/b)"`.
-    pub perhaps: Vec<String>,
-    /// All words of the command, if there are such folders.
-    pub words: Vec<String>,
-    /// Whether nothing was left out for being too much.
-    pub all_seen: bool,
-}
-
-/// With `bash`, no other shell reads the text itself.
-pub(crate) fn closely(text: &str, bash: bool) -> Closely {
-    let (texts, mut all_seen) = unfold::unfolded(&tildes(text), bash);
+/// The command in each way that its shell may put it together, then those within it. Also how many of the first there are, and whether
+/// nothing was too much. With `bash`, no other shell reads the text itself.
+pub(super) fn commands(text: &str, bash: bool) -> (Vec<String>, usize, bool) {
+    let (texts, mut all_seen) = unfold::unfolded(text, bash);
     all_seen &= texts.iter().all(|t| braces(t).is_some());
-    let values = Values::of(&texts);
     let mut inner = texts.clone();
     // In PowerShell, a backtick is an escape, and a backslash none.
     for (text, escape) in texts.iter().flat_map(|t| if bash { &['\\'][..] } else { &['\\', '`'] }.iter().map(move |e| (t, e))) {
@@ -43,27 +29,45 @@ pub(crate) fn closely(text: &str, bash: bool) -> Closely {
     let mut inner = unique(inner);
     all_seen &= inner.len() <= MOST_INNER;
     inner.truncate(MOST_INNER);
-    let mut left = MOST_VALUES;
-    let each = inner.into_iter().map(|t| {
-        let text = values.marked(&t);
-        let mut c = written_in(&text, How::Closed { bash });
+    (inner, texts.len(), all_seen)
+}
+
+/// What these commands may change and where they go, with the values of the variables in the first `whole` ones, which hold the others.
+pub(super) fn look(commands: &[&String], whole: usize, bash: bool) -> Looked {
+    let how = How::Closed { bash };
+    let values = Values::of(&commands[..whole]);
+    let (mut left, mut all_seen) = (MOST_VALUES, true);
+    let each = commands.iter().map(|t| {
+        let text = values.marked(t);
+        let mut c = written_in(&text, how);
         c.changes.doubt.extend(objects(&text, bash));
         all_seen &= values.fill(&mut c.changes, &mut left);
         all_seen &= c.own.as_mut().is_none_or(|own| values.fill(own, &mut left));
         c
     }).collect();
-    let (mut goes, mut perhaps) = (vec![], vec![]);
-    let marked: Vec<String> = texts.iter().map(|t| values.marked(t)).collect();
-    // What stands in brackets is only a `$` in what `goes_to` gives.
+    let mut found = goes(&commands[..whole], &values, &mut left);
+    found.all_seen &= all_seen;
+    Looked { each, ..found }
+}
+
+/// Only the folders that these commands go to.
+pub(super) fn folders(commands: &[&String]) -> Looked {
+    goes(commands, &Values::of(commands), &mut { MOST_VALUES })
+}
+
+fn goes(commands: &[&String], values: &Values, left: &mut usize) -> Looked {
+    let (mut goes, mut perhaps, mut all_seen) = (vec![], vec![], true);
+    let marked: Vec<String> = commands.iter().map(|t| values.marked(t)).collect();
+    // What stands in brackets is only a `$` in what `ways_to` gives.
     let says: Vec<String> = unique(marked.iter().flat_map(|t| in_brackets(t)).collect());
-    for way in marked.iter().flat_map(|t| goes_to(t)) {
+    for way in marked.iter().flat_map(|t| ways_to(t)) {
         let (mut all, mut unknown) = (vec![], false);
         for folder in way {
             unknown |= folder == "$";
             if folder != "$" && without_known(&folder).contains(['$', '`', '(']) {
                 perhaps.push(folder.clone());
             }
-            match values.filled(&folder, &mut left) {
+            match values.filled(&folder, left) {
                 Some(found) => all.extend(found.into_iter().map(|(f, _)| on_drive(&f).unwrap_or(f))),
                 None => all_seen = false,
             }
@@ -77,14 +81,14 @@ pub(crate) fn closely(text: &str, bash: bool) -> Closely {
     }
     let mut meant = vec![];
     for one in unique(perhaps) {
-        match values.filled(&one, &mut left) {
+        match values.filled(&one, left) {
             Some(found) => meant.extend(found.into_iter().map(|(f, _)| f)),
             None => all_seen = false,
         }
     }
     let words = |t: &String| all_words(t).into_iter().flat_map(|(w, _)| parts(&w).collect::<Vec<_>>()).collect::<Vec<_>>();
-    let all = if meant.is_empty() { vec![] } else { unique(texts.iter().flat_map(words).collect()) };
-    Closely { each, goes, perhaps: unique(meant.iter().flat_map(words).collect()), words: all, all_seen }
+    let all = if meant.is_empty() { vec![] } else { unique(commands.iter().flat_map(|t| words(t)).collect()) };
+    Looked { each: vec![], goes, perhaps: unique(meant.iter().flat_map(words).collect()), words: all, all_seen }
 }
 
 /// What stands in brackets behind each `cd` and the like, with the rest of that word.
@@ -93,7 +97,9 @@ fn in_brackets(text: &str) -> Vec<String> {
     let mut at = 0;
     for word in text.split_inclusive(|c: char| c.is_whitespace() || ends(c)) {
         at += word.len();
-        if !GO.contains(&program(word.trim_matches(|c: char| c.is_whitespace() || ends(c))).to_lowercase().as_str()) {
+        // It can begin a script in quotes.
+        let name = word.trim_matches(|c: char| c.is_whitespace() || ends(c) || matches!(c, '\'' | '"'));
+        if !GO.contains(&program(name).to_lowercase().as_str()) {
             continue;
         }
         let rest = text[at..].split(['\n', ';']).next().unwrap_or("");
@@ -137,14 +143,13 @@ fn objects(text: &str, bash: bool) -> Vec<String> {
         "export-clixml", "compare-object", "compress-archive", "set-clipboard", "push-location", "pop-location", "set-location", "sl", "if", "else", "}", "write-verbose",
     ];
     let get = if bash { &GET[..4] } else { GET };
-    let mut all = homes(text);
-    all.make_ascii_lowercase();
+    let all = text.to_ascii_lowercase();
     if !get.iter().any(|g| all.contains(g)) {
         return vec![];
     }
     let is_change = |w: &str| w.rsplit_once('.').is_some_and(|(of, name)| CHANGE.contains(&name) && ![".name", ".fullname", ".basename", ".extension"].iter().any(|p| of.ends_with(p)));
     let (mut got, mut acts) = (vec![], false);
-    for words in tokens(&homes(text), '`') {
+    for words in tokens(text, '`') {
         let plain: Vec<_> = words.iter().filter(|t| !t.file).map(|t| t.text.to_lowercase()).collect();
         let cut = words.last().is_some_and(|t| t.cut);
         acts |= cut && plain.last().is_some_and(|w| is_change(w));
@@ -163,31 +168,6 @@ fn objects(text: &str, bash: bool) -> Vec<String> {
         acts |= !reads && (words[0].piped || cut || plain.iter().any(hides));
     }
     if acts { got } else { vec![] }
-}
-
-/// The text with `~name` of this user as `~`. The folders that Bash calls `~+`, `~-` and `~1` are ones that the command is or was in, so
-/// they become `.`.
-fn tildes(text: &str) -> String {
-    let own = std::env::home_dir().and_then(|h| Some(h.file_name()?.to_str()?.to_string()));
-    let login = ["USER", "LOGNAME", "USERNAME"].into_iter().filter_map(|n| std::env::var(n).ok());
-    let own: Vec<String> = own.into_iter().chain(login).filter(|n| !n.is_empty()).map(|n| fold(&n)).collect();
-    let (mut all, mut from) = (String::with_capacity(text.len()), 0);
-    for (at, _) in text.match_indices('~') {
-        // As in the short name PROGRA~1.
-        let in_word = text[..at].ends_with(|c: char| c.is_alphanumeric() || matches!(c, '/' | '\\' | '.' | '-' | '_' | '~'));
-        if at < from || in_word {
-            continue;
-        }
-        let rest = &text[at + 1..];
-        let name = &rest[..rest.find(|c: char| !(c.is_alphanumeric() || matches!(c, '.' | '-' | '_' | '+'))).unwrap_or(rest.len())];
-        let number = name.strip_prefix(['+', '-']).unwrap_or(name);
-        let was_in = !name.is_empty() && number.bytes().all(|b| b.is_ascii_digit());
-        let put = if was_in { "." } else if own.contains(&fold(name)) { "~" } else { continue };
-        all += &text[from..at];
-        all += put;
-        from = at + 1 + name.len();
-    }
-    all + &text[from..]
 }
 
 /// Looks for commands within double quotes and texts to read, whose program only seems to be the one around them, as in
@@ -398,7 +378,7 @@ const MOST_JOINED: usize = 500;
 
 impl Values {
     /// What all of these ways to read the command say.
-    fn of(texts: &[String]) -> Values {
+    fn of(texts: &[&String]) -> Values {
         let mut values = Values::default();
         for text in texts {
             let (all, too_many) = Values::in_text(text);
@@ -423,7 +403,9 @@ impl Values {
             let bare = value.replace(['\'', '"'], "");
             let words = if value.contains(char::is_whitespace) || value.contains("$(") || value.contains('`') { all_words(value) } else { vec![] };
             let own = std::env::var(&name).ok().filter(|v| Path::new(v).is_absolute());
-            all.entry(name).or_default().extend(own.into_iter().chain([bare]).map(|v| (v, false)).chain(words));
+            // Bash also knows its short names of folders there, as in `${X:-~+/a}`.
+            let folders = tildes(&bare);
+            all.entry(name).or_default().extend(own.into_iter().chain([bare, folders]).map(|v| (v, false)).chain(words));
         }
         // As long as nothing depends on something else, only the last value counts for what is added to it.
         let mut latest: HashMap<&str, Vec<Value>> = HashMap::new();
@@ -781,7 +763,7 @@ mod tests {
     #[test]
     fn a_variable_stands_for_what_the_command_gives_it() {
         let filled = |command: &str, word: &str| {
-            let v = Values::of(&[command.to_string()]);
+            let v = Values::of(&[&command.to_string()]);
             let mut all: Vec<String> = v.filled(&v.marked(word), &mut 1000).unwrap().into_iter().map(|(w, _)| w).collect();
             all.sort();
             all

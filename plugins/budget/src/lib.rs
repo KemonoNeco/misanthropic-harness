@@ -1,11 +1,11 @@
 //! Keeps a limit on what a model costs in a month.
 //!
 //! ```no_run
-//! # use misan_plugin_budget::{Budget, Paid, Price}; use misan_harness::{model::Model, session::Config}; use std::{path::Path, sync::Arc};
-//! # fn f(mut config: Config, model: Arc<dyn Model>) -> std::io::Result<()> {
+//! # use misan_plugin_budget::{Budget, Paid, Price}; use misan_database::Database; use misan_harness::{model::Model, session::Config}; use std::{path::Path, sync::Arc};
+//! # fn f(mut config: Config, model: Arc<dyn Model>, db: Database) -> std::io::Result<()> {
 //! let price = Price { input: 5_000_000, cached: 500_000, output: 25_000_000 };
-//! // One folder and one limit for all programs of a home.
-//! let budget = Budget::open(Path::new("/home/me/.misan/budget"), Budget::DEFAULT, 60)?;
+//! // One database and one limit for all programs of a home. The folder is where earlier versions kept the count.
+//! let budget = Budget::open(&db, Path::new("/home/me/.misan/budget"), Budget::DEFAULT, 60)?;
 //! // As the model of a session, or as one that an agent can name, and as a plugin.
 //! let paid = Paid::new("cloud", "example.com", model, budget, price).holds(200_000).replies(32_000);
 //! config.models.insert("cloud".into(), Arc::new(paid.clone()));
@@ -15,14 +15,20 @@
 //!
 //! The highest price of a request is taken before it goes out, and put right after it. At 80% of the limit the user hears of it.
 //! What could pass the limit does not go out.
+//!
+//! Inside that limit, a purpose can have one of its own, such as a goal that several agents work for. [`Budget::limit_for`] sets it, and
+//! each [`Paid`] that was given the name with [`Paid::for_purpose`] draws from it, in whatever session or program.
 
 mod count;
 mod price;
+mod purpose;
 
 pub use count::{Budget, Month, Used};
 pub use price::{Money, Price};
+pub use purpose::Purpose;
 
-use crate::count::No;
+use crate::count::{No, Reserved};
+use crate::purpose::News;
 use futures::future::BoxFuture;
 use misan_harness::model::{ErrorKind, Heard, Message, Model, ModelError, Reply, Request};
 use misan_harness::plugin::{Events, Plugin, Registry};
@@ -45,6 +51,7 @@ pub struct Paid {
     service: String,
     model: Arc<dyn Model>,
     budget: Budget,
+    purpose: Option<String>,
     price: Price,
     window: u64,
     max_output: u32,
@@ -55,7 +62,7 @@ impl Paid {
     /// `name` stands in the list of costs, with the service that the model is at.
     pub fn new(name: &str, service: &str, model: Arc<dyn Model>, budget: Budget, price: Price) -> Paid {
         let window = model.window().unwrap_or(1_000_000);
-        Paid { name: name.into(), service: service.into(), model, budget, price, window, max_output: 8_192, events: Arc::default() }
+        Paid { name: name.into(), service: service.into(), model, budget, purpose: None, price, window, max_output: 8_192, events: Arc::default() }
     }
 
     /// How many tokens the service lets it hold, with its reply. No request is thought to cost more than that many, so don't give
@@ -71,36 +78,71 @@ impl Paid {
         self
     }
 
+    /// All of its requests are for this purpose, and draw from the limit that [`Budget::limit_for`] set for it, as those of all others
+    /// for it do. Without such a limit, nothing goes out. The names have to be the same letter by letter.
+    pub fn for_purpose(mut self, name: &str) -> Paid {
+        self.purpose = Some(name.into());
+        self
+    }
+
+    fn events(&self) -> std::sync::MutexGuard<'_, Option<Events>> {
+        self.events.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     fn tell(&self, came: Result<Option<String>, String>) {
         let (text, what) = match came {
             Ok(None) => return,
             Ok(Some(text)) => (text, "warning"),
             Err(why) => (format!("What a request cost was not written down. {why}"), "error"),
         };
-        if let Some(e) = &*self.events.lock().unwrap_or_else(PoisonError::into_inner) {
+        if let Some(e) = &*self.events() {
             e.tell(&text, json!({"budget": what}));
         }
     }
 
+    fn is_heard(&self) -> bool {
+        self.events().as_ref().is_some_and(Events::is_heard)
+    }
+
+    fn reserve(&self, price: Money) -> Result<Reserved, No> {
+        let hears = self.is_heard();
+        let (warning, taken) = match &self.purpose {
+            Some(p) => self.budget.reserve_for(p, hears, &self.name, &self.service, price),
+            None => self.budget.reserve(hears, &self.name, &self.service, price),
+        };
+        self.tell(Ok(warning));
+        if let (Err(No::Out { why, news }), Some(e)) = (&taken, &*self.events()) {
+            let (begin, end, what) = match news {
+                News::Nothing => return taken,
+                News::Gone => ("No request goes out for this any more: ", "", "used up"),
+                News::TooLarge => ("A request did not go out: ", " Smaller ones still go out as long as there is room for them.", "too large"),
+            };
+            e.tell(&format!("{begin}{why}{end}"), json!({"budget": what, "purpose": self.purpose}));
+        }
+        taken
+    }
+
     async fn send(&self, r: Request<'_>, heard: &mut Heard<'_>) -> Result<Reply, ModelError> {
-        // Asking again would not help, so it counts as rejected.
-        let no = |why: String| ModelError::new(ErrorKind::Rejected, format!("Nothing was sent: {why}"));
+        // Asking again would not help, nor would a shorter conversation.
+        let no = |why: String| ModelError::new(ErrorKind::NotAllowed, format!("Nothing was sent: {why}"));
         let most = r.max_output.map_or(self.max_output, |m| m.min(self.max_output));
         let r = Request { max_output: Some(most), ..r };
         let price = self.price.highest(most_tokens(&r).min(self.window), most.into());
-        let (budget, name, service) = (self.budget.clone(), self.name.clone(), self.service.clone());
-        let taken = blocking(move || budget.reserve(&name, &service, price)).await;
-        let (warning, taken) = taken.unwrap_or_else(|why| (None, Err(No::Failed(why))));
-        self.tell(Ok(warning));
+        let paid = self.clone();
+        // Tells the user there too. If the turn is stopped meanwhile, that still runs to its end, and what is told once is not lost.
+        let taken = blocking(move || paid.reserve(price)).await.unwrap_or_else(|why| Err(No::Failed(why)));
         let mut taken = match taken {
             Ok(taken) => taken,
             Err(No::Limit { price, left }) => {
                 let limit = self.budget.limit();
                 return Err(no(format!("this request can cost {price}, and {left} are left of the {limit} for this month.")));
             }
-            Err(No::Failed(why)) => return Err(no(why)),
+            // Like a service that is busy, so whoever asks tries again after a while.
+            Err(No::Busy(why)) => return Err(ModelError { unread: true, ..ModelError::new(ErrorKind::RateLimit, format!("Nothing was sent: {why}")) }),
+            Err(No::Out { why, .. } | No::Failed(why)) => return Err(no(why)),
         };
         taken.sent();
+        let hears = self.is_heard();
         let mut said = false;
         let mut hear = |t: &str| {
             said |= !t.is_empty();
@@ -110,8 +152,9 @@ impl Paid {
             Ok(reply) => reply,
             Err(e) => {
                 // Services charge nothing for what they turn away. Of anything else nobody knows, so the highest price stays.
-                let free = matches!(e.kind, ErrorKind::Auth | ErrorKind::RateLimit | ErrorKind::Rejected) && !said;
-                let work = move || if free { taken.free(); Ok(None) } else { taken.lost() };
+                let free = matches!(e.kind, ErrorKind::Auth | ErrorKind::Credit | ErrorKind::RateLimit | ErrorKind::Rejected | ErrorKind::NotAllowed)
+                    && !said;
+                let work = move || if free { taken.free(); Ok(None) } else { taken.lost(hears) };
                 self.tell(blocking(work).await.and_then(|r| r));
                 return Err(e);
             }
@@ -120,7 +163,7 @@ impl Paid {
         // A service that does not count leaves zeros.
         let counted = u.input > 0 && (u.output > 0 || (reply.text.is_empty() && reply.calls.is_empty()));
         let price = self.price;
-        self.tell(blocking(move || if counted { taken.settle(&price, u) } else { taken.lost() }).await.and_then(|r| r));
+        self.tell(blocking(move || if counted { taken.settle(hears, &price, u) } else { taken.lost(hears) }).await.and_then(|r| r));
         Ok(reply)
     }
 }
@@ -150,9 +193,9 @@ fn most_tokens(r: &Request) -> u64 {
     bytes as u64 + parts as u64 * AROUND_PART + AROUND_ALL + pictures * PICTURE
 }
 
-/// Runs work with files on a thread for that.
+/// Runs work with the database on a thread for that.
 async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Result<T, String> {
-    tokio::task::spawn_blocking(work).await.map_err(|e| format!("The work with the files of the budget failed: {e}."))
+    tokio::task::spawn_blocking(work).await.map_err(|e| format!("The work with the count failed: {e}."))
 }
 
 impl Model for Paid {
@@ -168,6 +211,13 @@ impl Model for Paid {
         Some(self.window)
     }
 
+    fn is_local(&self) -> bool {
+        self.model.is_local()
+    }
+    fn address(&self) -> Option<String> {
+        self.model.address()
+    }
+
     fn reply<'a>(&'a self, r: Request<'a>, heard: &'a mut Heard<'a>) -> BoxFuture<'a, Result<Reply, ModelError>> {
         Box::pin(self.send(r, heard))
     }
@@ -179,13 +229,18 @@ impl Plugin for Paid {
     }
 
     fn register(&self, to: &mut Registry) -> io::Result<()> {
-        let real = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.into());
-        if real(self.budget.folder()).starts_with(real(to.settings().project())) {
+        // What is not there yet counts by the folder that it will be in.
+        let real = |p: &Path| p.ancestors().find_map(|a| Some(a.canonicalize().ok()?.join(p.strip_prefix(a).ok()?))).unwrap_or_else(|| p.into());
+        let project = real(to.settings().project());
+        if [Some(self.budget.old_folder()), self.budget.server()].into_iter().flatten().any(|f| real(f).starts_with(&project)) {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "The folder of the budget must not lie in the project."));
         }
-        // An agent that could change the count could spend what it likes.
-        to.guard(self.budget.folder());
-        *self.events.lock().unwrap_or_else(PoisonError::into_inner) = Some(to.events());
+        // An agent that could change the count could spend what it likes. The password of the database is enough for that.
+        to.guard(self.budget.old_folder());
+        if let Some(server) = self.budget.server() {
+            to.lock_away(server);
+        }
+        *self.events() = Some(to.events());
         Ok(())
     }
 }
