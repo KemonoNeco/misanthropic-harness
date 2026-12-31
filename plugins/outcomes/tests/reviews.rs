@@ -129,6 +129,29 @@ async fn where_two_reviewers_differ_and_what_the_user_allows_after_a_block_is_in
     assert_eq!((pair.differ.of, pair.only_second_allowed, pair.only_first_allowed), (3, 3, 0));
 }
 
+/// If the first model is unsure and another one allows it, the first one didn't allow it. And the history of the session still knows both.
+#[tokio::test]
+async fn of_two_that_judge_in_turn_the_one_that_gave_the_verdict_is_noted() {
+    use misan_harness::review::InTurn;
+    for (small, right) in [(Does::Allow, "small"), (Does::Ask, "large"), (Does::Fail, "large")] {
+        let rig = Rig::new();
+        let both = Arc::new(InTurn::new(Judge::new("small", small), Judge::new("large", Does::Allow)));
+        let mut s = rig
+            .start_with("m-1", rig.options(), |mut c, o| {
+                c.reviewer = Some(o.shadow(both, Some((Judge::new("second", Does::Allow), At::Here))));
+                c.record = rig.recorder();
+                c
+            })
+            .await;
+        s.say("Say hello", [echo("hello")]).await;
+        let first: Vec<_> = reviewed(&s).into_iter().map(|r| (r.first.model, r.first.opinion)).collect();
+        assert_eq!(first, [(right.to_string(), Opinion::Allow)]);
+        let who: Vec<_> = rig.store.decisions(&Default::default(), None, 10).unwrap().into_iter().map(|d| d.who).collect();
+        assert_eq!(who.contains(&"large".to_string()), right == "large", "{who:?}");
+        assert!(who.contains(&"small".to_string()), "{who:?}");
+    }
+}
+
 /// Says who asks: whether that is urgent, and whether its requests would be kept.
 struct Asked(Arc<Script>, std::sync::Mutex<Vec<(bool, bool)>>);
 

@@ -49,7 +49,7 @@ async fn the_second_one_gets_only_what_the_first_is_unsure_about_and_the_user_th
         (away(), block(), true, Some("large is against it: it deletes"), vec![(Model, NoVerdict, "small"), (Model, PassedOn, "large"), by_user]),
         (ask(), ask(), true, Some("what is it?"), vec![(Model, PassedOn, "small"), (Model, PassedOn, "large"), by_user]),
         // The user still hears what the first one saw in it.
-        (ask(), away(), true, Some("what is it?"), vec![(Model, NoVerdict, "large"), (Model, PassedOn, "small"), by_user]),
+        (ask(), away(), true, Some("what is it? (large could not judge it: it is away)"), vec![(Model, NoVerdict, "large"), (Model, PassedOn, "small"), by_user]),
         (None, None, true, Some(""), vec![(Model, NoVerdict, "small"), (Model, NoVerdict, "large"), by_user]),
     ];
     for (n, (first, then, goes_on, asked, right)) in all.into_iter().enumerate() {
