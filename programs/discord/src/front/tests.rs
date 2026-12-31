@@ -1121,7 +1121,7 @@ impl misan_plugin_discord_server::Api for Guild {
         &'a self, method: reqwest::Method, path: &'a str, _: Option<&'a Value>, _: Option<&'a str>,
     ) -> BoxFuture<'a, Result<Value, misan_plugin_discord_server::Failed>> {
         lock(&self.0).push(format!("{method} {path}"));
-        let answer = if path == "/channels/7" { json!({"guild_id": "3"}) } else { json!([]) };
+        let answer = if path == "/channels/7" || path == "/channels/8" { json!({"guild_id": "3"}) } else { json!([]) };
         Box::pin(async move { Ok(answer) })
     }
 }
@@ -1152,6 +1152,43 @@ async fn the_owner_looks_after_the_server_and_is_asked_before_a_kick() {
         tokio::join!(t.hear(OWNER, if yes { "Kick them, again" } else { "Kick them" }), answer);
         assert_eq!(lock(&guild.0).iter().any(|c| c == "DELETE /guilds/3/members/2"), yes, "{:?}", t.result());
     }
+}
+
+#[tokio::test]
+async fn a_message_to_where_it_answers_is_sent_without_asking() {
+    let (t, guild) = with_servers();
+    // The conversation now knows what is in a private folder, and someone else had a say.
+    t.replies([call("Read", json!({"file_path": t.dir.path().join("work/w.txt")}))]);
+    t.hear(OWNER, "Read it").await;
+    t.hear(GUEST, "Hi there").await;
+    for input in [json!({"action": "send", "text": "hello"}), json!({"action": "send", "channel": "7", "text": "hello"})] {
+        lock(&guild.0).clear();
+        t.replies([call("DiscordMessage", input)]);
+        tokio::select! {
+            _ = t.hear(OWNER, "Answer them") => {}
+            (_, asked) = t.question() => panic!("asked: {asked}"),
+        }
+        assert!(!t.result().1, "{:?}", t.result());
+        assert!(lock(&guild.0).iter().any(|c| c == "POST /channels/7/messages"));
+    }
+    // Others read another channel, so the owner is asked first.
+    lock(&guild.0).clear();
+    t.replies([call("DiscordMessage", json!({"action": "send", "channel": "8", "text": "hello"}))]);
+    let no = async {
+        let (id, text) = t.question().await;
+        assert!(text.contains("another computer"), "{text}");
+        t.desk.click(OWNER, &id, false);
+    };
+    tokio::join!(t.hear(OWNER, "Tell the others"), no);
+    assert!(!lock(&guild.0).iter().any(|c| c.starts_with("POST")), "{:?}", t.result());
+    // A key is asked about wherever it goes.
+    t.replies([call("DiscordMessage", json!({"action": "send", "text": "sk-ant-api03-abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJ"}))]);
+    let no = async {
+        let (id, _) = t.question().await;
+        t.desk.click(OWNER, &id, false);
+    };
+    tokio::join!(t.hear(OWNER, "Post the key"), no);
+    assert!(!lock(&guild.0).iter().any(|c| c.starts_with("POST")), "{:?}", t.result());
 }
 
 #[tokio::test]

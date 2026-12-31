@@ -89,6 +89,7 @@ impl View {
             }
             of.push((r.get(3), match r.get(2) {
                 "judge" if r.get(3) => format!("Another agent judged that it is reached: {said}"),
+                "planner" => format!("The planner judged that it is reached: {said}"),
                 "judge" => format!("Another agent found it not complete: {said}"),
                 _ => said.to_string(),
             }));
@@ -170,7 +171,7 @@ fn proof(p: &Proof) -> String {
         Proof::Check { tool, command, time } => format!("{tool} runs without an error within {}: {command}", in_words(*time)),
         Proof::Measure { pattern, percent } => format!("{percent}% of the files that fit {pattern} are checked"),
         Proof::Look => "you look at it".into(),
-        Proof::Judged => "another agent judges it, or you look at it".into(),
+        Proof::Judged => "the planner judges it by a fact, another agent judges it, or you look at it".into(),
     }
 }
 
@@ -184,11 +185,13 @@ fn looked(t: &Try) -> String {
     let who = match t.by {
         Looks::Harness => "The harness tested it",
         Looks::Judge => "Another agent judged it",
+        Looks::Planner => "The planner judged it",
         Looks::User => "You looked at it",
         Looks::Fact => "What it rested on was withdrawn",
     };
     let how = if t.passed { "and it was reached" } else { "and it was not reached" };
-    format!("\n  {who}, {how}.{}", plain(&without_middle(t.said.trim(), LOOK), "    "))
+    let by = t.fact.map_or(String::new(), |f| format!(", by fact {f}"));
+    format!("\n  {who}, {how}{by}.{}", plain(&without_middle(t.said.trim(), LOOK), "    "))
 }
 
 fn printed(c: &Call) -> String {

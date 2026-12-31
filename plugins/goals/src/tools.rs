@@ -1,7 +1,7 @@
 //! The tools with which models work on a task. Each hands something in, and the graph and the program decide what comes of it.
 //!
-//! - **None of them** can change a goal of the user, a proof, a budget or the state of the task, or lift a limit. None closes a goal: that
-//!   is up to its proof. They only reach their own task, and to read the earlier ones that the user named.
+//! - **None of them** can change a goal of the user, a proof, a budget or the state of the task, or lift a limit. Only a planner closes a goal, by a
+//!   fact that it names, and never one of which a test did not pass. They only reach their own task, and to read the earlier ones that the user named.
 //! - **Every text** is kept with the folders that the session had read from, and whether it had heard others ([`Seen`]). A session only gets
 //!   what it may see of that, and what it gets counts as read by it. What it only seems to have read, such as a folder that a command
 //!   names, marks its texts but opens nothing.
@@ -48,7 +48,11 @@ pub struct Tools {
     seen: Seen,
     held: Held,
     claimed: Arc<Mutex<Option<Claimed>>>,
+    reaches: Option<Reaches>,
 }
+
+/// Hands what a call of the planner says to the worker of this item, or says why not. The folders are those that the text can be from.
+pub(crate) type Reaches = Arc<dyn Fn(NodeId, &[PathBuf], &Job) -> Result<(), String> + Send + Sync>;
 
 impl Goals {
     /// The tools for a session with this role and this model. How much the model can hold decides how long an overview is, and one that isn't
@@ -67,7 +71,7 @@ impl Goals {
         let project = PathBuf::from(task.view().info()?.project);
         let open: BTreeSet<_> = project.canonicalize().into_iter().collect();
         let now = Arc::new(Mutex::new(Known { read: open.clone(), open, agreed: BTreeSet::new(), wrote: BTreeSet::new(), state: None }));
-        Ok(Tools { task, who, claim: None, seen: Seen { model, shows: None, now }, held, claimed: Arc::default() })
+        Ok(Tools { task, who, claim: None, seen: Seen { model, shows: None, now }, held, claimed: Arc::default(), reaches: None })
     }
 }
 
@@ -100,6 +104,16 @@ impl Tools {
 
     fn own_item(&self) -> Option<NodeId> {
         if let Role::Worker(item) = self.who { Some(item) } else { None }
+    }
+
+    /// With this, a planner can write to a worker that is at an item.
+    pub(crate) fn reaches(self, reaches: Reaches) -> Tools {
+        Tools { reaches: Some(reaches), ..self }
+    }
+
+    /// What the workers that did at least so many steps for their item did last, as far as this session may see it.
+    pub(crate) fn at_work(&self, least: i64) -> Result<Words, Error> {
+        crate::search::at_work(self.view(), least, &self.seen)
     }
 
     /// The folders that the session had to do with so far.
@@ -411,6 +425,8 @@ enum Action {
     Change,
     Drop,
     Again,
+    Tell,
+    Close,
     Todo,
 }
 
@@ -425,6 +441,7 @@ struct PlanArgs {
     #[serde(default)]
     about: Vec<String>,
     after: Option<Vec<i64>>,
+    fact: Option<i64>,
     #[serde(default)]
     why: String,
 }
@@ -553,19 +570,20 @@ impl Which {
             "Numbers of the saved calls that show it. A wrong number gets you a list of the right ones"});
         let (about, mut fields, required) = match self {
             Which::Plan => (
-                "Changes the plan of the task, one thing at a time. A goal is up to the user, and only its proof closes it.",
+                "Changes the plan of the task, one thing at a time. The goals and their proofs are up to the user.",
                 json!({
-                    "action": {"type": "string", "enum": ["item", "hint", "leave", "change", "drop", "again", "todo"], "description":
+                    "action": {"type": "string", "enum": ["item", "hint", "leave", "change", "drop", "again", "tell", "todo"], "description":
                         "item: add a piece of work for one worker. hint: add something to keep in mind. leave: set leads aside that are not worth following, or not the user's. change: put a new text in \
-                         the place of an item or hint. drop: take one out. again: open an item again that stopped or is done. todo: replace your to-do list"},
-                    "text": text("For item, hint, change and todo. A worker only knows what stands in the item, so say what to do and when \
+                         the place of an item or hint. drop: take one out. again: open an item again that stopped or is done. tell: \
+                         write to the worker that is at an item, who reads it before the next step and goes on. todo: replace your to-do list"},
+                    "text": text("For item, hint, change, tell and todo. A worker only knows what stands in the item, so say what to do and when \
                                   it is done"),
-                    "id": number("For change, drop and again: the item or hint"),
+                    "id": number("For change, drop, again and tell: the item or hint"),
                     "goal": number("For item: the goal, criterion or item that it is a part of, if there are several goals"),
                     "about": {"type": "array", "items": {"type": "string"}, "description": "For item and leave: the names of the leads, exactly as the record has them"},
                     "after": {"type": "array", "items": {"type": "integer"}, "description": "For item and change: the numbers of the items that have to be done first, and of the \
                               facts that it follows from, as GoalPlan or the record told them, not counted by yourself. It waits for these, and its worker gets what they brought. With change, leave it out to keep them, or give an empty list"},
-                    "why": text("For leave, change, drop and again: the reason")
+                    "why": text("For leave, change, drop and again: the reason. For close: how the fact shows that it is reached")
                 }),
                 json!(["action"]),
             ),
@@ -632,6 +650,16 @@ impl Which {
                 brings.join(", ")
             );
             fields["brought"] = json!({"type": "array", "items": {"type": "string"}, "description": about});
+        }
+        // Who does the work doesn't judge it.
+        if let (Which::Plan, Role::Planner) = (self, who) {
+            let action = &mut fields["action"];
+            if let Some(all) = action["enum"].as_array_mut() {
+                all.push("close".into());
+            }
+            action["description"] = format!("{}. close: say that a goal or a criterion is reached, by a fact", action["description"].as_str().unwrap_or_default()).into();
+            fields["fact"] = number("For close: the fact that shows it");
+            fields["id"] = number("For change, drop, again and tell: the item or hint. For close: the goal or criterion");
         }
         let schema = json!({"type": "object", "properties": fields, "required": required, "additionalProperties": false});
         Spec::new(self.name(), about, schema)
@@ -709,7 +737,7 @@ impl Tool for GoalTool {
     fn plan(&self, input: &Value, project: &Path) -> Result<Plan, String> {
         let hands_over = match self.which.ask(input)? {
             // Other agents read all of these, so none may hold what this one may not do.
-            Ask::Plan(a) => Some(format!("{}\n{}", a.text, a.why)),
+            Ask::Plan(a) => Some(format!("{}\n{}", a.text, a.why).trim().into()),
             Ask::Note(a) => Some(a.leads.iter().fold(a.text, |t, l| format!("{t}\n{} {}", l.what, l.name))),
             Ask::Done(a) => Some(a.text),
             Ask::Withdraw(a) => Some(a.why),
@@ -799,6 +827,34 @@ impl Tools {
             Kind::Goal | Kind::Criterion => format!("#{id} is a {} of the user, and this needs {wanted}. Only its proof closes it, and only the user changes it.", node.kind),
             other => format!("#{id} is a {other}, and this needs {wanted}."),
         })
+    }
+
+    /// Whether all work on a goal came to an end, and nobody has to follow a lead any more.
+    fn nothing_left(&self, goal: NodeId) -> Result<(), String> {
+        let graph = self.view().own_graph().map_err(say)?;
+        let mut all = BTreeSet::from([goal]);
+        // What is a part of it, and the parts of those.
+        loop {
+            let parts: Vec<_> = graph.links.iter().filter(|l| l.what == What::PartOf && all.contains(&l.to) && !all.contains(&l.from)).map(|l| l.from).collect();
+            if parts.is_empty() {
+                break;
+            }
+            all.extend(parts);
+        }
+        let is_open = |n: &&crate::Node| n.kind == Kind::Item && all.contains(&n.id) && !matches!(n.state, State::Done | State::Dropped);
+        let open: Vec<_> = graph.nodes.iter().filter(is_open).map(|n| format!("#{} ({})", n.id, n.state)).collect();
+        if !open.is_empty() {
+            return Err(format!("These items are not done: {}. Wait for them, or drop them with the reason.", open.join(", ")));
+        }
+        // Leads belong to the whole task, so the last goal to be closed answers for them.
+        let is_last = graph.nodes.iter().filter(|n| n.kind == Kind::Goal && n.state == State::Open).count() < 2;
+        let is_seen = |t: &&crate::Thing| t.by.iter().any(|(id, _)| graph.nodes.iter().any(|n| n.id == *id && self.may_see(&n.folders)));
+        let leads: Vec<_> = graph.leads().into_iter().filter(|_| is_last).filter(is_seen).map(|t| cut(&t.name, 80)).collect();
+        if !leads.is_empty() {
+            let more = if leads.len() > 10 { format!(" and {} more", leads.len() - 10) } else { String::new() };
+            return Err(format!("Nobody looked at these leads: {}{more}. Add items for them, or set them aside with the action leave.", leads.iter().take(10).copied().collect::<Vec<_>>().join(", ")));
+        }
+        Ok(())
     }
 
     /// The only open goal, or else none.
@@ -901,6 +957,45 @@ impl Tools {
                 let text = format!("Left aside, {}: {}", a.about.join(", "), a.why.trim());
                 let id = self.task.add(&NewNode { things, ..self.node(Kind::Hint, &text, job)? }).map_err(say)?;
                 Ok(format!("They are left aside with hint #{id}. Drop that to follow them after all."))
+            }
+            Action::Tell => {
+                let of = self.find(id.ok_or("Say in `id` which one.")?, &[Kind::Item])?;
+                if a.text.trim().is_empty() {
+                    return Err("Say in `text` what the worker should know.".into());
+                }
+                let reaches = self.reaches.as_ref().ok_or("Nobody else is at work here.")?;
+                if of.state != State::Claimed {
+                    return Err(format!("#{} is {}, so nobody is at it. To give it another text, use change.", of.id, of.state));
+                }
+                reaches(of.id, &self.words(&a.text, job).folders, job)?;
+                Ok(format!("The worker at #{} reads it before the next step. Whoever takes the item later doesn't, so what has to stay belongs into the item.", of.id))
+            }
+            Action::Close => {
+                if self.who != Role::Planner {
+                    return Err("Say with GoalDone that a goal is reached. Its proof shows it then.".into());
+                }
+                let of = self.find(id.ok_or("Say in `id` which goal or criterion.")?, &[Kind::Goal, Kind::Criterion]).map_err(|_| "Say in `id` which goal or criterion.")?;
+                if of.state != State::Open {
+                    return Err(format!("#{} is {} already.", of.id, of.state));
+                }
+                if of.proof == Some(crate::Proof::Look) {
+                    return Err(format!("Only the user can say that #{} is reached, since they want to look at it themselves.", of.id));
+                }
+                let fact = self.find(NodeId(a.fact.ok_or("Say in `fact` the number of the fact that shows that it is reached.")?), &[Kind::Fact])?;
+                if a.why.trim().is_empty() {
+                    return Err("Say in `why` how this fact shows that it is reached.".into());
+                }
+                if of.kind == Kind::Goal {
+                    self.nothing_left(of.id)?;
+                }
+                let bad = self.view().changed_frozen().map_err(say)?;
+                if !bad.is_empty() {
+                    return Err(format!("Files that the user froze are different, so nothing can be closed:\n{}", bad.join("\n")));
+                }
+                Ok(match self.task.judged_by(of.id, fact.id, self.words(&a.why, job)).map_err(say)? {
+                    None => format!("#{} is reached, judged by you, by fact #{}.", of.id, fact.id),
+                    Some(left) => format!("Saved, but #{} is still open. {left} The harness runs what is to be tested once you end your turn and no item is open.", of.id),
+                })
             }
             Action::Todo => {
                 self.task.set_todo(&self.words(&a.text, job)).map_err(say)?;
