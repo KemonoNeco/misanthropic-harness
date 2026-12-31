@@ -1047,3 +1047,25 @@ async fn a_map_shows_what_belongs_to_what_and_what_uses_it() {
     assert!(!w.all.call(&tools, "GoalNote", json!({"text": "y", "calls": [call], "leads": again})).await.1);
     assert_eq!(ties().len(), 6);
 }
+
+/// The record names what other goals of the project found, so a link can go there, and doesn't cost the note.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_link_can_go_to_what_another_goal_found() {
+    let w = work();
+    let ours = w.tools(Role::Planner);
+    let leads = json!([{"what": "function", "name": "billing"}]);
+    assert!(!w.all.call(&ours, "GoalNote", json!({"text": "One", "calls": [w.saved("")], "leads": leads})).await.1);
+    let project = w.all.project().to_str().unwrap().into();
+    let id = w.goals.add(&NewTask { project, ..new("Another goal") }).unwrap();
+    let _running = w.goals.start_next(2).unwrap().unwrap();
+    let tools = w.goals.tools(id, Role::Planner, local()).unwrap();
+    beside(&w.place, &format!("INSERT INTO goal_calls(task, by, session, tool, input, output, ran) VALUES({id}, 'theirs', 's', 'Read', 'a.rs', 'x', TRUE)"));
+    let call = count(&w.place, "SELECT id FROM goal_calls WHERE by = 'theirs'");
+    let leads = json!([{"what": "function", "name": "orders", "uses": ["billing"]}, {"what": "function", "name": "carts", "uses": ["billing"]}]);
+    let (said, error) = w.all.call(&tools, "GoalNote", json!({"text": "Two", "calls": [call], "leads": leads})).await;
+    assert!(!error && !said.contains("no function"), "{said}");
+    let things = w.goals.task(id, "x").unwrap().unwrap().view().graph().unwrap().things;
+    let mut all: Vec<_> = things.iter().map(|t| (t.name.as_str(), t.ties.iter().map(|(_, _, o)| o.as_str()).collect::<Vec<_>>())).collect();
+    all.sort();
+    assert_eq!(all, [("billing", vec![]), ("carts", vec!["billing"]), ("orders", vec!["billing"])]);
+}

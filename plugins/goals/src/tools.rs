@@ -1162,6 +1162,8 @@ impl Tools {
         // Those of this list first, wherever they stand in it. A name that is wrong costs its link, and not all that was found.
         let (found, mut loose, mut known): (Vec<Pointer>, _, HashMap<String, Option<Pointer>>) =
             (out.iter().map(|o| o.thing.clone()).collect(), vec![], HashMap::new());
+        let own: Vec<Pointer> = self.view().own_graph().map_err(say)?.things.into_iter().map(pointer).collect();
+        let mut theirs: Vec<Pointer> = vec![];
         for (l, lead) in all.iter().zip(&mut out) {
             let links = l.from.iter().map(|n| (Tie::FoundBy, n)).chain(l.part_of.iter().map(|n| (Tie::PartOf, n))).chain(l.uses.iter().map(|n| (Tie::Uses, n)));
             for (tie, name) in links {
@@ -1172,12 +1174,19 @@ impl Tools {
                 };
                 match other {
                     Some(o) if (&o.what, &o.name) == (&lead.thing.what, &lead.thing.name) => {}
-                    Some(o) => lead.ties.push((tie, o.what, o.name)),
+                    Some(o) => {
+                        // One that only another goal of the project found gets into the map of this one with it.
+                        if !own.iter().chain(&found).any(|p| (&p.what, &p.name) == (&o.what, &o.name)) && !theirs.contains(&o) {
+                            theirs.push(o.clone());
+                        }
+                        lead.ties.push((tie, o.what, o.name));
+                    }
                     None if loose.contains(&name) => {}
                     None => loose.push(name),
                 }
             }
         }
+        out.extend(theirs.into_iter().map(|thing| Lead { thing, ties: vec![], outside: false }));
         // Where a service or an operation belongs shows in its address, also if nobody says it.
         let is_open = |l: &Lead| is_on_network(&l.thing.what) && !l.ties.iter().any(|(tie, ..)| *tie == Tie::PartOf);
         if out.iter().any(is_open) {
