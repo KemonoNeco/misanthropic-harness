@@ -58,8 +58,16 @@ pub(crate) fn place(project: &Path, given: &str) -> Result<(String, String), Str
     })
 }
 
-/// The words of a text in small letters, and of each whether a path goes on behind it, as behind `src` in `src/api`.
-fn words(text: &str) -> Vec<(String, bool)> {
+/// A word of a text, in small letters.
+struct Word {
+    text: String,
+    /// A path goes on behind it, as behind `src` in `src/api`.
+    goes_on: bool,
+    /// A part of the sentence ends behind it, with a comma, a full stop or the like.
+    ends: bool,
+}
+
+fn words(text: &str) -> Vec<Word> {
     let mut found = vec![];
     let mut left = text;
     while let Some(start) = left.find(char::is_alphanumeric) {
@@ -68,7 +76,14 @@ fn words(text: &str) -> Vec<(String, bool)> {
         left = &word[end..];
         let mut next = left.chars();
         let slash = matches!(next.next(), Some('/' | '\\'));
-        found.push((word[..end].to_lowercase(), slash && next.next().is_some_and(|c| c.is_alphanumeric() || matches!(c, '.' | '_' | '-'))));
+        let goes_on = slash && next.next().is_some_and(|c| c.is_alphanumeric() || matches!(c, '.' | '_' | '-'));
+        // The dot in `notes.md` ends nothing.
+        let gap = &left[..left.find(char::is_alphanumeric).unwrap_or(left.len())];
+        let stops = |(at, c): (usize, char)| match c {
+            '.' | '-' => gap[at + 1..].chars().next().is_none_or(char::is_whitespace),
+            c => ",;:!?()\n\u{2013}\u{2014}".contains(c),
+        };
+        found.push(Word { text: word[..end].to_lowercase(), goes_on, ends: left.len() == gap.len() || gap.char_indices().any(stops) });
     }
     found
 }
@@ -89,18 +104,18 @@ pub(crate) enum Quote {
 /// Whether one of these texts of the user has the words of the quote in a row, and whether they name one of these parts of a path there.
 /// Case and signs don't count.
 pub(crate) fn quote<'a>(quote: &str, parts: &[String], texts: impl Iterator<Item = &'a str>) -> Quote {
-    let plain = |t: &str| words(t).into_iter().map(|(w, _)| w).collect::<Vec<_>>();
+    let plain = |t: &str| words(t).into_iter().map(|w| w.text).collect::<Vec<_>>();
     let (quote, parts) = (plain(quote), parts.iter().map(|p| plain(p)).filter(|p| !p.is_empty()).collect::<Vec<_>>());
     let (mut found, mut is_free) = (Quote::Not, false);
     for text in texts.filter(|_| !quote.is_empty()) {
         let text = words(text);
-        for (from, said) in text.windows(quote.len()).enumerate().filter(|(_, said)| said.iter().map(|(w, _)| w).eq(&quote)) {
+        for (from, said) in text.windows(quote.len()).enumerate().filter(|(_, said)| said.iter().map(|w| &w.text).eq(&quote)) {
             // Who names `src/api` doesn't mean all of `src`.
             let named = |p: &Vec<String>| {
-                let is_it = |w: &[(String, bool)]| w.iter().map(|(w, _)| w).eq(p) && !w[p.len() - 1].1;
-                said.windows(p.len()).enumerate().filter(|(_, w)| is_it(w)).map(|(at, _)| from + at).collect::<Vec<_>>()
+                let is_it = |w: &[Word]| w.iter().map(|w| &w.text).eq(p) && !w[p.len() - 1].goes_on;
+                said.windows(p.len()).enumerate().filter(|(_, w)| is_it(w)).map(|(at, _)| (from + at, from + at + p.len())).collect::<Vec<_>>()
             };
-            let (free, held): (Vec<_>, Vec<_>) = parts.iter().flat_map(named).partition(|at| is_let(&text[..*at], &parts));
+            let (free, held): (Vec<_>, Vec<_>) = parts.iter().flat_map(named).partition(|(at, end)| is_let(&text, *at, *end, &parts));
             if !held.is_empty() {
                 return Quote::Names;
             }
@@ -111,19 +126,28 @@ pub(crate) fn quote<'a>(quote: &str, parts: &[String], texts: impl Iterator<Item
     if is_free { Quote::May } else { found }
 }
 
-/// Whether these words let what comes right behind them be changed, such as "change nothing but" or "write only to". Without a no before it, as
-/// in "change all but", it is the other way round. `parts` can stand between them, as the folder that a file is in.
-fn is_let(before: &[(String, bool)], parts: &[Vec<String>]) -> bool {
-    let is = |w: &(String, bool), all: &[&str]| all.contains(&w.0.as_str());
-    let is_between = |w: &&(String, bool)| is(w, &["the", "a", "file", "files", "folder", "in", "to", "for", "from", "of", "than"]) || parts.iter().flatten().any(|p| *p == w.0);
-    let before = &before[..before.len() - before.iter().rev().take_while(is_between).count()];
-    let Some((last, before)) = before.split_last() else { return false };
-    let is_no = |w: &(String, bool)| is(w, &["nothing", "no", "not", "never", "nobody", "none", "don", "cannot", "without"]);
-    let has_no = before.iter().rev().take(6).any(is_no);
-    if is(last, &["but", "except", "besides", "apart", "aside", "other", "outside"]) {
-        return has_no;
+/// Whether the words around this name, from `at` to `end`, let it be changed, such as "change nothing but notes.md" or "write only to notes.md".
+/// Only if they can hardly mean anything else, since a limit that the user did set would else not hold: all of it is one part of a sentence,
+/// and no more is said of the name behind it. `parts` can stand between, as the folder that a file is in.
+fn is_let(text: &[Word], at: usize, end: usize, parts: &[Vec<String>]) -> bool {
+    let is = |w: &Word, all: &[&str]| all.contains(&w.text.as_str());
+    let is_part = |w: &Word| parts.iter().flatten().any(|p| *p == w.text);
+    let more = text[end..].iter().take_while(|w| is_part(w)).count();
+    if !text[end + more - 1].ends {
+        return false;
     }
-    is(last, &["only"]) && !has_no && before.last().is_some_and(|w| is(w, &["change", "edit", "write", "modify", "touch", "create"]))
+    let is_between = |w: &&Word| is_part(w) || is(w, &["the", "a", "file", "folder", "in", "to", "from", "of", "than"]);
+    let between = text[..at].iter().rev().take_while(is_between).count();
+    // What belongs to it without a comma or a full stop, the nearest first.
+    let mut before = text[..at].iter().rev().take_while(|w| !w.ends);
+    let Some(last) = before.nth(between) else { return false };
+    let before: Vec<_> = before.take(8).collect();
+    let has_no = before.iter().any(|w| is(w, &["nothing", "no", "not", "never", "nobody", "don"]));
+    if is(last, &["but", "except", "besides", "apart", "aside", "other", "outside"]) {
+        // Right behind what may not be changed, since "but" can also begin something new.
+        return has_no && before.first().is_some_and(|w| is(w, &["nothing", "anything", "else", "file", "files", "folder", "folders"]));
+    }
+    is(last, &["only"]) && !has_no && before.first().is_some_and(|w| is(w, &["change", "edit", "write", "modify", "touch", "create"]))
 }
 
 /// By what the user can have named this path: each folder on the way to it from the project, since it lies in that, and its last part, also
@@ -595,7 +619,10 @@ mod tests {
             let path = if may.contains("docs") { "docs/notes.md" } else { "notes.md" };
             assert_eq!(of(may, path), Quote::May, "{may}");
         }
-        for no in ["Change all but notes.md", "Only notes.md must stay as it is", "Don't change notes.md", "Change nothing but a.md, but leave notes.md alone", "You may edit anything except notes.md"] {
+        for no in ["Change all but notes.md", "Only notes.md must stay as it is", "Don't change notes.md", "Change nothing but a.md, but leave notes.md alone", "You may edit anything except notes.md",
+            "Don't refactor anything, but notes.md must not change.", "Don't refactor anything but notes.md must not change.", "No new dependencies. But notes.md stays as it is.",
+            "Do not break the build, but notes.md is off limits.", "Do not break the build but notes.md is off limits", "Fix it without tests if you like, but notes.md is frozen.",
+            "Never mind the docs, leave aside notes.md and do not touch it.", "Don't change any file, except notes.md, which nobody may even read"] {
             assert_eq!(of(no, "notes.md"), Quote::Names, "{no}");
         }
         // It is named once as what may change, and once as what may not.
