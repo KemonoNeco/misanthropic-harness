@@ -100,7 +100,15 @@ async fn finds_in_the_area_are_leads() {
     assert_eq!(leads, ["mail.shop.example"]);
     let mut outside: Vec<_> = graph.things.iter().filter(|t| t.outside).map(|t| t.name.as_str()).collect();
     outside.sort();
-    assert_eq!(outside, ["mx.other.example", "x.pay.shop.example"]);
+    // With the domain that the first is below, which nobody named and nobody is offered.
+    assert_eq!(outside, ["mx.other.example", "other.example", "x.pay.shop.example"]);
+    let offers = || h.targets.command(&format!("offers {}", goal.0), Some(&goals)).unwrap();
+    assert!(offers().contains("- mx.other.example, from shop.example") && !offers().contains("- other.example"), "{}", offers());
+    // Once a record names it, it is one like others.
+    h.names.record("mail.shop.example", Kind::Cname, &["other.example."]);
+    let run = kit.run([calls(&[("TargetDns", json!({"name": "mail.shop.example"}))])], []).await;
+    assert!(!run.results[0].error, "{:?}", run.results);
+    assert!(offers().contains("- other.example, from mail.shop.example"), "{}", offers());
 }
 
 #[tokio::test]

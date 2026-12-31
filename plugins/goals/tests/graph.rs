@@ -452,3 +452,18 @@ fn a_node_that_is_said_again_brings_no_older_version_back() {
     assert_eq!(task.add(&more).unwrap(), fact);
     assert_eq!(sums(), [Some(now), Some(old)]);
 }
+
+/// Else the new one would wait for the one that is given up for it.
+#[test]
+fn nothing_comes_after_what_it_takes_the_place_of() {
+    let (_dir, place) = place();
+    let goals = open(&place);
+    let task = goals.task(goals.add(&new("a")).unwrap(), "p").unwrap().unwrap();
+    let ids: Vec<NodeId> = (0..2).map(|n| task.add(&node(&n.to_string(), Kind::Item, "x")).unwrap()).collect();
+    let after = |by: &str, of: NodeId| NewNode { links: vec![(What::After, of)], ..node(by, Kind::Item, "better") };
+    let refused = task.replace(ids[1], &after("itself", ids[1]), "clearer").unwrap_err().to_string();
+    assert!(refused.contains("can't come after it"), "{refused}");
+    assert_eq!(task.view().graph().unwrap().nodes.iter().filter(|n| n.kind == Kind::Item && n.state == State::Open).count(), 2);
+    let new = task.replace(ids[1], &after("other", ids[0]), "clearer").unwrap();
+    assert!(task.view().graph().unwrap().links.iter().any(|l| l.from == new && l.what == What::After && l.to == ids[0]));
+}

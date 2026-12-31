@@ -2321,11 +2321,12 @@ impl Guard {
         let safe = match &plan.access {
             Access::Read(_) | Access::Own => true,
             Access::Change(p) | Access::Within(p) => self.settings.may_change(p),
-            Access::Outside => plan.only_looks,
+            Access::Outside => plan.only_looks || plan.answers,
             Access::Shell(_) | Access::Web(_) => false,
         };
         if safe {
             return Ok(unasked(plan, match plan.access {
+                _ if plan.answers => "part of the answer",
                 Access::Change(_) => "change in the project",
                 Access::Within(_) => "kept in by a fence or container",
                 _ => "only reads, or stays in the harness",

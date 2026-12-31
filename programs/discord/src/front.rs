@@ -156,6 +156,7 @@ impl Front for Discord {
             server::tools(server::Access {
                 api: api.clone(),
                 owner,
+                answers_in: thread,
                 owner_asks: Arc::new(move || speaker() == owner),
                 // Without a message, such as for a task that is due after a restart, it is the thread.
                 here: Arc::new(move || Some(lock(&at).message).filter(|m| m.0 != 0).unwrap_or((thread, 0))),

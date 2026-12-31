@@ -198,6 +198,11 @@ pub async fn run(kind: Kind, access: &Access, input: &Value) -> Result<String, S
             done
         }
         Kind::Message => {
+            let mut input = input.clone();
+            if action == "send" && id(&input, "channel")?.is_none() {
+                input["channel"] = access.answers_in.to_string().into();
+            }
+            let input = &input;
             let (at, _) = channel(access, input).await?;
             match action {
                 "send" => {
@@ -205,7 +210,7 @@ pub async fn run(kind: Kind, access: &Access, input: &Value) -> Result<String, S
                     let sent = act(Method::POST, format!("/channels/{at}/messages"), Some(body)).await?;
                     let sent = sent["id"].as_str().unwrap_or("?");
                     // Else the answer often says the same once more.
-                    let again = if at == (access.here)().0.to_string() { " It is in this channel, so don't say it again in your answer." } else { "" };
+                    let again = if at == access.answers_in.to_string() { " It is in this channel, so don't say it again in your answer." } else { "" };
                     Ok(format!("Sent, as message {sent}.{again}"))
                 }
                 "purge" => purge(access, &at, input, reason).await,

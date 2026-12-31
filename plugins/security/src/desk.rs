@@ -173,11 +173,8 @@ fn offers(goals: &Goals, goal: TaskId) -> Result<String, String> {
     let graph = task.view().graph().map_err(|e| e.to_string())?;
     let all: Vec<_> = graph.things.iter().filter(|t| t.outside && [assets::NAME, assets::ADDRESS, assets::SERVICE].contains(&t.what.as_str())).collect();
     // A domain that is only there for the names below it was not found itself.
-    let is_group = |t: &&Thing| {
-        let holds = |o: &Thing| o.ties.iter().any(|(tie, what, name)| *tie == Tie::PartOf && o.what == assets::NAME && *what == t.what && *name == t.name);
-        t.ties.is_empty() && graph.things.iter().any(holds)
-    };
-    let all: Vec<_> = all.into_iter().filter(|t| !is_group(t)).collect();
+    let derived = Records::open(goals.database().clone()).and_then(|r| r.derived(goal)).map_err(|e| e.to_string())?;
+    let all: Vec<_> = all.into_iter().filter(|t| t.what != assets::NAME || !derived.contains(&t.name)).collect();
     if all.is_empty() {
         return Ok(format!("Goal {goal} found nothing outside of the list."));
     }
