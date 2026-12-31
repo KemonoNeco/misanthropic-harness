@@ -599,6 +599,8 @@ pub struct Thing {
     pub outside: bool,
     /// Whether it was found, to be looked at. A file that only a call or a number was about is no lead.
     pub is_lead: bool,
+    /// The nodes that make it a lead.
+    pub found_by: Vec<NodeId>,
     /// The facts of other goals of the project that looked at it as it is now. Only for leads.
     pub before: Vec<(TaskId, NodeId)>,
 }
@@ -639,6 +641,29 @@ impl Graph {
     pub fn criteria(&self, goal: NodeId) -> Vec<&Node> {
         let is_part = |n: &Node| self.links.iter().any(|l| l.from == n.id && l.what == What::PartOf && l.to == goal);
         self.nodes.iter().filter(|n| n.kind == Kind::Criterion && n.state != State::Dropped && is_part(n)).collect()
+    }
+
+    /// Only what stands in the nodes that `node` lets through, and of that only the things that `thing` does. For a reader who may not know of the rest:
+    /// neither a name nor a count of it is left. A thing keeps what led to it only if all nodes about it are there, since nobody notes which of them
+    /// said so. What other goals looked at is up to the caller.
+    pub fn only(&self, node: impl Fn(&Node) -> bool, thing: impl Fn(&Thing) -> bool) -> Graph {
+        let nodes: Vec<Node> = self.nodes.iter().filter(|n| node(n)).cloned().collect();
+        let has = |id: &NodeId| nodes.iter().any(|n| n.id == *id);
+        let links = self.links.iter().filter(|l| has(&l.from) && has(&l.to)).cloned().collect();
+        let mut things = vec![];
+        for t in &self.things {
+            let by: Vec<_> = t.by.iter().filter(|(id, _)| has(id)).cloned().collect();
+            if by.is_empty() || !thing(t) {
+                continue;
+            }
+            let ties = if by.len() == t.by.len() { t.ties.clone() } else { vec![] };
+            let found_by: Vec<_> = t.found_by.iter().copied().filter(|id| has(id)).collect();
+            things.push(Thing { by, ties, is_lead: !found_by.is_empty(), found_by, ..t.clone() });
+        }
+        let known: Vec<_> = things.iter().map(|t| (t.what.clone(), t.name.clone())).collect();
+        things.iter_mut().for_each(|t| t.ties.retain(|(_, what, name)| known.iter().any(|(w, n)| (w, n) == (what, name))));
+        let brought = self.brought.iter().filter(|(id, _)| has(id)).cloned().collect();
+        Graph { nodes, links, things, brought }
     }
 
     /// Whether anyone looked at this thing as it is now, by its checksum. What was withdrawn, turned down or dropped since

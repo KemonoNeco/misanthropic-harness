@@ -208,7 +208,7 @@ pub fn list() -> Value {
         tool(
             "list_leads",
             "List open leads",
-            "Lists what the agents of all goals, or of one, found and nobody looked at yet, with what led there. No work item is about these. Those that lie \
+            "Lists what the agents of all goals that have not ended, or of the one that you name, found and nobody looked at yet, with what led there. No work item is about these. Those that lie \
              outside of what the user allowed stand apart, since they wait for the user.",
             json!({"goal": number("Only of this goal"), "from": from}),
             json!([])

@@ -274,7 +274,7 @@ async fn a_fact_rests_on_saved_calls_and_not_on_what_a_model_says() {
     // Where the call was from holds for what rests on it, and the harness's checksum stands in the map.
     assert!(fact.from_others && fact.folders.contains(&PathBuf::from("/elsewhere")), "{fact:?}");
     let graph = w.task().view().graph().unwrap();
-    assert_eq!(graph.things, [Thing { what: "file".into(), name: "src/a.rs".into(), by: vec![(fact.id, Some("ab".repeat(32)))], ties: vec![], outside: false, is_lead: false, before: vec![] }]);
+    assert_eq!(graph.things, [Thing { what: "file".into(), name: "src/a.rs".into(), by: vec![(fact.id, Some("ab".repeat(32)))], ties: vec![], outside: false, is_lead: false, found_by: vec![], before: vec![] }]);
     assert!(graph.links.contains(&Link { from: fact.id, what: What::Supports, to: w.goal }));
 }
 

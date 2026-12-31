@@ -541,30 +541,20 @@ impl<'a> Answers<'a> {
         Ok(())
     }
 
-    /// The map of a goal with only what the client may see of it, so that neither a name nor a count tells of the rest. What it says of that is
-    /// counted by the harness itself ([`Graph::coverage`] and [`Graph::leads`]).
+    /// The map of a goal with only what the client may see of it ([`Graph::only`]), also of what other goals looked at. What it says of that is counted
+    /// by the harness itself ([`Graph::coverage`] and [`Graph::leads`]).
     fn map(&self, goals: &Goals, s: &Seen, page: &Page, others: &mut Others) -> Result<Graph, No> {
-        let nodes: Vec<Node> = s.graph.nodes.iter().filter(|n| page.sees_node(s, n)).cloned().collect();
-        let mut things = vec![];
-        for t in &s.graph.things {
-            let by: Vec<_> = t.by.iter().filter(|(id, _)| nodes.iter().any(|n| n.id == *id)).cloned().collect();
-            if by.is_empty() || !page.sees_thing(s, t) {
-                continue;
-            }
-            // A file is a lead since a fact or an item named it. If that one is held back, so is that it is a lead.
-            let names = |(id, sum): &(NodeId, Option<String>)| sum.is_none() && nodes.iter().any(|n| n.id == *id && matches!(n.kind, Kind::Fact | Kind::Item));
-            let is_lead = t.is_lead && (t.what != "file" || by.iter().any(names));
+        let mut map = s.graph.only(|n| page.sees_node(s, n), |t| page.sees_thing(s, t));
+        for t in &mut map.things {
             let mut before = vec![];
-            for (task, node) in t.before.iter().filter(|_| is_lead) {
+            for (task, node) in t.before.iter().filter(|_| t.is_lead) {
                 if self.sees_other(goals, *task, *node, page, others)? {
                     before.push((*task, *node));
                 }
             }
-            things.push(Thing { by, is_lead, before, ..t.clone() });
+            t.before = before;
         }
-        let known: Vec<_> = things.iter().map(|t| (t.what.clone(), t.name.clone())).collect();
-        things.iter_mut().for_each(|t| t.ties.retain(|(_, what, name)| known.iter().any(|(w, n)| (w, n) == (what, name))));
-        Ok(Graph { nodes, links: s.graph.links.clone(), things, brought: vec![] })
+        Ok(map)
     }
 
     /// Whether the client may see this node of another goal. Each goal is looked up once.
@@ -586,7 +576,8 @@ impl<'a> Answers<'a> {
     fn leads(&self, goals: &Goals, goal: Option<i64>, page: &mut Page) -> Result<(), No> {
         let all = match goal {
             Some(id) => vec![self.one(goals, id, page)?],
-            None => self.all(goals, page)?,
+            // What an ended goal left open is no work by itself. A new goal of the project hears of it.
+            None => self.all(goals, page)?.into_iter().filter(|s| !s.info.state.has_ended()).collect(),
         };
         let (mut is_empty, mut others) = (true, Others::new());
         for s in all {
