@@ -4,7 +4,7 @@
 use super::{lock, Cause, ForOwner, Front, Host, Known};
 use futures::future::BoxFuture;
 use misan_harness::guard::{Answer, Approver, Choice, Question, Secret, SecretAsk};
-use misan_plugin_goals::{Desk, Order};
+use misan_plugin_goals::Desk;
 use misan_plugin_security::is_test;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
@@ -80,7 +80,8 @@ impl<F: Front> Host<F> {
             let news: Arc<Mutex<ForOwner>> = self.for_owner.clone();
             // Without the marks around it, since more comes behind it.
             let before = format!("{} ", self.front.command("goal").trim_matches('`'));
-            a.goals(&before, Arc::new(user), move |text| lock(&news).waiting.push(text.into())).await
+            let goals = a.goals(&before, Arc::new(user), move |text| lock(&news).waiting.push(text.into())).await?;
+            Ok::<_, String>(goals.leaves(|title| is_test(title).then(|| "A security test only begins at your computer. Elsewhere it can be shown, paused and stopped.".into())))
         };
         self.goals.get_or_try_init(begin).await
     }
@@ -88,12 +89,6 @@ impl<F: Front> Host<F> {
     /// Does what the owner typed about their goals. The answer can be about all that they do, so show it to nobody else.
     pub async fn goal(&self, typed: &str) -> String {
         let done = async {
-            let order = if ["help", "?"].contains(&typed.trim()) { None } else { Some(Order::of(typed, &[])?) };
-            if let Some(Order::Set(w) | Order::Suggest(w)) = &order {
-                if is_test(&w.goal) {
-                    return Err("A security test only begins at your computer.".into());
-                }
-            }
             self.goals().await?.command(typed).await
         };
         done.await.unwrap_or_else(|e: String| e)

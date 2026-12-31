@@ -755,3 +755,27 @@ async fn a_goal_that_is_typed_elsewhere_begins_pauses_and_waits_after_a_restart(
     assert!(posted.iter().any(|(at, t)| *at == DIRECT && t.contains("Goal 1 waits: Have a file. !goal go 1 goes on")), "{posted:?}");
     host.close().await;
 }
+
+/// One that was begun at the computer goes on only there, whatever the owner types elsewhere.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_security_test_from_the_computer_does_not_go_on_elsewhere() {
+    if misan_plugin_security::Targets::of_user().is_some_and(|t| t.is_on()) {
+        eprintln!("SKIPPED a_security_test_from_the_computer_does_not_go_on_elsewhere: whoever runs this has turned security tests on");
+        return;
+    }
+    let (dir, town) = (tempfile::tempdir().unwrap(), Arc::new(Town::default()));
+    let friend = Arc::new(Friend::default());
+    let desk = open(&dir.path().join(format!("data/assistant-{OWNER}")), "http://127.0.0.1:1/v1", &friend).goals("/goal ", Arc::new(Yes::default()), |_| ()).await.unwrap();
+    // It waits for the word that turns such tests on.
+    desk.command("set Security test: my shop").await.unwrap();
+    tokio::time::timeout(Duration::from_secs(60), desk.rests()).await.unwrap();
+    drop(desk);
+
+    let host = in_town(dir.path(), &Arc::new(Talker(Friend::default(), Mutex::default())), &town);
+    for no in ["go 1", "budget 1 rounds: 99", "no 1 look again", "tell 1 look at all"] {
+        let said = host.goal(no).await;
+        assert!(said.contains("only begins at your computer"), "{no}: {said}");
+    }
+    assert!(host.goal("show 1").await.contains("my shop"));
+    host.close().await;
+}

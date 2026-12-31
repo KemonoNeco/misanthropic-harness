@@ -272,7 +272,7 @@ impl Task {
         }
         let project = PathBuf::from(self.view().info()?.project);
         let project = project.canonicalize().unwrap_or(project);
-        let graph = self.view().graph()?;
+        let graph = self.view().own_graph()?;
         let can = finished(&graph);
         let digests = graph.nodes.iter().filter(|n| n.kind == Kind::Digest).map(|n| n.id).collect();
         let short = short_for(&graph, &digested, &digests);
