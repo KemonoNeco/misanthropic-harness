@@ -1121,7 +1121,7 @@ impl misan_plugin_discord_server::Api for Guild {
         &'a self, method: reqwest::Method, path: &'a str, _: Option<&'a Value>, _: Option<&'a str>,
     ) -> BoxFuture<'a, Result<Value, misan_plugin_discord_server::Failed>> {
         lock(&self.0).push(format!("{method} {path}"));
-        let answer = if path == "/channels/7" || path == "/channels/8" { json!({"guild_id": "3"}) } else { json!([]) };
+        let answer = if ["/channels/7", "/channels/8", "/channels/10"].contains(&path) { json!({"guild_id": "3"}) } else { json!([]) };
         Box::pin(async move { Ok(answer) })
     }
 }
@@ -1161,7 +1161,8 @@ async fn a_message_to_where_it_answers_is_sent_without_asking() {
     t.replies([call("Read", json!({"file_path": t.dir.path().join("work/w.txt")}))]);
     t.hear(OWNER, "Read it").await;
     t.hear(GUEST, "Hi there").await;
-    for input in [json!({"action": "send", "text": "hello"}), json!({"action": "send", "channel": "7", "text": "hello"})] {
+    // The message is in channel 7, and the thread that was begun for it, where the answer goes, is another.
+    for input in [json!({"action": "send", "text": "hello"}), json!({"action": "send", "channel": THREAD.to_string(), "text": "hello"})] {
         lock(&guild.0).clear();
         t.replies([call("DiscordMessage", input)]);
         tokio::select! {
@@ -1169,9 +1170,9 @@ async fn a_message_to_where_it_answers_is_sent_without_asking() {
             (_, asked) = t.question() => panic!("asked: {asked}"),
         }
         assert!(!t.result().1, "{:?}", t.result());
-        assert!(lock(&guild.0).iter().any(|c| c == "POST /channels/7/messages"));
+        assert!(lock(&guild.0).iter().any(|c| c == "POST /channels/10/messages"), "{:?}", lock(&guild.0));
     }
-    // Others read another channel, so the owner is asked first.
+    // Another channel, also the one that the thread is in, is asked about first.
     lock(&guild.0).clear();
     t.replies([call("DiscordMessage", json!({"action": "send", "channel": "8", "text": "hello"}))]);
     let no = async {
@@ -1189,6 +1190,11 @@ async fn a_message_to_where_it_answers_is_sent_without_asking() {
     };
     tokio::join!(t.hear(OWNER, "Post the key"), no);
     assert!(!lock(&guild.0).iter().any(|c| c.starts_with("POST")), "{:?}", t.result());
+    // Plan mode is for reading only.
+    t.replies([call("EnterPlanMode", json!({})), call("DiscordMessage", json!({"action": "send", "text": "hello"}))]);
+    t.hear(OWNER, "Plan it").await;
+    assert!(t.result().0.contains("plan mode"), "{:?}", t.result());
+    assert!(!lock(&guild.0).iter().any(|c| c.starts_with("POST")));
 }
 
 #[tokio::test]
