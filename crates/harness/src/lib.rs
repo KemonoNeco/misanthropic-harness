@@ -42,6 +42,15 @@ pub mod tools;
 pub mod used;
 pub mod wire;
 
+/// Does all the work of a program with room for what a session puts on the stack. The first thread has 8 MiB on Linux, but only 1 MiB on
+/// Windows, where a session ran out of it.
+pub fn with_room<T: Send>(work: impl FnOnce() -> T + Send) -> T {
+    std::thread::scope(|s| {
+        let main = std::thread::Builder::new().name("main".into()).stack_size(16 << 20).spawn_scoped(s, work).expect("a program can have a thread");
+        main.join().unwrap_or_else(|e| std::panic::resume_unwind(e))
+    })
+}
+
 /// Compiles the example in the README.
 #[cfg(doctest)]
 #[doc = include_str!("../../../README.md")]

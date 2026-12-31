@@ -567,8 +567,11 @@ impl Trusted {
         let mut new = Trusted { file: Some(new_file(&path)?), path };
         if let Some(file) = &mut new.file {
             // Before anything is in it. In between, another program can take it for left over.
-            file.lock_shared()?;
+            file.lock()?;
             file.write_all(authorities.as_bytes())?;
+            // Others are to read it now. On Windows, whoever has a shared lock can't write, and the first one has to end before it.
+            file.unlock()?;
+            file.lock_shared()?;
         }
         if !new.path.exists() {
             return Err(io::Error::other("The file with the certificates was deleted while it was written. Try again."));

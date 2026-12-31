@@ -1,10 +1,10 @@
 //! Goals of the owner, the same wherever they talk. The work on one goes on beside all conversations. What it asks or tells goes where only the owner
 //! reads.
 
-use super::{lock, Cause, ForOwner, Front, Host, Known};
+use super::{lock, Cause, ForOwner, Front, Host, Known, Readers};
 use futures::future::BoxFuture;
 use misan_harness::guard::{Answer, Approver, Choice, Question, Secret, SecretAsk};
-use misan_plugin_goals::{Desk, Order};
+use misan_plugin_goals::Desk;
 use misan_plugin_security::is_test;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
@@ -80,19 +80,18 @@ impl<F: Front> Host<F> {
             let news: Arc<Mutex<ForOwner>> = self.for_owner.clone();
             // Without the marks around it, since more comes behind it.
             let before = format!("{} ", self.front.command("goal").trim_matches('`'));
-            a.goals(&before, Arc::new(user), move |text| lock(&news).waiting.push(text.into())).await
+            let goals = a.goals(&before, Arc::new(user), move |text| lock(&news).waiting.push(text.into())).await?;
+            Ok::<_, String>(goals.leaves(|title| is_test(title).then(|| "A security test only begins at your computer. Elsewhere it can be shown, paused and stopped.".into())))
         };
         self.goals.get_or_try_init(begin).await
     }
 
-    /// Does what the owner typed about their goals. The answer can be about all that they do, so show it to nobody else.
-    pub async fn goal(&self, typed: &str) -> String {
+    /// Does what the owner typed about their goals. The answer can be about all that they do, so where others read they can only pause and end one.
+    pub async fn goal(&self, readers: Readers, typed: &str) -> String {
         let done = async {
-            let order = if ["help", "?"].contains(&typed.trim()) { None } else { Some(Order::of(typed, &[])?) };
-            if let Some(Order::Set(w) | Order::Suggest(w)) = &order {
-                if is_test(&w.goal) {
-                    return Err("A security test only begins at your computer.".into());
-                }
+            let word = typed.split_whitespace().next().unwrap_or_default().to_lowercase();
+            if !["pause", "stop"].contains(&word.as_str()) {
+                readers.only_owner()?;
             }
             self.goals().await?.command(typed).await
         };

@@ -240,6 +240,8 @@ fn run(client: &Client, sql: &str) -> Result<(), Error> {
 /// same folder gets the same one. Once the folder is gone, the next test takes the database away, be it of another program.
 pub fn place(folder: &Path) -> Place {
     let server = server();
+    // However its parts are put together: on Windows, `a/b` and `a\b` are the same.
+    let folder = &folder.components().collect::<PathBuf>();
     // By its path, so that a program that a test starts finds it too.
     let sum = folder.to_string_lossy().bytes().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3));
     let name = format!("test_{sum:016x}");

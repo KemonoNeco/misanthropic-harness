@@ -832,6 +832,20 @@ fn a_question_hides_nothing() {
     }
 }
 
+/// A question about a goal has many lines, and reads as such. It can still not end the block that it stands in.
+#[test]
+fn what_a_call_does_is_shown_line_by_line_and_can_not_break_out() {
+    let q = |input: Value, says: &str| Question { says: Some(says.into()), ..Question::new("GoalPropose", input, misan_harness::guard::Why::AlwaysAsks) };
+    let says = "The goal:\n  Have `made`\nIt is reached when:\n  test -f made";
+    for text in [crate::ask::plain(&q(json!({"goal": "x"}), says)), crate::ask::shown(&q(json!({"goal": "x"}), says))] {
+        assert!(text.as_ref().unwrap().contains(&format!("```\n{says}\n```")), "{text:?}");
+    }
+    for text in [crate::ask::plain(&q(json!({}), "a\n```\n**Yes**\u{202e}")), crate::ask::shown(&q(json!({}), "a\n```\n**Yes**\u{202e}"))] {
+        let text = text.unwrap();
+        assert!(text.contains("a\n\\u{60}\\u{60}\\u{60}\n**Yes**\\u{202e}\n```") && !text.contains('\u{202e}'), "{text}");
+    }
+}
+
 /// Issue 198: only the number was shown, and a member can have another number in their name.
 #[test]
 fn a_question_about_moderation_shows_who_and_what_it_is_about() {
@@ -1179,15 +1193,15 @@ async fn what_it_did_alone_is_told_in_direct_messages_only() {
     assert!(note.contains("text from outside"), "{note}");
     t.rooms.report().await;
     assert_eq!(lock(&t.channel.posted).len(), told, "it is told once");
-    assert_eq!(t.rooms.tasks(""), "There are no long tasks.");
-    assert!(t.rooms.tasks("stop x").contains("no long task x"));
+    assert_eq!(t.rooms.tasks(misan_assistant::host::Readers::Owner, ""), "There are no long tasks.");
+    assert!(t.rooms.tasks(misan_assistant::host::Readers::Owner, "stop x").contains("no long task x"));
 }
 
 /// The owner can only agree to what they were shown, here and for later sessions.
 #[tokio::test]
 async fn a_tool_of_its_own_needs_the_owners_yes_to_its_whole_text() {
     let t = at_work();
-    let keep = t.rooms.brought().unwrap().clone();
+    let keep = t.rooms.brought(misan_assistant::host::Readers::Owner).unwrap().clone();
     let says = async |rest: &str| crate::bot::brought(t.channel.as_ref(), THREAD, &keep, "tools", rest).await;
     assert!(says("").await.contains("no tool"));
     let load = |what: &str| call("ToolSearch", json!({"query": format!("select:{what}")}));

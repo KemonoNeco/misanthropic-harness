@@ -302,6 +302,6 @@ mod tests {
         let c = crew("http://box:80/v1", &["--local-only", "box:80"]);
         assert!(!c.planner.paid && !c.planner.local && c.planner.service.is_some());
         let made = (c.make)(c.planner.model.clone()).unwrap();
-        assert!(matches!(made.reach, Some(Reach::LocalOnly(l)) if l.also() == ["box:80"]) && made.settings.project() == dir.path());
+        assert!(matches!(made.reach, Some(Reach::LocalOnly(l)) if l.also() == ["box:80"]) && made.settings.project() == dir.path().canonicalize().unwrap());
     }
 }
