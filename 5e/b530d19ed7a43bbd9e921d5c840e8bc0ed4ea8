@@ -1,0 +1,57 @@
+programs/bridge/src/look.rs
+  s_007301b4ffd0cc::t_17b54bd95745f7 125-130
+plugins/goals/tests/chains.rs
+  s_007301b4ffd0cc::t_4b8b3c5d0b15be 1-87
+docs/goals.md
+  s_007301b4ffd0cc::t_6e3ed9d559ad64 143
+plugins/goals/tests/digest.rs
+  s_007301b4ffd0cc::t_4b8b3c5d0b15be 379-394
+  s_007301b4ffd0cc::t_bcc0188bf3c719 378
+plugins/goals/src/worker.rs
+  s_007301b4ffd0cc::t_4b9e3549e99515 122,178-208
+  s_007301b4ffd0cc::t_eb6a1ac0d350c2 209-210
+plugins/goals/src/claims.rs
+  s_007301b4ffd0cc::t_4b9e3549e99515 88-89,108-111
+plugins/goals/src/digest.rs
+  s_007301b4ffd0cc::t_4b9e3549e99515 127-130
+plugins/goals/src/graph.rs
+  s_007301b4ffd0cc::t_4b9e3549e99515 534,560-564
+plugins/goals/src/overview.rs
+  s_007301b4ffd0cc::t_4b9e3549e99515 208-217
+plugins/goals/src/types.rs
+  s_007301b4ffd0cc::t_4b9e3549e99515 93-94,648-658
+  s_007301b4ffd0cc::t_9b3c0a401995ad 659
+plugins/goals/src/engine.rs
+  s_007301b4ffd0cc::t_17b54bd95745f7 691
+  s_007301b4ffd0cc::t_4b9e3549e99515 905,907,1026,1030-1034,1314,1318-1319
+plugins/goals/src/report.rs
+  s_007301b4ffd0cc::t_4b9e3549e99515 148-151
+plugins/goals/src/tools.rs
+  s_007301b4ffd0cc::t_4b9e3549e99515 427,566-567,856-867,880-882,884-885,915-923
+plugins/goals/tests/claims.rs
+  s_007301b4ffd0cc::t_4b8b3c5d0b15be 335-398
+plugins/goals/src/tables.rs
+  s_007301b4ffd0cc::t_4b9e3549e99515 297-300
+plugins/goals/tests/tools.rs
+  s_007301b4ffd0cc::t_4b8b3c5d0b15be 916-944
+programs/misan/tests/tables.txt
+  s_007301b4ffd0cc::t_5405ccc6bc4104 9
+plugins/goals/src/planner.rs
+  s_007301b4ffd0cc::t_4b9e3549e99515 32-36,43,50
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "5eb530d19ed7a43bbd9e921d5c840e8bc0ed4ea8",
+  "prompts": {},
+  "sessions": {
+    "s_007301b4ffd0cc": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "8173afb7-f326-4e40-8a70-fa64d6cf8282",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "KemonoNeco <71939623+KemonoNeco@users.noreply.github.com>"
+    }
+  }
+}
