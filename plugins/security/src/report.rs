@@ -111,7 +111,7 @@ pub fn write(records: &Records, map: &Map, test: &str, list: &Frozen, coverage: 
         }
     }
     let (graph, notes) = (map.task.view().graph()?, records.notes(map.task.id())?);
-    let things: Vec<_> = graph.things.iter().filter(|t| [assets::NAME, assets::ADDRESS, assets::SERVICE, assets::ENDPOINT].contains(&t.what.as_str())).collect();
+    let things: Vec<_> = graph.things.iter().filter(|t| assets::KINDS.contains(&t.what.as_str())).collect();
     if !things.is_empty() {
         out += "\n## What was found to exist\n\nWhat is not a target was only named somewhere, and never contacted. The names are by the target or another program.\n\n";
         for t in things {
