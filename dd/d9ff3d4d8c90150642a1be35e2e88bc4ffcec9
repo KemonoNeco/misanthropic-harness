@@ -1,0 +1,28 @@
+plugins/goals/src/search.rs
+  s_007301b4ffd0cc::t_69d4d723b34310 317-320,323,345,347,400
+programs/bridge/src/look.rs
+  s_007301b4ffd0cc::t_69d4d723b34310 622-623
+plugins/goals/src/claims.rs
+  s_007301b4ffd0cc::t_db4d0f6950fb6e 12-14
+  s_007301b4ffd0cc::t_69d4d723b34310 170-172
+plugins/goals/src/planner.rs
+  s_007301b4ffd0cc::t_69d4d723b34310 92
+plugins/goals/tests/tools.rs
+  s_007301b4ffd0cc::t_db4d0f6950fb6e 1001-1011
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "ddd9ff3d4d8c90150642a1be35e2e88bc4ffcec9",
+  "prompts": {},
+  "sessions": {
+    "s_007301b4ffd0cc": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "8173afb7-f326-4e40-8a70-fa64d6cf8282",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "KemonoNeco <71939623+KemonoNeco@users.noreply.github.com>"
+    }
+  }
+}
