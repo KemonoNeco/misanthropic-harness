@@ -454,6 +454,30 @@ async fn the_shared_map_names_nothing_from_a_folder_that_a_model_may_not_see() {
     }
 }
 
+/// Else nobody would follow it: the one who may not hear of the look would take it for done, without what came of it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lead_stays_one_for_whoever_may_not_hear_of_the_look_at_it() {
+    let w = work();
+    let sum = Some("0".repeat(64));
+    let lead = |sum: &Option<String>| Lead { thing: Pointer { what: "table".into(), name: "users".into(), sum: sum.clone() }, ties: vec![], outside: false };
+    let private = NewNode { from_others: true, folders: vec!["/private".into()], ..node("f", Kind::Fact, "users has 3 columns") };
+    let looked = w.task().add(&private).unwrap();
+    w.task().finds(looked, &[lead(&None)]).unwrap();
+    beside(&w.place, &format!("UPDATE goal_about SET hash = '{}' WHERE node = {looked}", sum.unwrap()));
+    let id = w.goals.add(&NewTask { project: w.all.project().to_str().unwrap().into(), ..new("Another goal") }).unwrap();
+    let _running = w.goals.start_next(2).unwrap().unwrap();
+    let task = w.goals.task(id, "user").unwrap().unwrap();
+    let own = task.add(&node("g", Kind::Fact, "there are users")).unwrap();
+    task.finds(own, &[lead(&None)]).unwrap();
+    for (model, sees) in [(local(), true), (cloud(), false)] {
+        let told = w.goals.tools(id, Role::Planner, model).unwrap().overview().unwrap().text;
+        assert_eq!(told.contains("table: 1 of 1 looked at (1 by other goals)"), sees, "{told}");
+        assert_eq!(told.contains("Leads that nobody looked at and no item is about:\n- table users"), !sees, "{told}");
+    }
+    // The user sees all.
+    assert!(task.view().graph().unwrap().leads().is_empty());
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_model_without_numbers_gets_those_of_its_own_last_calls() {
     let w = work();

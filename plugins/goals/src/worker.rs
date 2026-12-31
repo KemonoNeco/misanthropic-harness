@@ -99,7 +99,7 @@ pub(crate) async fn takes(hall: &Arc<Hall>, free: Vec<Arc<Post>>, busy: &[NodeId
 /// What the worker is told. The words of the goals are those of the user, and it hears them as a note like all of this.
 fn told(hall: &Hall, tools: &Tools, item: NodeId, most: usize) -> Result<Words, Error> {
     let view = hall.task().view();
-    let graph = view.graph()?;
+    let graph = view.own_graph()?;
     let Some(n) = graph.nodes.iter().find(|n| n.id == item) else { return crate::wrong(format!("There is no item {item}.")) };
     let mut out = Words { text: format!("Your item, #{item}:\n{}", overview::within(&n.text)), from_others: n.from_others, folders: vec![] };
     let leads: Vec<_> = graph.things.iter().filter(|t| t.is_lead && t.by.iter().any(|(id, _)| *id == item)).collect();
