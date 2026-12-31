@@ -598,7 +598,7 @@ impl<'a> Answers<'a> {
                 page.line(&format!("{title}, in goal {}:", s.info.id));
                 for t in some {
                     let of = |text: &str| name(&self.home.settings, text);
-                    let ties = t.ties.iter().map(|(tie, what, n)| format!("{} the {} {}", if *tie == Tie::PartOf { "part of" } else { "found by" }, of(what), of(n)));
+                    let ties = t.ties.iter().map(|(tie, what, n)| format!("{} the {} {}", tie.words(), of(what), of(n)));
                     let by = t.by.iter().map(|(id, _)| format!("named in #{id}"));
                     page.line(&format!("  The {} {}: {}", of(&t.what), of(&t.name), by.chain(ties).collect::<Vec<_>>().join(", ")));
                 }

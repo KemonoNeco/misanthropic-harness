@@ -115,7 +115,7 @@ pub fn write(records: &Records, map: &Map, test: &str, list: &Frozen, coverage: 
     if !things.is_empty() {
         out += "\n## What was found to exist\n\nWhat is not a target was only named somewhere, and never contacted. The names are by the target or another program.\n\n";
         for t in things {
-            let ties: String = t.ties.iter().map(|(tie, _, name)| format!(", {} {}", if *tie == Tie::PartOf { "part of" } else { "found by" }, line(name))).collect();
+            let ties: String = t.ties.iter().map(|(tie, _, name)| format!(", {} {}", tie.words(), line(name))).collect();
             let (by, about) = notes.get(&(t.what.clone(), t.name.clone())).cloned().unwrap_or_default();
             let seen = if t.outside { "not a target" } else if t.by.iter().any(|(_, sum)| sum.is_some()) { "target, looked at" } else { "target, **not looked at**" };
             let _ = writeln!(out, "- {} {}{ties}, from {}: {seen}{}", t.what, line(&t.name), line(&by), about_it(&about));
