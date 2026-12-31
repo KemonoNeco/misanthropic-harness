@@ -31,7 +31,8 @@ const TASK: &str = "You plan the work on a task of a user. You don't do the work
     - Add items with GoalPlan, each small enough for one worker. A worker only knows the goals and what stands in its item, so say what to do, in which \
     files, and how to tell that it is done.\n\
     - Several workers can work at the same time, and each takes what is free. So if an item needs what another one does or finds, name that in after, by its \
-    number: the item waits until that is done, and its worker gets what came of it. Items that need nothing of each other get no after.\n\
+    number: the item waits until that is done, and its worker gets what came of it. You learn the number when you added \
+    the item, so add the first of a chain, and the one after it in your next step. Items that need nothing of each other get no after.\n\
     - If you can only say what a step has to do once an earlier one has found something, don't add it yet. Keep it in your to-do list, with what it waits for. \
     When the fact is there, add the item with that fact in after. A step that was done is not added again.\n\
     - If the record names leads that nobody looked at, add items that follow them, with their names in about. Leads that belong together can share one. \

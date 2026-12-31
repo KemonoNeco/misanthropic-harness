@@ -564,7 +564,7 @@ impl Which {
                     "goal": number("For item: the goal, criterion or item that it is a part of, if there are several goals"),
                     "about": {"type": "array", "items": {"type": "string"}, "description": "For item and leave: the names of the leads, exactly as the record has them"},
                     "after": {"type": "array", "items": {"type": "integer"}, "description": "For item and change: the numbers of the items that have to be done first, and of the \
-                              facts that it follows from. It waits for these, and its worker gets what they brought. With change, leave it out to keep them, or give an empty list"},
+                              facts that it follows from, as GoalPlan or the record told them, not counted by yourself. It waits for these, and its worker gets what they brought. With change, leave it out to keep them, or give an empty list"},
                     "why": text("For leave, change, drop and again: the reason")
                 }),
                 json!(["action"]),
