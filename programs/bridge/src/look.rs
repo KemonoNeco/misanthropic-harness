@@ -620,6 +620,8 @@ impl<'a> Answers<'a> {
         let s = self.one(goals, goal, page)?;
         page.line(&format!("Changes of goal {goal} after {after}:"));
         let last = events.iter().map(|e| e.id).max().unwrap_or(after);
+        // Which session works on an item is for the harness only.
+        let events: Vec<_> = events.into_iter().filter(|e| e.what != "begun").collect();
         for e in &events {
             let node = e.node.map(|id| s.graph.nodes.iter().find(|n| n.id == id));
             let about = match node {

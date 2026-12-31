@@ -113,7 +113,7 @@ impl Tools {
 
     /// What the workers that did at least so many steps for their item did last, as far as this session may see it.
     pub(crate) fn at_work(&self, least: i64) -> Result<Words, Error> {
-        crate::search::at_work(self.view(), least, &self.seen)
+        crate::search::at_work(self.view(), least, overview::room(self.seen.window()), &self.seen)
     }
 
     /// The folders that the session had to do with so far.
@@ -275,6 +275,12 @@ impl Seen {
         let now = self.now();
         let is_free = self.shows.is_none() && self.model.is_local();
         is_free || folders.iter().all(|f| is_in(&now.open, f) || now.agreed.contains(f))
+    }
+
+    /// Whether it had to do with all of these already, so that a text from there adds nothing to what it writes.
+    pub fn knows(&self, folders: &[PathBuf]) -> bool {
+        let now = self.now();
+        folders.iter().all(|f| is_in(&now.open, f) || now.agreed.contains(f))
     }
 
     pub fn all(&self) -> Vec<PathBuf> {

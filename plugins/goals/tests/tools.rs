@@ -998,4 +998,15 @@ async fn a_worker_reads_the_steps_of_another_one_by_one() {
     for wrong in [json!({"item": second.0}), json!({"item": first.0, "call": a}), json!({"text": " "})] {
         assert!(ask(wrong.clone()).await.1, "{wrong}");
     }
+    // Another try shows what the one before it did, also before it did a step itself.
+    one.end(Left::Open, "").unwrap();
+    let (_, again) = w.worker();
+    assert_eq!(again.item(), first);
+    again.begin("later").unwrap();
+    let c = w.saved("session = 'later', input = 'y.txt'");
+    let (steps, _) = ask(json!({"item": first.0})).await;
+    let at = |n: i64| steps.find(&format!("\ncall {n} (Read"));
+    assert!(at(a).unwrap() < at(b).unwrap() && at(b).unwrap() < at(c).unwrap(), "{steps}");
+    assert!(ask(json!({})).await.0.contains(&format!("#{first} (claimed, 4 steps)")));
+    assert!(ask(json!({"text": "accounts.txt"})).await.0.contains(&format!(", for #{first}")));
 }

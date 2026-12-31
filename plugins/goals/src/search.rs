@@ -130,7 +130,7 @@ impl Tool for Search {
                 let most = overview::room(seen.window());
                 let words = match what {
                     Wanted::Text(words) => find(&view, &words, most, &seen, own.as_deref()).map_err(say)?,
-                    Wanted::Item(n) => steps(&view, NodeId(n), most, &seen).map_err(say)??,
+                    Wanted::Item(n) => steps(&view, NodeId(n), most, &seen, false).map_err(say)??,
                     Wanted::Works => works(&view, most, &seen).map_err(say)?,
                     Wanted::Call(n) => open(&view, n, &seen).map_err(say)??,
                 };
@@ -314,10 +314,13 @@ fn find(view: &View, words: &[String], most: usize, seen: &Seen, own: Option<&st
     Ok(out)
 }
 
+/// The sessions that worked on each item: the last one, and those of earlier tries.
+const TRIES: &str = "SELECT item, session FROM goal_claims WHERE task = $1 AND session IS NOT NULL
+                     UNION SELECT node, words FROM goal_events WHERE task = $1 AND what = 'begun' AND node IS NOT NULL";
+
 /// All items, with what became of them and how many steps the work on each had.
 fn works(view: &View, most: usize, seen: &Seen) -> Result<Words, Error> {
-    let sql = "SELECT k.item, count(c.id) FROM goal_claims k JOIN goal_calls c ON c.task = k.task AND c.session = k.session AND c.ran
-               WHERE k.task = $1 GROUP BY k.item";
+    let sql = &format!("SELECT k.item, count(c.id) FROM ({TRIES}) k JOIN goal_calls c ON c.task = $1 AND c.session = k.session AND c.ran GROUP BY k.item");
     let counts: HashMap<i64, i64> = view.db().look(|w| w.rows(sql, &[&view.id().0]))?.iter().map(|r| (r.get(0), r.get(1))).collect();
     let mut items = view.graph()?.nodes;
     items.retain(|n| n.kind == Kind::Item);
@@ -342,26 +345,34 @@ fn works(view: &View, most: usize, seen: &Seen) -> Result<Words, Error> {
 /// How many of the last steps of a worker the planner is shown.
 const LAST: usize = 6;
 
-/// For each item that a worker is at and did at least so many steps for, the last of them.
-pub(crate) fn at_work(view: &View, least: i64, seen: &Seen) -> Result<Words, Error> {
+/// For each item that a worker is at and did at least so many steps for, the last of them, in about `most` bytes for all together. Steps from
+/// folders that the session had nothing to do with yet are only counted, since all that it writes from then on would be closed to workers that
+/// may not see those.
+pub(crate) fn at_work(view: &View, least: i64, most: usize, seen: &Seen) -> Result<Words, Error> {
     let sql = "SELECT k.item, count(c.id) FROM goal_claims k JOIN goal_nodes n ON n.task = k.task AND n.id = k.item AND n.state = 'claimed'
                JOIN goal_calls c ON c.task = k.task AND c.session = k.session AND c.ran
                WHERE k.task = $1 AND k.holder IS NOT NULL GROUP BY k.item HAVING count(c.id) >= $2 ORDER BY k.item";
     let all: Vec<(i64, i64)> = view.db().look(|w| w.rows(sql, &[&view.id().0, &least]))?.iter().map(|r| (r.get(0), r.get(1))).collect();
     let mut out = Words::default();
-    for (item, count) in all {
-        let Ok(one) = steps(view, NodeId(item), END + LAST * LINE, seen)? else { continue };
+    // Each gets at least one step.
+    let shown = (most / (END + LINE)).clamp(1, all.len().max(1));
+    let each = (most / shown).clamp(END + LINE, END + LAST * LINE);
+    for &(item, count) in &all[..shown.min(all.len())] {
+        let Ok(one) = steps(view, NodeId(item), each, seen, true)? else { continue };
         out.text += &format!("\n#{item} is being worked on, with {count} steps so far. {}\n", one.text);
         out.from_others = true;
         one.folders.into_iter().for_each(|f| if !out.folders.contains(&f) { out.folders.push(f) });
     }
+    if all.len() > shown {
+        let rest: Vec<_> = all[shown..].iter().map(|(item, count)| format!("#{item} ({count} steps)")).collect();
+        out.text += &format!("\nAlso being worked on: {}. GoalSearch with `item` lists their steps.\n", cut(&rest.join(", "), LINE));
+    }
     Ok(out)
 }
 
-/// The steps of the last session that worked on an item, in their order. `Err` says for the model why there are none.
-fn steps(view: &View, item: NodeId, most: usize, seen: &Seen) -> Result<Result<Words, String>, Error> {
-    let sql = "SELECT c.id FROM goal_claims k JOIN goal_calls c ON c.task = k.task AND c.session = k.session AND c.ran
-               WHERE k.task = $1 AND k.item = $2 ORDER BY c.id";
+/// The steps of all sessions that worked on an item, in their order. `Err` says for the model why there are none.
+fn steps(view: &View, item: NodeId, most: usize, seen: &Seen, only_known: bool) -> Result<Result<Words, String>, Error> {
+    let sql = &format!("SELECT c.id FROM ({TRIES}) k JOIN goal_calls c ON c.task = $1 AND c.session = k.session AND c.ran WHERE k.item = $2 ORDER BY c.id");
     let ids: Vec<i64> = view.db().look(|w| w.rows(sql, &[&view.id().0, &item.0]))?.iter().map(|r| r.get(0)).collect();
     if ids.is_empty() {
         return Ok(Err(format!("Nobody did a step for an item #{item} in task {}. Without anything, GoalSearch lists the items.", view.id())));
@@ -373,7 +384,7 @@ fn steps(view: &View, item: NodeId, most: usize, seen: &Seen) -> Result<Result<W
     }
     let mut hidden = 0;
     for c in view.calls_of(&ids[left..])? {
-        if seen.may(&c.folders).is_err() {
+        if if only_known { !seen.knows(&c.folders) } else { seen.may(&c.folders).is_err() } {
             hidden += 1;
             continue;
         }
@@ -381,7 +392,10 @@ fn steps(view: &View, item: NodeId, most: usize, seen: &Seen) -> Result<Result<W
         let failed = if c.error { ", failed" } else { "" };
         out.text += &format!("\ncall {} ({}{failed}): {} => {}", c.id, in_short(cut(&c.tool, NAMES)), in_short(&c.input), in_short(&c.output));
     }
-    if hidden > 0 {
+    if hidden > 0 && only_known {
+        out.text += &format!("\n{hidden} of these steps are from folders that you had nothing to do with yet, so they are only counted. GoalSearch with \
+                              `item` shows them, but what you write after that is only for workers that may see those folders too.");
+    } else if hidden > 0 {
         out.text += &format!("\n{hidden} steps are left out, since they come from folders that you may not see. Only the user can change that.");
     }
     out.text += "\nGoalSearch with `call` shows one whole.";
@@ -414,7 +428,7 @@ fn line(view: &View, step: &Step, word: &[String]) -> Result<String, Error> {
         Step::Node(n) => format!("#{} ({}, {})", n.id, n.kind, n.state),
         Step::Call(c) => {
             // The worker of an item says in which session they are.
-            let sql = "SELECT min(item) FROM goal_claims WHERE task = $1 AND session = $2";
+            let sql = &format!("SELECT min(item) FROM ({TRIES}) k WHERE session = $2");
             let item: Option<i64> = view.db().look(|w| w.rows(sql, &[&view.id().0, &c.session]))?[0].get(0);
             let item = item.map(|i| format!(", for #{i}")).unwrap_or_default();
             format!("call {} ({}{item}{})", c.id, cut(&c.tool, NAMES), if c.error { ", failed" } else { "" })
